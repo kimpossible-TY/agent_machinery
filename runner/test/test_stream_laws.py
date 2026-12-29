@@ -221,6 +221,173 @@ class StreamLaws(IsolatedRunnerTestCase):
                                      stop(sid=None, text=BROKEN_ERROR))
                 self.check_paths(kind, later_error, None, overflow=3)
 
+    def test_nonstring_part_text_error_envelopes_fail_closed_across_paths(self):
+        error_cases = (
+            ("is_error_quota", {"is_error": True, "message": QUOTA}, "quota_429", 15),
+            ("status_error", {"status": "error"}, "invalid_output", None),
+            ("array_is_error", [{"is_error": True}], "invalid_output", None),
+            ("nested_array_status", [[{"status": "error"}]], "invalid_output", None),
+            ("array_is_error_quota", [{"is_error": True, "message": QUOTA}], "quota_429", 15),
+        )
+        for kind, payload in RESULTS.items():
+            for label, value, status, retry_after in error_cases:
+                with self.subTest(kind=kind, case=label):
+                    raw = stream(event("step_start"), fragment(json.dumps(payload)),
+                                 stop(text=value))
+                    self.check_paths(kind, raw, None, overflow=2)
+                    self.log.write_text(raw)
+                    parent, retained, failure = worker_output(self.log)
+                    self.assertEqual(parent, "parent")
+                    self.assertEqual(retained, "")
+                    self.assertTrue(failure)
+                    if kind == "verifier":
+                        progress = read_review_progress(self.log, final=True)
+                        self.assertFalse(progress.report_is_current)
+                        self.assertIsNone(progress.report)
+                        self.assertTrue(progress.provider_error)
+                    result = self.cli(kind, raw.encode())
+                    self.assertEqual((result.status, result.retry_after_sec),
+                                     (status, retry_after))
+                    self.assertIsNone(result.structured_output)
+
+            # The same explicit error on a response fragment fails closed.
+            fragment_error = {"is_error": True, "message": QUOTA}
+            raw = stream(event("step_start"),
+                         event("text", part={"messageID": "m", "text": fragment_error}),
+                         stop())
+            with self.subTest(kind=kind, case="response_fragment"):
+                self.check_paths(kind, raw, None, overflow=2)
+                self.log.write_text(raw)
+                self.assertEqual(worker_output(self.log)[:2], ("parent", ""))
+                self.assertTrue(worker_output(self.log)[2])
+                if kind == "verifier":
+                    progress = read_review_progress(self.log, final=True)
+                    self.assertFalse(progress.report_is_current)
+                    self.assertIn("429", progress.provider_error or "")
+                result = self.cli(kind, raw.encode())
+                self.assertEqual(result.status, "quota_429")
+
+            # Pre-parent safety: a sessionless explicit error is retained as a
+            # process diagnostic and never certifies a response.
+            raw = stream(event("text", None,
+                               part={"messageID": "m", "text": fragment_error}))
+            with self.subTest(kind=kind, case="pre_parent"):
+                self.check_paths(kind, raw, None)
+                self.log.write_text(raw)
+                parent, retained, failure = worker_output(self.log)
+                self.assertIsNone(parent)
+                self.assertEqual(retained, "")
+                self.assertIn("429", failure or "")
+                result = self.cli(kind, raw.encode())
+                self.assertEqual((result.status, result.session_id), ("quota_429", None))
+
+    def test_nonstring_historical_metadata_is_inert_across_paths(self):
+        inert_values = (
+            {"metadata": {"is_error": True, "message": "historical 429"}},
+            {"history": {"is_error": True, "message": "historical 429"}},
+            {"is_error": False, "status": "ok", "message": "historical 429"},
+            {"alias_history": {"is_error": True, "message": "historical 429"}},
+            [{"metadata": {"is_error": True, "message": "historical 429"}}],
+            [{"history": {"is_error": True, "message": "historical 429"}}],
+            [[{"alias_history": {"is_error": True, "message": "historical 429"}}]],
+            [{"is_error": False, "history": [{"is_error": True, "message": "historical 429"}]}],
+        )
+        for kind, payload in RESULTS.items():
+            for index, value in enumerate(inert_values):
+                with self.subTest(kind=kind, case=index):
+                    raw = stream(event("step_start"), fragment(json.dumps(payload)),
+                                 stop(text=value))
+                    self.check_paths(kind, raw, payload, overflow=2)
+                    self.log.write_text(raw)
+                    parent, retained, failure = worker_output(self.log)
+                    self.assertEqual(parent, "parent")
+                    self.assertIsNone(failure)
+                    self.assertEqual(
+                        self.adapter.parse_output(self.request(kind), retained, None)[1],
+                        payload,
+                    )
+                    if kind == "verifier":
+                        progress = read_review_progress(self.log, final=True)
+                        self.assertTrue(progress.report_is_current)
+                        self.assertEqual(progress.report, payload)
+                        self.assertIsNone(progress.provider_error)
+                    result = self.cli(kind, raw.encode())
+                    self.assertEqual((result.status, result.structured_output),
+                                     ("ok", payload))
+
+    def test_nonstring_error_diagnostic_omits_nested_historical_metadata(self):
+        values = (
+            {"is_error": True,
+             "metadata": {"is_error": True, "message": "historical 429"}},
+            {"is_error": True, "message": "provider failed",
+             "history": [{"is_error": True, "message": "historical 429"}]},
+            [{"is_error": True},
+             {"metadata": {"is_error": True, "message": "historical 429"}}],
+            [{"is_error": True, "message": "provider failed"},
+             {"history": {"is_error": True, "message": "historical 429"}}],
+            [[{"is_error": True}], {"history": {"message": "HTTP 429 historical"}}],
+        )
+        for kind, payload in RESULTS.items():
+            for index, value in enumerate(values):
+                with self.subTest(kind=kind, case=index):
+                    raw = stream(event("step_start"), fragment(json.dumps(payload)),
+                                 stop(text=value))
+                    self.check_paths(kind, raw, None, overflow=2)
+                    self.log.write_text(raw)
+                    parent, retained, failure = worker_output(self.log)
+                    self.assertEqual(parent, "parent")
+                    self.assertEqual(retained, "")
+                    self.assertTrue(failure)
+                    self.assertNotIn("429", failure)
+                    self.assertNotIn("historical", failure)
+                    if kind == "verifier":
+                        progress = read_review_progress(self.log, final=True)
+                        self.assertFalse(progress.report_is_current)
+                        self.assertIsNone(progress.report)
+                        self.assertTrue(progress.provider_error)
+                        self.assertNotIn("429", progress.provider_error)
+                        self.assertNotIn("historical", progress.provider_error)
+                    result = self.cli(kind, raw.encode())
+                    self.assertEqual((result.status, result.retry_after_sec),
+                                     ("invalid_output", None))
+                    self.assertIsNone(result.structured_output)
+
+    def test_post_gap_child_only_quota_rejected_with_default_limits(self):
+        long_child = event("text", "child",
+                           part={"messageID": "c", "text": "x" * 600_000})
+        padded_quota = event("error", "child",
+                             message="HTTP 429 child " + " " * 600_000)
+        raw = "\n" * 100_000 + stream(long_child, padded_quota)
+        self.log.write_text(raw)
+        progress = read_review_progress(self.log, final=True)
+        self.assertIsNone(progress.session_id)
+        self.assertIsNone(progress.provider_error)
+        self.assertFalse(progress.report_is_current)
+        parent, retained, failure = worker_output(self.log)
+        self.assertIsNone(parent)
+        self.assertNotIn("429", failure or "")
+        for kind in RESULTS:
+            with self.subTest(kind=kind, case="child_only"):
+                result = self.cli(kind, raw.encode())
+                self.assertIsNone(result.session_id)
+                self.assertNotEqual(result.status, "quota_429")
+                self.assertIsNone(result.structured_output)
+
+        # A real parent retry before the same gap remains attributable.
+        parent_raw = (
+            stream(event("step_start"), event("retry", message="HTTP 429 parent"))
+            + "\n" * 100_000 + stream(long_child, padded_quota)
+        )
+        self.log.write_text(parent_raw)
+        progress = read_review_progress(self.log, final=True)
+        self.assertEqual(progress.session_id, "parent")
+        self.assertIn("HTTP 429 parent", progress.provider_error or "")
+        self.assertNotIn("child", progress.provider_error or "")
+        parent, retained, failure = worker_output(self.log)
+        self.assertEqual(parent, "parent")
+        self.assertIn("HTTP 429 parent", failure or "")
+        self.assertNotIn("child", failure or "")
+
     def test_child_in_worker_deadline_tail_cannot_become_parent(self):
         raw = (" " * 1_100_000 + "\n" + stream(
             event("step_start", "child"), event("error", "child", message=QUOTA)))

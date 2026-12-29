@@ -84,6 +84,66 @@ def has_response_text(text) -> bool:
     return isinstance(text, str) and bool(text.strip())
 
 
+def _nonstring_text_error(value) -> str | None:
+    """Return diagnostic text for an explicit error in non-string part.text.
+
+    Only explicit error envelopes at the root, or inside array wrappers
+    reached through arrays alone, fail closed. A non-error object is opaque:
+    nested historical error metadata is ordinary content, never traversed.
+    Traversal is iterative and linear; only scalar root fields of the
+    explicit error envelope are emitted so historical metadata is not copied
+    into diagnostics.
+    """
+    if isinstance(value, dict):
+        if is_error_envelope(value):
+            return json.dumps(_error_scalar_fields(value), ensure_ascii=False)
+        return None
+    if not isinstance(value, list):
+        return None
+    stack = [value]
+    found = []
+    while stack:
+        current = stack.pop()
+        for item in current:
+            if isinstance(item, dict):
+                if is_error_envelope(item):
+                    found.append(_error_scalar_fields(item))
+            elif isinstance(item, list):
+                stack.append(item)
+    if not found:
+        return None
+    return json.dumps(found, ensure_ascii=False)
+
+
+def _error_scalar_fields(obj: dict) -> dict:
+    """Retain explicit root fields without copying nested historical data."""
+    return {
+        key: val for key, val in obj.items()
+        if not isinstance(val, (dict, list))
+    }
+
+
+def _part_diagnostic_text(event, part, nonstring_error, format_diagnostic, *, failed=False) -> str:
+    """Prefer the explicit error envelope over opaque historical metadata."""
+    if nonstring_error is None:
+        return format_diagnostic()
+    pieces = []
+    for source in (event, part):
+        if not isinstance(source, dict):
+            continue
+        if not (is_error_envelope(source)
+                or (source is event and is_diagnostic_event(event, failed=failed))):
+            continue
+        safe = {
+            key: val for key, val in source.items()
+            if not isinstance(val, (dict, list))
+        }
+        if safe:
+            pieces.append(json.dumps(safe, ensure_ascii=False))
+    pieces.append(nonstring_error)
+    return "\n".join(pieces)
+
+
 def _assembled_text_error(text: str, *, incomplete_is_error: bool = True) -> str | None:
     """Inspect top-level objects only, after assembling a message.
 
@@ -138,8 +198,10 @@ def classify_single_envelope(envelope, *, failed=False) -> str:
     if not isinstance(envelope, dict):
         return "incomplete"
     part = as_object(envelope.get("part"))
+    part_text = part.get("text")
     if (is_diagnostic_event(envelope, failed=failed) or is_error_envelope(part)
-            or _assembled_text_error(as_text(part.get("text"))) is not None):
+            or _nonstring_text_error(part_text) is not None
+            or _assembled_text_error(as_text(part_text)) is not None):
         return "diagnostic"
     if envelope.get("type") is not None:
         return "incomplete"
@@ -411,16 +473,22 @@ class OpenCodeStreamReducer:
             return StreamStepResult(ignored=True, kind=kind)
 
         part = as_object(event.get("part"))
-        part_error = is_error_envelope(part)
+        part_text = part.get("text")
+        nonstring_error = _nonstring_text_error(part_text)
+        part_error = is_error_envelope(part) or nonstring_error is not None
         unscoped_finish = kind == "step_finish" and sid is None and self.parent is not None
         if unscoped_finish or kind not in (None, "text", "step_finish"):
             # These records cannot supply matching response fragments.
             part_error |= _assembled_text_error(
-                as_text(part.get("text")), incomplete_is_error=unscoped_finish,
+                as_text(part_text), incomplete_is_error=unscoped_finish,
             ) is not None
         diagnostic = is_diagnostic_event(event, failed=self.failed) or part_error
         if not diagnostic and kind in ("step_finish", "tool_use"):
             _, diagnostic = find_structured_payload(event, part, lambda _: None)
+        diagnostic_text = _part_diagnostic_text(
+            event, part, nonstring_error,
+            lambda: self.format_diagnostic(event, raw), failed=self.failed,
+        ) if diagnostic else None
 
         if self.parent is None and not self.legacy_envelope:
             if not self.parent_discovery_closed and kind == "step_start" and sid and not diagnostic:
@@ -429,7 +497,7 @@ class OpenCodeStreamReducer:
             elif sid is not None:
                 if not self.parent_discovery_closed:
                     if diagnostic:
-                        self.pre_parent_errors.append(sid, self.format_diagnostic(event, raw), kind)
+                        self.pre_parent_errors.append(sid, diagnostic_text, kind)
                     else:
                         # A scoped protocol event cannot belong to a sessionless
                         # response. Wait for an explicit parent boundary.
@@ -437,7 +505,7 @@ class OpenCodeStreamReducer:
                 return StreamStepResult(ignored=True, kind=kind)
             elif not self.stream_started:
                 if diagnostic:
-                    self.pre_parent_errors.append(None, self.format_diagnostic(event, raw), kind)
+                    self.pre_parent_errors.append(None, diagnostic_text, kind)
                     return StreamStepResult(ignored=True, kind=kind)
                 if kind is not None or isinstance(part.get("text"), str):
                     self._promote_early_diagnostics(keep_others=True)
@@ -475,7 +543,7 @@ class OpenCodeStreamReducer:
                 self.reset_response(preserve_seen=True)
             if kind != "retry":
                 self.failure_retry_only = False
-            self._append_diagnostic(self.format_diagnostic(event, raw))
+            self._append_diagnostic(diagnostic_text)
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True, diagnostic=True)
 
         if malformed_type:
@@ -568,7 +636,6 @@ class OpenCodeStreamReducer:
         # Track all part text for the same message, even when a structured
         # payload takes precedence, so an error split across parts can veto it.
         payload, envelope_error = find_structured_payload(event, part, self.candidate_fn)
-        part_text = part.get("text")
         key = response_key(event, part)
         if envelope_error:
             self._record_active_error()
@@ -729,7 +796,12 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
                 if kind == "diagnostic":
                     # A standalone startup failure can describe the process,
                     # but its scope alone cannot authorize a resume session.
-                    return session_result(parent), "", text
+                    part = as_object(envelope.get("part"))
+                    nonstring_error = _nonstring_text_error(part.get("text"))
+                    diagnostic_text = _part_diagnostic_text(
+                        envelope, part, nonstring_error, lambda: text, failed=failed,
+                    )
+                    return session_result(parent), "", diagnostic_text
                 if kind == "incomplete":
                     if event_kind(envelope) == "step_start":
                         return session_result(parent or sid), "", INCOMPLETE_LOG

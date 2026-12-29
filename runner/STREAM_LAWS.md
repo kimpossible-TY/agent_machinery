@@ -64,9 +64,15 @@ The reducer assembles `part.text` across part IDs, including text on the
 matching finish. It tests the assembled content for malformed JSON-shaped
 text and top-level error objects before exposing text or structured output.
 A nested historical error in an auxiliary object is ordinary content.
-Explicit error flags and conflicting envelope channels retain their
-fail-closed precedence. A matching completion can clear a retry-only
-diagnostic after new response content.
+Non-string `part.text` fails closed only for an explicit error envelope at
+its root or inside array wrappers reached through arrays alone; ordinary
+objects are opaque even when nested members contain historical errors, and
+scalars, null, non-error arrays/objects and absent text retain preexisting
+behavior without certifying completion. Traversal is iterative and linear,
+and diagnostics never copy nested historical metadata. Explicit error flags
+and conflicting envelope channels retain their fail-closed precedence. A
+matching completion can clear a retry-only diagnostic after new response
+content.
 
 Prose extraction classifies each non-JSON brace opener locally and linearly.
 After `{` and optional whitespace, a JSON delimiter (`"` or `}`) selects a
@@ -114,6 +120,7 @@ require the normal completion evidence for event streams.
 | --- | --- |
 | Matching stop carries a truncated `is_error` object | No result, even with structured output. The parent quota is available. |
 | A nested historical error occupies one fragment of an auxiliary object | Every partition yields the same verdict. |
+| Non-string `part.text` carries historical error metadata in a non-error object or array | The report survives all paths with no diagnostic or quota; only explicit root or array-wrapped error envelopes fail closed without copying historical metadata. |
 | A single error object exceeds the nesting limit or contains invalid UTF-8 | The CLI cannot diagnose a quota from the broken record. |
 | A worker deadline skips a prefix and the tail starts a scoped session | No parent ID or scoped retry can be recovered. |
 | The verifier cannot identify a parent across a gap, and a child `is_error` record is in the diagnostic tail | No child quota classification or retry duration. |
