@@ -153,7 +153,7 @@ def _entry(row):
     required = TEXT | {"revision", "entry_points"}
     if (
         not isinstance(row, dict)
-        or not required <= row.keys() <= required | {"marker_sources", "version"}
+        or not required <= row.keys() <= required | {"marker_sources", "marker_references", "version"}
         or not all(label(row[key]) for key in TEXT)
         or not positive(row["revision"])
         or ("version" in row and not label(row["version"]))
@@ -176,20 +176,22 @@ def _entry(row):
         _repo_parts(row["source"])
     except ValueError:
         raise ValueError("invalid experiment identity, classification or entry points") from None
-    if "marker_sources" in row:
-        paths = row["marker_sources"]
+    for field in ("marker_sources", "marker_references"):
+        if field not in row:
+            continue
+        paths = row[field]
         if (
             not isinstance(paths, list)
             or not paths
             or not all(label(path) and path.endswith(".py") for path in paths)
             or len(paths) != len(set(paths))
         ):
-            raise ValueError("invalid experiment marker sources")
+            raise ValueError(f"invalid {field}")
         try:
             for path in paths:
                 _repo_parts(path)
         except ValueError:
-            raise ValueError("invalid experiment marker sources") from None
+            raise ValueError(f"invalid {field}") from None
     if row["category"] == "warn" and (row["track"], row["origin"]) != ("unconfirmed", "external"):
         raise ValueError("warning rule cannot imply a rollout")
     if (row["category"] == "planned") != (row["track"] == "future"):

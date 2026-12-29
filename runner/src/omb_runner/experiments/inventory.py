@@ -377,7 +377,10 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         if project is None or row["project"] == project
     ]
     local_rows = [row for row in rows if row["origin"] not in ("external", "planned")]
-    paths = {path for row in local_rows for path in (row["source"], *row.get("marker_sources", []))}
+    paths = {
+        path for row in local_rows
+        for path in (row["source"], *row.get("marker_sources", []), *row.get("marker_references", []))
+    }
     unscanned = set(missed)
     availability = {path: is_regular_repo_file(root, path) for path in paths - unscanned}
     unscanned.update(
@@ -393,13 +396,16 @@ def inventory(registry, root: Path, *, profile=None, project=None):
     aliases = set()
     for row in local_rows:
         source, origin = row["source"], row["origin"]
-        marker_sources = row.get("marker_sources", [source])
+        marker_sources = set(row.get("marker_sources", [source]))
+        marker_paths = marker_sources.union(row.get("marker_references", []))
         markers = set(_markers(row))
         matched = set()
-        for path in marker_sources:
+        for path in marker_paths:
             if path in scanned_files and availability[path]:
-                for marker in markers & observed_by_file[path]:
-                    matched.add(marker)
+                observed = markers & observed_by_file[path]
+                if path in marker_sources:
+                    matched.update(observed)
+                for marker in observed:
                     aliases.add((path, marker))
                     if " " in marker:
                         aliases.add((path, marker.split(" ", 1)[0]))

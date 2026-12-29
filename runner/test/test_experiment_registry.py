@@ -104,13 +104,15 @@ class ExperimentRegistry(unittest.TestCase):
         source_re = re.compile(schema["$defs"]["source_path"]["pattern"])
         self.assertEqual(schema["$defs"]["source_path"]["$ref"], label_ref)
         self.assertEqual(fields["source"]["$ref"], source_path_ref)
-        marker_sources = fields["marker_sources"]
-        self.assertNotIn("marker_sources", item_schema["required"])
-        self.assertEqual(marker_sources["type"], "array")
-        self.assertEqual(marker_sources["minItems"], 1)
-        self.assertTrue(marker_sources["uniqueItems"])
-        self.assertEqual(marker_sources["items"]["$ref"], source_path_ref)
-        marker_source_re = re.compile(marker_sources["items"]["pattern"])
+        for key in ("marker_sources", "marker_references"):
+            self.assertNotIn(key, item_schema["required"])
+            self.assertEqual(fields[key]["$ref"], "#/$defs/marker_paths")
+        marker_paths = schema["$defs"]["marker_paths"]
+        self.assertEqual(marker_paths["type"], "array")
+        self.assertEqual(marker_paths["minItems"], 1)
+        self.assertTrue(marker_paths["uniqueItems"])
+        self.assertEqual(marker_paths["items"]["$ref"], source_path_ref)
+        marker_source_re = re.compile(marker_paths["items"]["pattern"])
         for bad in (
             "../src", "a/../b", "a/..", "..", "/abs/path",
             "dashboard.py/", "a//b", "a/./b", "./a", "a/",
@@ -153,11 +155,11 @@ class ExperimentRegistry(unittest.TestCase):
                 if key == "entry_points":
                     if not all(label_re.fullmatch(item) for item in entry[key]):
                         return False
-                elif key == "marker_sources":
+                elif key in ("marker_sources", "marker_references"):
                     paths = entry[key]
                     if (
                         not isinstance(paths, list)
-                        or len(paths) < marker_sources["minItems"]
+                        or len(paths) < marker_paths["minItems"]
                         or not all(source_path_matches(path) and marker_source_re.search(path) for path in paths)
                         or len(paths) != len(set(paths))
                     ):
@@ -205,6 +207,7 @@ class ExperimentRegistry(unittest.TestCase):
             {**base, "marker_sources": ["config\u061c.py"]},
             {**base, "marker_sources": ["config.json"]},
             {**base, "marker_sources": [None]},
+            {**base, "marker_references": ["../cli_runner.py"]},
             {**base, "category": "warn", "track": "candidate", "origin": "external"},
             {**base, "category": "warn", "track": "unconfirmed", "origin": "main"},
             {**base, "category": "planned", "track": "candidate"},

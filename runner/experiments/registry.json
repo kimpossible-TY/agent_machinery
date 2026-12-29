@@ -14,6 +14,9 @@
       "marker_sources": [
         "runner/src/omb_runner/config.py"
       ],
+      "marker_references": [
+        "runner/src/omb_runner/cli_runner.py"
+      ],
       "entry_points": [
         "OMB_FINDER_SHADOW",
         "shadow_plans",
@@ -443,6 +446,9 @@
       "source": "runner/src/omb_runner/review_capture.py",
       "marker_sources": [
         "runner/src/omb_runner/config.py"
+      ],
+      "marker_references": [
+        "runner/src/omb_runner/cli_runner.py"
       ],
       "entry_points": [
         "OMB_REVIEW_CAPTURE",

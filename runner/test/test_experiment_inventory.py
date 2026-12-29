@@ -86,12 +86,18 @@ class ExperimentInventory(unittest.TestCase):
         finder = package / "review_shadow.py"
         capture = package / "review_capture.py"
         config = package / "config.py"
+        cli_runner = package / "cli_runner.py"
         finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\n')
         capture.write_text('TABLE = "review_rounds"\n')
         config.write_text(
             'VERSION = "other"\n'
             'def from_env(env):\n'
             '    return env.get("OMB_FINDER_SHADOW"), env.get("OMB_REVIEW_CAPTURE")\n'
+        )
+        cli_runner.write_text(
+            'def worker_env(env):\n'
+            '    for key in ("OMB_REVIEW_CAPTURE", "OMB_FINDER_SHADOW"):\n'
+            '        env.pop(key, None)\n'
         )
         unrelated = package / "other.py"
         unrelated.write_text('flag = "OMB_REVIEW_CAPTURE"\n')
@@ -122,6 +128,9 @@ class ExperimentInventory(unittest.TestCase):
         self.assertIn(finder_id, report["missing"])
         self.assertNotIn(finder_id, report["pending_source"])
         self.assertEqual(report["version_changed"], [finder_id])
+        self.assertEqual(report["unregistered"], [
+            {"marker": "OMB_REVIEW_CAPTURE", "files": ["runner/src/omb_runner/other.py"]},
+        ])
 
     def test_marker_sources_combine_declarations_and_report_scan_gaps(self):
         row = {
