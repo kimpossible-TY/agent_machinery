@@ -4,7 +4,8 @@ import ast
 import os
 import re
 import subprocess
-from collections import defaultdict
+from collections import ChainMap, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..repo_profile import _validate_profile_dict
@@ -34,135 +35,156 @@ def _docstring_nodes(tree):
     return nodes
 
 
-def _choice_values(node):
-    if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-        return None
-    values = []
-    for element in node.elts:
-        if not (isinstance(element, ast.Constant) and isinstance(element.value, str)):
-            return None
-        values.append(element.value)
-    return values
+def _marker(value, *, entry_point=False):
+    value = value.removeprefix("decision-ops ")
+    if entry_point:
+        first, _, rest = value.partition(" ")
+        subcommand = f"{first} {rest.partition(' ')[0]}"
+        value = subcommand if SUBCOMMAND.fullmatch(subcommand) else first
+    if (
+        FLAG.fullmatch(value)
+        or COMMAND.fullmatch(value)
+        or SUBCOMMAND.fullmatch(value)
+        or SCOPE.fullmatch(value)
+        or value == "weekly_shadow"
+        or (entry_point and CLASS.fullmatch(value))
+    ):
+        return value
+    return None
 
 
-def _is_choices_target(node):
-    if isinstance(node, ast.Name):
-        name = node.id.casefold()
-    elif isinstance(node, ast.Attribute):
-        name = node.attr.casefold()
-    else:
-        return False
-    return name == "choices" or name.endswith("_choices")
+@dataclass(frozen=True)
+class _ShadowParser:
+    command: str
 
 
-def _choice_declarations(tree):
-    constants = defaultdict(list)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            values = _choice_values(node.value)
-            if values is not None:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        constants[target.id].append(((node.lineno, node.col_offset), values))
+class _ShadowChoices(ast.NodeVisitor):
+    """Resolve local argparse declarations and literal constants without running the source."""
 
-    def resolve(node, position):
-        values = _choice_values(node)
-        if values is not None:
-            return values
+    def __init__(self):
+        self.bindings = ChainMap()
+        self.domains = defaultdict(set)
+
+    def _resolve(self, node):
         if isinstance(node, ast.Name):
-            preceding = [
-                item for item in constants.get(node.id, []) if item[0] <= position
-            ]
-            if preceding:
-                return max(preceding, key=lambda item: item[0])[1]
-        return None
+            return self.bindings.get(node.id)
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            values = [_string(element) for element in node.elts]
+            if None not in values:
+                return tuple(values)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_parser"
+        ):
+            name = node.args[0] if node.args else _keyword(node, "name")
+            command = self._resolve(name)
+            if isinstance(command, str) and command.startswith("shadow-") and COMMAND.fullmatch(command):
+                return _ShadowParser(command)
+        return _string(node)
 
-    declarations = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            if any(_is_choices_target(target) for target in node.targets):
-                values = resolve(node.value, (node.lineno, node.col_offset))
-                if values is not None:
-                    declarations.append((node.lineno, node.col_offset, values))
-        elif isinstance(node, ast.AnnAssign):
-            if _is_choices_target(node.target) and node.value is not None:
-                values = resolve(node.value, (node.lineno, node.col_offset))
-                if values is not None:
-                    declarations.append((node.lineno, node.col_offset, values))
-        elif isinstance(node, ast.Call):
-            for keyword in node.keywords:
-                if keyword.arg == "choices":
-                    position = (keyword.value.lineno, keyword.value.col_offset)
-                    values = resolve(keyword.value, position)
-                    if values is not None:
-                        declarations.append((position[0], position[1], values))
-    return declarations
+    def _assign(self, targets, value):
+        for target in targets:
+            if isinstance(target, ast.Name):
+                self.bindings[target.id] = value
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                self._assign(target.elts, None)
+            elif isinstance(target, ast.Starred):
+                self._assign([target.value], None)
+
+    def visit_Assign(self, node):
+        self.visit(node.value)
+        self._assign(node.targets, self._resolve(node.value))
+
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self.visit(node.value)
+            self._assign([node.target], self._resolve(node.value))
+
+    def visit_AugAssign(self, node):
+        self.visit(node.value)
+        self._assign([node.target], None)
+
+    def visit_Delete(self, node):
+        self._assign(node.targets, None)
+
+    def visit_FunctionDef(self, node):
+        args = node.args
+        params = args.posonlyargs + args.args + args.kwonlyargs
+        outer = self.bindings
+        self.bindings = outer.new_child({param.arg: None for param in params})
+        for param in (args.vararg, args.kwarg):
+            if param is not None:
+                self.bindings[param.arg] = None
+        for stmt in node.body:
+            self.visit(stmt)
+        self.bindings = outer
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        outer = self.bindings
+        self.bindings = outer.new_child()
+        for stmt in node.body:
+            self.visit(stmt)
+        self.bindings = outer
+
+    def visit_Call(self, node):
+        # The positional domain extends the command identity. Other choices are options or data.
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and node.args
+            and _string(node.args[0]) == "domain"
+        ):
+            parser = self._resolve(node.func.value)
+            if isinstance(parser, _ShadowParser):
+                values = self._resolve(_keyword(node, "choices"))
+                if isinstance(values, tuple):
+                    markers = (f"{parser.command} {value}" for value in values)
+                    self.domains[parser.command].update(
+                        marker for marker in markers if SUBCOMMAND.fullmatch(marker)
+                    )
+        self.generic_visit(node)
+
+
+def _string(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _keyword(call, name):
+    return next((keyword.value for keyword in call.keywords if keyword.arg == name), None)
 
 
 def _scan_ast(tree):
     """Explicit markers only. Do not treat CSS, comments or lexical shadowing as features."""
     symbols = set()
+    choices = _ShadowChoices()
+    choices.visit(tree)
     docstrings = _docstring_nodes(tree)
-    commands = []
-    explicit_subcommands = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and CLASS.fullmatch(node.name):
             symbols.add(node.name)
-        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+        value = _string(node)
+        if value is None or node in docstrings:
             continue
-        if node in docstrings:
-            continue
-        name = node.value
-        sub = name.removeprefix("decision-ops ")
-        if FLAG.fullmatch(name) or COMMAND.fullmatch(name) or SCOPE.fullmatch(name) or name == "weekly_shadow":
-            symbols.add(name)
-        if COMMAND.fullmatch(sub):
-            commands.append((node.lineno, node.col_offset, sub))
-        elif SUBCOMMAND.fullmatch(sub):
-            explicit_subcommands.add(sub)
-    ordered_commands = sorted(set(commands))
-    choice_commands = set()
-    for line, col, values in _choice_declarations(tree):
-        preceding = [command for command in ordered_commands if (command[0], command[1]) <= (line, col)]
-        if preceding:
-            command = preceding[-1][2]
-        else:
-            distinct = {item[2] for item in ordered_commands}
-            command = next(iter(distinct)) if len(distinct) == 1 else None
-        if command is None:
-            continue
-        choice_commands.add(command)
-        for value in values:
-            candidate = f"{command} {value}"
-            if SUBCOMMAND.fullmatch(candidate):
-                symbols.add(candidate)
-    for subcommand in explicit_subcommands:
-        if subcommand.split(" ", 1)[0] not in choice_commands:
-            symbols.add(subcommand)
+        marker = _marker(value)
+        if marker is not None and not (
+            SUBCOMMAND.fullmatch(marker) and marker.split(" ", 1)[0] in choices.domains
+        ):
+            symbols.add(marker)
+    for markers in choices.domains.values():
+        symbols.update(markers)
     return symbols
 
 
 def _markers(row):
     for alias in row["entry_points"]:
-        parts = alias.removeprefix("decision-ops ").split(" ")
-        if len(parts) >= 2:
-            candidate = f"{parts[0]} {parts[1]}"
-            if SUBCOMMAND.fullmatch(candidate):
-                yield candidate
-                continue
-        marker = parts[0]
-        if (
-            FLAG.fullmatch(marker)
-            or COMMAND.fullmatch(marker)
-            or CLASS.fullmatch(marker)
-            or SCOPE.fullmatch(marker)
-            or marker == "weekly_shadow"
-        ):
+        marker = _marker(alias, entry_point=True)
+        if marker is not None:
             yield marker
-
-
-def _marker_present(marker: str, symbols: set[str]) -> bool:
-    return marker in symbols
 
 
 def _warning_label(identity):
@@ -229,18 +251,21 @@ def _files(root: Path):
     return sorted({os.fsdecode(p) for p in out.split(b"\0") if p})
 
 
-def _integrated_sources(root: Path, sources) -> set:
-    """Paths in the repository index or history, distinguishing deletion from an unintegrated branch."""
-    sources = sorted(sources)
+def _integrated_sources(root: Path, sources: set[str]) -> tuple[set[str], set[str]]:
+    """Return paths proven integrated and paths with insufficient history."""
     if not sources:
-        return set()
+        return set(), set()
     out = _git(root, "ls-files", "--cached", "-z")
-    integrated = {os.fsdecode(p) for p in out.split(b"\0") if p}
+    indexed = {os.fsdecode(p) for p in out.split(b"\0") if p}
+    integrated = sources & indexed
+    remaining = sources - integrated
+    if not remaining:
+        return integrated, set()
     try:
         _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
     except subprocess.CalledProcessError:
         # An initialized repository with no commits yet has no history to consult.
-        return integrated
+        return integrated, set()
     out = _git(
         root,
         "log",
@@ -255,10 +280,13 @@ def _integrated_sources(root: Path, sources) -> set:
         "--name-only",
         "-z",
         "--",
-        *sources,
+        *sorted(remaining),
     )
     integrated.update(os.fsdecode(p) for p in out.split(b"\0") if p)
-    return integrated
+    unknown = sources - integrated
+    if unknown and _git(root, "rev-parse", "--is-shallow-repository").strip() == b"true":
+        return integrated, unknown
+    return integrated, set()
 
 
 def _identity(row):
@@ -311,13 +339,13 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         try:
             raw = read_repo_regular_bytes(root, name, MAX_SOURCE_BYTES)
             tree = ast.parse(raw, filename=name)
+            symbols = _scan_ast(tree)
         except (OSError, SyntaxError, ValueError, RecursionError):
             if not repo_path_is_absent(root, name):
                 missed.append(name)
             continue
         scanned += 1
         scanned_files.add(name)
-        symbols = _scan_ast(tree)
         observed_by_file[name].update(symbols)
         for stmt in tree.body:
             if (
@@ -344,7 +372,7 @@ def inventory(registry, root: Path, *, profile=None, project=None):
             availability[source] = is_regular_repo_file(root, source)
         if not availability[source] and origin != "main":
             absent_non_main_sources.add(source)
-    integrated = _integrated_sources(root, absent_non_main_sources)
+    integrated, unknown = _integrated_sources(root, absent_non_main_sources)
     missing, pending, changed = [], [], []
     aliases = set()
     for row in rows:
@@ -356,7 +384,10 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         available = availability[source]
         ident = _identity(row)
         if not available:
-            (missing if origin == "main" or source in integrated else pending).append(ident)
+            if origin == "main" or source in integrated:
+                missing.append(ident)
+            elif source not in unknown:
+                pending.append(ident)
             continue
         if source not in scanned_files:
             if source.endswith(".py"):
@@ -365,11 +396,11 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         markers = set(_markers(row))
         symbols = observed_by_file[source]
         for marker in markers:
-            if _marker_present(marker, symbols):
+            if marker in symbols:
                 aliases.add((source, marker))
                 if " " in marker:
                     aliases.add((source, marker.split(" ", 1)[0]))
-        if markers and not all(_marker_present(marker, symbols) for marker in markers):
+        if markers - symbols:
             missing.append(ident)
         if "version" in row and versions.get(source) != row["version"]:
             changed.append(ident)
@@ -407,7 +438,7 @@ def inventory(registry, root: Path, *, profile=None, project=None):
     return {
         "project": project,
         "scanned_files": scanned,
-        "unscanned": sorted(sanitize_utf8_text(path) for path in unscanned),
+        "unscanned": sorted(sanitize_utf8_text(path) for path in unscanned | unknown),
         "unregistered": [
             {"marker": marker, "files": sorted(sanitize_utf8_text(path) for path in files)}
             for marker, files in sorted(unregistered_by_marker.items())

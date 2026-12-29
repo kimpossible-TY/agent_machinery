@@ -188,8 +188,8 @@ class ExperimentInventory(unittest.TestCase):
         self.assertEqual(report["unregistered"], [])
 
         source.write_text(
-            'add_parser("shadow-review")\n'
-            'choices = ("acceptance", "egm")\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=("acceptance", "egm"))\n'
         )
         report = inventory(self.reg, self.root, project="agent_machinery")
         self.assertIn(_ident("shadow-review-math"), report["missing"])
@@ -199,15 +199,15 @@ class ExperimentInventory(unittest.TestCase):
 
         source.write_text(
             '"""math"""\n'
-            'add_parser("shadow-review")\n'
-            'choices = ("acceptance", "egm")\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=("acceptance", "egm"))\n'
         )
         report = inventory(self.reg, self.root, project="agent_machinery")
         self.assertIn(_ident("shadow-review-math"), report["missing"])
 
         source.write_text(
-            'add_parser("shadow-review")\n'
-            'choices = ("acceptance", "egm", "math")\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=("acceptance", "egm", "math"))\n'
         )
         report = inventory(self.reg, self.root, project="agent_machinery")
         for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
@@ -490,6 +490,110 @@ class ExperimentInventory(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 inventory(self.reg, self.root, project="agent_machinery")
 
+    def test_shallow_history_reports_unverifiable_sources_as_unscanned(self):
+        finder = self.reg.resolve("agent_machinery", "finder-ranking")
+        source = self.root / finder["source"]
+        source.parent.mkdir(parents=True)
+        registry = Registry(parse_registry({
+            "schema_version": 1,
+            "manager": "Experiment Manager",
+            "entries": [*self.reg.entries.values(), {**finder, "revision": 2, "origin": "main"}],
+        }), self.reg.policy)
+
+        def commit(message):
+            subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(self.root), "-c", "user.name=test",
+                 "-c", "user.email=test@example.com", "commit", "-qm", message],
+                check=True,
+            )
+
+        readme = self.root / "README"
+        readme.write_text("initial commit\n")
+        commit("initialize repo")
+        source.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        commit("integrate finder")
+        source.unlink()
+        commit("delete finder")
+        readme.write_text("later commit\n")
+        commit("advance head past deletion")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clone = Path(tmp.name) / "shallow"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth=1", self.root.as_uri(), str(clone)],
+            check=True,
+        )
+        self.assertEqual(
+            subprocess.check_output(["git", "-C", str(clone), "rev-parse", "HEAD"]),
+            subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"]),
+        )
+
+        relative = source.relative_to(self.root).as_posix()
+        full = inventory(registry, self.root, project="agent_machinery")
+        self.assertIn(_ident("finder-ranking"), full["missing"])
+        self.assertIn(_ident("ops-context"), full["pending_source"])
+        shallow = inventory(registry, clone, project="agent_machinery")
+        self.assertIn(relative, shallow["unscanned"])
+        self.assertIn(_ident("finder-ranking", 2), shallow["missing"])
+        for category in ("missing", "pending_source"):
+            self.assertNotIn(_ident("finder-ranking"), shallow[category])
+            self.assertNotIn(_ident("ops-context"), shallow[category])
+
+        subprocess.run(["git", "-C", str(clone), "fetch", "-q", "--depth=3"], check=True)
+        report = inventory(registry, clone, project="agent_machinery")
+        self.assertIn(_ident("finder-ranking"), report["missing"])
+        self.assertNotIn(relative, report["unscanned"])
+        self.assertNotIn(_ident("ops-context"), report["pending_source"])
+
+    def test_shadow_review_choices_bind_to_the_parser_and_domain_argument(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            'DOMAINS: tuple[str, ...] = ("acceptance", "egm", "extra")\n'
+            'def register(subparsers):\n'
+            '    review = subparsers.add_parser("shadow-review")\n'
+            '    domains = subparsers.add_parser("shadow-domains")\n'
+            '    domains.add_argument("domain", choices=("selector",))\n'
+            '    domains.add_argument("--shadow")\n'
+            '    review.add_argument("domain", choices=DOMAINS)\n'
+            '    review.add_argument("--output", choices=("math",))\n'
+            '    help_text = "shadow-review math"\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+        self.assertNotIn(_ident("shadow-domains"), report["missing"])
+        self.assertEqual(
+            {item["marker"] for item in report["unregistered"]},
+            {"shadow-review extra", "shadow-domains selector", "--shadow"},
+        )
+
+    def test_unrelated_choices_preserve_explicit_markers(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            'commands = ("decision-ops shadow-review math",)\n'
+            'def register(subparsers):\n'
+            '    review = subparsers.add_parser("shadow-review")\n'
+            '    review.add_argument("--output", choices=("json",))\n'
+            '    review = subparsers.add_parser("export")\n'
+            '    review.add_argument("domain", choices=("exported",))\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertNotIn(_ident("shadow-review-math"), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+
+    def test_prefixed_command_matches_its_registry_entry(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+        source.write_text('command = "decision-ops shadow-domains"\n')
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertNotIn(_ident("shadow-domains"), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+
     def test_list_filters_validate_explicit_values(self):
         for argv in (
             ["list", "--project", ""],
@@ -572,8 +676,8 @@ class ExperimentInventory(unittest.TestCase):
         source.parent.mkdir(parents=True)
 
         source.write_text(
-            'add_parser("shadow-review")\n'
-            'choices = ("acceptance", "egm", "extra")\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=("acceptance", "egm", "extra"))\n'
         )
         report = inventory(self.reg, self.root, project="agent_machinery")
         self.assertIn(_ident("shadow-review-math"), report["missing"])
@@ -588,8 +692,8 @@ class ExperimentInventory(unittest.TestCase):
 
         source.write_text(
             '"""shadow-review math"""\n'
-            'add_parser("shadow-review")\n'
-            'choices = ("acceptance", "egm")\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=("acceptance", "egm"))\n'
             'other = "math"\n'
             'stale = "shadow-review math"\n'
         )
@@ -600,8 +704,8 @@ class ExperimentInventory(unittest.TestCase):
         self.assertEqual(report["unregistered"], [])
 
         source.write_text(
-            'add_parser("shadow-review")\n'
-            'add_argument("domain", choices=("acceptance", "egm", "extra"))\n'
+            'subparsers.add_parser("shadow-review").add_argument(\n'
+            '    "domain", choices=("acceptance", "egm", "extra"))\n'
         )
         report = inventory(self.reg, self.root, project="agent_machinery")
         self.assertIn(_ident("shadow-review-math"), report["missing"])
@@ -612,8 +716,8 @@ class ExperimentInventory(unittest.TestCase):
 
         source.write_text(
             'SHADOW_REVIEW_DOMAINS = ("acceptance", "egm", "extra")\n'
-            'add_parser("shadow-review")\n'
-            'add_argument("domain", choices=SHADOW_REVIEW_DOMAINS)\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=SHADOW_REVIEW_DOMAINS)\n'
         )
         report = inventory(self.reg, self.root, project="agent_machinery")
         self.assertIn(_ident("shadow-review-math"), report["missing"])
