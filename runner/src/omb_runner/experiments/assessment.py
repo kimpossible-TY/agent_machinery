@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 from .adapters import observe
-from .common import digest, normalize
+from .common import digest
 from .registry import REASONS
 
 
@@ -28,7 +28,7 @@ def evidence(entry, policy, report):
     # Keep a content binding, never the source file, in the local journal.
     return dict(
         **result,
-        fingerprint=digest([entry, policy, normalize(report)]),
+        fingerprint=digest([entry, policy, report]),
         definition=digest([entry, policy]),
     )
 

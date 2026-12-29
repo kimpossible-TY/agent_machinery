@@ -131,20 +131,15 @@ def _validate_repo_path(rel: str) -> None:
         raise ValueError("invalid relative path")
 
 
-def _read_json(path: Path, parse_float):
-    """Read an explicit, bounded regular JSON file without following symlinks or FIFOs."""
+def read_json(path: Path):
+    """Read an explicit, bounded regular file. Do not follow an input symlink or FIFO."""
     raw = read_regular_bytes(path, 4 * 1024 * 1024)
     return json.loads(
         raw.decode("utf-8"),
         object_pairs_hook=_unique,
         parse_constant=_reject_constant,
-        parse_float=parse_float,
+        parse_float=_finite,
     )
-
-
-def read_json(path: Path):
-    """Read an explicit, bounded regular file. Do not follow an input symlink or FIFO."""
-    return _read_json(path, _finite)
 
 
 def is_planned(row):

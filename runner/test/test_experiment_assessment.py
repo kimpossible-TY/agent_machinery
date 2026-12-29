@@ -67,6 +67,27 @@ class Assessment(unittest.TestCase):
         self.report["consecutive_window_complete"] = False
         self.assertIn("window_unverified", self.evaluate()["observation"]["issues"])
 
+    def test_conflicting_pr_cannot_supply_metrics_in_either_order(self):
+        valid = self.rows[1]
+        fast = dict(self.rows[0], processing_ms=100, prior_required=2, prior_checked=1)
+        slow = dict(self.rows[0], processing_ms=2000, unsafe_events=1)
+        partial = dict(self.rows[0], complete=False, side_effects=1)
+        for rows in ((fast, slow, partial), (slow, fast, partial), (partial, slow, fast)):
+            with self.subTest(first=rows[0]):
+                self.report["prs"] = [valid, *rows, fast]
+                result = self.evaluate()
+                obs = result["observation"]
+                self.assertEqual(
+                    obs["counts"], {"live_prs": 1, "rechecked_prs": 1, "prior_required": 1, "prior_checked": 1}
+                )
+                self.assertEqual(obs["issues"], ["conflicting_pr", "incomplete_observation"])
+                self.assertEqual(obs["metrics"]["p95_ms"], 110)
+                self.assertTrue(obs["metrics"]["within_latency_target"])
+                self.assertEqual(obs["metrics"]["prior_coverage"], 1)
+                self.assertEqual(obs["metrics"]["safety_signals"], ["prior_omitted", "side_effects", "unsafe_events"])
+                self.assertFalse(obs["target_reached"])
+                self.assertEqual(result["priority"], "safety_violation")
+
     def test_absence_is_not_zero(self):
         for field in (
             "prior_checked",

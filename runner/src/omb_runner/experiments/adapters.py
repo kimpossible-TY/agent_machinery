@@ -2,6 +2,7 @@
 
 import math
 from collections import Counter
+from decimal import Decimal
 
 from .common import digest, normalize
 from .registry import positive
@@ -56,8 +57,11 @@ def _area(comparison):
         if n == 0:
             if auc is not None:
                 return None
-        elif type(auc) not in (int, float) or not 0 <= auc <= 1:
-            return None
+        else:
+            if type(auc) not in (int, Decimal) or (type(auc) is Decimal and not auc.is_finite()):
+                return None
+            if not 0 <= auc <= 1:
+                return None
         scores[name] = auc
     return n, scores
 
@@ -143,15 +147,20 @@ def _finder(entry, obj):
         if row.get("version") != entry["version"]:
             counts["other_version"] += 1
             continue
+        if status not in ("complete", "synth_skipped"):
+            continue
         if plan == "baseline" and "previous_id" in row and row["previous_id"] is None:
             counts["baselines"] += 1
-            continue
-        if status not in ("complete", "synth_skipped"):
             continue
         if error:
             continue
         if plan != "ranked":
             issues.add("unmeasured")
+            continue
+        # The producer can use an earlier synth_skipped round as a predecessor.
+        # Only a completed current round can supply labels for a comparison.
+        if status == "synth_skipped":
+            issues.add("synth_skipped")
             continue
         prev = row.get("previous_id")
         prior = index.get(prev) if positive(prev) and prev < key else None
@@ -182,7 +191,7 @@ def _finder(entry, obj):
         counts["residual_anchors"] += n
         if n:
             for name, auc in scores.items():
-                areas[name].append(n * auc)
+                areas[name].append(n * float(auc))
     if not (counts["baselines"] or counts["transitions"]):
         issues.add("no_current_measurement")
     notes = obj.get("selection_notes")
@@ -203,18 +212,21 @@ def _ops(domain, obj):
     # The audit summary is already globally deduplicated by original report JSON.
     # Each row is one report identity; equal public fields are not duplicate reports.
     rows = _rows(obj, "globally_deduplicated_by_report_json")
-    counts = Counter(reports=0, cases=0)
+    counts = Counter(reports=0)
+    denominators = []
     for row in rows:
         if row.get("domain") != domain or row.get("mode") != "shadow":
             continue
         counts["reports"] += 1
-        if row.get("status") == "complete" and _count(row.get("n")):
-            counts["cases"] += row["n"]
+        # Report populations can overlap. Keep one denominator per matching report.
+        denominators.append(row["n"] if row.get("status") == "complete" and _count(row.get("n")) else None)
         if row.get("independent") is not True:
             counts["not_independent"] += 1
         if row.get("simulation") is not False:
             counts["simulated_or_unknown"] += 1
-    return _result("decision_ops_archive", counts, issues=["archive_only"])
+    return _result(
+        "decision_ops_archive", counts, issues=["archive_only"], metrics={"cases_per_report": denominators}
+    )
 
 
 def _control(entry, policy, obj):
@@ -225,7 +237,7 @@ def _control(entry, policy, obj):
         or any(obj.get(k) != entry[k] for k in ("project", "id", "revision", "version"))
     ):
         raise ValueError("control evidence belongs to a different experiment or version")
-    unique, issues = {}, set()
+    observations, issues = {}, set()
     durations, safety = [], set()
     counts = Counter(live_prs=0, rechecked_prs=0, prior_required=0, prior_checked=0)
     for row in _rows(obj, "prs"):
@@ -249,20 +261,24 @@ def _control(entry, policy, obj):
             and row["prior_checked"] < row["prior_required"]
         ):
             safety.add("prior_omitted")
-        fingerprint = digest(row)
-        if pr in unique:
-            if unique[pr] != fingerprint:
-                issues.add("conflicting_pr")
-            continue
-        unique[pr] = fingerprint
-        if (
+        incomplete = (
             row.get("complete") is not True
             or type(row.get("repaired_and_rechecked")) is not bool
             or not all(_count(row.get(k)) for k in ("prior_required", "prior_checked", "processing_ms"))
             or row["prior_checked"] > row["prior_required"]
             or not all(_count(row.get(k)) for k in SAFETY)
-        ):
+        )
+        if incomplete:
             issues.add("incomplete_observation")
+        fingerprint = digest(row)
+        if pr not in observations:
+            observations[pr] = (fingerprint, None if incomplete else row)
+        elif observations[pr][0] != fingerprint:
+            issues.add("conflicting_pr")
+            # Keep the first fingerprint so later copies cannot restore this PR.
+            observations[pr] = (observations[pr][0], None)
+    for _, row in observations.values():
+        if row is None:
             continue
         counts["live_prs"] += 1
         counts["rechecked_prs"] += int(row["repaired_and_rechecked"])

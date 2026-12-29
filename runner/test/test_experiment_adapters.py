@@ -2,11 +2,12 @@ import hashlib
 import json
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 from omb_runner.experiments.adapters import ORDERS, PROJECT_KEY, observe
-from omb_runner.experiments.common import digest, read_report_json
-from omb_runner.experiments.registry import Registry
+from omb_runner.experiments.common import digest
+from omb_runner.experiments.registry import Registry, read_json
 
 DATA = Path(__file__).parent / "fixtures/experiments"
 
@@ -46,7 +47,7 @@ class Adapters(unittest.TestCase):
         return {"anchors": n, "orders": {k: {"residual_anchors": n, "residual_auc": auc} for k in ORDERS}}
 
     def test_archive_cannot_be_linked(self):
-        data = read_report_json(DATA / "finder.json")
+        data = read_json(DATA / "finder.json")
         data["rounds"].append(dict(data["rounds"][0]))
         result = observe(self.finder, self.reg.policy, data)
         for key in ("complete", "tokenizer_unavailable", "no_plan", "no_predecessor"):
@@ -98,7 +99,7 @@ class Adapters(unittest.TestCase):
             self.report(self.row(), self.row(pr=22))
 
     def test_report_identity_is_preserved_for_equal_public_fields(self):
-        batch = read_report_json(DATA / "decision_ops.json")
+        batch = read_json(DATA / "decision_ops.json")
         rows = batch["globally_deduplicated_by_report_json"]
         for row in rows:
             row["origins"] = ["original"]
@@ -109,10 +110,11 @@ class Adapters(unittest.TestCase):
             )
             self.assertEqual(result["counts"]["not_independent"], result["counts"]["reports"])
             self.assertEqual(result["promotion_samples"], 0)
-            totals[domain] = (result["counts"]["reports"], result["counts"]["cases"])
-        self.assertEqual(totals["acceptance"], (1, 8))
-        self.assertEqual(totals["selector"], (2, 27))
-        self.assertEqual(totals["egm"], (1, 8))
+            self.assertNotIn("cases", result["counts"])
+            totals[domain] = (result["counts"]["reports"], result["metrics"]["cases_per_report"])
+        self.assertEqual(totals["acceptance"], (1, [8]))
+        self.assertEqual(totals["selector"], (2, [3, 24]))
+        self.assertEqual(totals["egm"], (1, [8]))
         base = {
             "mode": "shadow",
             "domain": "acceptance",
@@ -133,16 +135,21 @@ class Adapters(unittest.TestCase):
             self.reg.resolve("agent_machinery", "ops-shadow-acceptance"), self.reg.policy, identical
         )
         self.assertEqual(result["counts"]["reports"], 2)
-        self.assertEqual(result["counts"]["cases"], 6)
+        self.assertEqual(result["metrics"]["cases_per_report"], [3, 3])
         identical["globally_deduplicated_by_report_json"][0]["origins"].append("copy-location")
         result = observe(
             self.reg.resolve("agent_machinery", "ops-shadow-acceptance"), self.reg.policy, identical
         )
         self.assertEqual(result["counts"]["reports"], 2)
-        self.assertEqual(result["counts"]["cases"], 6)
+        self.assertEqual(result["metrics"]["cases_per_report"], [3, 3])
+        identical["globally_deduplicated_by_report_json"][0]["status"] = "incomplete"
+        result = observe(
+            self.reg.resolve("agent_machinery", "ops-shadow-acceptance"), self.reg.policy, identical
+        )
+        self.assertEqual(result["metrics"]["cases_per_report"], [None, 3])
 
     def test_archive_conflict_detects_json_type_difference(self):
-        data = read_report_json(DATA / "finder.json")
+        data = read_json(DATA / "finder.json")
         data["rounds"].append({**data["rounds"][0], "snapshot_matched": True})
         with self.assertRaises(ValueError):
             observe(self.finder, self.reg.policy, data)
@@ -158,6 +165,30 @@ class Adapters(unittest.TestCase):
         self.assertEqual(unavailable["counts"]["tokenizer_unavailable"], 1)
         self.assertIn("tokenizer_unavailable", unavailable["issues"])
         self.assertNotIn("no_current_measurement", unavailable["issues"])
+
+    def test_incomplete_baseline_is_an_observed_round_without_measurement(self):
+        result = self.report(self.row(status="incomplete"))
+        self.assertEqual(result["counts"]["rounds"], 1)
+        self.assertEqual(result["counts"]["incomplete"], 1)
+        self.assertEqual(result["counts"].get("baselines", 0), 0)
+        self.assertEqual(result["issues"], ["no_current_measurement"])
+
+    def test_ranked_synth_skipped_round_can_be_a_predecessor_but_is_not_scored(self):
+        skipped = self.row(2, status="synth_skipped")
+        with_comparison = dict(skipped)
+        del skipped["comparison"]
+        for row in (skipped, with_comparison):
+            with self.subTest(comparison="comparison" in row):
+                result = self.report(self.row(), row)
+                self.assertEqual(result["counts"]["synth_skipped"], 1)
+                self.assertEqual(result["counts"]["transitions"], 0)
+                self.assertEqual(result["counts"]["residual_anchors"], 0)
+                self.assertIsNone(result["metrics"]["residual_auc"])
+                self.assertFalse(result["target_reached"])
+                self.assertEqual(result["issues"], ["synth_skipped"])
+        result = self.report(self.row(), skipped, self.row(3))
+        self.assertEqual(result["counts"]["transitions"], 1)
+        self.assertTrue(result["target_reached"])
 
     def test_missing_comparison_check_predecessor_and_repeated_heads(self):
         no_prior = self.row(2, previous_id=None)
@@ -193,13 +224,13 @@ class Adapters(unittest.TestCase):
         self.assertEqual(result["issues"], [])
         with self.assertRaises(ValueError):
             observe(self.finder, self.reg.policy, {**payload, "schema_version": 1.5})
-        batch = read_report_json(DATA / "decision_ops.json")
+        batch = read_json(DATA / "decision_ops.json")
         batch["globally_deduplicated_by_report_json"][0]["n"] = 8.0
         result = observe(
             self.reg.resolve("agent_machinery", "ops-shadow-acceptance"), self.reg.policy, batch
         )
-        self.assertEqual(result["counts"]["cases"], 8)
-        self.assertIs(type(result["counts"]["cases"]), int)
+        self.assertEqual(result["metrics"]["cases_per_report"], [8])
+        self.assertIs(type(result["metrics"]["cases_per_report"][0]), int)
 
     def test_all_fifty_readable_without_connecting(self):
         for entry in self.reg.entries.values():
@@ -210,13 +241,13 @@ class Adapters(unittest.TestCase):
             with self.assertRaises(ValueError):
                 observe(self.reg.resolve(project, key), self.reg.policy, {"status": "ok"})
 
-    def test_report_loader_preserves_finite_floats_and_keeps_bounds(self):
+    def test_report_loader_preserves_exact_decimals_and_keeps_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             path.write_text('{"auc": 0.625, "label": "한글"}', encoding="utf-8")
-            loaded = read_report_json(path)
-            self.assertIs(type(loaded["auc"]), float)
-            self.assertEqual(loaded["auc"], 0.625)
+            loaded = read_json(path)
+            self.assertIs(type(loaded["auc"]), Decimal)
+            self.assertEqual(loaded["auc"], Decimal("0.625"))
             expected_raw = json.dumps(
                 {"label": "한글", "auc": 0.625},
                 sort_keys=True,
@@ -238,14 +269,14 @@ class Adapters(unittest.TestCase):
             ):
                 path.write_text(raw, encoding="utf-8")
                 with self.subTest(raw=raw), self.assertRaises(ValueError):
-                    read_report_json(path)
+                    read_json(path)
             link = Path(tmp) / "link.json"
             link.symlink_to(path)
             with self.assertRaises(OSError):
-                read_report_json(link)
+                read_json(link)
             path.write_bytes(b" " * (4 * 1024 * 1024 + 1))
             with self.assertRaises(ValueError):
-                read_report_json(path)
+                read_json(path)
 
     def test_file_loaded_finder_fractional_auc_and_duplicate_conflict(self):
         first = self.row(note="한글")
@@ -260,11 +291,11 @@ class Adapters(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "finder-v1.json"
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            result = observe(self.finder, self.reg.policy, read_report_json(path))
+            result = observe(self.finder, self.reg.policy, read_json(path))
             self.assertEqual(result["counts"]["transitions"], 1)
             self.assertEqual(result["metrics"]["residual_auc"]["ppr"], 0.625)
             self.assertEqual(result["issues"], [])
             payload["rounds"][2] = {**second, "comparison": self.comparison(4, 0.75)}
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             with self.assertRaises(ValueError):
-                observe(self.finder, self.reg.policy, read_report_json(path))
+                observe(self.finder, self.reg.policy, read_json(path))

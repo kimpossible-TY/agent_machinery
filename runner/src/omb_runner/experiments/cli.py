@@ -9,8 +9,7 @@ from pathlib import Path
 
 from ..utf8_safe import sanitize_utf8_value
 from .assessment import assess, iso
-from .common import read_report_json
-from .registry import CATEGORIES, PROJECT, Registry
+from .registry import CATEGORIES, PROJECT, Registry, read_json
 
 
 def parser():
@@ -48,7 +47,7 @@ def execute(args, registry):
         return {"count": len(rows), "categories": Counter(r["category"] for r in rows), "entries": rows}
     entry = registry.resolve(args.project, args.id, args.revision)
     if args.command == "assess":
-        report = read_report_json(args.report) if args.report else None
+        report = read_json(args.report) if args.report else None
         if args.report and not isinstance(report, dict):
             raise ValueError("expected a report object")
         return assess(

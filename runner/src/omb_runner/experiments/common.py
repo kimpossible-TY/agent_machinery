@@ -1,37 +1,52 @@
-"""Shared canonical JSON digest and bounded report loading for experiment tools."""
+"""Canonical JSON digest for experiment tools."""
 
 import hashlib
 import json
-import math
-from pathlib import Path
+from decimal import Decimal
 
-from .registry import _exact_int, _finite, _read_json
+from .registry import _exact_int
 
 
 def normalize(value):
-    """Canonicalize exact JSON integers so numeric parity does not depend on JSON spelling."""
+    """Prepare JSON numbers for schema checks without rounding fractional values."""
     if isinstance(value, dict):
         return {key: normalize(item) for key, item in value.items()}
     if isinstance(value, list):
         return [normalize(item) for item in value]
+    if type(value) is float:
+        value = Decimal(str(value))
     exact = _exact_int(value)
     return exact if exact is not None else value
 
 
-def digest(value):
-    """Hash canonical JSON with sorted keys, compact separators, ASCII escapes and no NaN/Inf."""
-    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    return hashlib.sha256(data.encode()).hexdigest()
-
-
-def _finite_float(value):
-    """Validate a JSON float against the registry range bound and preserve it as a finite float."""
-    number = float(_finite(value))
-    if not math.isfinite(number):
+def _decimal_json(value):
+    if not value.is_finite():
         raise ValueError("invalid JSON number")
-    return number
+    exact = _exact_int(value)
+    if exact is not None:
+        return str(exact)
+
+    # Strip fractional padding without using Decimal's precision-limited normalize().
+    # Keep exponent form for tiny values so the encoding stays bounded by the input.
+    significand, separator, exponent = str(value).partition("E")
+    if "." in significand:
+        significand = significand.rstrip("0").rstrip(".")
+    return significand + separator.lower() + exponent
 
 
-def read_report_json(path: Path):
-    """Read an explicit, bounded regular JSON report file, preserving finite floats."""
-    return _read_json(path, _finite_float)
+def _canonical_json(value):
+    if isinstance(value, dict):
+        fields = (f"{_canonical_json(key)}:{_canonical_json(value[key])}" for key in sorted(value))
+        return "{" + ",".join(fields) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(map(_canonical_json, value)) + "]"
+    if type(value) is float:
+        value = Decimal(str(value))
+    if type(value) is Decimal:
+        return _decimal_json(value)
+    return json.dumps(value, ensure_ascii=True, allow_nan=False)
+
+
+def digest(value):
+    """Hash sorted, compact ASCII JSON with exact finite numbers."""
+    return hashlib.sha256(_canonical_json(value).encode("ascii")).hexdigest()

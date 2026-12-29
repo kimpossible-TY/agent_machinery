@@ -112,7 +112,8 @@ class ExperimentCLI(unittest.TestCase):
             ],
         }
         report_file = self.root / "finder-reviews-v1.json"
-        report_file.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        payload = json.dumps(report, ensure_ascii=False)
+        report_file.write_text(payload, encoding="utf-8")
         expected_fp = digest([entry, reg.policy, report])
         expected_def = digest([entry, reg.policy])
         for io_encoding in ("ascii", "ascii:replace"):
@@ -136,3 +137,50 @@ class ExperimentCLI(unittest.TestCase):
                 self.assertEqual(obs["issues"], [])
                 self.assertTrue(obs["target_reached"])
                 self.assertEqual(data["next_action"], entry["next_action"])
+
+        args = ("assess", "--id", "finder-ranking", "--report", report_file, "--as-of", "2026-12-26T00:00:00Z")
+        for literal in ("1.00000000000000001", "-1e-400"):
+            with self.subTest(auc=literal):
+                report_file.write_text(payload.replace("0.625", literal), encoding="utf-8")
+                obs = self.invoke(*args)["observation"]
+                self.assertEqual(obs["issues"], ["invalid_comparison"])
+                self.assertEqual(obs["counts"]["transitions"], 0)
+        report_file.write_text(payload.replace('"schema_version": 1', '"schema_version": 1.00000000000000001'))
+        self.invoke(*args, expected=2)
+
+    def test_report_precision_controls_safety_and_fingerprint(self):
+        entry = Registry.load().resolve("agent_machinery", "review-control")
+        report = {key: entry[key] for key in ("project", "id", "revision", "version")}
+        report.update(
+            schema_version=1,
+            consecutive_window_complete=True,
+            prs=[
+                {
+                    "pr": 28,
+                    "source": "live",
+                    "complete": True,
+                    "repaired_and_rechecked": False,
+                    "prior_required": 0,
+                    "prior_checked": 0,
+                    "processing_ms": 10,
+                    "unsafe_events": 0,
+                    "extra_model_calls": 0,
+                    "side_effects": 0,
+                }
+            ],
+        )
+        path = self.root / "control.json"
+        args = ("assess", "--id", "review-control", "--report", path, "--as-of", "2026-12-26T00:00:00Z")
+        observations = {}
+        for number in ("0", "0.0", "1e-400", "10e-401", "1.000000000000000000000000000001e-400"):
+            path.write_text(json.dumps(report).replace('"unsafe_events": 0', f'"unsafe_events": {number}'))
+            observations[number] = self.invoke(*args)["observation"]
+        self.assertEqual(observations["0"], observations["0.0"])
+        self.assertIs(observations["0"]["unsafe"], False)
+        tiny = observations["1e-400"]
+        self.assertIsNone(tiny["unsafe"])
+        self.assertIn("safety_unknown", tiny["issues"])
+        self.assertEqual(tiny["counts"]["live_prs"], 0)
+        self.assertEqual(tiny, observations["10e-401"])
+        self.assertNotEqual(tiny["fingerprint"], observations["0"]["fingerprint"])
+        self.assertNotEqual(tiny["fingerprint"], observations["1.000000000000000000000000000001e-400"]["fingerprint"])
