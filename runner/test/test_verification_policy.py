@@ -1,7 +1,7 @@
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
 
-from omb_runner.repo_profile import may_match_posix_glob_under
+from omb_runner.repo_profile import match_posix_glob, may_match_posix_glob_under
 from omb_runner.verification_policy import build_plan, validate_policy
 
 
@@ -49,6 +49,14 @@ def make_policy():
 
 
 class VerificationPolicyTest(IsolatedRunnerTestCase):
+    def test_wildcard_directory_glob_ignores_the_relative_root_sentinel(self):
+        for path, pattern in (("src/main.py", ".*/"), ("README.md", "?/"), ("a/b.py", "[!a]/")):
+            with self.subTest(path=path, pattern=pattern):
+                self.assertFalse(match_posix_glob(path, [pattern]))
+        for path, pattern in ((".config/main.py", ".*/"), ("x/main.py", "?/"), ("b/main.py", "[!a]/")):
+            with self.subTest(path=path, pattern=pattern):
+                self.assertTrue(match_posix_glob(path, [pattern]))
+
     def test_write_directory_rules_normalize_posix_paths(self):
         policy = make_policy()
         policy["stages"]["pr"]["rules"][1]["when_paths"] = ["runner/foo.py"]

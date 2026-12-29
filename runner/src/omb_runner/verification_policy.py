@@ -142,18 +142,23 @@ def build_plan(
     changed_paths: list[str] | None,
     review_base: str | None = None,
     write_dirs: tuple[str, ...] | list[str] = (),
+    provisional: bool = False,
 ) -> dict:
     """Resolve tests and verifier specs without executing any of them.
 
     None indicates that the caller could not determine scope. Include all path
     rules in that case. An empty list represents a verified empty diff.
     Before coding, write_dirs also includes scopes where new files may appear.
+    A provisional start plan keeps possible test commands and defers selecting
+    conflicting verifier specs until the runner has an actual candidate diff.
     """
     from .repo_profile import match_posix_glob
 
     validate_policy(policy)
     if stage not in STAGES:
         raise ValueError(f"invalid verification stage: {stage}")
+    if provisional and stage == "merge":
+        raise ValueError("merge verification requires a candidate plan")
     paths = None if changed_paths is None else _sorted_paths(changed_paths)
     actions = policy["stages"][stage]
     documentation_only = stage == "merge" and bool(paths) and all(
@@ -168,13 +173,20 @@ def build_plan(
     reasons.extend(f"rule:{rule['name']}" for rule in matches)
     commands: dict[str, None] = {}
     specs: dict[str, dict] = {}
+    deferred_roles: set[str] = set()
     for selected in [actions, *matches]:
         commands.update(dict.fromkeys(cmd.strip() for cmd in selected.get("test_commands", [])))
         for spec in normalize_verification_specs(raw_specs=selected.get("verifiers", []), review_base=review_base):
             role = spec["role"]
+            if role in deferred_roles:
+                continue
             if role in specs and specs[role] != spec:
-                raise ValueError(f"conflicting verification policy specs for role: {role}")
-            specs[role] = spec
+                if not provisional:
+                    raise ValueError(f"conflicting verification policy specs for role: {role}")
+                deferred_roles.add(role)
+                del specs[role]
+            else:
+                specs[role] = spec
     if stage == "merge":
         if paths is None or (paths and not documentation_only):
             deep_review, = normalize_verification_specs(
@@ -203,4 +215,5 @@ def build_plan(
         "reasons": reasons,
         "test_commands": list(commands),
         "verification_specs": list(specs.values()),
+        **({"deferred_verifier_roles": sorted(deferred_roles)} if deferred_roles else {}),
     }

@@ -607,7 +607,7 @@ def _match_single_posix_glob(norm: str, pat: str) -> bool:
         if re.search(r"[*?\[]", prefix):
             return _match_single_posix_glob(norm, prefix) or any(
                 _match_single_posix_glob(parent.as_posix(), prefix)
-                for parent in PurePosixPath(norm).parents
+                for parent in PurePosixPath(norm).parents if parent.parts
             )
     if fnmatch.fnmatch(norm, pat):
         return True

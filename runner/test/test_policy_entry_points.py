@@ -119,6 +119,59 @@ class PolicyEntryPointTests(IsolatedRunnerTestCase):
         self.assertEqual(selected["verification_specs"], [])
         self.assertEqual(self.git("status", "--porcelain"), before)
 
+    def test_start_defers_directory_scope_verifier_conflicts_until_actual_diff(self):
+        stages = self.profile["verification_policy"]["stages"]
+        rules = [
+            {"name": name, "when_paths": [path], "test_commands": [command],
+             "verifiers": [{"role": "code-reviewer", "profile": profile}]}
+            for name, path, command, profile in (
+                ("old", "src/old.py", "echo old", "codex-sol"),
+                ("deleted", "src/deleted.py", "echo deleted", "agy-neon-high"),
+            )
+        ]
+        for stage in ("slice", "pr"):
+            stages[stage]["rules"] = rules
+        self.set_profile(self.profile)
+        plan = json.loads(self.plan.read_text())
+        plan["tasks"][0]["write_paths"] = ["src"]
+        self.plan.write_text(json.dumps(plan))
+        args = ("--plan", str(self.plan), "--task-id", "T1")
+
+        rc, preview = self.preview("start", *args)
+        self.assertEqual(rc, 0, preview)
+        self.assertEqual(preview["verification_plan"]["test_commands"], ["true", "echo old", "echo deleted"])
+        self.assertEqual(preview["verification_plan"]["deferred_verifier_roles"], ["code-reviewer"])
+        self.assertEqual(preview["verification_plan"]["verification_specs"], [])
+        with patch.object(state_machine, "drive", side_effect=self.captured_run):
+            rc, started = self.run_cli("start", *args)
+        self.assertEqual(rc, 0, started)
+        self.assertEqual(started["context"]["verification_plan"]["deferred_verifier_roles"], ["code-reviewer"])
+
+        spec = self.root / "explicit-verifier.json"
+        spec.write_text(json.dumps([{"role": "code-reviewer", "profile": "agy-neon-high"}]))
+        plan["tasks"][0]["write_paths"] = ["src/old.py"]
+        self.plan.write_text(json.dumps(plan))
+        rc, preview = self.preview("start", *args, "--verify-spec", str(spec))
+        self.assertEqual(rc, 0, preview)
+        self.assertEqual(preview["verification_plan"]["deferred_verifier_roles"], ["code-reviewer"])
+        self.assertEqual(preview["verification_plan"]["verification_specs"], [])
+
+        self.git("checkout", "-qb", "feature")
+        self.write_repo_file("src/old.py", "updated\n")
+        self.git("commit", "-qam", "Update one file")
+        rc, review = self.preview("review")
+        self.assertEqual(rc, 0, review)
+        self.assertEqual([spec["profile"] for spec in review["verification_plan"]["verification_specs"]], ["codex-sol"])
+        self.assertNotIn("deferred_verifier_roles", review["verification_plan"])
+        rc, error = self.preview("review", "--verify-spec", str(spec))
+        self.assertEqual(rc, 2, error)
+        self.assertIn("explicit_verifier_conflicts_with_policy:code-reviewer", error["error"])
+        self.write_repo_file("src/deleted.py", "updated too\n")
+        self.git("commit", "-qam", "Update both files")
+        rc, error = self.preview("review")
+        self.assertEqual(rc, 2, error)
+        self.assertIn("conflicting verification policy specs for role: code-reviewer", error["error"])
+
     def test_review_preview_uses_cumulative_paths_including_both_sides_of_rename(self):
         self.git("checkout", "-qb", "feature")
         self.git("mv", "src/old.py", "docs/moved.md")

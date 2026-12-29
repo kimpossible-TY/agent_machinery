@@ -64,9 +64,10 @@ def claim(policy, duration, ticket):
         worker = gce.Worker.restore(policy, item)
         # A shorter batch can borrow a long-lived VM. Keep its previous hold
         # until settlement in case the controller dies before deleting or parking it.
-        ticket.refund = _refund(receipt, item, now)
+        refund = _refund(receipt, item, now)
         db.execute("DELETE FROM idle WHERE receipt=?", (receipt,))
         db.commit()
+        ticket.refund = refund
         return worker
 
 

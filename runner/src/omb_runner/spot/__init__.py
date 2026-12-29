@@ -130,16 +130,21 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
             completed.append({"code": code, "timed_out": timed_out, "zone": "local",
                               "log_sha256": sha256_file(paths[index], no_follow=True)})
 
-    local_prefix()  # A Git preflight does not need a running VM.
-    if len(completed) == len(commands):
-        finish()
-        return
-    plan.check_owner()
-    warm = pool.claim(policy, duration, ticket) if len(ticket.zones) > 1 else None
-    claim_time = time.monotonic() if warm else None
+    warm = None
     warm_opened = False
-    settle_if_clean = warm is None
+    settle_if_clean = True
     try:
+        local_prefix()  # A Git preflight does not need a running VM.
+        if len(completed) == len(commands):
+            finish()
+            return
+        plan.check_owner()
+        claim_time = time.monotonic()
+        if len(ticket.zones) > 1:
+            warm = pool.claim(policy, duration, ticket)
+            settle_if_clean = warm is None
+            if warm:
+                claim_time = time.monotonic()
         routes = list(ticket.zones)
         if warm:
             routes.remove(warm.zone)
@@ -204,6 +209,8 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
                         elapsed += IDLE_SECONDS
                     rate = policy.spot_rate if worker.spot else policy.standard_rate
                     ticket.used += charge(rate, elapsed)
+                    settle_if_clean = True
+                elif not worker.reused and not worker.contacted_gce:
                     settle_if_clean = True
             if len(completed) == len(commands):
                 break

@@ -271,6 +271,7 @@ class Worker:
         self.instance_id = None if self.spot else policy.standard_id
         self.reused = self.retained = False
         self.deleted = False
+        self.contacted_gce = False
         self.host_key = None
         self.deadline = 0
         self._batch_deadline = None
@@ -293,6 +294,7 @@ class Worker:
         return worker
 
     def _gcloud(self, action, *options, timeout=30):
+        self.contacted_gce = True
         result = _call([
             "gcloud", "compute", "instances", action, self.name,
             "--project=" + self.policy.project, "--zone=" + self.zone,

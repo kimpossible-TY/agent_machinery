@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -812,6 +812,92 @@ class SpotTests(IsolatedRunnerTestCase):
         done = state_machine.approve_run(conn, cfg, "r1", run_now=True, now_fn=lambda: 103)
         self.assertEqual(done["state"], "DONE", done)
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_approve_run_now_waits_for_paused_controller_to_release_lock(self):
+        self.budget(60)
+        cfg = RunnerConfig.from_env(state_dir=self.state)
+        conn = self.enterContext(closing(store.connect(cfg.db_path)))
+        self.seed_spot_gate(conn, "r1")
+        release = store.release_waiting_run
+
+        def approve_before_release(db, run_id, pid):
+            paused = store.load_run(db, run_id)
+            self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+            self.assertIsNone(paused["owner_pid"])
+            self.assertEqual(self.command("approve", "--run-id", run_id, "--run-now")[0], 11)
+            rc, busy = self.command("approve", "--run-id", run_id)
+            self.assertEqual(rc, 2, busy)
+            self.assertEqual(busy["error"], "spot_controller_busy")
+            self.assertEqual(store.load_run(db, run_id), paused)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM resource_leases").fetchone()[0], 0)
+            release(db, run_id, pid)
+
+        with patch.object(store, "release_waiting_run", side_effect=approve_before_release):
+            paused = state_machine.drive(conn, cfg, "r1", now_fn=lambda: 102)
+        self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+        self.assertFalse(self.cloud.actions)
+        rc, done = self.command("approve", "--run-id", "r1", "--run-now")
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_resume_detects_busy_controller_during_approval_without_run_now(self):
+        self.budget(60)
+        cfg = RunnerConfig.from_env(state_dir=self.state)
+        conn = self.enterContext(closing(store.connect(cfg.db_path)))
+        self.seed_spot_gate(conn, "r1")
+        self.assertEqual(state_machine.drive(conn, cfg, "r1", now_fn=lambda: 102)["state"], "PAUSED_APPROVAL")
+        commit = store.commit_step
+
+        def resume_after_approval(db, run_id, **kwargs):
+            result = commit(db, run_id, **kwargs)
+            if kwargs["reason"] == "operator_approved":
+                self.assertEqual(result["state"], "GATING")
+                self.assertIsNone(result["owner_pid"])
+                rc, busy = self.command("resume", "--run-id", run_id)
+                self.assertEqual(rc, 2, busy)
+                self.assertEqual(busy["error"], "spot_controller_busy")
+            return result
+
+        with patch.object(store, "commit_step", side_effect=resume_after_approval):
+            rc, approved = self.command("approve", "--run-id", "r1")
+        self.assertEqual(rc, 0, approved)
+        self.assertFalse(self.cloud.actions)
+        rc, done = self.command("resume", "--run-id", "r1")
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_quota_resume_waits_for_paused_controller_to_release_lock(self):
+        cfg = RunnerConfig.from_env(state_dir=self.state)
+        conn = self.enterContext(closing(store.connect(cfg.db_path)))
+        store.create_run(conn, run_id="quota-handoff", plan_id="p", task_id="t",
+                         repo_root=str(self.repo), base_sha=self.sha, authorized=False,
+                         context={**self.ctx, "task_snapshot": {}}, max_retries=0, now=100)
+        ticket = state_machine.capacity.Ticket()
+        ticket.expired = True
+        release = store.release_waiting_run
+
+        def resume_before_release(db, run_id, pid):
+            paused = store.load_run(db, run_id)
+            self.assertEqual(paused["state"], "PAUSED_QUOTA")
+            self.assertIsNone(paused["owner_pid"])
+            self.assertEqual(self.command("resume", "--run-id", run_id)[0], 10)
+            self.assertEqual(store.load_run(db, run_id), paused)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM resource_leases").fetchone()[0], 0)
+            release(db, run_id, pid)
+
+        with (patch.object(state_machine.capacity, "admit", return_value=nullcontext(ticket)),
+              patch.object(store, "release_waiting_run", side_effect=resume_before_release)):
+            paused = state_machine.drive(conn, cfg, "quota-handoff", now_fn=lambda: 101)
+        self.assertEqual(paused["state"], "PAUSED_QUOTA")
+        with patch.object(integrations, "repo_status", return_value=(1, None, "fixture error")):
+            rc, resumed = self.command("resume", "--run-id", "quota-handoff")
+        self.assertEqual(rc, 1, resumed)
+        self.assertEqual(resumed["state"], "BLOCKED")
+        events = store.list_transition_events(conn, "quota-handoff")
+        self.assertEqual(sum(event["reason"] == "vm_capacity_retry" for event in events), 1)
+        self.assertEqual(events[-1]["reason"], "repo_status_failed")
 
     def test_validation_of_incomplete_unittest_logs_still_runs_on_host(self):
         command = "echo incomplete-unittest"
@@ -2021,6 +2107,64 @@ class SpotTests(IsolatedRunnerTestCase):
             self.batch(CHECK)
         self.assertFalse(self.cloud.actions)
         self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_failure_before_vm_acquisition_settles_unused_reservation(self):
+        self.settings.update(reuse=True, local_commands=["true"])
+        self.write("spot.json", self.settings)
+        spot.bind(self.ctx, str(self.repo), "normal", "pr")
+        cfg = policy.Policy.read(str(self.repo))
+
+        def lose_owner_after_reserving(_duration):
+            return not cfg.ledger.exists()
+
+        for commands, guard, error in (
+            (["true", CHECK], None, "FileNotFoundError"),
+            ([CHECK], lose_owner_after_reserving, "lost the run"),
+        ):
+            with self.subTest(error=error):
+                if cfg.ledger.exists():
+                    cfg.ledger.unlink()
+                with self.assertRaisesRegex(spot.Unavailable, error):
+                    spot.run_checks(self.run_info, self.ctx, commands, self.paths[:len(commands)], {}, 10,
+                                    local=lambda _: (0, False), guard=guard)
+                self.assertFalse(self.cloud.actions)
+                with closing(sqlite3.connect(cfg.ledger)) as db:
+                    self.assertEqual(db.execute("SELECT amount, settled FROM charges").fetchall(), [(0, 1)])
+
+    def test_failed_idle_claim_settles_new_reservation_without_refunding_idle_worker(self):
+        cfg = self.enable_reuse()
+        self.batch(CHECK, timeout=3600)
+        self.cloud.actions.clear()
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            before = db.execute("SELECT amount, settled FROM charges").fetchone()
+            db.execute("""CREATE TRIGGER reject_idle_claim BEFORE DELETE ON idle
+                       BEGIN SELECT RAISE(ABORT, 'idle claim failed'); END""")
+            db.commit()
+            with self.assertRaisesRegex(spot.Unavailable, "IntegrityError"):
+                self.batch(OTHER)
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges ORDER BY rowid").fetchall(),
+                             [before, (0, 1)])
+            self.assertEqual(db.execute("SELECT receipt FROM idle").fetchall(), [(1,)])
+        self.assertFalse(self.cloud.actions)
+
+    def test_vm_setup_error_before_first_gce_call_settles_unused_reservation(self):
+        self.settings["local_commands"] = ["true"]
+        self.write("spot.json", self.settings)
+        spot.bind(self.ctx, str(self.repo), "normal", "pr")
+
+        def lose_key_after_initial_preflight(index):
+            (self.home / "id.pub").unlink()
+            self.paths[index].parent.mkdir()
+            self.paths[index].write_text("local check passed\n")
+            return 0, False
+
+        with self.assertRaisesRegex(spot.Unavailable, "invalid SSH identity"):
+            spot.run_checks(self.run_info, self.ctx, ["true", CHECK], self.paths[:2], {}, 10,
+                            local=lose_key_after_initial_preflight)
+        self.assertFalse(self.cloud.actions)
+        cfg = policy.Policy.read(str(self.repo))
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges").fetchall(), [(0, 1)])
 
     def test_exact_fifty_and_sixty_dollar_reservation_boundaries(self):
         cfg = policy.Policy.read(str(self.repo))

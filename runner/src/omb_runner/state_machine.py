@@ -485,19 +485,29 @@ def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None, *, merg
         return None
 
 
-def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha, *, write_dirs=()):
+def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha, *, write_dirs=(), provisional=False):
     plan = verification_policy.build_plan(
         policy, stage=stage, changed_paths=changed_paths, review_base=base_sha, write_dirs=write_dirs,
+        provisional=provisional,
     )
     by_role = {spec["role"]: spec for spec in plan["verification_specs"]}
+    deferred_roles = set(plan.get("deferred_verifier_roles", ()))
     for spec in explicit_specs:
         role = spec["role"]
         if stage != "merge" and spec["strategy"] != "gui-external" and not (spec.get("profile") or spec.get("selection")):
             raise RunnerError(f"policy_explicit_verifier_requires_profile:{role}")
+        if role in deferred_roles:
+            continue
         if role in by_role and by_role[role] != spec:
-            raise RunnerError(f"explicit_verifier_conflicts_with_policy:{role}")
-        by_role[role] = spec
+            if not provisional:
+                raise RunnerError(f"explicit_verifier_conflicts_with_policy:{role}")
+            deferred_roles.add(role)
+            del by_role[role]
+        else:
+            by_role[role] = spec
     plan["verification_specs"] = list(by_role.values())
+    if deferred_roles:
+        plan["deferred_verifier_roles"] = sorted(deferred_roles)
     return plan
 
 
@@ -644,7 +654,7 @@ def start_run(
             paths = [*paths, *branch_paths] if branch_paths is not None else None
         verification_plan = _verification_plan(
             policy, stage, paths, verification_specs, policy_base_sha,
-            write_dirs=directories if preview_policy else (),
+            write_dirs=directories if preview_policy else (), provisional=True,
         )
         if preview_policy:
             commands = list(dict.fromkeys([*task.get("verification", []), *verification_plan["test_commands"]]))
@@ -4036,8 +4046,33 @@ def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
             os.close(acquired_fd)
 
 
+def _run_controller(config, run):
+    # Serialize the paused-to-active transition with releasing the prior driver.
+    if run["context"].get("spot_checks"):
+        return spot.controller(_run_dir(config, run["run_id"]))
+    return nullcontext(True)
+
+
+def _controller_busy_summary(conn, run_id):
+    summary = build_summary(conn, run_id)
+    if summary["state"] in store.ACTIVE_STATES:
+        raise RunnerError("spot_controller_busy")
+    return summary
+
+
 def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     run = store.load_run(conn, run_id)
+    if run["state"] in store.TERMINAL_OR_PAUSED:
+        return _drive_locked(conn, config, run, now_fn)
+    with _run_controller(config, run) as acquired:
+        if not acquired:
+            return _controller_busy_summary(conn, run_id)
+        return _drive_locked(conn, config, run, now_fn)
+
+
+def _drive_locked(conn, config, run, now_fn):
+    """Drive an active run while holding its controller lock when required."""
+    run_id = run["run_id"]
     if run["state"] == "DONE" and _is_stale_merge_run(run["context"], completed=True):
         raise RunnerError("stale_merge_review")
     if run["state"] in store.TERMINAL_OR_PAUSED:
@@ -4046,18 +4081,17 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     vm = os.environ.get("OMB_VM_CAPACITY") == "1"
     spot_enabled = bool(run["context"].get("spot_checks"))
     exclusive_owner = vm or spot_enabled
-    with (spot.controller(_run_dir(config, run_id)) if spot_enabled else nullcontext(True)) as acquired:
-        if not acquired or (exclusive_owner and not store.claim_waiting_run(
-            conn, run, pid=pid, now=int(now_fn()),
-            lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec if vm else 0,
-            reclaim_dead_owner=spot_enabled and not vm,
-        )):
-            return build_summary(conn, run_id)
-        try:
-            return _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn)
-        finally:
-            if exclusive_owner:
-                store.release_waiting_run(conn, run_id, pid)
+    if exclusive_owner and not store.claim_waiting_run(
+        conn, run, pid=pid, now=int(now_fn()),
+        lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec if vm else 0,
+        reclaim_dead_owner=spot_enabled and not vm,
+    ):
+        return build_summary(conn, run_id)
+    try:
+        return _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn)
+    finally:
+        if exclusive_owner:
+            store.release_waiting_run(conn, run_id, pid)
 
 
 def _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn):
@@ -4122,61 +4156,73 @@ def _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn):
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
-    now = int(now_fn())
     run = store.load_run(conn, run_id)
-    if run["state"] == "PAUSED_QUOTA":
-        if run["resume_after"] is not None and now < run["resume_after"]:
+    if run["state"] != "PAUSED_QUOTA":
+        return drive(conn, config, run_id, now_fn=now_fn)
+    with _run_controller(config, run) as acquired:
+        if not acquired:
+            return _controller_busy_summary(conn, run_id)
+        run = store.load_run(conn, run_id)
+        if run["state"] == "PAUSED_QUOTA" and not _resume_quota_run(conn, config, run, int(now_fn())):
             return build_summary(conn, run_id)
-        ctx = dict(run["context"])
-        if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
-            return build_summary(conn, run_id)
-        if "coding_checkpoint" in ctx:
-            saved = ctx["coding_checkpoint"]
-            if not saved or saved != _coding_checkpoint(run["repo_root"]):
-                raise RunnerError("coding_checkout_changed_during_quota_pause")
-        if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
-            ctx["paused_from_state"] = None
-            store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
-                              context=ctx, expected_run=run, pause_reason=None, resume_after=None, now=now)
-            return drive(conn, config, run_id, now_fn=now_fn)
-        task = ctx.get("task_snapshot")
-        _quota_groups = task.get("blocked_quota_groups", [])
-        ctx["blocked_quota_groups"] = list(_quota_groups) if isinstance(_quota_groups, list) else []
-        ctx["quota_resets"] = []
-        ctx["active_candidate_idx"] = 0
-        target_state = ctx.get("paused_from_state") or "EXECUTING"
-        ctx["paused_from_state"] = None
-
-        try:
-            store.commit_step(
-                conn,
-                run_id,
-                next_state=target_state,
-                reason="quota_cooldown_elapsed_resume",
-                context=ctx,
-                expected_run=run,
-                lease_keys=_task_lease_keys(run, task),
-                lease_ttl_sec=config.default_lease_ttl_sec,
-                pause_reason=None,
-                resume_after=None,
-                now=now,
-            )
-        except store.LeaseConflictError as exc:
-            ctx["pending_approval_step"] = target_state if target_state == "VERIFYING" else "MODEL_SELECTED"
-            ctx["lease_conflicts"] = exc.conflicts
-            store.commit_step(
-                conn,
-                run_id,
-                next_state="PAUSED_APPROVAL",
-                reason="resource_lease_conflict_on_quota_resume",
-                context=ctx,
-                expected_run=run,
-                pause_reason="resource_conflict",
-                now=now,
-            )
-            return build_summary(conn, run_id)
-
+        if run["context"].get("spot_checks"):
+            return _drive_locked(conn, config, store.load_run(conn, run_id), now_fn)
     return drive(conn, config, run_id, now_fn=now_fn)
+
+
+def _resume_quota_run(conn, config, run, now):
+    run_id = run["run_id"]
+    if run["resume_after"] is not None and now < run["resume_after"]:
+        return False
+    ctx = dict(run["context"])
+    if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
+        return False
+    if "coding_checkpoint" in ctx:
+        saved = ctx["coding_checkpoint"]
+        if not saved or saved != _coding_checkpoint(run["repo_root"]):
+            raise RunnerError("coding_checkout_changed_during_quota_pause")
+    if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
+        ctx["paused_from_state"] = None
+        store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
+                          context=ctx, expected_run=run, pause_reason=None, resume_after=None, now=now)
+        return True
+    task = ctx.get("task_snapshot")
+    _quota_groups = task.get("blocked_quota_groups", [])
+    ctx["blocked_quota_groups"] = list(_quota_groups) if isinstance(_quota_groups, list) else []
+    ctx["quota_resets"] = []
+    ctx["active_candidate_idx"] = 0
+    target_state = ctx.get("paused_from_state") or "EXECUTING"
+    ctx["paused_from_state"] = None
+
+    try:
+        store.commit_step(
+            conn,
+            run_id,
+            next_state=target_state,
+            reason="quota_cooldown_elapsed_resume",
+            context=ctx,
+            expected_run=run,
+            lease_keys=_task_lease_keys(run, task),
+            lease_ttl_sec=config.default_lease_ttl_sec,
+            pause_reason=None,
+            resume_after=None,
+            now=now,
+        )
+    except store.LeaseConflictError as exc:
+        ctx["pending_approval_step"] = target_state if target_state == "VERIFYING" else "MODEL_SELECTED"
+        ctx["lease_conflicts"] = exc.conflicts
+        store.commit_step(
+            conn,
+            run_id,
+            next_state="PAUSED_APPROVAL",
+            reason="resource_lease_conflict_on_quota_resume",
+            context=ctx,
+            expected_run=run,
+            pause_reason="resource_conflict",
+            now=now,
+        )
+        return False
+    return True
 
 
 def approve_run(
@@ -4192,8 +4238,30 @@ def approve_run(
     run_now: bool = False,
     now_fn=time.time,
 ) -> dict:
-    now = int(now_fn())
     run = store.load_run(conn, run_id)
+    if run["state"] != "PAUSED_APPROVAL":
+        raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
+    with _run_controller(config, run) as acquired:
+        if not acquired:
+            if not run_now:
+                raise RunnerError("spot_controller_busy")
+            return _controller_busy_summary(conn, run_id)
+        run = store.load_run(conn, run_id)
+        approved = _approve_paused_run(
+            conn, config, run, now=int(now_fn()), note=note, allow_spec_successors=allow_spec_successors,
+            acceptance_plan_path=acceptance_plan_path, acceptance_results_path=acceptance_results_path,
+            authorize_live_gui=authorize_live_gui,
+        )
+        if not approved or not run_now:
+            return build_summary(conn, run_id)
+        if run["context"].get("spot_checks"):
+            return _drive_locked(conn, config, store.load_run(conn, run_id), now_fn)
+    return drive(conn, config, run_id, now_fn=now_fn)
+
+
+def _approve_paused_run(conn, config, run, *, now, note, allow_spec_successors,
+                        acceptance_plan_path, acceptance_results_path, authorize_live_gui) -> bool:
+    run_id = run["run_id"]
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
     ctx = dict(run["context"])
@@ -4201,7 +4269,7 @@ def approve_run(
     # a malformed checkpoint is blocked atomically without recording an
     # approval the checkpoint cannot support.
     if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
-        return build_summary(conn, run_id)
+        return False
     if note:
         ctx["human_note"] = note
     if acceptance_plan_path:
@@ -4267,9 +4335,7 @@ def approve_run(
     except store.LeaseConflictError as exc:
         ctx["lease_conflicts"] = exc.conflicts
         raise RunnerError("resource_lease_conflict_on_approve") from exc
-    if run_now:
-        return drive(conn, config, run_id, now_fn=now_fn)
-    return build_summary(conn, run_id)
+    return True
 
 
 def cancel_run(conn, run_id: str, *, reason: str, now_fn=time.time) -> dict:
