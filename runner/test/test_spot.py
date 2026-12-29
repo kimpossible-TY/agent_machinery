@@ -1,4 +1,5 @@
 """Exercise the Runner and the actual guest process without a GCP account."""
+import hashlib
 import io
 import json
 import os
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 from omb_runner import cli, spot, state_machine, store
 from omb_runner.config import RunnerConfig
-from omb_runner.spot import gce, policy, snapshot
+from omb_runner.spot import gce, guest, policy, snapshot
 from runner_test_case import IsolatedRunnerTestCase
 
 C, A, B = policy.ZONES
@@ -1010,18 +1011,40 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(self.cloud.checks, [(B, CHECK)])
 
     def test_approval_month_mismatch_cannot_authorize_new_reservation(self):
-        self.budget(50)
         self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
         self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
-        with self.assertRaises(spot.ApprovalRequired):
-            self.batch(CHECK)
-        spot.approve(self.ctx)
-        self.ctx["spot_approval"]["month"] = "2000-01"
-        with self.assertRaises(spot.ApprovalRequired):
-            self.batch(CHECK)
-        self.assertNotIn((B, "describe"), self.cloud.actions)
-        spot.approve(self.ctx)
-        self.assertEqual(self.batch(CHECK)[0]["zone"], B)
+        clock = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)
+        with patch.object(policy, "datetime") as policy_clock:
+            policy_clock.now.side_effect = lambda tz: clock
+            self.write("spot-budget.json", {
+                "project": "test-01", "month": "2026-12", "other_micro_usd": 50 * policy.USD,
+            })
+            with self.assertRaises(spot.ApprovalRequired):
+                self.batch(CHECK)
+            spot.approve(self.ctx)
+
+            def roll_month(statement):
+                nonlocal clock
+                if statement == "BEGIN IMMEDIATE":
+                    clock = datetime(2027, 1, 1, tzinfo=UTC)
+                    self.write("spot-budget.json", {
+                        "project": "test-01", "month": "2027-01", "other_micro_usd": 50 * policy.USD,
+                    })
+
+            open_ledger = policy.open_ledger
+
+            def trace_reservation(*args, **kwargs):
+                db = open_ledger(*args, **kwargs)
+                db.set_trace_callback(roll_month)
+                return db
+
+            with patch.object(policy, "open_ledger", side_effect=trace_reservation):
+                with self.assertRaises(spot.ApprovalRequired):
+                    self.batch(CHECK)
+            self.assertEqual(self.ctx["pending_spot"]["month"], "2027-01")
+            self.assertNotIn((B, "describe"), self.cloud.actions)
+            spot.approve(self.ctx)
+            self.assertEqual(self.batch(CHECK)[0]["zone"], B)
 
     def test_standard_fallback_accepts_omitted_provisioning_model_and_rejects_preemptible(self):
         self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
@@ -1072,6 +1095,29 @@ class SpotTests(IsolatedRunnerTestCase):
                 timeout=5, data=b"abc",
             )
         self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"3\n", b"e"))
+
+    def test_host_accepts_eof_at_transport_limit(self):
+        script = "import sys; sys.stdout.write('x' * 128); sys.stderr.write('y' * 128)"
+        with patch.object(gce, "MAX_TRANSPORT_BYTES", 256):
+            proc = self.real_call([sys.executable, "-c", script], timeout=5)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"x" * 128, b"y" * 128))
+
+    def test_host_does_not_spawn_when_selector_setup_fails(self):
+        with patch.object(gce.selectors, "DefaultSelector", side_effect=OSError("selector failed")), \
+                patch.object(gce.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(OSError, "selector failed"):
+                self.real_call([sys.executable], timeout=5)
+        spawn.assert_not_called()
+
+    def test_guest_does_not_spawn_when_selector_setup_fails(self):
+        data = snapshot.package(str(self.repo), self.sha)
+        header = {"snapshot": hashlib.sha256(data).hexdigest(), "command": CHECK, "env": {}, "timeout": 10}
+        with io.TextIOWrapper(io.BytesIO(data)) as stdin, patch.object(guest.sys, "stdin", stdin), \
+                patch.object(guest.selectors, "DefaultSelector", side_effect=OSError("selector failed")), \
+                patch.object(guest.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(OSError, "selector failed"):
+                guest._check(header, gce.wait_group, gce.terminate_process_group)
+        spawn.assert_not_called()
 
     def test_empty_ledger_is_zero_cost_for_preview_and_claim(self):
         cfg = self.enable_reuse()

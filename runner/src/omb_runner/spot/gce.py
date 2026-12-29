@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..process_groups import terminate_process_group, wait_group
 from .guest import MAX_LOG_BYTES
 from .policy import (
     ZONES,
@@ -47,127 +48,57 @@ class Result:
     log: bytes
 
 
-def _stop_process(proc) -> None:
-    try:
-        if proc.poll() is None:
-            proc.kill()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-
-
 def _call(argv, *, timeout, data=b""):
-    """Run a command with bounded, streaming stdio on both output streams."""
-    proc = subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-    )
-    stdout = bytearray()
-    stderr = bytearray()
+    """Run a command with a shared deadline and bounded, streaming output."""
+    stdout, stderr = bytearray(), bytearray()
     deadline = time.monotonic() + timeout
-    selector = selectors.DefaultSelector()
-    timed_out = overflow = False
-    try:
-        stdin_fd = proc.stdin.fileno()
-        stdout_fd = proc.stdout.fileno()
-        stderr_fd = proc.stderr.fileno()
-        for fd in (stdin_fd, stdout_fd, stderr_fd):
-            os.set_blocking(fd, False)
-        selector.register(stdout_fd, selectors.EVENT_READ, "stdout")
-        selector.register(stderr_fd, selectors.EVENT_READ, "stderr")
-        written = 0
-        stdin_open = True
-        stdout_open = stderr_open = True
-        if not data:
-            proc.stdin.close()
-            stdin_open = False
-        else:
-            selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
-        while stdin_open or stdout_open or stderr_open:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            events = selector.select(timeout=remaining)
-            if not events:
-                continue
-            for key, _ in events:
-                kind = key.data
-                fd = key.fd
-                if kind == "stdin":
-                    try:
-                        chunk = data[written:written + 65536]
-                        if not chunk:
-                            selector.unregister(fd)
-                            proc.stdin.close()
-                            stdin_open = False
-                            continue
-                        written += os.write(fd, chunk)
-                        if written >= len(data):
-                            selector.unregister(fd)
-                            proc.stdin.close()
-                            stdin_open = False
-                    except BlockingIOError:
-                        pass
-                    except (BrokenPipeError, ConnectionResetError):
-                        selector.unregister(fd)
-                        proc.stdin.close()
-                        stdin_open = False
-                    continue
-                if (kind == "stdout" and not stdout_open) or (kind == "stderr" and not stderr_open):
-                    continue
-                limit_left = MAX_TRANSPORT_BYTES - len(stdout) - len(stderr)
-                if limit_left <= 0:
-                    overflow = True
-                    break
-                try:
-                    chunk = os.read(fd, min(65536, limit_left + 1))
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    selector.unregister(fd)
-                    if kind == "stdout":
-                        proc.stdout.close()
-                        stdout_open = False
-                    else:
-                        proc.stderr.close()
-                        stderr_open = False
-                    continue
-                if len(chunk) > limit_left:
-                    overflow = True
-                    break
-                (stdout if kind == "stdout" else stderr).extend(chunk)
-            if overflow:
-                break
-        if timed_out or overflow:
-            _stop_process(proc)
-        else:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                _stop_process(proc)
+    with selectors.DefaultSelector() as selector, subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=0, start_new_session=True,
+    ) as proc:
+        try:
+            for pipe, buffer in ((proc.stdout, stdout), (proc.stderr, stderr)):
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ, buffer)
+            written = 0
+            if data:
+                os.set_blocking(proc.stdin.fileno(), False)
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
             else:
-                try:
-                    proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _stop_process(proc)
-    finally:
-        selector.close()
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
-            try:
-                pipe.close()
-            except Exception:
-                pass
-        if proc.poll() is None:
-            _stop_process(proc)
-    if timed_out:
-        raise subprocess.TimeoutExpired(argv, timeout)
-    if overflow:
-        raise Unavailable("oversized command output")
-    return subprocess.CompletedProcess(argv, proc.returncode, bytes(stdout), bytes(stderr))
+                proc.stdin.close()
+
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not (events := selector.select(remaining)):
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, event in events:
+                    try:
+                        if event == selectors.EVENT_WRITE:
+                            try:
+                                written += os.write(key.fd, data[written:written + 65536])
+                            except (BrokenPipeError, ConnectionResetError):
+                                pass
+                            else:
+                                if written < len(data):
+                                    continue
+                        else:
+                            limit = MAX_TRANSPORT_BYTES - len(stdout) - len(stderr)
+                            # Read one extra byte to distinguish overflow from EOF at the cap.
+                            chunk = os.read(key.fd, min(65536, limit + 1))
+                            if chunk:
+                                if len(chunk) > limit:
+                                    raise Unavailable("oversized command output")
+                                key.data.extend(chunk)
+                                continue
+                    except BlockingIOError:
+                        continue
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+            code = wait_group(proc, max(0.0, deadline - time.monotonic()))
+        except BaseException:
+            terminate_process_group(proc)
+            raise
+    return subprocess.CompletedProcess(argv, code, bytes(stdout), bytes(stderr))
 
 
 def _decode(output: bytes, request: dict) -> Result:
@@ -186,8 +117,9 @@ def _decode(output: bytes, request: dict) -> Result:
 def _guest_program() -> str:
     here = Path(__file__).parent
     return "\n".join(((here.parent / "process_groups.py").read_text(),
+                      (here.parent / "private_lock.py").read_text(),
                       (here / "guest.py").read_text(),
-                      "execute(wait_group, terminate_process_group)"))
+                      "execute(wait_group, terminate_process_group, open_lock_file)"))
 
 
 class Worker:
@@ -198,7 +130,6 @@ class Worker:
         self.token = uuid.uuid4().hex
         self.name = "omb-spot-" + self.token if self.spot else policy.standard
         self.instance_id = None if self.spot else policy.standard_id
-        self.started = False
         self.reused = self.retained = False
         self.host_key = None
         self.deadline = 0
@@ -369,7 +300,6 @@ class Worker:
                     status = self._describe()["status"]
                     if status == "TERMINATED":
                         self._gcloud("start", timeout=120)
-                        self.started = True
                     elif status != "RUNNING":
                         raise Unavailable("standard worker unavailable")
                 self._ready(directory)

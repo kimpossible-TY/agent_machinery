@@ -390,7 +390,8 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                 host.mkdir(parents=True)
                 config = RunnerConfig(state_dir=home / "private", max_concurrent_runs=limit)
                 for i in range(limit):
-                    lock = stack.enter_context((host / f"run-slot-{i}.lock").open("a"))
+                    lock = state_machine._open_run_slot_lock(host, i)
+                    stack.callback(os.close, lock)
                     fcntl.flock(lock, fcntl.LOCK_EX)
                 db = stack.enter_context(closing(store.connect(home / "run.db")))
                 store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=str(home),

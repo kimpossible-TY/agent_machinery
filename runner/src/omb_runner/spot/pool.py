@@ -5,13 +5,13 @@ import sqlite3
 import subprocess
 import time
 
+from ..private_lock import file_lock
 from . import gce
 from .policy import (
     WARM_SECONDS,
     Policy,
     Unavailable,
     charge,
-    file_lock,
     open_ledger,
     table_exists,
 )

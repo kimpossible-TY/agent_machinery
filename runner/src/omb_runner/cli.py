@@ -17,7 +17,7 @@ from .egm_semantic import prioritize
 from . import acceptance_coverage, semantic
 from . import lifecycle
 from .spot import pool as spot_pool
-from .spot.policy import file_lock as _spot_file_lock
+from .private_lock import file_lock
 from . import state_machine as sm
 from . import store, work_items
 
@@ -338,7 +338,7 @@ def main(argv=None, *, now_fn=None) -> int:
             should_sweep_spot = False
             results = []
             try:
-                with _spot_file_lock(lock_path) as acquired:
+                with file_lock(lock_path) as acquired:
                     if not acquired:
                         skipped_locked = True
                     else:

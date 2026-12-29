@@ -23,7 +23,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import capacity, integrations, spot
-from .spot.policy import open_lock_file
+from .private_lock import open_lock_file
 from .preflight import review_evidence_lines
 from .prompts import (
     FIX_RETRY_GUIDANCE,

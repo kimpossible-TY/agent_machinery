@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..private_lock import file_lock
 from . import gce, pool, snapshot
 from .policy import (
     IDLE_SECONDS,
@@ -24,7 +25,6 @@ from .policy import (
     Unavailable,
     approval_fields,
     charge,
-    file_lock,
     preview_cost,
     quote,
     reserve,
@@ -160,8 +160,8 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
             except gce.Lost:
                 attempt["state"] = "lost"
             elapsed = math.ceil(time.monotonic() - start)
-            # Any b-zone check resets the shared Runner's idle shutdown timer,
-            # even when the VM was already running.
+            # Include the full potential idle extension for the shared worker,
+            # even when it was already running.
             if not worker.spot:
                 elapsed += IDLE_SECONDS
             ticket.used += charge(policy.spot_rate if worker.spot else policy.standard_rate, elapsed)

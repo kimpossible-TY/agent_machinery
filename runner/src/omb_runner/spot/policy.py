@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -182,42 +181,6 @@ def _check_private_regular(info: os.stat_result, label: str) -> None:
         raise Unavailable(f"private regular file required: {label}")
 
 
-def open_lock_file(path: Path) -> int:
-    """Open an existing or new private regular lock file without following links."""
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise OSError(errno.ELOOP, f"refusing symlink lock file: {path.name}") from exc
-        raise
-    try:
-        opened = os.fstat(fd)
-        current = path.lstat()
-        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
-                or opened.st_mode & 0o077
-                or not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid()
-                or current.st_mode & 0o077
-                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
-            raise OSError(f"private regular lock file required: {path.name}")
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-@contextmanager
-def file_lock(path: Path):
-    """Non-blocking flock shared by controller, cleanup and resume locks."""
-    fd = open_lock_file(path)
-    with os.fdopen(fd, "r+b") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        yield True
-
-
 def _check_ledger_ancestors(policy: Policy, *, create: bool) -> Path:
     home = Path.home()
     path = policy.ledger
@@ -386,11 +349,8 @@ def preview_cost(policy, duration, urgent):
 def reserve(policy: Policy, duration: int, *, urgent: bool, approval: dict | None = None,
             standard_only: bool = False):
     """Commit a hold before any VM call. Interrupted controllers leave their hold intact."""
-    month, other = _budget(policy)
     approval_token = None
     if approval is not None:
-        if isinstance(approval, str):
-            approval = {"token": approval}
         if not isinstance(approval, dict):
             raise Unavailable("invalid Spot budget approval")
         token = approval.get("token")
@@ -399,8 +359,9 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: dict | Non
         approval_token = token
     db = open_ledger(policy, create=True)
     with closing(db):
-        initialize_ledger(db)
         db.execute("BEGIN IMMEDIATE")
+        month, other = _budget(policy)
+        initialize_ledger(db)
         estimate = other + _booked(db, month)
         ticket = quote(policy, duration, urgent=urgent, estimate=estimate,
                        approved=approval is not None, standard_only=standard_only)
