@@ -1,8 +1,10 @@
+import re
 import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
 
+from omb_runner.experiments import registry as registry_mod
 from omb_runner.experiments.registry import (
     DATA,
     Registry,
@@ -74,3 +76,70 @@ class ExperimentRegistry(unittest.TestCase):
             link.symlink_to(doc)
             with self.assertRaises(OSError):
                 read_json(link)
+
+    def test_policy_rejects_extra_keys_and_unused_digest_removed(self):
+        self.assertFalse(hasattr(registry_mod, "digest"))
+        cases = [
+            ("notifications", "max_attemps", 4),
+            ("review", "extra_field", True),
+            ("review_control_only", "extra_field", 1),
+            (None, "extra_field", False),
+        ]
+        for section, key, value in cases:
+            policy = read_json(DATA / "policy.json")
+            target = policy if section is None else policy[section]
+            target[key] = value
+            with self.subTest(section=section, key=key), self.assertRaises(ValueError):
+                validate_policy(policy)
+
+    def test_schema_parity_constraints(self):
+        schema = read_json(DATA / "registry.schema.json")
+        self.assertIn("(project, id, revision)", schema["properties"]["entries"]["description"])
+        item_schema = schema["properties"]["entries"]["items"]
+        source_re = re.compile(item_schema["properties"]["source"]["pattern"])
+        for bad in ("../src", "a/../b", "a/..", "..", "/abs/path"):
+            self.assertIsNone(source_re.fullmatch(bad), msg=bad)
+        for good in ("a..b/file.py", "runner/src/omb_runner/dashboard.py", "missing_ledger"):
+            self.assertIsNotNone(source_re.fullmatch(good), msg=good)
+
+        obj = read_json(DATA / "registry.json")
+        for row in obj["entries"]:
+            self.assertIsNotNone(source_re.fullmatch(row["source"]), msg=row["source"])
+
+        def matches_schema_rules(entry):
+            if not source_re.fullmatch(entry["source"]):
+                return False
+            for rule in item_schema["allOf"]:
+                cond = rule["if"]["properties"]
+                matched = all(entry.get(k) == spec["const"] for k, spec in cond.items())
+                branch = rule["then"] if matched else rule.get("else")
+                if not branch:
+                    continue
+                for k, spec in branch["properties"].items():
+                    if "const" in spec and entry.get(k) != spec["const"]:
+                        return False
+                    if "not" in spec and entry.get(k) == spec["not"]["const"]:
+                        return False
+            return True
+
+        base = obj["entries"][0]
+        invalid_cases = [
+            {**base, "source": "../src"},
+            {**base, "category": "warn", "track": "candidate", "origin": "external"},
+            {**base, "category": "warn", "track": "unconfirmed", "origin": "main"},
+            {**base, "category": "planned", "track": "candidate"},
+            {**base, "category": "named", "track": "future"},
+        ]
+        for case in invalid_cases:
+            with self.subTest(case=case):
+                self.assertFalse(matches_schema_rules(case))
+                with self.assertRaises(ValueError):
+                    parse_registry({**obj, "entries": [case]})
+        valid_cases = [
+            base,
+            {**base, "category": "warn", "track": "unconfirmed", "origin": "external"},
+            {**base, "category": "planned", "track": "future"},
+        ]
+        for case in valid_cases:
+            self.assertTrue(matches_schema_rules(case))
+            parse_registry({**obj, "entries": [case]})

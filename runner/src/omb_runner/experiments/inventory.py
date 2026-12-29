@@ -3,16 +3,19 @@
 import ast
 import os
 import re
+import stat
 import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-from .registry import label
+from ..repo_profile import _validate_profile_dict
+from .registry import PROJECT, label, read_repo_regular_bytes
 
 FLAG = re.compile(r"[A-Z][A-Z0-9_]*_SHADOW(?:_[A-Z0-9_]+)?|OMB_REVIEW_CAPTURE|OMB_DECISION_REPORT")
 COMMAND = re.compile(r"(?:--)?shadow(?:-[a-z0-9]+)*")
 CLASS = re.compile(r"Shadow[A-Z][A-Za-z0-9_]*")
 EXCLUDED = {"test", "tests", "validation", "fixtures", "examples", "vendor", ".venv", "__pycache__"}
+MAX_SOURCE_BYTES = 2**21
 
 
 def _tokens(tree):
@@ -39,10 +42,10 @@ def _markers(row):
             yield marker
 
 
-def _files(root):
+def _git(root: Path, *args: str) -> bytes:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    out = subprocess.run(
+    return subprocess.run(
         [
             "git",
             "--no-replace-objects",
@@ -50,63 +53,110 @@ def _files(root):
             "core.fsmonitor=false",
             "-C",
             str(root),
-            "ls-files",
-            "-co",
-            "--exclude-standard",
-            "-z",
-            "--",
-            "*.py",
+            *args,
         ],
         env=env,
         timeout=20,
         check=True,
         capture_output=True,
     ).stdout
+
+
+def _require_git_root(root: Path) -> Path:
+    resolved = root.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError("expected repository root directory")
+    raw = _git(resolved, "rev-parse", "--show-toplevel").rstrip(b"\r\n")
+    if not raw:
+        raise ValueError("expected repository root directory")
+    toplevel = Path(os.fsdecode(raw)).resolve(strict=True)
+    if toplevel != resolved:
+        raise ValueError("expected repository root directory")
+    return resolved
+
+
+def _files(root: Path):
+    out = _git(root, "ls-files", "-co", "--exclude-standard", "-z", "--", "*.py")
     return sorted({os.fsdecode(p) for p in out.split(b"\0") if p})
 
 
+def _is_regular_repo_file(root: Path, rel: str) -> bool:
+    rel_path = Path(rel)
+    parts = rel_path.parts
+    if not parts or rel_path.is_absolute() or ".." in parts:
+        return False
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        dir_fd = os.open(root, dir_flags)
+        try:
+            for part in parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            st = os.stat(parts[-1], dir_fd=dir_fd, follow_symlinks=False)
+            return stat.S_ISREG(st.st_mode)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        return False
+
+
+def _identity(row):
+    return {"project": row["project"], "id": row["id"], "revision": row["revision"]}
+
+
+def _identity_sort_key(item):
+    return item["project"], item["id"], item["revision"]
+
+
 def warning_names(profile):
-    if not isinstance(profile, dict):
-        raise TypeError("expected a profile object")
+    _validate_profile_dict(profile, Path("<profile>"))
     warnings = set()
-    if profile.get("missing_ledger") == "warn":
+    if profile.get("missing_ledger", "warn") == "warn":
         warnings.add("missing_ledger")
     for group in ("companion_path_rules", "invariant_rules"):
-        rules = profile.get(group, [])
-        if not isinstance(rules, list):
-            raise TypeError("invalid profile rule list")
+        rules = profile.get(group)
+        if rules is None:
+            continue
         seen = set()
         for rule in rules:
-            if not isinstance(rule, dict) or not label(rule.get("name")) or rule["name"] in seen:
+            name = rule.get("name")
+            if not label(name) or name in seen:
                 raise ValueError("invalid or duplicate profile rule")
-            seen.add(rule["name"])
-            if rule.get("enforcement") == "warn":
-                warnings.add(group + "." + rule["name"])
+            seen.add(name)
+            if rule.get("enforcement", "block") == "warn":
+                warnings.add(group + "." + name)
     return warnings
 
 
 def inventory(registry, root: Path, *, profile=None, project=None):
-    root = root.resolve(strict=True)
-    observed = defaultdict(set)
-    aliases = defaultdict(set)
+    if project is not None and (not isinstance(project, str) or not PROJECT.fullmatch(project)):
+        raise ValueError("invalid project")
+    current_warnings = None
+    if profile is not None:
+        if not project:
+            raise ValueError("an explicit profile requires --project")
+        current_warnings = warning_names(profile)
+    root = _require_git_root(root)
+    observed = set()
+    observed_by_file = defaultdict(set)
+    aliases = set()
     versions = {}
     missed = []
     scanned = 0
     for name in _files(root):
-        path = root / name
         if set(Path(name).parts) & EXCLUDED or name.startswith("runner/src/omb_runner/experiments/"):
             continue
         try:
-            if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size > 2**21:
-                missed.append(name)
-                continue
-            tree = ast.parse(path.read_bytes(), filename=name)
+            raw = read_repo_regular_bytes(root, name, MAX_SOURCE_BYTES)
+            tree = ast.parse(raw, filename=name)
         except (OSError, SyntaxError, ValueError, RecursionError):
             missed.append(name)
             continue
         scanned += 1
         for symbol in _tokens(tree):
-            observed[name.split("/")[0], symbol].add(name)
+            observed.add((name, symbol))
+            observed_by_file[name].add(symbol)
         for stmt in tree.body:
             if (
                 isinstance(stmt, ast.Assign)
@@ -117,27 +167,35 @@ def inventory(registry, root: Path, *, profile=None, project=None):
                 versions[name] = stmt.value.value
 
     missing, pending, changed = [], [], []
+    availability = {}
     for row in registry.entries.values():
         source, origin = row["source"], row["origin"]
         if origin in ("external", "planned"):
             continue
-        component = source.split("/")[0]
+        if source not in availability:
+            availability[source] = _is_regular_repo_file(root, source)
+        available = availability[source]
         markers = set(_markers(row))
-        for marker in markers:
-            aliases[component, marker].add(row["id"])
-        available = (root / source).is_file() and (root / source).resolve() == root / source
+        if available and source in observed_by_file:
+            for marker in markers:
+                if marker in observed_by_file[source]:
+                    aliases.add((source, marker))
+        if project is not None and row["project"] != project:
+            continue
+        ident = _identity(row)
         if not available:
-            (missing if origin == "main" else pending).append(row["id"])
-        elif markers and not all((component, marker) in observed for marker in markers):
-            missing.append(row["id"])
+            (missing if origin == "main" else pending).append(ident)
+        elif markers and not all((source, marker) in observed for marker in markers):
+            missing.append(ident)
         if source in versions and "version" in row and versions[source] != row["version"]:
-            changed.append(row["id"])
+            changed.append(ident)
+
+    unregistered_by_marker = defaultdict(set)
+    for file_path, marker in observed - aliases:
+        unregistered_by_marker[marker].add(file_path)
 
     warnings = None
-    if profile is not None:
-        if not project:
-            raise ValueError("an explicit profile requires --project")
-        current = warning_names(profile)
+    if current_warnings is not None:
         declared = {
             row["source"]
             for row in registry.entries.values()
@@ -145,20 +203,22 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         }
         warnings = {
             "project": project,
-            "unregistered": sorted(current - declared),
-            "no_longer_warn": sorted(declared - current),
-            "matched": sorted(current & declared),
+            "unregistered": sorted(current_warnings - declared),
+            "no_longer_warn": sorted(declared - current_warnings),
+            "matched": sorted(current_warnings & declared),
         }
 
     return {
+        "project": project,
         "scanned_files": scanned,
         "unscanned": sorted(missed),
         "unregistered": [
-            {"marker": k[1], "files": sorted(observed[k])} for k in sorted(observed.keys() - aliases.keys())
+            {"marker": marker, "files": sorted(files)}
+            for marker, files in sorted(unregistered_by_marker.items())
         ],
-        "missing": sorted(missing),
-        "pending_source": sorted(pending),
-        "version_changed": sorted(changed),
+        "missing": sorted(missing, key=_identity_sort_key),
+        "pending_source": sorted(pending, key=_identity_sort_key),
+        "version_changed": sorted(changed, key=_identity_sort_key),
         "profile": warnings,
         "advisory_only": True,
     }

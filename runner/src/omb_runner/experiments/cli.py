@@ -30,8 +30,8 @@ def parser():
 
 def execute(args, registry):
     if args.command == "inventory":
-        profile = read_json(args.profile) if args.profile else None
-        if args.profile and not isinstance(profile, dict):
+        profile = read_json(args.profile) if args.profile is not None else None
+        if args.profile is not None and not isinstance(profile, dict):
             raise ValueError("expected a profile object")
         return inventory(registry, args.repo, profile=profile, project=args.project)
     if args.command == "list":

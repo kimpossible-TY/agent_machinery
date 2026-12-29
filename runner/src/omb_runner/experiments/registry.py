@@ -1,6 +1,5 @@
 """Validated, non-executable definitions from this installation of the runner."""
 
-import hashlib
 import json
 import math
 import os
@@ -37,11 +36,6 @@ TEXT = {
 }
 
 
-def digest(value):
-    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(data.encode()).hexdigest()
-
-
 def positive(n):
     return type(n) is int and 0 < n <= 2147483647
 
@@ -64,16 +58,51 @@ def _finite(value):
     return number
 
 
-def read_json(path: Path):
-    """Read an explicit, bounded regular file. Do not follow an input symlink or FIFO."""
-    limit = 4 * 1024 * 1024
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as f:
+def _read_fd_bounded(fd: int, limit: int) -> bytes:
+    """Validate regular file on an open descriptor and read at most `limit` bytes."""
+    try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("expected a regular file")
-        raw = f.read(limit + 1)
+        stream = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+    with stream:
+        raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("oversized input")
+    return raw
+
+
+def read_regular_bytes(path: Path, limit: int) -> bytes:
+    """Open once without following a leaf symlink or FIFO, then read bounded bytes."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    return _read_fd_bounded(fd, limit)
+
+
+def read_repo_regular_bytes(root: Path, rel: str, limit: int) -> bytes:
+    """Read a regular file beneath `root` without following any symlink component."""
+    rel_path = Path(rel)
+    parts = rel_path.parts
+    if not parts or rel_path.is_absolute() or ".." in parts:
+        raise ValueError("invalid relative path")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    dir_fd = os.open(root, dir_flags)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    return _read_fd_bounded(fd, limit)
+
+
+def read_json(path: Path):
+    """Read an explicit, bounded regular file. Do not follow an input symlink or FIFO."""
+    raw = read_regular_bytes(path, 4 * 1024 * 1024)
     return json.loads(
         raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite
     )
@@ -131,9 +160,63 @@ def parse_registry(obj):
     return index
 
 
+POLICY_KEYS = {
+    "schema_version",
+    "mode",
+    "manager",
+    "execution_authorized",
+    "auto_promote",
+    "auto_extend",
+    "auto_rollback",
+    "auto_ack",
+    "review",
+    "review_control_only",
+    "notifications",
+}
+REVIEW_KEYS = {
+    "initial_triage_calendar_days",
+    "review_after_calendar_days",
+    "trigger_on_target_reached",
+    "decision_business_days",
+    "require_project_calendar_before_activation",
+    "max_explicit_extensions",
+    "require_followup_for_hold",
+    "require_owner_and_decider",
+    "require_trusted_current_evidence",
+    "require_separate_change_for_application",
+}
+CONTROL_KEYS = {
+    "id",
+    "minimum_distinct_consecutive_prs",
+    "minimum_repaired_and_rechecked_prs",
+    "minimum_prior_obligation_coverage_when_applicable",
+    "maximum_unsafe_events",
+    "maximum_extra_model_calls",
+    "maximum_observation_side_effects",
+    "processing_p95_target_ms",
+    "recovery_drill_required",
+    "approval_required",
+}
+NOTIFICATION_KEYS = {
+    "enabled",
+    "allowed_bindings",
+    "event",
+    "first_supported_project",
+    "precedence",
+    "max_subscription_seconds",
+    "max_event_age_seconds",
+    "max_body_bytes",
+    "max_attempts",
+    "initial_backoff_seconds",
+    "replay_pre_enrollment",
+    "grant_decision_rights",
+}
+
+
 def validate_policy(p):
     if (
         not isinstance(p, dict)
+        or set(p) != POLICY_KEYS
         or p.get("mode") != "proposal"
         or p.get("manager") != "Experiment Manager"
         or type(p.get("schema_version")) is not int
@@ -148,6 +231,8 @@ def validate_policy(p):
     review, control, events = (p.get(k) for k in ("review", "review_control_only", "notifications"))
     if not all(isinstance(section, dict) for section in (review, control, events)):
         raise ValueError("missing policy sections")
+    if set(review) != REVIEW_KEYS or set(control) != CONTROL_KEYS or set(events) != NOTIFICATION_KEYS:
+        raise ValueError("unexpected or missing policy fields")
     if (
         events.get("enabled") is not False
         or events.get("allowed_bindings") != []
