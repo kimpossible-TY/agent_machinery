@@ -7,6 +7,7 @@ from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import state_machine, store, verifiers
 from omb_runner.config import RunnerConfig
+from omb_runner.review_scope import MalformedCheckpointError
 
 TASK = {
     "goal": "Fix add",
@@ -80,6 +81,65 @@ class WorkerPromptTests(IsolatedRunnerTestCase):
             {"code_review": False, "code_test": True},
         )
         self.assertEqual(state_machine._review_gate_summary({}), {"code_review": False, "code_test": False})
+
+    def test_prompts_resolve_optional_write_paths_to_validated_list(self):
+        spec = {"role": "code-reviewer", "resources": [], "read_only": True}
+        omitted = {key: value for key, value in TASK.items() if key != "write_paths"}
+        for label, task, expected in (
+            ("omitted", omitted, []),
+            ("explicit_empty", {**TASK, "write_paths": []}, []),
+            ("nonempty", TASK, list(TASK["write_paths"])),
+        ):
+            with self.subTest(case=label):
+                before = json.loads(json.dumps(task))
+                worker_prompt = state_machine._build_worker_prompt(task)
+                self.assertIn(
+                    f"수정 허용 파일(write_paths): {json.dumps(expected, ensure_ascii=False)}",
+                    worker_prompt,
+                )
+                verifier_prompt = state_machine._build_verifier_prompt(
+                    task, spec, worker_result=None, current_sha=None,
+                )
+                self.assertIn(
+                    f"수정 허용 범위(write_paths): {json.dumps(expected, ensure_ascii=False)}",
+                    verifier_prompt,
+                )
+                self.assertEqual(task, before)
+                if label != "nonempty":
+                    self.assertNotIn("write_paths): [\"", worker_prompt)
+                    self.assertNotIn("write_paths): [\"", verifier_prompt)
+
+    def test_prompts_reject_malformed_present_write_paths(self):
+        spec = {"role": "code-reviewer", "resources": [], "read_only": True}
+        malformed = (
+            ("truthy_dict", {"src/app.py": True}),
+            ("non_list_string", "src/app.py"),
+            ("int", 7),
+            ("true", True),
+            ("null", None),
+            ("false", False),
+            ("zero", 0),
+            ("empty_string", ""),
+            ("empty_dict", {}),
+            ("tuple", ("src/app.py",)),
+            ("null_item", ["src/app.py", None]),
+            ("blank_item", ["src/app.py", "  "]),
+            ("empty_item", [""]),
+            ("int_item", [1]),
+            ("bool_item", [True]),
+            ("dict_item", [{"src/app.py": True}]),
+            ("nested_item", [["src/app.py"]]),
+            ("nul_item", ["src/app\0.py"]),
+        )
+        for label, bad in malformed:
+            with self.subTest(case=label):
+                task = {**TASK, "write_paths": bad}
+                with self.assertRaises(MalformedCheckpointError):
+                    state_machine._build_worker_prompt(task)
+                with self.assertRaises(MalformedCheckpointError):
+                    state_machine._build_verifier_prompt(
+                        task, spec, worker_result=None, current_sha=None,
+                    )
 
 
 class EscalationTests(IsolatedRunnerTestCase):

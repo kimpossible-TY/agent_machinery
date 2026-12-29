@@ -1748,6 +1748,310 @@ class LeaseCheckpointIntegrationTests(IsolatedRunnerTestCase):
             finally:
                 conn.close()
 
+    def test_omitted_write_paths_execution_path_uses_empty_scope_and_releases_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+            conn = store.connect(config.db_path)
+            try:
+                store.create_run(
+                    conn, run_id="holder-run", plan_id="p1", task_id="holder",
+                    repo_root=tmp, base_sha="a" * 40, authorized=True, context={}, now=100,
+                )
+                holder_keys = store.build_resource_keys(tmp, [], ["other-shared"])
+                ok, conflicts = store.acquire_leases(
+                    conn, run_id="holder-run", owner_step="EXECUTING",
+                    resource_keys=holder_keys, now=100, ttl_sec=1800,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(conflicts, [])
+
+                task = {
+                    "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                    "verification": [], "resources": ["shared-db"],
+                }
+                cand = {
+                    "id": "local-test", "executor": "codex", "model": "test-model",
+                    "effort": "high", "environment": "local", "quota_group": "test-group",
+                }
+                ctx = {
+                    "task_snapshot": task,
+                    "selector_input": {
+                        "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                        "required_tools": ["repository", "shell"],
+                    },
+                    "candidates": [cand],
+                    "active_candidate_idx": 0,
+                    "blocked_quota_groups": [],
+                    "disabled_profiles": [],
+                    "quota_resets": [],
+                    "resume_sessions": {},
+                    "catalog_path": str(Path(tmp) / "catalog.json"),
+                }
+                expected_keys = store.build_resource_keys(tmp, [], ["shared-db"])
+                self.assertEqual(expected_keys, ["res:shared-db"])
+
+                def _lease_rows(run_id):
+                    return [dict(row) for row in conn.execute(
+                        "SELECT resource_key, run_id FROM resource_leases ORDER BY resource_key",
+                    ) if row["run_id"] == run_id]
+
+                # Normal path: omitted write_paths acquires only the shared
+                # resource lease, builds the real worker prompt with an empty
+                # write scope, dispatches the mocked worker, then releases the
+                # lease when gating completes.
+                self._create_run(
+                    conn, tmp, "run-omit", ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                )
+                out = state_machine._handle_model_selected(
+                    conn, config, store.load_run(conn, "run-omit"), now_fn=lambda: 200,
+                )
+                self.assertEqual(out["state"], "EXECUTING", out)
+                self.assertNotIn("lease_input_errors", out["context"])
+                rows = [dict(row) for row in conn.execute(
+                    "SELECT resource_key, run_id FROM resource_leases WHERE run_id='run-omit' ORDER BY resource_key",
+                )]
+                self.assertEqual(rows, [{"resource_key": expected_keys[0], "run_id": "run-omit"}])
+                self.assertFalse(any(row["resource_key"].startswith("write:") for row in rows))
+
+                requests = []
+
+                def _ok_dispatch(req, cfg):
+                    requests.append(req)
+                    return CliResult(
+                        status="ok", exit_code=0, session_id="ses-ok",
+                        structured_output={
+                            "status": "completed", "changed_files": [], "commit_sha": None,
+                            "test_summary": "ok", "remaining_issues": [], "question": None,
+                        },
+                        stdout_log_path="", stderr_log_path="", error_detail=None,
+                        retry_after_sec=None,
+                    )
+
+                with mock.patch.object(
+                    state_machine.integrations, "check_candidates",
+                    return_value=(0, {"candidates": [cand]}, ""),
+                ), mock.patch.object(
+                    state_machine.integrations, "repo_status",
+                    return_value=(0, {"status": "ok", "result": {
+                        "head": "c" * 40, "dirty": False, "changes": [],
+                    }}, ""),
+                ), mock.patch.object(
+                    state_machine, "run_cli", side_effect=_ok_dispatch,
+                ):
+                    out = state_machine._handle_executing(
+                        conn, config, store.load_run(conn, "run-omit"), now_fn=lambda: 300,
+                    )
+                self.assertEqual(out["state"], "GATING", out)
+                self.assertEqual(len(requests), 1)
+                self.assertIn("수정 허용 파일(write_paths): []", requests[0].prompt)
+                loaded = store.load_run(conn, "run-omit")
+                self.assertEqual(loaded["context"]["task_snapshot"], task)
+                self.assertNotIn("write_paths", loaded["context"]["task_snapshot"])
+
+                with mock.patch.object(
+                    state_machine.integrations, "repo_status",
+                    return_value=(0, {"status": "ok", "result": {
+                        "head": "c" * 40, "dirty": False, "changes": [],
+                    }}, ""),
+                ), mock.patch.object(
+                    state_machine.integrations, "run_verification_command",
+                    side_effect=AssertionError("verification must not run"),
+                ):
+                    out = state_machine._handle_gating(
+                        conn, config, loaded, now_fn=lambda: 400,
+                    )
+                self.assertEqual(out["state"], "DONE", out)
+                self.assertEqual(_lease_rows("run-omit"), [])
+                self.assertEqual(
+                    _lease_rows("holder-run"),
+                    [{"resource_key": holder_keys[0], "run_id": "holder-run"}],
+                )
+
+                # Simulated failure path: the worker still receives the empty
+                # write scope and the shared lease is released on BLOCKED.
+                self._create_run(
+                    conn, tmp, "run-fail", ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                )
+                out = state_machine._handle_model_selected(
+                    conn, config, store.load_run(conn, "run-fail"), now_fn=lambda: 500,
+                )
+                self.assertEqual(out["state"], "EXECUTING", out)
+                fail_requests = []
+
+                def _fail_dispatch(req, cfg):
+                    fail_requests.append(req)
+                    return CliResult(
+                        status="nonzero_exit", exit_code=2, session_id=None,
+                        structured_output=None, stdout_log_path="", stderr_log_path="",
+                        error_detail="simulated_worker_failure", retry_after_sec=None,
+                    )
+
+                with mock.patch.object(
+                    state_machine.integrations, "check_candidates",
+                    return_value=(0, {"candidates": [cand]}, ""),
+                ), mock.patch.object(
+                    state_machine, "run_cli", side_effect=_fail_dispatch,
+                ):
+                    out = state_machine._handle_executing(
+                        conn, config, store.load_run(conn, "run-fail"), now_fn=lambda: 600,
+                    )
+                self.assertEqual(out["state"], "BLOCKED", out)
+                self.assertEqual(len(fail_requests), 1)
+                self.assertIn("수정 허용 파일(write_paths): []", fail_requests[0].prompt)
+                self.assertEqual(_lease_rows("run-fail"), [])
+                self.assertEqual(
+                    _lease_rows("holder-run"),
+                    [{"resource_key": holder_keys[0], "run_id": "holder-run"}],
+                )
+            finally:
+                conn.close()
+
+    def test_execution_path_write_paths_variants_and_malformed_rejection(self):
+        cand = {
+            "id": "local-test", "executor": "codex", "model": "test-model",
+            "effort": "high", "environment": "local", "quota_group": "test-group",
+        }
+        for label, write_paths, expected_line, expected_write_keys in (
+            ("explicit_empty", [], "수정 허용 파일(write_paths): []", []),
+            (
+                "nonempty",
+                ["src/app.py"],
+                '수정 허용 파일(write_paths): ["src/app.py"]',
+                ["src/app.py"],
+            ),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+                conn = store.connect(config.db_path)
+                try:
+                    task = {
+                        "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                        "verification": [], "write_paths": list(write_paths),
+                        "resources": ["shared-db"],
+                    }
+                    ctx = {
+                        "task_snapshot": task,
+                        "selector_input": {
+                            "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                            "required_tools": ["repository", "shell"],
+                        },
+                        "candidates": [cand],
+                        "active_candidate_idx": 0,
+                        "blocked_quota_groups": [],
+                        "disabled_profiles": [],
+                        "quota_resets": [],
+                        "resume_sessions": {},
+                        "catalog_path": str(Path(tmp) / "catalog.json"),
+                    }
+                    self._create_run(
+                        conn, tmp, "run-variant", ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                    )
+                    out = state_machine._handle_model_selected(
+                        conn, config, store.load_run(conn, "run-variant"), now_fn=lambda: 200,
+                    )
+                    self.assertEqual(out["state"], "EXECUTING", out)
+                    expected_keys = store.build_resource_keys(
+                        tmp, expected_write_keys, ["shared-db"],
+                    )
+                    rows = [dict(row) for row in conn.execute(
+                        "SELECT resource_key FROM resource_leases WHERE run_id='run-variant' ORDER BY resource_key",
+                    )]
+                    self.assertEqual([row["resource_key"] for row in rows], expected_keys)
+                    requests = []
+
+                    def _dispatch(req, cfg):
+                        requests.append(req)
+                        return CliResult(
+                            status="ok", exit_code=0, session_id=None,
+                            structured_output={
+                                "status": "completed", "changed_files": [],
+                                "commit_sha": None, "test_summary": "ok",
+                                "remaining_issues": [], "question": None,
+                            },
+                            stdout_log_path="", stderr_log_path="", error_detail=None,
+                            retry_after_sec=None,
+                        )
+
+                    with mock.patch.object(
+                        state_machine.integrations, "check_candidates",
+                        return_value=(0, {"candidates": [cand]}, ""),
+                    ), mock.patch.object(
+                        state_machine.integrations, "repo_status",
+                        return_value=(0, {"status": "ok", "result": {
+                            "head": "c" * 40, "dirty": False, "changes": [],
+                        }}, ""),
+                    ), mock.patch.object(
+                        state_machine, "run_cli", side_effect=_dispatch,
+                    ):
+                        out = state_machine._handle_executing(
+                            conn, config, store.load_run(conn, "run-variant"), now_fn=lambda: 300,
+                        )
+                    self.assertEqual(out["state"], "GATING", out)
+                    self.assertEqual(len(requests), 1)
+                    self.assertIn(expected_line, requests[0].prompt)
+                    self.assertEqual(
+                        store.load_run(conn, "run-variant")["context"]["task_snapshot"], task,
+                    )
+                finally:
+                    conn.close()
+
+        malformed = (
+            ("null", None),
+            ("container", {"src/app.py": True}),
+            ("string", "src/app.py"),
+            ("null_item", ["src/app.py", None]),
+            ("blank_item", ["src/app.py", "  "]),
+            ("int_item", [1]),
+            ("dict_item", [{"src/app.py": True}]),
+            ("nul_item", ["src/app\0.py"]),
+        )
+        for label, bad in malformed:
+            with self.subTest(case=f"malformed_{label}"), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+                conn = store.connect(config.db_path)
+                try:
+                    ctx = {
+                        "task_snapshot": {
+                            "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                            "verification": [], "resources": ["shared-db"],
+                            "write_paths": bad,
+                        },
+                        "selector_input": {
+                            "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                            "required_tools": ["repository", "shell"],
+                        },
+                        "candidates": [cand],
+                        "active_candidate_idx": 0,
+                        "blocked_quota_groups": [],
+                        "disabled_profiles": [],
+                        "quota_resets": [],
+                        "resume_sessions": {},
+                        "catalog_path": str(Path(tmp) / "catalog.json"),
+                    }
+                    self._create_run(
+                        conn, tmp, "run-bad", ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                    )
+                    with mock.patch.object(
+                        state_machine, "run_cli",
+                        side_effect=AssertionError("malformed checkpoint must not dispatch"),
+                    ):
+                        out = state_machine._handle_model_selected(
+                            conn, config, store.load_run(conn, "run-bad"), now_fn=lambda: 200,
+                        )
+                    self.assertEqual(out["state"], "BLOCKED", out)
+                    self.assertEqual(
+                        store.list_transition_events(conn, "run-bad")[-1]["reason"],
+                        MALFORMED_LEASE_PREFIX,
+                    )
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM resource_leases WHERE run_id='run-bad'"
+                        ).fetchone()[0],
+                        0,
+                    )
+                finally:
+                    conn.close()
+
     def test_valid_review_only_quota_and_gui_jobs_preserve_locks(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
