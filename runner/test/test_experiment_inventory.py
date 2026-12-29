@@ -566,3 +566,110 @@ class ExperimentInventory(unittest.TestCase):
         with mock.patch("omb_runner.experiments.registry.os.fdopen", side_effect=tracking_fdopen):
             self.assertEqual(read_repo_regular_bytes(self.root, "small.py", 16), b"x = 1\n")
         self.assertEqual(seen_sizes, [17])
+
+    def test_shadow_review_choices_are_bidirectional_and_exclude_docstrings(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+
+        source.write_text(
+            'add_parser("shadow-review")\n'
+            'choices = ("acceptance", "egm", "extra")\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertEqual(
+            {item["marker"]: item["files"] for item in report["unregistered"]},
+            {
+                "shadow-review extra": [
+                    "model-selector/src/model_selector/ops/domains/arguments.py"
+                ]
+            },
+        )
+
+        source.write_text(
+            '"""shadow-review math"""\n'
+            'add_parser("shadow-review")\n'
+            'choices = ("acceptance", "egm")\n'
+            'other = "math"\n'
+            'stale = "shadow-review math"\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+
+        source.write_text(
+            'add_parser("shadow-review")\n'
+            'add_argument("domain", choices=("acceptance", "egm", "extra"))\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertEqual(
+            {item["marker"] for item in report["unregistered"]},
+            {"shadow-review extra"},
+        )
+
+        source.write_text(
+            'SHADOW_REVIEW_DOMAINS = ("acceptance", "egm", "extra")\n'
+            'add_parser("shadow-review")\n'
+            'add_argument("domain", choices=SHADOW_REVIEW_DOMAINS)\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertEqual(
+            {item["marker"] for item in report["unregistered"]},
+            {"shadow-review extra"},
+        )
+
+    def test_sanitized_display_path_does_not_merge_source_identity(self):
+        bad_path = b"demo\xff.py".decode("utf-8", "surrogateescape")
+        actual = self.root / "demo?.py"
+        actual.write_text("x = 1\n")
+        row = {**self.reg.resolve("agent_machinery", "finder-ranking", 1), "source": "demo?.py", "version": "v-good"}
+        reg = Registry(parse_registry({
+            "schema_version": 1,
+            "manager": "Experiment Manager",
+            "entries": [row],
+        }), self.reg.policy)
+        contents = {
+            "demo?.py": b"x = 1\n",
+            bad_path: b'VERSION = "v-good"\nflag = "OMB_FINDER_SHADOW"\n',
+        }
+        with mock.patch.object(inventory_mod, "_files", return_value=["demo?.py", bad_path]), mock.patch.object(
+            inventory_mod, "read_repo_regular_bytes", side_effect=lambda root, rel, limit: contents[rel]
+        ):
+            report = inventory(reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("finder-ranking"), report["missing"])
+        self.assertIn(_ident("finder-ranking"), report["version_changed"])
+        self.assertEqual(
+            {item["marker"]: item["files"] for item in report["unregistered"]},
+            {"OMB_FINDER_SHADOW": ["demo?.py"]},
+        )
+        json.dumps(report).encode("utf-8")
+
+    def test_warning_rule_identity_keeps_group_name_and_scope_distinct(self):
+        profile = {
+            "invariant_rules": [
+                {"name": "reviewer_findings@push", "scope": "both", "enforcement": "warn", "when_paths": [], "commands": []},
+                {"name": "reviewer_findings", "scope": "push", "enforcement": "warn", "when_paths": [], "commands": []},
+            ]
+        }
+        self.assertEqual(len(warning_names(profile)), 3)
+        profile["missing_ledger"] = "warn"
+        report = inventory(self.reg, self.root, profile=profile, project="lagrangian")
+        self.assertIn("invariant_rules.reviewer_findings@push", report["profile"]["matched"])
+        self.assertEqual(len(report["profile"]["unregistered"]), 1)
+        self.assertIn("reviewer_findings", report["profile"]["unregistered"][0])
+
+        lone = {
+            "missing_ledger": "warn",
+            "invariant_rules": [
+                {"name": "reviewer_findings@push", "scope": "both", "enforcement": "warn", "when_paths": [], "commands": []},
+            ],
+        }
+        report = inventory(self.reg, self.root, profile=lone, project="lagrangian")
+        self.assertEqual(report["profile"]["matched"], ["missing_ledger"])
+        self.assertEqual(len(report["profile"]["unregistered"]), 1)
+        self.assertIn("reviewer_findings", report["profile"]["unregistered"][0])
+        self.assertIn("invariant_rules.reviewer_findings@push", report["profile"]["no_longer_warn"])

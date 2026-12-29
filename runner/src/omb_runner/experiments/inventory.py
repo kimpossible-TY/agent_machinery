@@ -34,25 +34,112 @@ def _docstring_nodes(tree):
     return nodes
 
 
+def _choice_values(node):
+    if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return None
+    values = []
+    for element in node.elts:
+        if not (isinstance(element, ast.Constant) and isinstance(element.value, str)):
+            return None
+        values.append(element.value)
+    return values
+
+
+def _is_choices_target(node):
+    if isinstance(node, ast.Name):
+        name = node.id.casefold()
+    elif isinstance(node, ast.Attribute):
+        name = node.attr.casefold()
+    else:
+        return False
+    return name == "choices" or name.endswith("_choices")
+
+
+def _choice_declarations(tree):
+    constants = defaultdict(list)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            values = _choice_values(node.value)
+            if values is not None:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        constants[target.id].append(((node.lineno, node.col_offset), values))
+
+    def resolve(node, position):
+        values = _choice_values(node)
+        if values is not None:
+            return values
+        if isinstance(node, ast.Name):
+            preceding = [
+                item for item in constants.get(node.id, []) if item[0] <= position
+            ]
+            if preceding:
+                return max(preceding, key=lambda item: item[0])[1]
+        return None
+
+    declarations = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if any(_is_choices_target(target) for target in node.targets):
+                values = resolve(node.value, (node.lineno, node.col_offset))
+                if values is not None:
+                    declarations.append((node.lineno, node.col_offset, values))
+        elif isinstance(node, ast.AnnAssign):
+            if _is_choices_target(node.target) and node.value is not None:
+                values = resolve(node.value, (node.lineno, node.col_offset))
+                if values is not None:
+                    declarations.append((node.lineno, node.col_offset, values))
+        elif isinstance(node, ast.Call):
+            for keyword in node.keywords:
+                if keyword.arg == "choices":
+                    position = (keyword.value.lineno, keyword.value.col_offset)
+                    values = resolve(keyword.value, position)
+                    if values is not None:
+                        declarations.append((position[0], position[1], values))
+    return declarations
+
+
 def _scan_ast(tree):
     """Explicit markers only. Do not treat CSS, comments or lexical shadowing as features."""
     symbols = set()
-    strings = set()
     docstrings = _docstring_nodes(tree)
+    commands = []
+    explicit_subcommands = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and CLASS.fullmatch(node.name):
             symbols.add(node.name)
         if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
             continue
+        if node in docstrings:
+            continue
         name = node.value
-        if node not in docstrings:
-            strings.add(name)
         sub = name.removeprefix("decision-ops ")
         if FLAG.fullmatch(name) or COMMAND.fullmatch(name) or SCOPE.fullmatch(name) or name == "weekly_shadow":
             symbols.add(name)
+        if COMMAND.fullmatch(sub):
+            commands.append((node.lineno, node.col_offset, sub))
         elif SUBCOMMAND.fullmatch(sub):
-            symbols.add(sub)
-    return symbols, strings
+            explicit_subcommands.add(sub)
+    ordered_commands = sorted(set(commands))
+    choice_commands = set()
+    for line, col, values in _choice_declarations(tree):
+        preceding = [command for command in ordered_commands if (command[0], command[1]) <= (line, col)]
+        if preceding:
+            command = preceding[-1][2]
+        else:
+            distinct = {item[2] for item in ordered_commands}
+            command = next(iter(distinct)) if len(distinct) == 1 else None
+        if command is None:
+            continue
+        choice_commands.add(command)
+        for value in values:
+            candidate = f"{command} {value}"
+            if SUBCOMMAND.fullmatch(candidate):
+                symbols.add(candidate)
+    for subcommand in explicit_subcommands:
+        if subcommand.split(" ", 1)[0] not in choice_commands:
+            symbols.add(subcommand)
+    return symbols
 
 
 def _markers(row):
@@ -74,18 +161,17 @@ def _markers(row):
             yield marker
 
 
-def _marker_present(marker: str, symbols: set[str], strings: set[str]) -> bool:
-    if marker in symbols:
-        return True
-    if " " in marker:
-        cmd, subcmd = marker.split(" ", 1)
-        return cmd in symbols and subcmd in strings
-    return False
+def _marker_present(marker: str, symbols: set[str]) -> bool:
+    return marker in symbols
 
 
-def _warning_key(group, name, scope):
-    base = group + "." + name
-    return base if scope == "both" else base + "@" + scope
+def _warning_label(identity):
+    group, name, scope = identity
+    if group is None:
+        return name
+    escaped = name.replace("%", "%25").replace("@", "%40")
+    base = f"{group}.{escaped}"
+    return base if scope == "both" else f"{base}@{scope}"
 
 
 def _entry_scope(row):
@@ -183,22 +269,26 @@ def _identity_sort_key(item):
     return item["project"], item["id"], item["revision"]
 
 
-def warning_names(profile):
+def _warning_identities(profile):
     try:
         _validate_profile_dict(profile, Path("<profile>"))
     except (TypeError, ValueError):
         raise ValueError("invalid profile") from None
     warnings = set()
     if profile.get("missing_ledger", "warn") == "warn":
-        warnings.add("missing_ledger")
+        warnings.add((None, "missing_ledger", "profile"))
     for group in ("companion_path_rules", "invariant_rules"):
         rules = profile.get(group)
         if rules is None:
             continue
         for rule in rules:
             if rule.get("enforcement", "block") == "warn":
-                warnings.add(_warning_key(group, rule["name"], rule.get("scope", "both")))
+                warnings.add((group, rule["name"], rule.get("scope", "both")))
     return warnings
+
+
+def warning_names(profile):
+    return {_warning_label(identity) for identity in _warning_identities(profile)}
 
 
 def inventory(registry, root: Path, *, profile=None, project=None):
@@ -208,10 +298,9 @@ def inventory(registry, root: Path, *, profile=None, project=None):
     if profile is not None:
         if not project:
             raise ValueError("an explicit profile requires --project")
-        current_warnings = warning_names(profile)
+        current_warnings = _warning_identities(profile)
     root = _require_git_root(root)
     observed_by_file = defaultdict(set)
-    strings_by_file = defaultdict(set)
     versions = {}
     missed = []
     scanned_files = set()
@@ -219,19 +308,17 @@ def inventory(registry, root: Path, *, profile=None, project=None):
     for name in _files(root):
         if set(Path(name).parts) & EXCLUDED or name.startswith("runner/src/omb_runner/experiments/"):
             continue
-        display = sanitize_utf8_text(name)
         try:
             raw = read_repo_regular_bytes(root, name, MAX_SOURCE_BYTES)
             tree = ast.parse(raw, filename=name)
         except (OSError, SyntaxError, ValueError, RecursionError):
             if not repo_path_is_absent(root, name):
-                missed.append(display)
+                missed.append(name)
             continue
         scanned += 1
-        scanned_files.add(display)
-        symbols, strings = _scan_ast(tree)
-        observed_by_file[display].update(symbols)
-        strings_by_file[display].update(strings)
+        scanned_files.add(name)
+        symbols = _scan_ast(tree)
+        observed_by_file[name].update(symbols)
         for stmt in tree.body:
             if (
                 isinstance(stmt, ast.Assign)
@@ -239,7 +326,7 @@ def inventory(registry, root: Path, *, profile=None, project=None):
                 and isinstance(stmt.value, ast.Constant)
                 and isinstance(stmt.value.value, str)
             ):
-                versions[display] = stmt.value.value
+                versions[name] = stmt.value.value
 
     rows = [
         row
@@ -273,17 +360,16 @@ def inventory(registry, root: Path, *, profile=None, project=None):
             continue
         if source not in scanned_files:
             if source.endswith(".py"):
-                unscanned.add(sanitize_utf8_text(source))
+                unscanned.add(source)
             continue
         markers = set(_markers(row))
         symbols = observed_by_file[source]
-        strings = strings_by_file[source]
         for marker in markers:
-            if _marker_present(marker, symbols, strings):
+            if _marker_present(marker, symbols):
                 aliases.add((source, marker))
                 if " " in marker:
                     aliases.add((source, marker.split(" ", 1)[0]))
-        if markers and not all(_marker_present(marker, symbols, strings) for marker in markers):
+        if markers and not all(_marker_present(marker, symbols) for marker in markers):
             missing.append(ident)
         if "version" in row and versions.get(source) != row["version"]:
             changed.append(ident)
@@ -301,26 +387,29 @@ def inventory(registry, root: Path, *, profile=None, project=None):
             if row["category"] != "warn":
                 continue
             if row["source"] == "missing_ledger":
-                declared.add("missing_ledger")
+                declared.add((None, "missing_ledger", "profile"))
             else:
                 scope = _entry_scope(row)
                 if scope == "profile":
-                    declared.add(row["source"])
+                    declared.add((None, row["source"], scope))
                 else:
-                    declared.add(row["source"] if scope == "both" else row["source"] + "@" + scope)
+                    group, separator, name = row["source"].partition(".")
+                    if not separator:
+                        group, name = None, row["source"]
+                    declared.add((group, name, scope))
         warnings = {
             "project": project,
-            "unregistered": sorted(current_warnings - declared),
-            "no_longer_warn": sorted(declared - current_warnings),
-            "matched": sorted(current_warnings & declared),
+            "unregistered": sorted(_warning_label(item) for item in current_warnings - declared),
+            "no_longer_warn": sorted(_warning_label(item) for item in declared - current_warnings),
+            "matched": sorted(_warning_label(item) for item in current_warnings & declared),
         }
 
     return {
         "project": project,
         "scanned_files": scanned,
-        "unscanned": sorted(unscanned),
+        "unscanned": sorted(sanitize_utf8_text(path) for path in unscanned),
         "unregistered": [
-            {"marker": marker, "files": sorted(files)}
+            {"marker": marker, "files": sorted(sanitize_utf8_text(path) for path in files)}
             for marker, files in sorted(unregistered_by_marker.items())
         ],
         "missing": sorted(missing, key=_identity_sort_key),
