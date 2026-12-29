@@ -693,7 +693,13 @@ def commit_step(
         if from_state == "VERIFYING" and safe_context.get("verification_results"):
             results = work_items.eligible_results(safe_context, new_current_sha)
             if results:
-                previous = json.loads(row["context_json"]).get("verification_results", {})
+                prior_context = json.loads(row["context_json"])
+                previous = (
+                    prior_context.get("verification_results", {})
+                    if isinstance(prior_context, dict) else {}
+                )
+                if not isinstance(previous, dict):
+                    previous = {}
                 work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
         if safe_next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))
