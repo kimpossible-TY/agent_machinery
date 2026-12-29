@@ -901,24 +901,26 @@ def _run_gui_verify(
 
     if mode == "background":
         # A fresh background attempt must not inherit a previous attempt's
-        # stamped source/digest or deferred obligation for this role; they
-        # are re-stamped only on a successful bind/completion below.
+        # stamped source/digest, completed evidence, or deferred obligation;
+        # they are re-stamped only on a successful bind/completion below.
         handoffs = ctx.get(_GUI_HANDOFFS_KEY)
         if isinstance(handoffs, dict) and role in handoffs:
             updated = dict(handoffs)
             updated.pop(role, None)
             ctx[_GUI_HANDOFFS_KEY] = updated
-            if not updated:
-                ctx["gui_background_completed"] = False
-                ctx["gui_background_results_path"] = None
-                ctx["gui_passed_cases"] = {}
-                ctx["gui_deferred_cases"] = []
+        ctx["gui_background_completed"] = False
+        ctx["gui_background_results_path"] = None
+        ctx["gui_passed_cases"] = {}
+        ctx["gui_deferred_cases"] = []
         ctx["gui_background_plan_source"] = None
         ctx["gui_background_plan_digest"] = None
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
     if skip_live_after_background(ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg):
-        bg_res = ctx.get("gui_background_results_path")
+        skip_view = _live_handoff_view(
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        selected_record = skip_view["selected_record"]
+        bg_res = selected_record.get("results_path") if selected_record else None
         report_path.write_text(
             "\n".join([
                 "# GUI Live Verification Report",

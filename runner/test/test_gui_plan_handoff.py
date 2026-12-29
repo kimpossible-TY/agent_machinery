@@ -861,6 +861,111 @@ class GuiMultiPlanDeferredRegressionTests(unittest.TestCase):
             self.assertEqual(ctx["verification_results"]["gui-live-b"]["verdict"], "pass")
 
 
+class GuiHandoffAttributionRegressionTests(unittest.TestCase):
+    def test_live_skip_uses_attributed_background_results_not_another_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan_a = _design_plan(root / "plan-a.json", ["c1"])
+            plan_b = _design_plan(root / "plan-b.json", ["b1"])
+            ctx = {
+                "task_snapshot": {},
+                "verification_results": {},
+                "verification_specs": [
+                    {"role": "gui-live-a", "strategy": "gui-live",
+                     "only_unresolved": True, "required": True,
+                     "read_only": False, "resources": [], "profile": None,
+                     "acceptance_plan_path": str(plan_a)},
+                    {"role": "gui-live-b", "strategy": "gui-live",
+                     "only_unresolved": True, "required": True,
+                     "read_only": False, "resources": [], "profile": None,
+                     "acceptance_plan_path": str(plan_b)},
+                ],
+                "live_gui_authorized": True,
+            }
+            runner = _FakeGuiRunner()
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_passed_row(plan_data, contracts, "c1", shot)], "pass"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-background-a", "strategy": "gui-background",
+                 "required": True, "acceptance_plan_path": str(plan_a)},
+                runner, run_id="r-skip-bg-a",
+            )
+            self.assertEqual(outcome, "done")
+            bg_a_results = ctx["gui_background_handoffs"]["gui-background-a"]["results_path"]
+
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_passed_row(plan_data, contracts, "b1", shot)], "pass"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-background-b", "strategy": "gui-background",
+                 "required": True, "acceptance_plan_path": str(plan_b)},
+                runner, run_id="r-skip-bg-b",
+            )
+            self.assertEqual(outcome, "done")
+            bg_b_results = ctx["gui_background_handoffs"]["gui-background-b"]["results_path"]
+            self.assertEqual(ctx["gui_background_results_path"], bg_b_results)
+            self.assertNotEqual(bg_a_results, bg_b_results)
+
+            calls_before = len(runner.calls)
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-live-a", "strategy": "gui-live",
+                 "only_unresolved": True, "required": True,
+                 "acceptance_plan_path": str(plan_a)},
+                runner, run_id="r-skip-live-a",
+            )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(len(runner.calls), calls_before)
+            live_result = ctx["verification_results"]["gui-live-a"]
+            self.assertEqual(live_result["verdict"], "pass")
+            self.assertIn(str(bg_a_results), live_result["evidence"])
+            self.assertNotIn(str(bg_b_results), live_result["evidence"])
+            report = (
+                root / "state" / "runs" / "r-skip-live-a" / "reports"
+                / "gui-gui-live-a-report.md"
+            ).read_text(encoding="utf-8")
+            self.assertIn(f"background_results={bg_a_results}", report)
+            self.assertNotIn(bg_b_results, report)
+
+    def test_fresh_retry_clears_legacy_background_handoff_without_scoped_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan = _design_plan(root / "plan.json", ["c1"])
+            ctx = {
+                "task_snapshot": {},
+                "verification_results": {},
+                "acceptance_plan_path": str(plan),
+                "gui_background_completed": True,
+                "gui_background_results_path": "stale-results.json",
+                "gui_passed_cases": {"c1": {"status": "passed"}},
+                "gui_deferred_cases": ["c2"],
+                "gui_background_plan_source": str(plan),
+                "gui_background_plan_digest": "stale-digest",
+            }
+            self.assertNotIn("gui_background_handoffs", ctx)
+
+            def transient_runner(req, config):
+                return CliResult(
+                    "transient_error", 1, None, None, "", "",
+                    "transient backend failure", None)
+
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-background", "strategy": "gui-background",
+                 "required": True, "acceptance_plan_path": str(plan)},
+                transient_runner, run_id="r-legacy-bg-retry",
+            )
+            self.assertEqual(outcome, "retry")
+            self.assertFalse(ctx["gui_background_completed"])
+            self.assertIsNone(ctx["gui_background_results_path"])
+            self.assertEqual(ctx["gui_passed_cases"], {})
+            self.assertEqual(ctx["gui_deferred_cases"], [])
+            self.assertEqual(ctx.get("gui_background_handoffs") or {}, {})
+            self.assertEqual(ctx["gui_background_plan_source"], str(plan))
+            self.assertEqual(ctx["gui_background_plan_digest"], plan_source_digest(plan))
+
+
 class GuiLiveLeaseRegressionTests(unittest.TestCase):
     def test_changed_plan_after_skip_selection_acquires_foreground_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
