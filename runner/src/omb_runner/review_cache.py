@@ -306,6 +306,28 @@ def _verified_catalog_sha256(ctx: dict) -> str | None:
     return None
 
 
+def consumed_profile_sha256s(ctx: dict) -> list:
+    """Return the repository-profile digests actually consumed by a run."""
+    hashes: list = []
+
+    def _add(value):
+        if value is None or isinstance(value, str):
+            if value not in hashes:
+                hashes.append(value)
+
+    recorded = (ctx or {}).get("review_consumed_repo_profile_sha256s")
+    if isinstance(recorded, list):
+        for item in recorded:
+            _add(item)
+    for field in ("verification_preflight", "review_checked_snapshot"):
+        evidence = (ctx or {}).get(field)
+        if isinstance(evidence, dict) and "review_repo_profile_sha256" in evidence:
+            _add(evidence.get("review_repo_profile_sha256"))
+    if "review_verified_repo_profile_sha256" in (ctx or {}):
+        _add((ctx or {}).get("review_verified_repo_profile_sha256"))
+    return hashes
+
+
 def verification_provenance_mismatch(existing_ctx: dict, new_context: dict, *, require_evidence: bool) -> bool:
     """Compare the inputs actually consumed by verification with the new request."""
     ctx = existing_ctx or {}
@@ -313,6 +335,13 @@ def verification_provenance_mismatch(existing_ctx: dict, new_context: dict, *, r
     preflight = ctx.get("verification_preflight") or {}
     checked_snap = ctx.get("review_checked_snapshot") or {}
     checked_source = preflight or checked_snap
+    expected_profile = new_ctx.get("review_repo_profile_sha256")
+    consumed_profiles = consumed_profile_sha256s(ctx)
+    if consumed_profiles:
+        if any(profile != expected_profile for profile in consumed_profiles):
+            return True
+    elif require_evidence and "review_repo_profile_sha256" in new_ctx and expected_profile is not None:
+        return True
     expected_ignored = new_ctx.get("review_ignored_inputs_sha256")
     if checked_source:
         if checked_source.get("ignored_inputs_sha256") != expected_ignored:

@@ -489,7 +489,11 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     now_fn=now_fn,
                 )
                 _emit(summary)
-                return _exit_code_for_state(summary["state"]) if args.run_now else 0
+                if args.run_now:
+                    return _exit_code_for_state(summary["state"])
+                if summary.get("error") or summary.get("state") in ("BLOCKED", "FAILED", "CANCELLED"):
+                    return 2 if summary.get("error") else 1
+                return 0
 
             if args.command == "status":
                 summary = sm.build_summary(conn, args.run_id)

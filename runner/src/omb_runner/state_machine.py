@@ -2279,6 +2279,20 @@ def _policy_snapshot(repo: str, head: str) -> str | None:
         return None
 
 
+def _record_consumed_repo_profile(ctx: dict, profile: dict | None) -> str | None:
+    digest = review_cache.profile_sha256(profile)
+    consumed = ctx.get("review_consumed_repo_profile_sha256s")
+    if not isinstance(consumed, list):
+        consumed = []
+    else:
+        consumed = list(consumed)
+    if not any(item == digest and (item is digest or type(item) is type(digest)) for item in consumed):
+        consumed.append(digest)
+    ctx["review_consumed_repo_profile_sha256s"] = consumed
+    ctx["review_verified_repo_profile_sha256"] = digest
+    return digest
+
+
 def _acceptance_plan_fingerprint(config, run, ctx, profile=None):
     if profile is None:
         try:
@@ -2292,6 +2306,12 @@ def _acceptance_plan_fingerprint(config, run, ctx, profile=None):
 
 
 def _capture_review_checked_snapshot(config, run, ctx, profile=None):
+    if profile is None:
+        try:
+            profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+        except (ValueError, OSError):
+            profile = ctx.get("verification_repo_profile")
+    profile_fp = _record_consumed_repo_profile(ctx, profile)
     rc, status, _ = integrations.repo_status(config, run["repo_root"])
     if rc or not status or status.get("status") != "ok":
         return None, "policy_preflight_repo_status_failed"
@@ -2310,6 +2330,7 @@ def _capture_review_checked_snapshot(config, run, ctx, profile=None):
         "ignored_inputs_sha256": current_ignored_fp,
         "acceptance_plan_sha256": _acceptance_plan_fingerprint(config, run, ctx, profile),
         "catalog_sha256": review_cache.file_sha256(ctx.get("catalog_path")),
+        "review_repo_profile_sha256": profile_fp,
     }
     return checked, None
 
@@ -2367,6 +2388,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_repo_profile",
                                  context=ctx, now=now)
+    profile_fp = _record_consumed_repo_profile(ctx, profile)
     if policy is None and not commands and not (profile or {}).get("invariant_rules"):
         return None
     base_sha = _policy_base_sha(run, ctx)
@@ -2497,6 +2519,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
         "fingerprint": fingerprint, "ignored_inputs_sha256": ignored_fp,
         "acceptance_plan_sha256": plan_fp, "catalog_sha256": catalog_fp,
+        "review_repo_profile_sha256": profile_fp,
         "results": results, "failures": failures,
         "invariant_results": invariant_results, "warnings": warnings,
     }
@@ -2635,6 +2658,9 @@ def _is_legacy_preflight_mismatch(
     if not isinstance(preflight, dict) or "ignored_inputs_sha256" in preflight:
         return False
     if not ignored_paths or not isinstance(ignored_inputs_sha256, str) or not ignored_inputs_sha256:
+        return False
+    if ctx.get("review_repo_profile_sha256") is not None:
+        # Old evidence cannot prove which profile its checks consumed.
         return False
     if "snapshot_version" in preflight:
         if type(preflight.get("snapshot_version")) is not int or preflight.get("snapshot_version") != 2:
@@ -3558,6 +3584,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         spec_profile = spec_successors.guard_profile(config, Path(run["repo_root"]), run, profile)
     except (ValueError, OSError) as exc:
         profile_error = exc
+    else:
+        _record_consumed_repo_profile(ctx, profile)
     require_clean_commit = (
         False
         if review_only
@@ -3825,6 +3853,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     preflight.get("base_sha") == touched_base_sha
                     and preflight.get("invariant_rules") == matched_invariants
                     and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
+                    and preflight.get("review_repo_profile_sha256") == review_cache.profile_sha256(profile)
                 )
             )
         ):
@@ -4276,7 +4305,7 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
-def _approval_input_evidence_state(run, ctx, old_plan_sha):
+def _approval_input_evidence_state(run, ctx, old_plan_sha, *, config=None):
     """Classify stored verification evidence as match, revalidatable input drift, or invalid."""
     preflight = ctx.get("verification_preflight")
     snapshot = ctx.get("review_checked_snapshot")
@@ -4313,8 +4342,32 @@ def _approval_input_evidence_state(run, ctx, old_plan_sha):
         recorded_plan = ctx.get("review_verified_acceptance_plan_sha256")
         if recorded_plan is not None and recorded_plan != old_plan_sha:
             return "fail"
+    require_expected_profile = bool(
+        "review_repo_profile_sha256" in ctx or "verification_repo_profile" in ctx
+    )
+    if "review_repo_profile_sha256" in ctx:
+        expected_profile_fp = ctx.get("review_repo_profile_sha256")
+    elif "verification_repo_profile" in ctx:
+        expected_profile_fp = review_cache.profile_sha256(ctx.get("verification_repo_profile"))
+    else:
+        expected_profile_fp = None
+    if config is not None:
+        try:
+            current_profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+        except (ValueError, OSError):
+            return "fail"
+        current_profile_fp = review_cache.profile_sha256(current_profile)
+    elif "verification_repo_profile" in ctx:
+        current_profile_fp = review_cache.profile_sha256(ctx.get("verification_repo_profile"))
+    else:
+        current_profile_fp = expected_profile_fp
     expected_base = _policy_base_sha(run, ctx)
     changed = track_request_ignored and requested_ignored != current_ignored_fp
+    for consumed_profile in review_cache.consumed_profile_sha256s(ctx):
+        if require_expected_profile and consumed_profile != expected_profile_fp:
+            return "fail"
+        if consumed_profile != current_profile_fp:
+            changed = True
     for kind, evidence in (("preflight", preflight), ("snapshot", snapshot)):
         if evidence is None:
             continue
@@ -4334,10 +4387,21 @@ def _approval_input_evidence_state(run, ctx, old_plan_sha):
             return "fail"
         if "ignored_inputs_sha256" not in evidence:
             return "fail"
-        if "catalog_sha256" not in evidence or evidence.get("catalog_sha256") != current_catalog_fp:
-            return "fail"
+        if ctx.get("review_only"):
+            if "catalog_sha256" not in evidence or evidence.get("catalog_sha256") != current_catalog_fp:
+                return "fail"
         if "acceptance_plan_sha256" not in evidence or evidence.get("acceptance_plan_sha256") != old_plan_sha:
             return "fail"
+        if "review_repo_profile_sha256" in evidence:
+            recorded_profile = evidence.get("review_repo_profile_sha256")
+        elif require_expected_profile and expected_profile_fp is not None:
+            return "fail"
+        else:
+            recorded_profile = None
+        if require_expected_profile and recorded_profile != expected_profile_fp:
+            return "fail"
+        if recorded_profile != current_profile_fp:
+            changed = True
         recorded_ignored = evidence.get("ignored_inputs_sha256")
         if ignored_paths and not isinstance(recorded_ignored, str):
             return "fail"
@@ -4350,8 +4414,15 @@ def _approval_input_evidence_state(run, ctx, old_plan_sha):
 
 def _refresh_review_identity_after_revalidation(config, run, ctx):
     """Keep stored review request identity aligned with revalidated trusted inputs."""
+    ctx.pop("review_consumed_repo_profile_sha256s", None)
+    ctx.pop("review_verified_repo_profile_sha256", None)
     if not ctx.get("review_only"):
         return
+    try:
+        current_profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+    except (ValueError, OSError):
+        current_profile = ctx.get("verification_repo_profile")
+    ctx["review_repo_profile_sha256"] = review_cache.profile_sha256(current_profile)
     ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
     if ignored_paths and ("review_ignored_inputs_sha256" in ctx or ctx.get("review_only")):
         current_ignored = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths)
@@ -4416,12 +4487,16 @@ def approve_run(
                 or any(role not in dependent_roles for role in substeps)
             )
             evidence_state = (
-                _approval_input_evidence_state(run, ctx, evidence_plan_sha)
+                _approval_input_evidence_state(run, ctx, evidence_plan_sha, config=config)
                 if retained_completed else "match"
             )
             if evidence_state == "fail":
-                # Never replace trusted evidence on a changed candidate or
-                # tampered stored provenance; let normal verification checks fail closed.
+                # Never drop submitted inputs or silently resume on a rejected
+                # approval. Without --run-now keep the old checkpoint resumable.
+                if not run_now:
+                    raise RunnerError("approval_input_rejected")
+                # With --run-now let normal verification checks fail closed on
+                # the unchanged trusted checkpoint.
                 pending = run["context"].get("pending_approval_step") or "MODEL_SELECTED"
                 next_state = (
                     pending
