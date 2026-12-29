@@ -122,8 +122,11 @@ def _finder(entry, obj):
     for key, row in sorted(index.items()):
         status = row.get("status")
         plan = row.get("plan_status")
-        missing_comparison = status == "complete" and plan == "ranked" and "comparison" not in row
-        # Selection notes cover the whole export and omit head identities.
+        current_version = row.get("version") == entry["version"]
+        missing_comparison = (
+            current_version and status == "complete" and plan == "ranked" and "comparison" not in row
+        )
+        # Selection notes count current-version complete ranked rounds across all projects.
         export_omissions += int(missing_comparison)
         if row.get("project_key") != PROJECT_KEY or not positive(row.get("pr")):
             counts["unbound_rounds"] += 1
@@ -148,7 +151,7 @@ def _finder(entry, obj):
             counts["no_plan"] += 1
             issues.add("missing_plans")
             continue
-        if row.get("version") != entry["version"]:
+        if not current_version:
             counts["other_version"] += 1
             continue
         if status not in ("complete", "synth_skipped"):
@@ -201,7 +204,7 @@ def _finder(entry, obj):
     if isinstance(notes, dict) and _count(notes.get("repeated_heads")):
         counts["export_repeated_heads"] = notes["repeated_heads"]
     # A global count explains a target omission only when it accounts for every
-    # possible omission, including those from outside the target scope.
+    # current-version omission across the export, including other projects.
     if counts["not_scored"] and counts["export_repeated_heads"] != export_omissions:
         issues.add("measurement_gap")
     size = counts["residual_anchors"]

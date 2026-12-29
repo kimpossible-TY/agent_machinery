@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from omb_runner.experiments.adapters import ORDERS, PROJECT_KEY, observe
+from omb_runner.experiments.assessment import assess
 from omb_runner.experiments.common import digest
 from omb_runner.experiments.registry import Registry, read_json
 
@@ -229,6 +230,67 @@ class Adapters(unittest.TestCase):
                     self.assertEqual(result["counts"]["export_repeated_heads"], repeated)
                     self.assertEqual(result["counts"]["not_scored"], 1)
                     self.assertEqual(result["issues"], issues)
+
+    def test_export_repeats_exclude_other_version_omissions(self):
+        baseline = self.row(1)
+        old_ranked = self.row(2, previous_id=1, version="old")
+        del old_ranked["comparison"]
+        repeated_target = self.row(3, previous_id=1)
+        del repeated_target["comparison"]
+        result = self.report(
+            baseline, old_ranked, repeated_target, selection_notes={"repeated_heads": 1}
+        )
+        self.assertEqual(result["counts"]["other_version"], 1)
+        self.assertEqual(result["counts"]["export_repeated_heads"], 1)
+        self.assertEqual(result["counts"]["not_scored"], 1)
+        self.assertEqual(result["issues"], [])
+        self.assertFalse(result["target_reached"])
+
+        # Same mixed-version export with a valid transition and an unbound old-version omission.
+        old_other_project = self.row(4, previous_id=None, version="old", project_key="other")
+        del old_other_project["comparison"]
+        transition = self.row(5, previous_id=1)
+        retry_after_transition = self.row(6, previous_id=5)
+        del retry_after_transition["comparison"]
+        mixed = self.report(
+            baseline,
+            old_ranked,
+            old_other_project,
+            transition,
+            retry_after_transition,
+            selection_notes={"repeated_heads": 1},
+        )
+        self.assertEqual(mixed["counts"]["transitions"], 1)
+        self.assertEqual(mixed["counts"]["other_version"], 1)
+        self.assertEqual(mixed["counts"]["unbound_rounds"], 1)
+        self.assertEqual(mixed["counts"]["export_repeated_heads"], 1)
+        self.assertEqual(mixed["counts"]["not_scored"], 1)
+        self.assertEqual(mixed["issues"], [])
+        self.assertTrue(mixed["target_reached"])
+
+        # A repeated_heads value that also counts the old-version omission does not match.
+        overcounted = self.report(
+            baseline, old_ranked, repeated_target, selection_notes={"repeated_heads": 2}
+        )
+        self.assertEqual(overcounted["issues"], ["measurement_gap"])
+
+        # Verify that assess() returns review_due instead of measurement_blocked.
+        payload = {
+            "schema_version": 1,
+            "rounds": [baseline, old_ranked, transition, retry_after_transition],
+            "projection_failures": 0,
+            "unlinked_deep_attempts": 0,
+            "selection_notes": {"repeated_heads": 1},
+        }
+        evaluated = assess(
+            self.finder,
+            self.reg.policy,
+            payload,
+            as_of="2026-12-26T00:00:00Z",
+            started_at="2026-12-25T00:00:00Z",
+        )
+        self.assertEqual(evaluated["reasons"], ["review_due"])
+        self.assertEqual(evaluated["priority"], "review_due")
 
     def test_integral_report_numbers_are_normalized_consistently(self):
         row = self.row(1.0, id=1.0, pr=14.0)
