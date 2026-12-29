@@ -1268,6 +1268,13 @@ class ExperimentInventory(unittest.TestCase):
             '''domains = ("acceptance",)
                enabled and (domains := ("extra",))
             ''',
+            '''domains = ("extra",)
+               for _ in range(1):
+                   if enabled:
+                       break
+               else:
+                   domains = ("acceptance",)
+            ''',
         ):
             with self.subTest(choices=choices):
                 source.write_text(
@@ -1281,6 +1288,51 @@ class ExperimentInventory(unittest.TestCase):
                 make_parser = runpy.run_path(str(source))["make_parser"]
                 for enabled, domain in ((True, "extra"), (False, "acceptance")):
                     self.assertEqual(make_parser(enabled).parse_args(["shadow-review", domain]).domain, domain)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertTrue(
+                    rel in report["unscanned"]
+                    or {"marker": "shadow-review extra", "files": [rel]} in report["unregistered"]
+                )
+
+    def test_shadow_choices_written_on_other_loop_and_exception_paths(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for body in (
+            '''
+            domains = ("acceptance",)
+            for register_now in (False, True):
+                if register_now:
+                    review.add_argument("domain", choices=domains)
+                domains = ("extra",)
+            ''',
+            '''
+            domains = ("extra",)
+            def register(fail):
+                nonlocal domains
+                try:
+                    if fail:
+                        raise RuntimeError
+                    domains = ("acceptance",)
+                finally:
+                    review.add_argument("domain", choices=domains)
+            try:
+                register(True)
+            except RuntimeError:
+                pass
+            ''',
+        ):
+            with self.subTest(body=body):
+                source.write_text(
+                    'import argparse\n'
+                    'def make_parser():\n'
+                    '    parser = argparse.ArgumentParser()\n'
+                    '    review = parser.add_subparsers().add_parser("shadow-review")\n'
+                    + textwrap.indent(cleandoc(body), "    ")
+                    + '\n    return parser\n'
+                )
+                parser = runpy.run_path(str(source))["make_parser"]()
+                self.assertEqual(parser.parse_args(["shadow-review", "extra"]).domain, "extra")
                 report = inventory(self.reg, self.root, project="agent_machinery")
                 self.assertTrue(
                     rel in report["unscanned"]

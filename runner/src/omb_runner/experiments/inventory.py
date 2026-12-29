@@ -599,18 +599,24 @@ class _ShadowChoices(ast.NodeVisitor):
             self._visit_body(node.body)
             self._visit_body(node.orelse)
 
-        # A handler may run after only a prefix of the body. Its reads cannot
-        # assume bindings written anywhere along the normal path.
-        def visit_handler(handler):
+        def invalidate_writes(body):
             names = _LocalNames()
-            for stmt in node.body:
+            self._charge(len(body))
+            for stmt in body:
                 names.visit(stmt)
             for key in names.names | names.attributes:
                 self._escape_value(self._lookup(key))
                 self._bind(key, None)
+
+        # A handler or finally block can run after only a prefix of the body.
+        def visit_handler(handler):
+            invalidate_writes(node.body)
             self.visit(handler)
 
-        self._branches(visit_success, *(lambda h=h: visit_handler(h) for h in node.handlers))
+        outcomes = [visit_success, *(lambda h=h: visit_handler(h) for h in node.handlers)]
+        if node.finalbody:
+            outcomes.append(lambda: invalidate_writes(node.body + node.orelse))
+        self._branches(*outcomes)
         self._visit_body(node.finalbody)
 
     visit_TryStar = visit_Try
@@ -622,15 +628,24 @@ class _ShadowChoices(ast.NodeVisitor):
             self._assign([node.target], None)
             self._visit_body(node.body)
 
-        self._branches(lambda: None, iteration)
-        self._visit_body(node.orelse)
+        self._visit_loop(iteration, node.orelse)
 
     visit_AsyncFor = visit_For
 
     def visit_While(self, node):
-        self._visit_and_escape(node.test)
-        self._branches(lambda: None, lambda: self._visit_body(node.body))
-        self._visit_body(node.orelse)
+        def iteration():
+            self._visit_and_escape(node.test)
+            self._visit_body(node.body)
+
+        self._visit_loop(iteration, node.orelse)
+
+    def _visit_loop(self, iteration, orelse):
+        # Declarations in the body can see values written by earlier iterations.
+        # Revisit from the joined entry state so those values become uncertain.
+        self._branches(lambda: None, iteration)
+        self._branches(lambda: None, iteration)
+        if orelse:
+            self._branches(lambda: None, lambda: self._visit_body(orelse))
 
     def visit_With(self, node):
         for item in node.items:
