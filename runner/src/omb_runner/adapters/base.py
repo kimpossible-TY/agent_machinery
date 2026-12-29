@@ -1,6 +1,5 @@
 """Base types and shared JSON extraction helpers for CLI execution adapters."""
 from dataclasses import dataclass
-import json
 from typing import Callable, Protocol
 
 from ..config import RunnerConfig
