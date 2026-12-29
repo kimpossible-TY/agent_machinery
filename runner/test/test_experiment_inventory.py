@@ -1937,6 +1937,213 @@ class ExperimentInventory(unittest.TestCase):
                 self.assertIn(rel, report["unscanned"])
                 self.assertEqual(report["unregistered"], [])
 
+    def test_add_argument_implied_domain_dest_and_dynamic_option_names(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        prefix = (
+            'import argparse\n'
+            'parser = argparse.ArgumentParser()\n'
+            'review = parser.add_subparsers().add_parser("shadow-review")\n'
+        )
+        for call, argv, field, value, unregistered in (
+            (
+                'review.add_argument("--domain", choices=("math", "extra"))',
+                ["shadow-review", "--domain", "math"],
+                "domain",
+                "math",
+                {"shadow-review extra"},
+            ),
+            (
+                'review.add_argument("-d", "--domain", choices=("extra",))',
+                ["shadow-review", "-d", "extra"],
+                "domain",
+                "extra",
+                {"shadow-review", "shadow-review extra"},
+            ),
+            (
+                'review.add_argument("--domain-name", choices=("extra",))',
+                ["shadow-review", "--domain-name", "extra"],
+                "domain_name",
+                "extra",
+                {"shadow-review"},
+            ),
+        ):
+            with self.subTest(call=call):
+                source.write_text(prefix + call + '\n')
+                parser = runpy.run_path(str(source))["parser"]
+                parsed = parser.parse_args(argv)
+                self.assertEqual(getattr(parsed, field), value)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertEqual(report["unscanned"], [])
+                self.assertEqual(
+                    {item["marker"] for item in report["unregistered"]},
+                    unregistered,
+                )
+                if field != "domain":
+                    for experiment_id in ("shadow-review-acceptance", "shadow-review-egm",
+                                          "shadow-review-math"):
+                        self.assertIn(_ident(experiment_id), report["missing"])
+                    continue
+                self.assertIn(_ident("shadow-review-acceptance"), report["missing"])
+                self.assertIn(_ident("shadow-review-egm"), report["missing"])
+                if value == "math":
+                    self.assertNotIn(_ident("shadow-review-math"), report["missing"])
+                else:
+                    self.assertIn(_ident("shadow-review-math"), report["missing"])
+
+        for snippet, suffix, argv, field in (
+            (
+                'review.add_argument("-d", "--" + suffix, choices=("extra",))',
+                "domain",
+                ["shadow-review", "-d", "extra"],
+                "domain",
+            ),
+            (
+                'review.add_argument("--domain", "--" + suffix, choices=("extra",))',
+                "other",
+                ["shadow-review", "--domain", "extra"],
+                "domain",
+            ),
+        ):
+            with self.subTest(dynamic_option=snippet):
+                source.write_text(
+                    'import argparse\n'
+                    'def make_parser(suffix=' + repr(suffix) + '):\n'
+                    '    parser = argparse.ArgumentParser()\n'
+                    '    review = parser.add_subparsers().add_parser("shadow-review")\n'
+                    f'    {snippet}\n'
+                    '    return parser\n'
+                )
+                parser = runpy.run_path(str(source))["make_parser"]()
+                self.assertEqual(getattr(parser.parse_args(argv), field), "extra")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertEqual(report["unregistered"], [])
+
+    def test_computed_shadow_options_are_observed_and_dynamic_ones_unscanned(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for body, argv, expected in (
+            (
+                'import argparse\n'
+                'parser = argparse.ArgumentParser()\n'
+                'parser.add_argument("--shadow-" + "extra")\n',
+                ["--shadow-extra", "value"],
+                {"--shadow-extra"},
+            ),
+            (
+                'import argparse\n'
+                'kind = "extra"\n'
+                'parser = argparse.ArgumentParser()\n'
+                'parser.add_argument(f"--shadow-{kind}")\n',
+                ["--shadow-extra", "value"],
+                {"--shadow-extra"},
+            ),
+            (
+                'import argparse\n'
+                'OPTION = "--shadow-" + "extra"\n'
+                'parser = argparse.ArgumentParser()\n'
+                'parser.add_argument(OPTION)\n',
+                ["--shadow-extra", "value"],
+                {"--shadow-extra"},
+            ),
+            (
+                'import argparse\n'
+                'parser = argparse.ArgumentParser()\n'
+                'review = parser.add_subparsers().add_parser("shadow-review")\n'
+                'review.add_argument("--shadow-" + "extra")\n',
+                ["shadow-review", "--shadow-extra", "value"],
+                {"--shadow-extra", "shadow-review"},
+            ),
+        ):
+            with self.subTest(body=body):
+                source.write_text(body)
+                parser = runpy.run_path(str(source))["parser"]
+                self.assertEqual(parser.parse_args(argv).shadow_extra, "value")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertEqual(report["unscanned"], [])
+                self.assertEqual(
+                    {item["marker"] for item in report["unregistered"]},
+                    expected,
+                )
+
+        for body in (
+            'import argparse\n'
+            'def make_parser(suffix="extra"):\n'
+            '    parser = argparse.ArgumentParser()\n'
+            '    parser.add_argument("--shadow-" + suffix)\n'
+            '    return parser\n',
+            'import argparse\n'
+            'def make_parser(suffix="extra"):\n'
+            '    parser = argparse.ArgumentParser()\n'
+            '    review = parser.add_subparsers().add_parser("shadow-review")\n'
+            '    review.add_argument("--shadow-" + suffix)\n'
+            '    return parser\n',
+        ):
+            with self.subTest(dynamic=body):
+                source.write_text(body)
+                parser = runpy.run_path(str(source))["make_parser"]()
+                argv = ["--shadow-extra", "value"]
+                if "review" in body:
+                    argv = ["shadow-review", *argv]
+                self.assertEqual(parser.parse_args(argv).shadow_extra, "value")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertEqual(report["unregistered"], [])
+
+    def test_argument_metadata_does_not_imply_shadow_subcommands(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for body, unregistered in (
+            (
+                'import argparse\n'
+                'parser = argparse.ArgumentParser()\n'
+                'sub = parser.add_subparsers()\n'
+                'sub.add_parser("shadow-review", help="shadow-review math")\n',
+                {"shadow-review"},
+            ),
+            (
+                'import argparse\n'
+                'parser = argparse.ArgumentParser(description="shadow-review math")\n'
+                'sub = parser.add_subparsers()\n'
+                'sub.add_parser("shadow-review")\n',
+                {"shadow-review"},
+            ),
+            (
+                'import argparse\n'
+                'parser = argparse.ArgumentParser()\n'
+                'sub = parser.add_subparsers()\n'
+                'review = sub.add_parser("shadow-review")\n'
+                'review.add_argument("domain", choices=("acceptance", "egm"),\n'
+                '                    help="shadow-review math")\n'
+                'review.add_argument("--output", metavar="shadow-review math")\n',
+                set(),
+            ),
+            (
+                'import argparse\n'
+                'parser = argparse.ArgumentParser()\n'
+                'sub = parser.add_subparsers()\n'
+                'HELP = "shadow-review math"\n'
+                'sub.add_parser("shadow-review", help=HELP)\n',
+                {"shadow-review"},
+            ),
+        ):
+            with self.subTest(body=body):
+                source.write_text(body)
+                parser = runpy.run_path(str(source))["parser"]
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    parser.parse_args(["shadow-review", "math"])
+                self.assertEqual(error.exception.code, 2)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(_ident("shadow-review-math"), report["missing"])
+                self.assertEqual(
+                    {item["marker"] for item in report["unregistered"]},
+                    unregistered,
+                )
+
     def test_domain_action_attribute_writes_invalidate_choices(self):
         rel = "model-selector/src/model_selector/ops/domains/arguments.py"
         source = self.root / rel

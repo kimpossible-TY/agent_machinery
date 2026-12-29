@@ -46,6 +46,64 @@ def _docstring_nodes(tree):
     return nodes
 
 
+_METADATA_KEYWORDS = frozenset({
+    "help", "description", "epilog", "usage", "metavar", "title", "prog", "version",
+})
+
+
+def _metadata_nodes(tree):
+    assignments = defaultdict(list)
+    loads = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loads.append(node)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id].append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            assignments[node.target.id].append(node.value)
+        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            assignments[node.target.id].append(node.value)
+
+    outside = defaultdict(int)
+    names = set()
+    for node in loads:
+        names.add(node.id)
+        outside[node.id] += 1
+
+    context = set()
+    excluded = set()
+    pending = []
+    queued = set()
+
+    def enter(node):
+        if id(node) in context:
+            return
+        context.add(id(node))
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            outside[node.id] -= 1
+            if outside[node.id] == 0 and node.id in names and node.id not in queued:
+                queued.add(node.id)
+                pending.append(node.id)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            excluded.add(node)
+
+    for parent in ast.walk(tree):
+        if isinstance(parent, ast.Call):
+            for keyword in parent.keywords:
+                if keyword.arg in _METADATA_KEYWORDS:
+                    for child in ast.walk(keyword.value):
+                        enter(child)
+
+    while pending:
+        name = pending.pop()
+        for value in assignments.get(name, ()):
+            for child in ast.walk(value):
+                enter(child)
+    return excluded
+
+
 def _marker(value, *, entry_point=False):
     value = value.removeprefix("decision-ops ")
     if entry_point:
@@ -100,13 +158,17 @@ class _SeqValue:
         return self.kind != "tuple"
 
 
+def _is_shadow_text(value):
+    return value.startswith("shadow") or value.startswith("--shadow")
+
+
 def _is_shadow_like(value):
     if value is _SHADOW_UNCERTAIN:
         return True
     if isinstance(value, str):
-        return value.startswith("shadow")
+        return _is_shadow_text(value)
     if isinstance(value, _SeqValue):
-        return any(item.startswith("shadow") for item in value.items)
+        return any(_is_shadow_text(item) for item in value.items)
     return False
 
 
@@ -383,6 +445,7 @@ class _ShadowChoices(ast.NodeVisitor):
         self.domains = {}
         self.unresolved = set()
         self.commands = set()
+        self.markers = set()
         self.choice_commands = defaultdict(set)
         self.tracked_seqs = {}
         self.invalid_seqs = {}
@@ -587,14 +650,14 @@ class _ShadowChoices(ast.NodeVisitor):
                     if not isinstance(resolved, str):
                         prefix = "".join(parts)
                         return _SHADOW_UNCERTAIN if (
-                            prefix.startswith("shadow") or _is_shadow_like(resolved)
+                            _is_shadow_text(prefix) or _is_shadow_like(resolved)
                         ) else None
                     text = resolved
                 else:
                     prefix = "".join(parts)
                     value_hint = self._resolve(part.value) if isinstance(part, ast.FormattedValue) else None
                     return _SHADOW_UNCERTAIN if (
-                        prefix.startswith("shadow") or _is_shadow_like(value_hint)
+                        _is_shadow_text(prefix) or _is_shadow_like(value_hint)
                     ) else None
                 total += len(text)
                 if total > MAX_STATIC_CHARS:
@@ -629,7 +692,7 @@ class _ShadowChoices(ast.NodeVisitor):
                         raise ValueError("static evaluation limit exceeded")
                     self._charge(1)
                     values.append(item)
-                    saw_shadow |= item.startswith("shadow")
+                    saw_shadow |= _is_shadow_text(item)
             if failed:
                 return _SHADOW_UNCERTAIN if saw_shadow else None
             kind = "list" if isinstance(node, ast.List) else "set" if isinstance(node, ast.Set) else "tuple"
@@ -1091,19 +1154,54 @@ class _ShadowChoices(ast.NodeVisitor):
             self._escape(node.right)
 
     def _register_argument(self, node, receiver):
+        modeled = isinstance(receiver, _ShadowParser)
         if _has_varargs(node):
-            self._escape_value(receiver)
+            if modeled:
+                self._escape_value(receiver)
+            elif receiver is None:
+                self._mark_unresolved("")
             return None, None
-        first_node = node.args[0] if node.args else None
+        options = []
+        dynamic = False
+        uncertain_shadow = False
+        for arg_node in node.args:
+            value = self._resolve(arg_node)
+            if isinstance(value, str):
+                options.append(value)
+                if value.startswith("-"):
+                    marker = _marker(value)
+                    if marker is not None:
+                        self.markers.add(marker)
+            else:
+                dynamic = True
+                uncertain_shadow |= _is_shadow_like(value)
+        if dynamic:
+            if modeled:
+                self._escape_value(receiver)
+            elif uncertain_shadow:
+                self._mark_unresolved("")
+            return None, None
+        if not modeled:
+            return None, None
         dest_node = _keyword(node, "dest")
-        first = self._resolve(first_node) if first_node is not None else None
-        dest = self._resolve(dest_node) if dest_node is not None else None
-        if (first_node is not None and not isinstance(first, str)) or (
-            dest_node is not None and not isinstance(dest, str)
-        ):
-            self._escape_value(receiver)
-            return None, None
-        if first != "domain" and dest != "domain":
+        if dest_node is not None:
+            dest = self._resolve(dest_node)
+            if not isinstance(dest, str):
+                self._escape_value(receiver)
+                return None, None
+        elif len(options) == 1 and not options[0].startswith("-"):
+            dest = options[0]
+        elif options and all(option.startswith("-") for option in options):
+            long_options = [
+                option for option in options
+                if len(option) > 1 and option[1] == "-"
+            ]
+            chosen = long_options[0] if long_options else options[0]
+            dest = chosen.lstrip("-")
+            dest = dest.replace("-", "_") if dest else None
+        else:
+            dest = None
+        if dest != "domain":
             return None, None
         choices_node = _keyword(node, "choices")
         values = self._resolve(choices_node)
@@ -1128,8 +1226,11 @@ class _ShadowChoices(ast.NodeVisitor):
                 result, choices_node = self._register_parser(node, receiver)
                 if not isinstance(receiver, _ShadowSubparsers):
                     self._escape(node.func.value)
-            elif isinstance(receiver, _ShadowParser) and method == "add_argument":
+            elif method == "add_argument":
+                modeled = isinstance(receiver, _ShadowParser)
                 result, choices_node = self._register_argument(node, receiver)
+                if not modeled:
+                    self._escape(node.func.value)
             elif isinstance(receiver, _ShadowParser) and method == "add_subparsers":
                 if _has_varargs(node):
                     self._escape_value(receiver)
@@ -1220,12 +1321,13 @@ def _scan_ast(tree, scopes=None):
     choices = _ShadowChoices(tree, scopes)
     choices.visit(tree)
     docstrings = _docstring_nodes(tree)
+    metadata = _metadata_nodes(tree)
     declared_commands = choices.domains.keys() | choices.unresolved
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and CLASS.fullmatch(node.name):
             symbols.add(node.name)
         value = _string(node)
-        if value is None or node in docstrings:
+        if value is None or node in docstrings or node in metadata:
             continue
         marker = _marker(value)
         if marker is not None and not (
@@ -1237,4 +1339,5 @@ def _scan_ast(tree, scopes=None):
         if command not in choices.unresolved:
             symbols.update(markers)
     symbols.update(command for command in choices.commands if command not in choices.unresolved)
+    symbols.update(marker for marker in choices.markers if marker not in choices.unresolved)
     return symbols, choices.unresolved
