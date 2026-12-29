@@ -222,8 +222,6 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
         if settle_if_clean and isinstance(exc, Exception):
             ticket.settle_on_error = True
         raise
-    if warm is not None and not warm_opened and not warm.retained:
-        warm.delete_spot()
 
 
 def _batch(run, ctx, plan):

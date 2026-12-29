@@ -119,6 +119,23 @@ class PolicyEntryPointTests(IsolatedRunnerTestCase):
         self.assertEqual(selected["verification_specs"], [])
         self.assertEqual(self.git("status", "--porcelain"), before)
 
+    def test_start_preview_rejects_malformed_task_verification(self):
+        plan = json.loads(self.plan.read_text())
+        for value, reason in (
+            (None, "not_a_list"),
+            ("pytest", "not_a_list"),
+            ([{}], "item[0]"),
+            ([" "], "item[0]"),
+        ):
+            for options in ((), ("--spot-checks", "normal")):
+                with self.subTest(value=value, options=options):
+                    plan["tasks"][0]["verification"] = value
+                    self.plan.write_text(json.dumps(plan))
+                    rc, result = self.preview("start", "--plan", str(self.plan), "--task-id", "T1", *options)
+                    self.assertEqual(rc, 2, result)
+                    self.assertEqual(result["status"], "error")
+                    self.assertEqual(result["error"], f"malformed_verification:{reason}")
+
     def test_start_defers_directory_scope_verifier_conflicts_until_actual_diff(self):
         stages = self.profile["verification_policy"]["stages"]
         rules = [

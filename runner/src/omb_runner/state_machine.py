@@ -191,17 +191,6 @@ def _git_ls_tree_entry(repo: str, revision: str, rel_path: str) -> bytes:
     return _candidate_git(repo, "ls-tree", "-z", revision, "--", rel_path).split(b"\0", 1)[0]
 
 
-def _write_scope_is_dir(repo: str, revision: str, rel_path: str) -> bool:
-    """Return True when rel_path is a directory at revision or in the checkout."""
-    if rel_path == ".":
-        return True
-    info = _git_ls_tree_entry(repo, revision, rel_path)
-    if info:
-        return info.startswith(b"040000 tree ")
-    root = Path(repo)
-    return (root / rel_path).is_dir() and not (root / rel_path).is_symlink()
-
-
 def _expand_write_scope_paths(
     repo: str, base_sha: str, write_paths: list[str],
 ) -> tuple[list[str] | None, list[str]]:
@@ -310,16 +299,32 @@ def _resolve_verify_files_paths(
     seen: set[str] = set()
     for raw in write_paths:
         wp = PurePosixPath(raw).as_posix()
+        if wp == ".":
+            dir_scopes.append(wp)
+            continue
+        path = root / wp
         try:
-            is_dir = _write_scope_is_dir(repo_root, verify_rev, wp) or (
-                bool(base_sha and base_sha != verify_rev)
-                and _write_scope_is_dir(repo_root, base_sha, wp)
-            )
+            info = _git_ls_tree_entry(repo_root, verify_rev, wp)
+            if info.startswith(b"040000 tree "):
+                dir_scopes.append(wp)
+                continue
+            base_info = _git_ls_tree_entry(repo_root, base_sha, wp) if base_sha and base_sha != verify_rev else b""
+            if base_info.startswith(b"040000 tree ") or (
+                not (info or base_info) and path.is_dir() and not path.is_symlink()
+            ):
+                dir_scopes.append(wp)
+                continue
+            # A committed deletion has no file bytes to verify. Keep paths
+            # that still exist or traverse a symlink in the checkout.
+            if not info and base_info:
+                try:
+                    path.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    if not any(parent.is_symlink() for parent in path.parents if root in parent.parents):
+                        continue
         except (OSError, subprocess.SubprocessError) as exc:
             return [], str(exc)[:300]
-        if is_dir:
-            dir_scopes.append(wp)
-        elif wp not in seen:
+        if wp not in seen:
             seen.add(wp)
             resolved.append(wp)
     if not dir_scopes:
@@ -657,7 +662,7 @@ def start_run(
             write_dirs=directories if preview_policy else (), provisional=True,
         )
         if preview_policy:
-            commands = list(dict.fromkeys([*task.get("verification", []), *verification_plan["test_commands"]]))
+            commands = list(dict.fromkeys([*verification_commands(task), *verification_plan["test_commands"]]))
             return {
                 "status": "preview", "verification_plan": verification_plan,
                 **spot.preview(target_repo, spot_checks, stage, commands, config.default_gate_timeout_sec),
@@ -1468,7 +1473,7 @@ def _task_lease_keys(run: dict, task: dict) -> list[str]:
     return store.build_resource_keys(run["repo_root"], write_paths, resources)
 
 
-def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
+def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int, *, expected_run=None):
     """Structured BLOCKED rejection for a malformed checkpoint, or None.
 
     Every active/paused state may transition directly to ``BLOCKED`` (see
@@ -1493,6 +1498,7 @@ def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict
     ctx["paused_from_state"] = None
     return store.commit_step(
         conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
+        expected_run=expected_run, raise_on_mismatch=expected_run is not None,
         pause_reason=None, resume_after=None, now=now,
     )
 
@@ -3889,6 +3895,8 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)
     ctx.pop("work_item_verified_checkout", None)
+    ctx.pop("spot_approval", None)
+    ctx.pop("pending_spot", None)
     ctx["verifier_substeps"] = {}
     ctx["gui_results_submitted"] = False
     ctx["gui_background_completed"] = False
@@ -4225,6 +4233,12 @@ def _resume_quota_run(conn, config, run, now):
     return True
 
 
+def _approval_conflict(actual_state: str) -> RunnerError:
+    if actual_state == "PAUSED_APPROVAL":
+        return RunnerError("approval_request_changed")
+    return RunnerError(f"run_not_paused_for_approval:{actual_state}")
+
+
 def approve_run(
     conn,
     config: RunnerConfig,
@@ -4240,7 +4254,7 @@ def approve_run(
 ) -> dict:
     run = store.load_run(conn, run_id)
     if run["state"] != "PAUSED_APPROVAL":
-        raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
+        raise _approval_conflict(run["state"])
     with _run_controller(config, run) as acquired:
         if not acquired:
             if not run_now:
@@ -4248,14 +4262,15 @@ def approve_run(
             return _controller_busy_summary(conn, run_id)
         current = store.load_run(conn, run_id)
         if current != run:
-            if current["state"] == "PAUSED_APPROVAL":
-                raise RunnerError("approval_request_changed")
-            raise RunnerError(f"run_not_paused_for_approval:{current['state']}")
-        approved = _approve_paused_run(
-            conn, config, run, now=int(now_fn()), note=note, allow_spec_successors=allow_spec_successors,
-            acceptance_plan_path=acceptance_plan_path, acceptance_results_path=acceptance_results_path,
-            authorize_live_gui=authorize_live_gui,
-        )
+            raise _approval_conflict(current["state"])
+        try:
+            approved = _approve_paused_run(
+                conn, config, run, now=int(now_fn()), note=note, allow_spec_successors=allow_spec_successors,
+                acceptance_plan_path=acceptance_plan_path, acceptance_results_path=acceptance_results_path,
+                authorize_live_gui=authorize_live_gui,
+            )
+        except store.StateConflictError as exc:
+            raise _approval_conflict(exc.actual_state) from exc
         if not approved or not run_now:
             return build_summary(conn, run_id)
         if run["context"].get("spot_checks"):
@@ -4270,7 +4285,7 @@ def _approve_paused_run(conn, config, run, *, now, note, allow_spec_successors,
     # Guard before any approval mutation, spec-successor grant, or resume:
     # a malformed checkpoint is blocked atomically without recording an
     # approval the checkpoint cannot support.
-    if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
+    if _block_malformed_checkpoint(conn, config, run, ctx, now, expected_run=run) is not None:
         return False
     if note:
         ctx["human_note"] = note
@@ -4332,8 +4347,6 @@ def _approve_paused_run(conn, config, run, *, now, note, allow_spec_successors,
             resume_after=None,
             now=now,
         )
-    except store.StateConflictError as exc:
-        raise RunnerError(f"run_not_paused_for_approval:{exc.actual_state}") from exc
     except store.LeaseConflictError as exc:
         ctx["lease_conflicts"] = exc.conflicts
         raise RunnerError("resource_lease_conflict_on_approve") from exc

@@ -5,7 +5,7 @@ ambiguous PRs and real status-posting defects, original-task immutability,
 and structured blocking of malformed checkpoint acceptance.
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -1291,6 +1291,20 @@ class MalformedCheckpointIntegrationTests(CandidateScopeTestCase):
                 self.assertNotIn("human_note", loaded["context"])
                 self.assertIsNone(loaded["context"].get("pending_spec_approval"))
                 self.assertIsNone(loaded["context"].get("pending_approval_step"))
+
+    def test_approval_rejecting_malformed_checkpoint_preserves_concurrent_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = branch_ctx(["check the diff"])
+            ctx["task_snapshot"]["verification"] = None
+            config, conn = self._paused_run(tmp, paused="PAUSED_APPROVAL", malformed_ctx=ctx)
+            with closing(conn), closing(store.connect(config.db_path)) as other:
+                def cancel_after_approval_read():
+                    state_machine.cancel_run(other, "run-paused", reason="operator_cancelled", now_fn=lambda: 199)
+                    return 200
+
+                with self.assertRaisesRegex(state_machine.RunnerError, "^run_not_paused_for_approval:CANCELLED$"):
+                    state_machine.approve_run(conn, config, "run-paused", now_fn=cancel_after_approval_read)
+                self.assertEqual(store.load_run(conn, "run-paused")["state"], "CANCELLED")
 
     def test_unhandled_active_handlers_block_malformed_checkpoint_before_work(self):
         paths = {

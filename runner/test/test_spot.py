@@ -1276,6 +1276,12 @@ class SpotTests(IsolatedRunnerTestCase):
                          })
 
     def test_spot_start_can_delete_the_last_tracked_file_in_write_directory(self):
+        self.check_spot_start_can_delete_tracked_file("scope")
+
+    def test_spot_start_can_delete_a_directly_declared_tracked_file(self):
+        self.check_spot_start_can_delete_tracked_file("scope/old.py")
+
+    def check_spot_start_can_delete_tracked_file(self, write_path):
         path = "scope/old.py"
         (self.repo / path).parent.mkdir()
         (self.repo / path).write_text("# removed by worker\n")
@@ -1289,13 +1295,32 @@ class SpotTests(IsolatedRunnerTestCase):
 
         rc, result = self.start_worker(
             coder, [CHECK], "--spot-checks", "normal", "--require-clean-commit", "--max-retries", "0",
-            write_paths=["scope"],
+            write_paths=[write_path],
         )
         self.assertEqual(rc, 0, result)
         self.assertEqual(result["state"], "DONE")
         self.assertEqual(result["gate_summary"]["checks"]["verify_files"]["skipped"], "no_modified_regular_files")
         self.assertFalse((self.repo / "scope").exists())
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_spot_start_rejects_a_deleted_path_recreated_as_an_ignored_file(self):
+        path = self.repo / "ignored"
+        self.git("add", "-f", path.name)
+        self.git("commit", "-qm", "Seed tracked file")
+
+        def coder(request, config):
+            self.git("rm", path.name)
+            self.git("commit", "-qm", "Remove file")
+            path.write_text("locally recreated\n")
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            return self.worker_result([path.name], self.git("rev-parse", "HEAD"))
+
+        rc, result = self.start_worker(
+            coder, [CHECK], "--spot-checks", "normal", "--max-retries", "0", write_paths=[path.name],
+        )
+        self.assertEqual(rc, 1, result)
+        self.assertIn("verify_files", [f["gate"] for f in result["gate_summary"]["failures"]])
+        self.assert_no_spot_spend()
 
     def test_directory_write_scope_verifies_new_files_when_a_file_becomes_a_directory(self):
         original = self.repo / "scope" / "entry"
@@ -2095,6 +2120,64 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(result["retry_count"], 1)
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
 
+    def test_spot_gate_retry_requests_fresh_approval(self):
+        self.check_spot_retry_requests_fresh_approval("GATING")
+
+    def test_spot_preflight_retry_requests_fresh_approval(self):
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {
+                "version": 1, "merge_review_profile": "codex-sol",
+                "stages": {"slice": {}, "pr": {}, "merge": {"test_commands": ["true"]}},
+            },
+        }))
+        self.git("add", ".omb-runner.json")
+        self.git("commit", "-qm", "Enable verification preflight")
+        self.check_spot_retry_requests_fresh_approval("VERIFYING")
+
+    def check_spot_retry_requests_fresh_approval(self, pending_step):
+        self.budget(60)
+        marker = self.repo / "marker"
+
+        def coder(request, config):
+            self.assertEqual(request.step_name, "exec")
+            if marker.exists():
+                self.assertIn("working_tree_dirty", request.prompt)
+            else:
+                marker.write_text("first candidate\n")
+            self.git("add", marker.name)
+            self.git("commit", "-qm", "Commit candidate")
+            return self.worker_result([marker.name], self.git("rev-parse", "HEAD"))
+
+        rc, paused = self.start_worker(coder, [CHECK], "--spot-checks", "normal", "--max-retries", "1")
+        self.assertEqual(rc, 11, paused)
+        cfg = RunnerConfig.from_env(state_dir=self.state)
+        conn = self.enterContext(closing(store.connect(cfg.db_path)))
+        run_id = paused["run_id"]
+        original = store.load_run(conn, run_id)
+        self.assertEqual(original["pause_reason"], "spot_budget_approval")
+        self.assertEqual(original["context"]["pending_approval_step"], pending_step)
+        marker.write_text("dirty when approved\n")
+
+        with patch.object(state_machine, "run_cli", side_effect=coder) as retried:
+            paused = state_machine.approve_run(conn, cfg, run_id, run_now=True, now_fn=lambda: 1001)
+        self.assertEqual(retried.call_count, 1)
+        self.assertEqual(paused["state"], "PAUSED_APPROVAL", paused)
+        self.assertEqual(paused["pause_reason"], "spot_budget_approval")
+        self.assertEqual(paused["retry_count"], 1)
+        replacement = store.load_run(conn, run_id)
+        self.assertNotEqual(original["current_sha"], replacement["current_sha"])
+        self.assertNotEqual(original["context"]["pending_spot"]["batch"],
+                            replacement["context"]["pending_spot"]["batch"])
+        self.assertFalse(self.cloud.actions)
+        self.assertIsNone(paused["spot_report"]["receipt"])
+
+        done = state_machine.approve_run(conn, cfg, run_id, run_now=True, now_fn=lambda: 1002)
+        self.assertEqual(done["state"], "DONE", done)
+        self.assertEqual(done["spot_report"]["revision"], replacement["current_sha"])
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+        with closing(policy.open_ledger(policy.Policy.read(str(self.repo)), readonly=True)) as ledger:
+            self.assertEqual(ledger.execute("SELECT COUNT(*) FROM charges").fetchone()[0], 1)
+
     def test_non_spot_start_preserves_commitless_worker_default(self):
         rc, result, prompt = self.start_dirty_worker(["true"])
         self.assertNotIn("커밋 필수 규칙(require_clean_commit)", prompt)
@@ -2358,6 +2441,35 @@ class SpotTests(IsolatedRunnerTestCase):
             with self.assertRaisesRegex(state_machine.RunnerError, "approval_request_changed"):
                 state_machine.approve_run(first, cfg, "r1", now_fn=lambda: 104)
         self.assertEqual(real_load(first, "r1"), replacement)
+        self.assertNotIn((B, "describe"), self.cloud.actions)
+
+    def test_approval_transaction_detects_replacement_across_state_directories(self):
+        self.budget(50)
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        database = self.home / "shared.sqlite3"
+        cfg = RunnerConfig.from_env(state_dir=self.state, db_path=database)
+        other_cfg = RunnerConfig.from_env(state_dir=self.home / "other-state", db_path=database)
+        first = self.enterContext(closing(store.connect(cfg.db_path)))
+        second = self.enterContext(closing(store.connect(other_cfg.db_path)))
+        self.seed_spot_gate(second, "r1")
+        self.assertEqual(state_machine.drive(second, other_cfg, "r1", now_fn=lambda: 102)["state"], "PAUSED_APPROVAL")
+        original = store.load_run(first, "r1")
+        self.assertFalse(original["context"]["pending_spot"]["over_budget"])
+        replacement = None
+
+        def replace_after_approval_read():
+            nonlocal replacement
+            self.budget(60)
+            state_machine.approve_run(second, other_cfg, "r1", run_now=True, now_fn=lambda: 103)
+            replacement = store.load_run(second, "r1")
+            self.assertEqual(replacement["state"], "PAUSED_APPROVAL")
+            self.assertTrue(replacement["context"]["pending_spot"]["over_budget"])
+            return 104
+
+        with self.assertRaisesRegex(state_machine.RunnerError, "^approval_request_changed$"):
+            state_machine.approve_run(first, cfg, "r1", now_fn=replace_after_approval_read)
+        self.assertEqual(store.load_run(first, "r1"), replacement)
         self.assertNotIn((B, "describe"), self.cloud.actions)
 
     def test_spot_resume_uses_database_owner_across_state_directories(self):

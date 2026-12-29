@@ -101,6 +101,7 @@ OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage
 `spot_preview.commands`에서 명령별 `local`, `spot`, `blocked`를 확인합니다.
 `spot_preview.status`가 `unconfigured` 또는 `command_not_allowed`라면 설정부터 수정하세요.
 미리보기는 허용 목록과 예상 요금만 확인합니다. 실제 실행 시 체크아웃·호스트·승인·비용을 다시 검사합니다.
+`start --preview-policy`의 작업 계획에 `verification`을 지정하면 비어 있지 않은 명령 문자열의 목록이어야 합니다.
 
 다음 명령은 **실제 비용이 발생할 수 있습니다**. 검증 계획을 확인한 뒤 필요한 명령 하나를 선택하세요.
 
@@ -117,6 +118,7 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
    Linux Spot 검사가 예정된 `start`는 작업자 프롬프트에 변경 허용 경로를 커밋하라는 지시를 추가합니다.
    `start`에서는 새 커밋, 깨끗한 체크아웃, 보고한 커밋과 HEAD의 일치, 변경 허용 경로와 커밋된 파일의 일치를
    확인한 뒤 비용을 예약하고 소스를 전송합니다. 이 검사에 실패하면 설정된 재시도 횟수 내에서 작업자가 수정할 수 있습니다.
+   변경 허용 경로에 직접 지정한 추적 파일을 커밋에서 삭제했고 체크아웃에도 없으면 파일 바이트 검사에서 제외합니다.
    Git 이력과 무시된 파일은 제외합니다. **커밋된 비밀도 전송 대상**이므로 저장소 자체를 먼저 확인하세요.
 2. 같은 설정으로 만든 Spot이 10분 이내에 대기 중이고 이번 묶음을 처리할 시간이 충분하면 우선 재사용합니다.
    맥의 SQLite 트랜잭션으로 한 실행만 VM을 가져갑니다. 같은 실행 DB를 쓰면 상태 디렉터리가 달라도
@@ -194,6 +196,7 @@ $60 이상을 예약하려 하면 새 승인을 요청합니다.
 
 `--authorize`는 예산 초과 동의를 대신하지 않습니다. 다음 명령으로 `question`, `spot_report`의
 예약액·시도 내역을 확인하고 해당 묶음만 승인할 수 있습니다.
+후보가 파일 검사에 실패해 수정 작업을 다시 시작하면 기존 승인과 대기 요청은 만료됩니다. 새 후보의 비용을 다시 판단합니다.
 
 ```sh
 OMB_EXEC_TARGET=local omb-runner status --run-id RUN_ID --history
