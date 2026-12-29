@@ -264,6 +264,7 @@ class Reservation:
     month: str = ""
     idle: dict | None = None
     refund: tuple[int, int] | None = None
+    settle_on_error: bool = False
 
     def summary(self) -> dict:
         return {
@@ -345,6 +346,23 @@ def preview_cost(policy, duration, urgent):
     return quote(policy, duration, urgent=urgent, estimate=estimate)
 
 
+def _settle(db: sqlite3.Connection, policy: Policy, ticket: Reservation, month: str) -> None:
+    db.execute("BEGIN IMMEDIATE")
+    if ticket.refund:
+        cur = db.execute(
+            "UPDATE charges SET amount=amount-? WHERE rowid=? AND month=?",
+            (*ticket.refund, month),
+        )
+        if cur.rowcount != 1:
+            raise Unavailable("refusing cross-month or missing Spot refund")
+    if ticket.idle:
+        item = ticket.idle
+        db.execute("INSERT INTO idle(receipt,policy,parked,deadline,data) VALUES(?,?,?,?,?)",
+                   (ticket.receipt, policy.fingerprint(), item["parked"], item["deadline"], json.dumps(item)))
+    db.execute("UPDATE charges SET amount=?, settled=1 WHERE rowid=?", (ticket.used, ticket.receipt))
+    db.commit()
+
+
 @contextmanager
 def reserve(policy: Policy, duration: int, *, urgent: bool, approval: dict | None = None,
             standard_only: bool = False):
@@ -385,19 +403,12 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: dict | Non
             (month, int(time.time()), ticket.hold, approval_token),
         ).lastrowid
         db.commit()
-        yield ticket
-        # Leave the full reservation in place on crash, interruption or uncertain cleanup.
-        db.execute("BEGIN IMMEDIATE")
-        if ticket.refund:
-            cur = db.execute(
-                "UPDATE charges SET amount=amount-? WHERE rowid=? AND month=?",
-                (*ticket.refund, month),
-            )
-            if cur.rowcount != 1:
-                raise Unavailable("refusing cross-month or missing Spot refund")
-        if ticket.idle:
-            item = ticket.idle
-            db.execute("INSERT INTO idle(receipt,policy,parked,deadline,data) VALUES(?,?,?,?,?)",
-                       (ticket.receipt, policy.fingerprint(), item["parked"], item["deadline"], json.dumps(item)))
-        db.execute("UPDATE charges SET amount=?, settled=1 WHERE rowid=?", (ticket.used, ticket.receipt))
-        db.commit()
+        try:
+            yield ticket
+        except BaseException:
+            # Only settle confirmed zero-cost failures; leave the full hold in
+            # place on crash, interruption, or uncertain create/delete state.
+            if ticket.settle_on_error:
+                _settle(db, policy, ticket, month)
+            raise
+        _settle(db, policy, ticket, month)

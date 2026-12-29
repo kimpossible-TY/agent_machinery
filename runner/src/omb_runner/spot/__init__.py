@@ -137,6 +137,7 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
     plan.check_owner()
     warm = pool.claim(policy, duration, ticket) if len(ticket.zones) > 1 else None
     warm_opened = False
+    settle_if_clean = False
     try:
         routes = list(ticket.zones)
         if warm:
@@ -149,17 +150,19 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
                        "reused": worker.reused, "state": "starting"}
             report["attempts"].append(attempt)
             start = time.monotonic()
+            batch_deadline = start + duration
             try:
                 if worker is warm:
                     warm_opened = True
-                with worker.open(duration, len(data)):
+                with worker.open(duration, len(data), deadline=batch_deadline):
                     attempt.update(instance_id=worker.instance_id, state="running")
                     while len(completed) < len(commands):
                         index = len(completed)
                         attempt_id = uuid.uuid4().hex
                         attempt.update(index=index, attempt_id=attempt_id)
                         plan.check_owner()
-                        result = worker.check(commands[index], data, plan.env, plan.timeout, attempt_id)
+                        result = worker.check(commands[index], data, plan.env, plan.timeout, attempt_id,
+                                              deadline=batch_deadline)
                         path = paths[index]
                         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -182,6 +185,10 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
                 continue
             except gce.Lost:
                 attempt["state"] = "lost"
+            except gce.CreateRejected:
+                attempt["state"] = "rejected"
+                settle_if_clean = True
+                raise
             elapsed = math.ceil(time.monotonic() - start)
             # Include the full potential idle extension for the shared worker,
             # even when it was already running.
@@ -190,9 +197,14 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
             ticket.used += charge(policy.spot_rate if worker.spot else policy.standard_rate, elapsed)
             if len(completed) == len(commands):
                 break
-    finally:
+    except BaseException:
         if warm is not None and not warm_opened and not warm.retained:
             warm.delete_spot()
+        if settle_if_clean:
+            ticket.settle_on_error = True
+        raise
+    if warm is not None and not warm_opened and not warm.retained:
+        warm.delete_spot()
 
 
 def _batch(run, ctx, plan):

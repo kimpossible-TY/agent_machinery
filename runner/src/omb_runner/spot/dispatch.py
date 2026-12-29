@@ -1,9 +1,11 @@
 """Route explicit Spot invocations and follow-ups for registered Spot runs."""
 import argparse
 from contextlib import closing
+import errno
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 
 FOLLOW_UPS = {"approve", "cancel", "recover", "resume", "revoke-spec-successors", "status", "watch"}
@@ -34,17 +36,89 @@ def _option_value(args, flag):
     return value
 
 
-def _known_run(db, run_id):
-    if not db.is_file():
+def _check_regular_file(path, label):
+    """Return True if path exists as a non-symlink regular file, False if absent."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
         return False
-    # An active Runner uses WAL. Read its live journal when present, and avoid
-    # creating journal sidecars for a closed, checkpointed database.
-    has_journal = Path(str(db) + "-wal").is_file() and Path(str(db) + "-shm").is_file()
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError(f"refusing symlink {label}: {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"regular file required for {label}: {path}")
+    return True
+
+
+def _open_readonly_db(db):
+    if not _check_regular_file(db, "database"):
+        return None
+    has_journal = any(
+        _check_regular_file(Path(str(db) + suffix), f"database {suffix.lstrip('-').upper()}")
+        for suffix in ("-wal", "-shm", "-journal")
+    )
+    try:
+        fd = os.open(db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(f"refusing symlink database: {db}") from exc
+        raise
+    try:
+        opened_info = os.fstat(fd)
+        if not stat.S_ISREG(opened_info.st_mode):
+            raise OSError(f"regular file required for database: {db}")
+    finally:
+        os.close(fd)
+    # An active or crashed Runner may leave WAL/SHM/rollback journal files.
+    # Only use immutable=1 when no journal sidecar exists.
     uri = db.as_uri() + ("?mode=ro" if has_journal else "?mode=ro&immutable=1")
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
-            return conn.execute("SELECT 1 FROM runs WHERE run_id=? LIMIT 1", (run_id,)).fetchone() is not None
-    return False
+    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    try:
+        current_info = db.lstat()
+        if stat.S_ISLNK(current_info.st_mode) or not stat.S_ISREG(current_info.st_mode):
+            raise OSError(f"database path changed during open: {db}")
+        if (current_info.st_dev, current_info.st_ino) != (opened_info.st_dev, opened_info.st_ino):
+            raise OSError(f"database changed during open: {db}")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _known_run(db, run_id):
+    conn = _open_readonly_db(db)
+    if conn is None:
+        return False
+    with closing(conn):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+            return False
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "context_json" not in columns:
+            return False
+        return conn.execute(
+            "SELECT 1 FROM runs WHERE run_id=? AND json_valid(context_json) "
+            "AND json_extract(context_json, '$.spot_checks') IS NOT NULL LIMIT 1",
+            (run_id,),
+        ).fetchone() is not None
+
+
+def _resolve_effective_db(prefix, spot_db):
+    # Match RunnerConfig.from_env precedence:
+    # --db > OMB_RUNNER_DB > --state-dir/runner.sqlite3 > OMB_RUNNER_STATE_DIR/runner.sqlite3 > default.
+    explicit_db = _option_value(prefix, "--db")
+    explicit_state_dir = _option_value(prefix, "--state-dir")
+    env_db = os.environ.get("OMB_RUNNER_DB") or None
+    env_state_dir = os.environ.get("OMB_RUNNER_STATE_DIR") or None
+    if explicit_db:
+        return Path(explicit_db)
+    if env_db:
+        return Path(env_db)
+    if explicit_state_dir:
+        return Path(explicit_state_dir) / "runner.sqlite3"
+    if env_state_dir:
+        return Path(env_state_dir) / "runner.sqlite3"
+    return spot_db
 
 
 def _is_spot_follow_up(args, spot_db):
@@ -65,12 +139,8 @@ def _is_spot_follow_up(args, spot_db):
     run_id = _option_value(args[index + 1:], "--run-id")
     if not run_id:
         return False
-    prefix = args[:index]
-    explicit_db = _option_value(prefix, "--db")
-    state_dir = _option_value(prefix, "--state-dir")
-    if state_dir and not explicit_db:
-        explicit_db = os.environ.get("OMB_RUNNER_DB") or str(Path(state_dir) / "runner.sqlite3")
-    if explicit_db and Path(explicit_db).resolve() != spot_db.resolve():
+    effective_db = _resolve_effective_db(args[:index], spot_db)
+    if effective_db.resolve() != spot_db.resolve():
         return False
     return _known_run(spot_db, run_id)
 
@@ -89,10 +159,13 @@ def main(argv=None):
     forwarded = args[len(wrapper) + 1:]
     flags = _before_separator(forwarded)
     explicit_spot = _has_flag(flags, "--spot-checks")
-    if explicit_spot and _has_flag(flags, "--vm"):
+    explicit_vm = _has_flag(flags, "--vm")
+    if explicit_spot and explicit_vm:
         parser.error("--spot-checks cannot be combined with --vm")
     try:
-        if explicit_spot or _is_spot_follow_up(flags, options.spot_db):
+        if explicit_vm:
+            executable = options.legacy_cli
+        elif explicit_spot or _is_spot_follow_up(flags, options.spot_db):
             executable = options.spot_cli
             forwarded = [arg for arg in flags if arg != "--local"] + forwarded[len(flags):]
         else:

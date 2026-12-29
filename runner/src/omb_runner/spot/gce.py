@@ -41,6 +41,10 @@ class Capacity(Unavailable):
     """Creation explicitly failed because this zone is out of capacity."""
 
 
+class CreateRejected(Unavailable):
+    """Creation or start was explicitly rejected; no VM was created or billed."""
+
+
 class Lost(Unavailable):
     """The specific Spot instance has disappeared or stopped."""
 
@@ -157,6 +161,38 @@ def _ssh_identity_failure(stderr):
     ))
 
 
+_UNCERTAIN_CREATE_RE = re.compile(
+    r"timeout|timed out|deadline|unavailable|internal error|service unavailable|"
+    r"\b50[0-9]\b|connection|reset by peer|broken pipe|\beof\b|network|"
+    r"already exists|ALREADY_EXISTS|unknown error|rate limit|temporary",
+    re.IGNORECASE,
+)
+
+_DEFINITE_CREATE_REJECTION_RE = re.compile(
+    r"permission[_ ]denied|forbidden|not authorized|required .* permission|"
+    r"does not have permission|quota.*exceeded|QUOTA_EXCEEDED|"
+    r"INVALID_ARGUMENT|invalid value for field|invalid parameter|"
+    r"was not found|NOT_FOUND|BILLING_DISABLED|billing .* not enabled|"
+    r"constraints/[^\s]+ violated|violates organization policy",
+    re.IGNORECASE,
+)
+
+
+def _create_rejected_error(diagnostic: str) -> bool:
+    if _UNCERTAIN_CREATE_RE.search(diagnostic):
+        return False
+    return bool(_DEFINITE_CREATE_REJECTION_RE.search(diagnostic))
+
+
+def _remaining_timeout(limit: float, deadline: float | None) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Unavailable("worker batch deadline exceeded")
+    return min(limit, remaining)
+
+
 def _create_capacity_error(diagnostic, zone, resource_zone):
     if re.search(r"permission[_ ]denied|forbidden|not authorized|required .* permission",
                  diagnostic, re.IGNORECASE):
@@ -208,6 +244,7 @@ class Worker:
         self.reused = self.retained = False
         self.host_key = None
         self.deadline = 0
+        self._batch_deadline = None
 
     @classmethod
     def restore(cls, policy, item):
@@ -238,6 +275,9 @@ class Worker:
             normalized = " ".join(error.split())
             if action == "create" and _create_capacity_error(normalized, self.zone, zone):
                 raise Capacity("Spot capacity unavailable")
+            if (action == "create" or (not self.spot and action == "start")) and _create_rejected_error(normalized):
+                # Never persist SDK diagnostics that could contain operator data.
+                raise CreateRejected(f"gcloud {action} failed in {self.zone} (exit {result.returncode})")
             if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
                 return []
             if (action in ("describe", "delete", "get-guest-attributes") and self.spot
@@ -273,7 +313,7 @@ class Worker:
         self.instance_id = vm["id"]
         return vm
 
-    def _create(self, directory: Path, duration: int):
+    def _create(self, directory: Path, duration: int, *, deadline: float | None = None):
         pubkey = self.policy.read_public_key()
         metadata = directory / "keys"
         metadata.write_text(f"{self.policy.user}:ssh-ed25519 {pubkey} {self.policy.user}\n")
@@ -285,7 +325,8 @@ class Worker:
             "--boot-disk-type=pd-balanced", "--boot-disk-size=30GB", "--boot-disk-auto-delete",
             "--no-service-account", "--no-scopes", "--labels=omb-attempt=" + self.token,
             "--metadata=block-project-ssh-keys=TRUE,enable-guest-attributes=TRUE",
-            "--metadata-from-file=ssh-keys=" + str(metadata), timeout=120,
+            "--metadata-from-file=ssh-keys=" + str(metadata),
+            timeout=_remaining_timeout(120, deadline),
         )
 
         if isinstance(created, list) and len(created) == 1 and created[0].get("id"):
@@ -294,12 +335,12 @@ class Worker:
                 raise Unavailable("unexpected GCE instance identity or configuration")
             self.instance_id = instance_id
 
-    def _host_key(self):
+    def _host_key(self, *, timeout=30):
         if not self.spot:
             return self.policy.standard_key
         if self.host_key:
             return self.host_key
-        attributes = self._gcloud("get-guest-attributes", "--query-path=hostkeys/")
+        attributes = self._gcloud("get-guest-attributes", "--query-path=hostkeys/", timeout=timeout)
         for item in attributes:
             if (isinstance(item, dict) and item.get("namespace") == "hostkeys"
                     and item.get("key") == "ssh-ed25519"):
@@ -325,11 +366,13 @@ class Worker:
             if self._running(timeout=CONFIRM_TIMEOUT)["status"] != "RUNNING":
                 return
 
-    def _ready(self, directory: Path):
-        deadline = time.monotonic() + BOOT_SECONDS
-        while time.monotonic() < deadline:
-            vm = self._running()
-            if vm["status"] == "RUNNING" and (key := self._host_key()):
+    def _ready(self, directory: Path, *, deadline: float | None = None):
+        ready_deadline = time.monotonic() + BOOT_SECONDS
+        if deadline is not None:
+            ready_deadline = min(ready_deadline, deadline)
+        while time.monotonic() < ready_deadline:
+            vm = self._running(timeout=_remaining_timeout(30, ready_deadline))
+            if vm["status"] == "RUNNING" and (key := self._host_key(timeout=_remaining_timeout(30, ready_deadline))):
                 address = ipaddress.IPv4Address(vm["networkInterfaces"][0]["accessConfigs"][0]["natIP"])
                 hosts = directory / "hosts"
                 hosts.write_text(f"omb-{self.instance_id} {key}\n")
@@ -342,12 +385,12 @@ class Worker:
                     f"{self.policy.user}@{address}",
                 ]
                 try:
-                    probe = _call([*self.ssh, "true"], timeout=15)
+                    probe = _call([*self.ssh, "true"], timeout=_remaining_timeout(15, ready_deadline))
                 except subprocess.TimeoutExpired as exc:
                     if _ssh_identity_failure(exc.stderr):
                         raise Unavailable("SSH host identity or authentication failed") from None
                     if self.spot:
-                        self._running()  # raises Lost if VM disappeared/stopped during boot
+                        self._running(timeout=_remaining_timeout(30, ready_deadline))  # raises Lost if VM disappeared/stopped during boot
                 else:
                     if not probe.returncode:
                         self.host_key = key
@@ -355,52 +398,60 @@ class Worker:
                     if _ssh_identity_failure(probe.stderr):
                         raise Unavailable("SSH host identity or authentication failed")
                     if self.spot and probe.returncode == 255:
-                        self._running()
-            remaining = deadline - time.monotonic()
+                        self._running(timeout=_remaining_timeout(30, ready_deadline))
+            remaining = ready_deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(3, remaining))
         raise Unavailable(f"worker unavailable during startup in {self.zone}")
 
     @contextmanager
-    def open(self, duration: int, snapshot_size: int):
+    def open(self, duration: int, snapshot_size: int, *, deadline: float | None = None):
         created_or_reused = self.reused
+        batch_deadline = time.monotonic() + duration if deadline is None else deadline
+        self._batch_deadline = batch_deadline
         try:
             with tempfile.TemporaryDirectory(prefix="omb-gce-") as scratch:
                 directory = Path(scratch)
                 if self.spot and not self.reused:
                     lifetime = worker_lifetime(self.policy, duration)
                     self.deadline = int(time.time()) + lifetime
-                    self._create(directory, lifetime)
+                    self._create(directory, lifetime, deadline=batch_deadline)
                     created_or_reused = True
                 elif not self.spot:
-                    status = self._describe()["status"]
+                    status = self._describe(timeout=_remaining_timeout(30, batch_deadline))["status"]
                     if status == "TERMINATED":
-                        self._gcloud("start", timeout=120)
+                        self._gcloud("start", timeout=_remaining_timeout(120, batch_deadline))
                     elif status != "RUNNING":
                         raise Unavailable("standard worker unavailable")
-                self._ready(directory)
+                self._ready(directory, deadline=batch_deadline)
                 if self.spot:
                     yield self
                 else:
+                    remaining_guest = batch_deadline - time.monotonic()
+                    if remaining_guest <= 0:
+                        raise Unavailable("worker batch deadline exceeded")
+                    guest_duration = max(1, int(remaining_guest))
                     entrypoint = (
                         "execute_batch(wait_group, terminate_process_group, open_lock_file, "
-                        f"{snapshot_size}, {duration})"
+                        f"{snapshot_size}, {guest_duration})"
                     )
                     remote = "python3 -I -c " + shlex.quote(_guest_program(entrypoint))
                     with _connect([*self.ssh, remote]) as transport:
                         self.batch = transport
                         try:
-                            ready = transport.transfer(b"", time.monotonic() + TRANSFER_SECONDS,
-                                                       count=len(BATCH_READY))
+                            handshake_deadline = time.monotonic() + _remaining_timeout(TRANSFER_SECONDS, batch_deadline)
+                            ready = transport.transfer(b"", handshake_deadline, count=len(BATCH_READY))
                             if ready != BATCH_READY:
                                 raise Unavailable("invalid standard batch handshake")
                             yield self
-                            result = transport.finish(time.monotonic() + TRANSFER_SECONDS)
+                            finish_deadline = time.monotonic() + _remaining_timeout(TRANSFER_SECONDS, batch_deadline)
+                            result = transport.finish(finish_deadline)
                             if result.returncode or result.stdout:
                                 raise Unavailable("standard batch did not close cleanly")
                         finally:
                             self.batch = None
         finally:
+            self._batch_deadline = None
             if self.spot and created_or_reused and not self.retained:
                 self.delete_spot()
 
@@ -434,20 +485,22 @@ class Worker:
                         break
             raise
 
-    def check(self, command, snapshot, env, timeout, attempt_id):
+    def check(self, command, snapshot, env, timeout, attempt_id, *, deadline: float | None = None):
         request = {"id": attempt_id, "command": command, "timeout": timeout, "env": env,
                    "standard": not self.spot,
                    "snapshot": hashlib.sha256(snapshot).hexdigest()}
         payload = json.dumps(request).encode() + b"\n" + snapshot
+        batch_deadline = self._batch_deadline if deadline is None else deadline
+        check_timeout = _remaining_timeout(timeout + TRANSFER_SECONDS, batch_deadline)
         try:
             if not self.spot:
-                deadline = time.monotonic() + timeout + TRANSFER_SECONDS
-                size = int.from_bytes(self.batch.transfer(payload, deadline, count=4), "big")
+                check_deadline = time.monotonic() + check_timeout
+                size = int.from_bytes(self.batch.transfer(payload, check_deadline, count=4), "big")
                 if not 0 < size <= MAX_RESULT_BYTES:
                     raise Unavailable("invalid standard batch result size")
-                return _decode(self.batch.transfer(b"", deadline, count=size), request)
+                return _decode(self.batch.transfer(b"", check_deadline, count=size), request)
             remote = "python3 -I -c " + shlex.quote(_guest_program())
-            proc = _call([*self.ssh, remote], data=payload, timeout=timeout + TRANSFER_SECONDS)
+            proc = _call([*self.ssh, remote], data=payload, timeout=check_timeout)
         except subprocess.TimeoutExpired as exc:
             if self.spot and not _ssh_identity_failure(exc.stderr):
                 self._confirm_loss()

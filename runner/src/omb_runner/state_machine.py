@@ -152,6 +152,155 @@ def _path_in_allowed_writes(rel_path: str, write_paths: list[str]) -> bool:
     return False
 
 
+def _needs_lease_renewal(ctx: dict) -> bool:
+    return os.environ.get("OMB_VM_CAPACITY") == "1" or (
+        bool(ctx.get("spot_checks")) and not ctx.get("dry_run")
+    )
+
+
+def _git_ls_tree_entry(repo: str, revision: str, rel_path: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", repo, "ls-tree", "-z", revision, "--", rel_path],
+        env=repo_profile.clean_git_env(), timeout=30,
+    ).split(b"\0", 1)[0]
+
+
+def _expand_write_scope_paths(repo: str, base_sha: str, write_paths: list[str]) -> list[str] | None:
+    """Expand directory write_paths to tracked files at base_sha for policy preview and matching."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    root = Path(repo)
+    for raw in write_paths:
+        wp = PurePosixPath(raw).as_posix()
+        if wp not in seen:
+            seen.add(wp)
+            expanded.append(wp)
+        if wp == ".":
+            is_dir_in_git = True
+        else:
+            try:
+                info = _git_ls_tree_entry(repo, base_sha, wp)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if info:
+                is_dir_in_git = info.startswith(b"040000 tree ")
+            else:
+                is_dir_in_git = (root / wp).is_dir() and not (root / wp).is_symlink()
+        if not is_dir_in_git:
+            continue
+        try:
+            args = ["git", "--no-optional-locks", "-C", repo, "ls-tree", "-r", "--name-only", "-z", base_sha]
+            if wp != ".":
+                args.extend(["--", wp])
+            out = subprocess.check_output(args, env=repo_profile.clean_git_env(), timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        for raw_entry in out.split(b"\0"):
+            if not raw_entry:
+                continue
+            entry = os.fsdecode(raw_entry)
+            if entry not in seen:
+                seen.add(entry)
+                expanded.append(entry)
+    return expanded
+
+
+def _check_write_scope(
+    repo_root: str,
+    base_sha: str,
+    head_sha: str | None,
+    write_paths: list[str],
+    status_changes: list[dict],
+) -> tuple[list[str], dict | None]:
+    """Check uncommitted status changes and committed base..head changes against write_paths."""
+    unexpected: list[str] = []
+    for entry in status_changes:
+        p = entry.get("path")
+        if p and not _path_in_allowed_writes(p, write_paths):
+            unexpected.append(p)
+        orig = entry.get("original_path")
+        if orig and not _path_in_allowed_writes(orig, write_paths):
+            unexpected.append(orig)
+    if head_sha and base_sha and head_sha != base_sha:
+        try:
+            committed = collect_changed_paths(repo_root, base_sha, head_sha)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return sorted(set(unexpected)), {
+                "gate": "write_scope",
+                "reason": "committed_scope_unverified",
+                "base_sha": base_sha,
+                "head": head_sha,
+                "error": str(exc)[:300],
+            }
+        for p in committed:
+            if p and not _path_in_allowed_writes(p, write_paths):
+                unexpected.append(p)
+    unexpected_sorted = sorted(set(unexpected))
+    if unexpected_sorted:
+        return unexpected_sorted, {
+            "gate": "write_scope",
+            "reason": "unexpected_modified_paths",
+            "paths": unexpected_sorted,
+        }
+    return [], None
+
+
+def _resolve_verify_files_paths(
+    repo_root: str,
+    base_sha: str,
+    verify_rev: str,
+    write_paths: list[str],
+    status_changes: list[dict],
+) -> tuple[list[str], str | None]:
+    """Resolve file-only paths for verify-files, expanding directory write_paths to changed files."""
+    root = Path(repo_root)
+    dir_scopes: list[str] = []
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in write_paths:
+        wp = PurePosixPath(raw).as_posix()
+        if wp == ".":
+            dir_scopes.append(wp)
+            continue
+        try:
+            info = _git_ls_tree_entry(repo_root, verify_rev, wp)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], str(exc)[:300]
+        if info.startswith(b"040000 tree ") or (not info and (root / wp).is_dir() and not (root / wp).is_symlink()):
+            dir_scopes.append(wp)
+        elif wp not in seen:
+            seen.add(wp)
+            resolved.append(wp)
+    if not dir_scopes:
+        return resolved, None
+    candidates: set[str] = set()
+    if base_sha and verify_rev != base_sha:
+        try:
+            candidates.update(collect_changed_paths(repo_root, base_sha, verify_rev))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return [], str(exc)[:300]
+    for entry in status_changes:
+        for key in ("path", "original_path"):
+            val = entry.get(key)
+            if val:
+                candidates.add(PurePosixPath(val).as_posix())
+    for p in sorted(candidates):
+        if p in seen or not _path_in_allowed_writes(p, dir_scopes):
+            continue
+        try:
+            info = _git_ls_tree_entry(repo_root, verify_rev, p)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], str(exc)[:300]
+        if info.split(b" ", 1)[0] in (b"100644", b"100755"):
+            seen.add(p)
+            resolved.append(p)
+        elif (root / p).exists() or (root / p).is_symlink():
+            # Keep untracked, symlink, or non-regular entries so verify-files rejects them.
+            seen.add(p)
+            resolved.append(p)
+    return resolved, None
+
+
 ESCALATE_FROM_RETRY = 2  # from the 2nd gate-failure retry, prefer a stronger exec profile
 LIGHT_FIX_MAX_SHOULD_FIX = 2  # <= 2 SHOULD_FIX (with 0 BLOCKER) qualifies for lightweight fix routing
 LIGHT_FIX_TARGET_TIER = 2  # Tier-2 coding worker target when downgrading mechanical/light Tier-3 fixes
@@ -436,8 +585,8 @@ def start_run(
             if not resolved_review_base_sha:
                 raise RunnerError(f"invalid_review_base:{clean_review_base}")
         policy_base_sha = resolved_review_base_sha or base_sha
-        paths = [PurePosixPath(path).as_posix() for path in task.get("write_paths", [])]
-        if stage == "pr":
+        paths = _expand_write_scope_paths(target_repo, policy_base_sha, task.get("write_paths", []))
+        if stage == "pr" and paths is not None:
             branch_paths = _policy_paths(target_repo, policy_base_sha)
             paths = [*paths, *branch_paths] if branch_paths is not None else None
         verification_plan = _verification_plan(
@@ -1634,7 +1783,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             workload=capacity.workload(run, coding=True),
             on_spawn=worker_started if saved else None,
             step_name="exec",
-            renew_leases=renew_leases if os.environ.get("OMB_VM_CAPACITY") == "1" else None,
+            renew_leases=renew_leases if _needs_lease_renewal(ctx) else None,
             repo_root=run["repo_root"],
             executor=cand["executor"],
             model=cand["model"],
@@ -2360,6 +2509,28 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     )
     if policy is None and not commands and not invariant_rules:
         return None
+    # Never reserve money or ship source to Spot when candidate changes escape write_paths.
+    if ctx.get("spot_checks") and not ctx.get("review_only"):
+        _unexpected, scope_failure = _check_write_scope(
+            run["repo_root"], run["base_sha"], snapshot["head"],
+            ctx["task_snapshot"].get("write_paths", []), snapshot.get("changes", []),
+        )
+        if scope_failure is not None:
+            evidence = {
+                "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
+                "fingerprint": fingerprint, "results": [], "failures": [scope_failure],
+                "invariant_results": [], "warnings": [],
+            }
+            ctx["verification_preflight"] = evidence
+            return store.commit_step(
+                conn, run_id, next_state="GATING", reason="policy_preflight_failed",
+                context=ctx, now=int(now_fn()),
+                attempt_record=store.AttemptRecord(
+                    step_name="verify:preflight", attempt=number, status="blocked",
+                    exit_code=1, started_at=now, finished_at=int(now_fn()),
+                    result_json=evidence,
+                ),
+            )
     # Python imports can otherwise create untracked files during the check.
     preflight_env = {"PYTHONDONTWRITEBYTECODE": "1"}
     try:
@@ -2411,7 +2582,7 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec):
 
 
 def _guard_verifier_leases(conn, config, run, keys, now_fn):
-    if not keys or os.environ.get("OMB_VM_CAPACITY") != "1":
+    if not keys or not _needs_lease_renewal(run["context"]):
         return config
     owner_thread = threading.get_ident()
     database = conn.execute("PRAGMA database_list").fetchone()[2]
@@ -2519,7 +2690,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
 
     task_keys = []
-    if not ctx.get("review_only") and os.environ.get("OMB_VM_CAPACITY") == "1":
+    if not ctx.get("review_only") and _needs_lease_renewal(ctx):
         task = ctx["task_snapshot"]
         task_keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
         config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
@@ -3070,17 +3241,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         cur_sha = res_st["head"]
         status_changes = list(res_st.get("changes", []))
         unexpected = []
+        scope_failure = None
         if not review_only:
-            for entry in status_changes:
-                p = entry.get("path")
-                if p and not _path_in_allowed_writes(p, task["write_paths"]):
-                    unexpected.append(p)
-                orig = entry.get("original_path")
-                if orig and not _path_in_allowed_writes(orig, task["write_paths"]):
-                    unexpected.append(orig)
+            unexpected, scope_failure = _check_write_scope(
+                run["repo_root"], run["base_sha"], cur_sha, task["write_paths"], status_changes,
+            )
         gate_checks["repo_status"] = {"head": cur_sha, "dirty": res_st.get("dirty"), "unexpected_paths": unexpected}
-        if unexpected:
-            failures.append({"gate": "write_scope", "reason": "unexpected_modified_paths", "paths": sorted(set(unexpected))})
+        if scope_failure is not None:
+            failures.append(scope_failure)
 
     # 2. Check clean commit requirement & verify committed write_paths bytes match working tree
     profile = None
@@ -3130,21 +3298,30 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         verify_rev = cur_sha
 
     if verify_rev and task["write_paths"]:
-        rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, task["write_paths"])
-        gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
-        if rc_vf != 0:
+        verify_paths, vf_resolve_err = _resolve_verify_files_paths(
+            run["repo_root"], run["base_sha"], verify_rev, task["write_paths"], status_changes,
+        )
+        if vf_resolve_err is not None:
+            gate_checks["verify_files"] = {"error": vf_resolve_err}
             failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
-        elif require_clean_commit:
-            resolved_rev = (vf_out or {}).get("result", {}).get("revision")
-            if resolved_rev and resolved_rev != cur_sha:
-                failures.append({
-                    "gate": "clean_commit",
-                    "reason": "commit_sha_mismatch_head",
-                    "commit_sha": verify_rev,
-                    "head": cur_sha,
-                })
-                if "clean_commit" in gate_checks:
-                    gate_checks["clean_commit"]["passed"] = False
+        elif not verify_paths:
+            gate_checks["verify_files"] = {"status": "ok", "skipped": "no_modified_regular_files", "revision": verify_rev}
+        else:
+            rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, verify_paths)
+            gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
+            if rc_vf != 0:
+                failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
+            elif require_clean_commit:
+                resolved_rev = (vf_out or {}).get("result", {}).get("revision")
+                if resolved_rev and resolved_rev != cur_sha:
+                    failures.append({
+                        "gate": "clean_commit",
+                        "reason": "commit_sha_mismatch_head",
+                        "commit_sha": verify_rev,
+                        "head": cur_sha,
+                    })
+                    if "clean_commit" in gate_checks:
+                        gate_checks["clean_commit"]["passed"] = False
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
@@ -3154,6 +3331,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if (preflight["candidate_sha"] != cur_sha
                 or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+    elif ctx.get("spot_checks") and any(f.get("gate") == "write_scope" for f in failures):
+        verify_results = []
     else:
         try:
             verify_results, command_failures = _run_plan_commands(

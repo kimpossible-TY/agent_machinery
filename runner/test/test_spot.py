@@ -916,6 +916,434 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(done["spot_report"]["revision"], self.git("rev-parse", "HEAD"))
         self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER), (A, OTHER)])
 
+    def test_committed_out_of_scope_changes_fail_before_spot_reservation_or_transfer(self):
+        from omb_runner.adapters import CliResult
+
+        def coder(request, config):
+            (self.repo / "marker").write_text("ok")
+            (self.repo / "outside.txt").write_text("escape")
+            self.git("add", "marker", "outside.txt")
+            self.git("commit", "-qm", "Commit outside write_paths")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["marker", "outside.txt"],
+                                 "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        # Without verification_policy (gating path)
+        rc, result = self.start_worker(coder, [CHECK], "--max-retries", "0", "--spot-checks", "normal")
+        self.assertEqual(rc, 1, result)
+        self.assertEqual(result["gate_summary"]["checks"]["repo_status"]["unexpected_paths"], ["outside.txt"])
+        self.assertTrue(any(f.get("gate") == "write_scope" for f in result["gate_summary"]["failures"]))
+        self.assertFalse(self.cloud.actions)
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_committed_out_of_scope_changes_fail_in_preflight_before_spot_reservation(self):
+        from omb_runner.adapters import CliResult
+
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "agy-neon-high",
+                "stages": {
+                    "slice": {"test_commands": [CHECK]},
+                    "pr": {"test_commands": [CHECK]},
+                    "merge": {"test_commands": [CHECK]},
+                },
+            }
+        }))
+        self.git("add", ".omb-runner.json")
+        self.git("commit", "-qm", "Add policy")
+        self.sha = self.git("rev-parse", "HEAD")
+
+        def coder(request, config):
+            (self.repo / "marker").write_text("ok")
+            (self.repo / "outside.txt").write_text("escape")
+            self.git("add", "marker", "outside.txt")
+            self.git("commit", "-qm", "Commit outside write_paths")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["marker", "outside.txt"],
+                                 "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        with patch.object(spot, "run_checks", side_effect=AssertionError("must not call Spot")):
+            rc, result = self.start_worker(
+                coder, ["git diff --check"], "--max-retries", "0", "--stage", "slice", "--spot-checks", "normal",
+            )
+        self.assertEqual(rc, 1, result)
+        self.assertEqual(result["gate_summary"]["checks"]["repo_status"]["unexpected_paths"], ["outside.txt"])
+        self.assertFalse(self.cloud.actions)
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_directory_write_path_expands_preview_commit_instruction_and_verify_files(self):
+        from omb_runner.adapters import CliResult
+        from test_state_machine import _seed_readiness
+
+        (self.repo / "runner/src/omb_runner").mkdir(parents=True)
+        store_py = self.repo / "runner/src/omb_runner/store.py"
+        store_py.write_text("# initial\n")
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "agy-neon-high",
+                "stages": {
+                    "slice": {
+                        "test_commands": ["git diff --check"],
+                        "rules": [{
+                            "name": "runner store rule",
+                            "when_paths": ["runner/src/omb_runner/store.py"],
+                            "test_commands": [CHECK, OTHER],
+                        }],
+                    },
+                    "pr": {"test_commands": ["git diff --check"]},
+                    "merge": {"test_commands": ["git diff --check"]},
+                },
+            }
+        }))
+        self.settings["local_commands"] = ["git diff --check"]
+        self.write("spot.json", self.settings)
+        self.git("add", ".")
+        self.git("commit", "-qm", "Add directory and policy")
+        self.sha = self.git("rev-parse", "HEAD")
+
+        task = dict(task_id="T1", title="Edit runner", goal="Update store",
+                    acceptance=["Updated"], write_paths=["runner"], read_paths=[],
+                    resources=[], required_tools=["repository", "shell"], environment="local",
+                    role="worker", requested_profile="agy-neon-high",
+                    depends_on=[], verification=["git diff --check"])
+        plan = self.home / "plan-dir.json"
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="dir-test", project_root=str(self.repo),
+                                        goal="Test dir scope", tasks=[task])))
+        readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+
+        out_preview = io.StringIO()
+        with redirect_stdout(out_preview):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--stage", "slice", "--preview-policy", "--spot-checks", "normal",
+            ], now_fn=lambda: 1000)
+        self.assertEqual(rc, 0)
+        preview = json.loads(out_preview.getvalue())
+        self.assertIn(CHECK, preview["verification_plan"]["test_commands"])
+        self.assertIn(OTHER, preview["verification_plan"]["test_commands"])
+        self.assertEqual(preview["spot_preview"]["status"], "preview")
+        self.assertEqual(
+            [c["target"] for c in preview["spot_preview"]["commands"]],
+            ["local", "spot", "spot"],
+        )
+
+        prompts = []
+        vf_calls = []
+        real_vf = state_machine.integrations.verify_files
+
+        def spy_vf(config, repo_root, revision, paths):
+            vf_calls.append(list(paths))
+            return real_vf(config, repo_root, revision, paths)
+
+        def coder(request, config):
+            prompts.append(request.prompt)
+            store_py.write_text("# updated\n")
+            self.git("add", "runner/src/omb_runner/store.py")
+            self.git("commit", "-qm", "Update store")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed",
+                                 "changed_files": ["runner/src/omb_runner/store.py"],
+                                 "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        out_run = io.StringIO()
+        with (redirect_stdout(out_run),
+              patch.object(state_machine, "run_cli", side_effect=coder),
+              patch.object(state_machine.integrations, "verify_files", side_effect=spy_vf)):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--stage", "slice", "--authorize", "--run-id", "dirrun", "--spot-checks", "normal",
+            ], now_fn=lambda: 1000)
+        done = json.loads(out_run.getvalue())
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        self.assertIn("커밋 필수 규칙(require_clean_commit)", prompts[0])
+        self.assertEqual(vf_calls, [["runner/src/omb_runner/store.py"]])
+
+    def test_standard_batch_shares_one_deadline_across_start_ready_handshake_check_and_finish(self):
+        cfg = policy.Policy.read(str(self.repo))
+        duration = spot._duration(1, 10)  # 490s
+        clock = [1000.0]
+        timeouts = {}
+
+        def fake_monotonic():
+            return clock[0]
+
+        class FakeTransport:
+            def __init__(self):
+                self.stderr = bytearray()
+
+            def transfer(self, data, deadline, *, count=None):
+                if count == len(gce.BATCH_READY):
+                    timeouts["handshake"] = deadline - clock[0]
+                    clock[0] += 50.0
+                    return gce.BATCH_READY
+                if count == 4:
+                    timeouts["check_hdr"] = deadline - clock[0]
+                    clock[0] += 80.0
+                    return (1).to_bytes(4, "big")
+                return b"x"
+
+            def finish(self, deadline, data=b""):
+                timeouts["finish"] = deadline - clock[0]
+                return subprocess.CompletedProcess([], 0, b"", b"")
+
+        @contextmanager
+        def fake_connect(_argv):
+            yield FakeTransport()
+
+        def fake_call(argv, *, timeout, data=b""):
+            if argv[0] == "gcloud" and argv[3] == "describe":
+                timeouts["describe"] = timeout
+                clock[0] += 10.0
+                vm = {"name": cfg.standard, "zone": B, "machineType": gce.MACHINE_TYPE,
+                      "id": cfg.standard_id, "status": "TERMINATED", "scheduling": {},
+                      "networkInterfaces": [{"accessConfigs": [{"natIP": "127.0.0.1"}]}]}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(vm).encode(), b"")
+            if argv[0] == "gcloud" and argv[3] == "start":
+                timeouts["start"] = timeout
+                clock[0] += 120.0
+                return subprocess.CompletedProcess(argv, 0, b"null", b"")
+            if argv[0] == "ssh" and argv[-1] == "true":
+                timeouts["probe"] = timeout
+                clock[0] += 15.0
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            raise AssertionError(argv)
+
+        # After describe(10)+start(120)+ready-describe(10)+probe(15)+handshake(50)+check(80),
+        # remaining budget must be strictly bounded by 490 - elapsed!
+        def fake_call_running(argv, *, timeout, data=b""):
+            if argv[0] == "gcloud" and argv[3] == "describe":
+                status = "TERMINATED" if "start" not in timeouts else "RUNNING"
+                if status == "RUNNING":
+                    timeouts["ready_describe"] = timeout
+                    clock[0] += 160.0
+                else:
+                    timeouts["describe"] = timeout
+                    clock[0] += 10.0
+                vm = {"name": cfg.standard, "zone": B, "machineType": gce.MACHINE_TYPE,
+                      "id": cfg.standard_id, "status": status, "scheduling": {},
+                      "networkInterfaces": [{"accessConfigs": [{"natIP": "127.0.0.1"}]}]}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(vm).encode(), b"")
+            return fake_call(argv, timeout=timeout, data=data)
+
+        worker = gce.Worker(cfg, B)
+        batch_deadline = clock[0] + duration
+        with (patch.object(gce, "_call", fake_call_running),
+              patch.object(gce, "_connect", fake_connect),
+              patch.object(gce.time, "monotonic", fake_monotonic)):
+            with worker.open(duration, 10, deadline=batch_deadline):
+                self.assertEqual(timeouts["describe"], 30)
+                self.assertEqual(timeouts["start"], 120)
+                self.assertEqual(timeouts["ready_describe"], 30)
+                # 10 + 120 + 160 = 290s elapsed, 200s left; probe cap is 15s
+                self.assertEqual(timeouts["probe"], 15)
+                # 305s elapsed -> 185s left; handshake cap is 120s
+                self.assertEqual(timeouts["handshake"], 120)
+                # After handshake (+50s -> 355s elapsed), 135s left -> check cap is 130s
+                with self.assertRaises(spot.Unavailable):
+                    worker.check(CHECK, b"data", {}, 10, "a1", deadline=batch_deadline)
+                self.assertLessEqual(timeouts["check_hdr"], min(130.0, duration - 355.0))
+                # After check (+80s -> 435s elapsed), finish gets <= 55s (NOT 120s!)
+            self.assertLessEqual(timeouts["finish"], duration - 435.0)
+
+        # Past deadline must fail immediately instead of granting another timeout window.
+        clock[0] = batch_deadline
+        with (patch.object(gce, "_call", fake_call_running),
+              patch.object(gce.time, "monotonic", fake_monotonic)):
+            with self.assertRaisesRegex(spot.Unavailable, "deadline exceeded"):
+                with worker.open(duration, 10, deadline=batch_deadline):
+                    pass
+
+    def test_explicit_create_rejection_settles_zero_while_uncertain_keeps_hold(self):
+        cfg = policy.Policy.read(str(self.repo))
+        self.cloud.fail[C, "create"] = "permission denied sensitive diagnostics"
+        with self.assertRaises(gce.CreateRejected) as error:
+            self.batch(CHECK)
+        self.assertNotIn("sensitive", str(error.exception))
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertEqual((cost, settled), (0, 1))
+
+        # Uncertain create failure (timeout / 503) must keep the hold unsettled.
+        cfg.ledger.unlink()
+        self.cloud.fail[C, "create"] = "503 Service Unavailable"
+        with self.assertRaises(spot.Unavailable) as unc:
+            self.batch(CHECK)
+        self.assertNotIsInstance(unc.exception, gce.CreateRejected)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 0)
+
+    def test_explicit_create_rejection_with_uncleaned_warm_keeps_hold(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        # Park warm A (not C) so zone C runs first, hits CreateRejected, and
+        # _execute's cleanup attempts warm.delete_spot() on unopened warm A.
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            row = json.loads(db.execute("SELECT data FROM idle").fetchone()[0])
+            row["zone"] = A
+            db.execute("UPDATE idle SET data=?", (json.dumps(row),))
+            db.commit()
+        self.cloud.fail[C, "create"] = "permission denied"
+        with patch.object(gce.Worker, "delete_spot", side_effect=spot.Unavailable("delete timeout")):
+            with self.assertRaisesRegex(spot.Unavailable, "delete timeout"):
+                with patch("time.time", return_value=1010):
+                    spot.run_checks(self.run_info, self.ctx, [OTHER], self.paths[:1], {}, 10)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            rows = db.execute("SELECT amount, settled FROM charges ORDER BY rowid").fetchall()
+        self.assertEqual(rows[-1][1], 0)
+        self.assertGreater(rows[-1][0], 0)
+
+    def test_standard_guest_terminates_group_on_controller_eof_after_stdout_closes(self):
+        locks = self.home / "Developer/agent_machinery/runner/state/locks"
+        locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = locks / "run-slot-0.lock"
+        pidfile = self.home / "child.pid"
+        data = snapshot.package(str(self.repo), self.sha)
+        # Close stdout in both parent shell and background child, keeping both alive.
+        py_code = f"import os, time; open({str(pidfile)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+        script = f"exec 1>&- 2>&-\n{shlex.quote(sys.executable)} -c {shlex.quote(py_code)} &\nwait\n"
+        request = {
+            "id": "eof-after-stdout", "command": script, "timeout": 20, "env": {},
+            "standard": True, "snapshot": __import__("hashlib").sha256(data).hexdigest(),
+        }
+        entry = f"execute_batch(wait_group, terminate_process_group, open_lock_file, {len(data)}, 30)"
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", gce._guest_program(entry)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            self.assertEqual(proc.stdout.read(len(gce.BATCH_READY)), gce.BATCH_READY)
+            proc.stdin.write(json.dumps(request).encode() + b"\n" + data)
+            proc.stdin.flush()
+            deadline = time.monotonic() + 5
+            while not pidfile.exists() or not pidfile.read_text().strip():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            child_pid = int(pidfile.read_text().strip())
+            # Give shell time to have closed stdout and stay waiting on child.
+            time.sleep(0.15)
+            start = time.monotonic()
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            self.assertLess(time.monotonic() - start, 5)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            with lock.open("rb") as stream:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+    def test_macos_spot_run_renews_worker_and_verifier_leases_without_vm_capacity(self):
+        from omb_runner.adapters import CliResult
+        from test_state_machine import _seed_readiness
+
+        env = dict(os.environ)
+        env.pop("OMB_VM_CAPACITY", None)
+        renew_results = []
+        verifier_guards = []
+
+        def coder(request, config):
+            self.assertIsNotNone(request.renew_leases)
+            renew_results.append(request.renew_leases(120))
+            (self.repo / "marker").write_text("ok")
+            self.git("add", "marker")
+            self.git("commit", "-qm", "Create marker")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["marker"],
+                                 "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        def verifier(request, config):
+            verifier_guards.append(config.verifier_lease_guard)
+            self.assertIsNotNone(config.verifier_lease_guard)
+            self.assertTrue(config.verifier_lease_guard(120))
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "role": "code-reviewer", "verdict": "pass", "findings": [],
+                                 "checked_sha": self.git("rev-parse", "HEAD"), "evidence": ["ok"],
+                                 "unverified_items": [], "next_action": None,
+                             })
+
+        def dispatch(request, config):
+            return coder(request, config) if request.step_name == "exec" else verifier(request, config)
+
+        task = dict(task_id="T1", title="Add file", goal="Create marker",
+                    acceptance=["Marker exists"], write_paths=["marker"], read_paths=[],
+                    resources=[], required_tools=["repository", "shell"], environment="local",
+                    role="worker", requested_profile="agy-neon-high",
+                    depends_on=[], verification=[CHECK])
+        plan = self.home / "plan-lease.json"
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="lease-test", project_root=str(self.repo),
+                                        goal="Test lease renewal", tasks=[task])))
+        readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+        out = io.StringIO()
+        with (patch.dict(os.environ, env, clear=True),
+              redirect_stdout(out),
+              patch.object(state_machine, "run_cli", side_effect=dispatch)):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--verify-role", "code-reviewer", "--authorize", "--run-id", "leaserun",
+                "--spot-checks", "normal",
+            ], now_fn=lambda: 1000)
+        done = json.loads(out.getvalue())
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(renew_results, [True])
+        self.assertEqual(len(verifier_guards), 1)
+
+        # Non-Spot macOS runs must keep renew_leases / verifier_lease_guard disabled.
+        seen_non_spot = []
+        def non_spot_coder(request, config):
+            seen_non_spot.append(request.renew_leases)
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["marker"],
+                                 "commit_sha": None, "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+        task["verification"] = ["true"]
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="lease-test-2", project_root=str(self.repo),
+                                        goal="Test non-spot lease", tasks=[task])))
+        out2 = io.StringIO()
+        with (patch.dict(os.environ, env, clear=True),
+              redirect_stdout(out2),
+              patch.object(state_machine, "run_cli", side_effect=non_spot_coder)):
+            rc2 = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--authorize", "--run-id", "nonspotrun",
+            ], now_fn=lambda: 1000)
+        self.assertEqual(rc2, 0, out2.getvalue())
+        self.assertEqual(seen_non_spot, [None])
+
     def start_dirty_worker(self, commands, *args):
         from omb_runner.adapters import CliResult
 
@@ -1688,16 +2116,22 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
             path.write_text(f"#!/bin/sh\nprintf '%s\\n' {name} \"$@\"\nexit {code}\n")
             path.chmod(0o700)
         with closing(sqlite3.connect(self.db)) as db:
-            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
-            db.execute("INSERT INTO runs VALUES (?)", ("known-spot",))
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, context_json TEXT NOT NULL)")
+            db.execute(
+                "INSERT INTO runs VALUES (?, ?)",
+                ("known-spot", json.dumps({"spot_checks": {"mode": "normal", "policy": "p"}})),
+            )
+            db.execute("INSERT INTO runs VALUES (?, ?)", ("ordinary-run", json.dumps({})))
+            db.execute("INSERT INTO runs VALUES (?, ?)", ("null-spot-run", json.dumps({"spot_checks": None})))
             db.commit()
         self.db.chmod(0o400)
 
-    def dispatch(self, *args, db=None):
+    def dispatch(self, *args, db=None, env=None):
         entry = Path(__file__).resolve().parents[1] / "bin/omb-spot-dispatch"
+        run_env = None if env is None else {**os.environ, **env}
         return subprocess.run([str(entry), "--spot-cli", str(self.spot_cli), "--legacy-cli", str(self.legacy_cli),
                                "--spot-db", str(db or self.db), "--", *args],
-                              cwd=self.home, capture_output=True, text=True, timeout=10)
+                              cwd=self.home, env=run_env, capture_output=True, text=True, timeout=10)
 
     def assert_delegated(self, result, backend, argv):
         self.assertEqual(result.returncode, {"spot": 19, "legacy": 17}[backend], result.stderr)
@@ -1734,7 +2168,10 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
             db.execute("PRAGMA wal_autocheckpoint=0")
             checkpointed = self.db.read_bytes()
-            db.execute("INSERT INTO runs VALUES (?)", ("only-in-wal",))
+            db.execute(
+                "INSERT INTO runs VALUES (?, ?)",
+                ("only-in-wal", json.dumps({"spot_checks": {"mode": "normal", "policy": "p"}})),
+            )
             db.commit()
             self.assertEqual(self.db.read_bytes(), checkpointed)
             self.assertTrue(all(path.is_file() for path in sidecars))
@@ -1743,6 +2180,85 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
         self.db.chmod(0o400)
         self.assert_delegated(self.dispatch(*argv), "spot", argv)
         self.assertFalse(any(path.exists() for path in sidecars))
+
+    def test_dispatch_reads_wal_only_after_crash_and_rejects_symlinks(self):
+        wal = Path(str(self.db) + "-wal")
+        shm = Path(str(self.db) + "-shm")
+        journal = Path(str(self.db) + "-journal")
+        self.db.chmod(0o600)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute(
+                "INSERT INTO runs VALUES (?, ?)",
+                ("wal-only-spot", json.dumps({"spot_checks": {"mode": "normal", "policy": "p"}})),
+            )
+            db.commit()
+            wal_bytes = wal.read_bytes()
+        wal.write_bytes(wal_bytes)
+        if shm.exists():
+            shm.unlink()
+        self.assertTrue(wal.is_file())
+        self.assertFalse(shm.exists())
+        argv = ["status", "--run-id", "wal-only-spot"]
+        self.assert_delegated(self.dispatch(*argv), "spot", argv)
+
+        # Clean up sidecars and verify symlink DB and sidecars (including dangling) are rejected.
+        for sidecar in (wal, shm, journal):
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink()
+        link_db = self.home / "link.sqlite3"
+        link_db.symlink_to(self.db)
+        res = self.dispatch("status", "--run-id", "known-spot", db=link_db)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("symlink", res.stderr)
+        for sidecar in (wal, shm, journal):
+            sidecar.symlink_to(self.home / "nonexistent")
+            res = self.dispatch("status", "--run-id", "known-spot")
+            self.assertEqual(res.returncode, 2, f"{sidecar.name}: {res.stderr}")
+            self.assertIn("symlink", res.stderr)
+            sidecar.unlink()
+
+    def test_dispatch_handles_vm_flag_env_db_precedence_and_shared_db(self):
+        # Explicit --vm (before or after subcommand, = or space) always routes to legacy.
+        for args in (
+            ["status", "--run-id", "known-spot", "--vm=legacy"],
+            ["status", "--run-id", "known-spot", "--vm", "legacy"],
+            ["--vm=legacy", "status", "--run-id", "known-spot"],
+            ["--vm", "legacy", "status", "--run-id", "known-spot"],
+        ):
+            with self.subTest(vm_args=args):
+                self.assert_delegated(self.dispatch(*args), "legacy", args)
+
+        # Ordinary runs in the same shared DB route to legacy.
+        for run_id in ("ordinary-run", "null-spot-run"):
+            args = ["status", "--run-id", run_id]
+            self.assert_delegated(self.dispatch(*args), "legacy", args)
+
+        # Match RunnerConfig.from_env precedence:
+        # --db > OMB_RUNNER_DB > --state-dir/runner.sqlite3 > OMB_RUNNER_STATE_DIR/runner.sqlite3 > default.
+        other_db = self.home / "other.sqlite3"
+        other_state = self.home / "other_state"
+        argv = ["status", "--run-id", "known-spot"]
+        self.assert_delegated(self.dispatch(*argv, env={"OMB_RUNNER_DB": str(other_db)}), "legacy", argv)
+        self.assert_delegated(self.dispatch(*argv, env={"OMB_RUNNER_STATE_DIR": str(other_state)}), "legacy", argv)
+        self.assert_delegated(
+            self.dispatch("--state-dir", str(other_state), *argv, env={"OMB_RUNNER_DB": str(self.db)}),
+            "spot", ["--state-dir", str(other_state), *argv],
+        )
+        self.assert_delegated(
+            self.dispatch("--db", str(other_db), *argv, env={"OMB_RUNNER_DB": str(self.db)}),
+            "legacy", ["--db", str(other_db), *argv],
+        )
+        named_state = self.home / "spot_state"
+        named_state.mkdir()
+        named_db = named_state / "runner.sqlite3"
+        named_db.write_bytes(self.db.read_bytes())
+        self.assert_delegated(
+            self.dispatch("--state-dir", str(named_state), *argv,
+                          db=named_db, env={"OMB_RUNNER_STATE_DIR": str(other_state)}),
+            "spot", ["--state-dir", str(named_state), *argv],
+        )
 
     def test_dispatch_ordinary_runs_and_unknown_ids_to_legacy_unchanged(self):
         for args in (["--local", "--db", "/custom db", "start", "--run-id", "known-spot"],

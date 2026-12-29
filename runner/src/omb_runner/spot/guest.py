@@ -186,16 +186,35 @@ def _check(header, wait_group, terminate_group, *, data=None, wait_interruptibly
                     # The host waits for our result before writing the next frame.
                     selector.register(sys.stdin.buffer, selectors.EVENT_READ)
                 with wait_interruptibly():
+                    stdout_open = True
                     while True:
+                        if not stdout_open and proc.poll() is not None:
+                            try:
+                                os.killpg(proc.pid, 0)
+                            except ProcessLookupError:
+                                code = proc.returncode
+                                break
+                            except PermissionError:
+                                pass
                         remaining = deadline - time.monotonic()
-                        if remaining <= 0 or not (events := selector.select(remaining)):
+                        if remaining <= 0:
                             raise subprocess.TimeoutExpired(proc.args, timeout)
+                        wait = remaining if stdout_open else min(remaining, 0.05)
+                        events = selector.select(wait)
+                        if not events:
+                            if stdout_open:
+                                raise subprocess.TimeoutExpired(proc.args, timeout)
+                            continue
                         if any(key.fd != fd for key, _ in events):
                             raise EOFError("standard batch connection closed during check")
                         chunk = os.read(fd, min(65536, MAX_LOG_BYTES + 1 - len(buf)))
                         if not chunk:
-                            code = wait_group(proc, max(0.0, deadline - time.monotonic()))
-                            break
+                            if not standard_batch:
+                                code = wait_group(proc, max(0.0, deadline - time.monotonic()))
+                                break
+                            selector.unregister(fd)
+                            stdout_open = False
+                            continue
                         buf.extend(chunk)
                         if len(buf) > MAX_LOG_BYTES:
                             raise ValueError("oversized check log")
