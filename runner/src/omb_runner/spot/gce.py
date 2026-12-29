@@ -77,12 +77,16 @@ class Worker:
         ], timeout=timeout)
         if result.returncode:
             error = result.stderr.decode(errors="replace")
-            if action == "create" and re.search(r"\bZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?\b", error):
+            zone = f"projects/{self.policy.project}/zones/{self.zone}"
+            if action == "create" and (
+                re.search(r"\b(?:ZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?|POOL_CAPACITY_INSUFFICIENT)\b", error)
+                or f"The zone '{zone}' does not have enough resources available" in " ".join(error.split())
+            ):
                 raise Capacity("Spot capacity unavailable")
             if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
                 return []
-            if (action == "describe" and self.spot and "was not found" in error
-                    and f"/zones/{self.zone}/instances/{self.name}'" in error):
+            if (action in ("describe", "delete") and self.spot
+                    and f"'{zone}/instances/{self.name}' was not found" in error):
                 raise Lost("Spot instance no longer exists")
             # Never persist SDK diagnostics that could contain operator data.
             raise Unavailable(f"gcloud {action} failed in {self.zone} (exit {result.returncode})")
@@ -109,15 +113,18 @@ class Worker:
         metadata = directory / "keys"
         metadata.write_text(f"{self.policy.user}:ssh-ed25519 {pubkey[1]} {self.policy.user}\n")
         _, project, _, _, image = self.policy.image.split("/")
-        self._gcloud(
+        created = self._gcloud(
             "create", "--machine-type=e2-standard-8", "--image=" + image, "--image-project=" + project,
             "--provisioning-model=SPOT", "--maintenance-policy=TERMINATE", "--no-restart-on-failure",
             "--instance-termination-action=DELETE", f"--max-run-duration={duration}s",
             "--boot-disk-type=pd-balanced", "--boot-disk-size=30GB", "--boot-disk-auto-delete",
             "--no-service-account", "--no-scopes", "--labels=omb-attempt=" + self.token,
-            "--metadata=block-project-ssh-keys=TRUE,enable-guest-attributes=TRUE,enable-oslogin=FALSE",
+            "--metadata=block-project-ssh-keys=TRUE,enable-guest-attributes=TRUE",
             "--metadata-from-file=ssh-keys=" + str(metadata), timeout=120,
         )
+
+        if isinstance(created, list) and len(created) == 1 and created[0].get("id"):
+            self.instance_id = str(created[0]["id"])
 
     def _host_key(self):
         if not self.spot:
@@ -179,14 +186,17 @@ class Worker:
             finally:
                 if self.spot:
                     try:
-                        self._describe()
+                        vm = self._describe()
+                        deleting = (vm["status"] == "STOPPING" and
+                                    vm["scheduling"].get("instanceTerminationAction") == "DELETE")
+                        if not deleting:
+                            self._gcloud("delete", timeout=120)
                     except Lost:
-                        pass
-                    else:
-                        self._gcloud("delete", timeout=120)
+                        pass  # GCE already removed our Spot VM during preemption.
 
     def check(self, command, snapshot, env, timeout, attempt_id):
         request = {"id": attempt_id, "command": command, "timeout": timeout, "env": env,
+                   "standard": not self.spot,
                    "snapshot": hashlib.sha256(snapshot).hexdigest()}
         payload = json.dumps(request).encode() + b"\n" + snapshot
         remote = "python3 -I -c " + shlex.quote(_guest_program())

@@ -443,7 +443,11 @@ def start_run(
             policy, stage, paths, verification_specs, policy_base_sha,
         )
         if preview_policy:
-            return {"status": "preview", "verification_plan": verification_plan}
+            commands = list(dict.fromkeys([*task.get("verification", []), *verification_plan["test_commands"]]))
+            return {
+                "status": "preview", "verification_plan": verification_plan,
+                **spot.preview(target_repo, spot_checks, stage, commands, config.default_gate_timeout_sec),
+            }
 
     context = _build_initial_context(
         target_repo=target_repo,
@@ -680,8 +684,10 @@ def start_review_run(
             policy, stage or "pr", paths, verification_specs, review_base_sha,
         )
         if preview_policy:
+            commands = list(dict.fromkeys([*(test_commands or []), *verification_plan["test_commands"]]))
             return {
                 "status": "preview", "verification_plan": verification_plan,
+                **spot.preview(target_repo, spot_checks, stage, commands, config.default_gate_timeout_sec),
                 **({"merge_candidate": merge_candidate} if merge_candidate else {}),
             }
 
@@ -2137,20 +2143,26 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
         command_env["OMB_DIFF_BASE"] = base_sha
     command_options = {"env_overrides": command_env} if command_env else {}
     paths = [rdir / "logs" / f"{log_prefix}-{index}.log" for index in range(len(commands))]
+
+    def local(index):
+        return integrations.run_verification_command(
+            commands[index], repo_root=run["repo_root"], log_path=paths[index],
+            timeout_sec=config.default_gate_timeout_sec, **command_options,
+        )
+
     remote = None
     if commands and ctx.get("spot_checks"):
-        remote = spot.run_checks(run, ctx, commands, paths, command_env, config.default_gate_timeout_sec)
+        remote = spot.run_checks(
+            run, ctx, commands, paths, command_env, config.default_gate_timeout_sec, local=local,
+        )
     for index, command in enumerate(commands):
         log_path = paths[index]
         if remote is not None:
             code, timed_out = remote[index]["code"], remote[index]["timed_out"]
         else:
-            code, timed_out = integrations.run_verification_command(
-                command, repo_root=run["repo_root"], log_path=log_path,
-                timeout_sec=config.default_gate_timeout_sec, **command_options,
-            )
+            code, timed_out = local(index)
         record = {"command": command, "exit_code": code, "timed_out": timed_out, "log_path": str(log_path)}
-        if remote is not None:
+        if remote is not None and remote[index]["zone"] != "local":
             record["spot"] = {k: remote[index][k] for k in ("zone", "attempt_id", "log_sha256")}
         if timed_out or code != 0:
             failures.append({"gate": "verification", "reason": "verification_command_failed", **record})

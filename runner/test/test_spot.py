@@ -12,7 +12,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from omb_runner import cli, spot, state_machine
+from omb_runner import cli, spot
 from omb_runner.spot import gce, policy, snapshot
 from runner_test_case import IsolatedRunnerTestCase
 
@@ -92,6 +92,7 @@ class SpotTests(IsolatedRunnerTestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), NEVER_FORWARD="private"))
+        (self.home / "Developer/agent_machinery/runner/state").mkdir(parents=True)
         self.repo = self.home / "repo"
         self.repo.mkdir()
         self.state = self.home / "state"
@@ -194,6 +195,16 @@ class SpotTests(IsolatedRunnerTestCase):
                 self.assertFalse(self.paths[0].exists())
                 self.assertEqual(self.cloud.actions[-1], (C, "delete"))
         self.assertEqual(self.cloud.checks, [(C, CHECK)] * 3)
+
+    def test_sdk_text_only_capacity_message_is_scoped_to_the_requested_zone(self):
+        self.cloud.fail[C, "create"] = (
+            f"The zone 'projects/test-01/zones/{C}' does not have\nenough resources available"
+        )
+        self.assertEqual(self.batch(CHECK)[0]["zone"], A)
+        self.cloud.fail[C, "create"] = self.cloud.fail[C, "create"].replace(C, A)
+        with self.assertRaisesRegex(spot.Unavailable, "create"):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.checks, [(A, CHECK)])
 
     def test_wrong_fallback_id_blocks_start(self):
         self.cloud.fail = {(z, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED" for z in (C, A)}
@@ -357,3 +368,47 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(rc, 0, done)
         self.assertNotIn("spot_report", done)
         self.assertFalse(self.cloud.actions)
+
+    def test_cli_git_history_stays_local_and_approved_checks_keep_plan_order(self):
+        diff = 'git diff --check "$OMB_DIFF_BASE"'
+        self.write("spot.json", {**self.settings, "local_commands": [diff]})
+        rc, done = self.review([diff, CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+        first, second = done["gate_summary"]["checks"]["verification"]
+        self.assertNotIn("spot", first)
+        self.assertEqual(second["spot"]["zone"], C)
+
+    def test_cli_local_only_plan_does_not_consume_cloud_budget(self):
+        self.write("spot.json", {**self.settings, "local_commands": ["true"]})
+        self.budget(61)
+        rc, done = self.review(["true"], "--spot-checks", "urgent")
+        self.assertEqual(rc, 0, done)
+        self.assertFalse(self.cloud.actions)
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_preview_displays_routes_and_cost_without_a_reservation(self):
+        self.budget(51)
+        rc, view = self.review([CHECK], "--spot-checks", "normal", "--preview-policy")
+        self.assertEqual(rc, 0, view)
+        report = view["spot_preview"]
+        self.assertEqual(report["routes"], [C, A])
+        self.assertTrue(report["credit_warning"])
+        self.assertFalse(report["needs_approval"])
+        self.assertGreater(report["projected_month_usd"], 51)
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+        self.assertFalse(self.cloud.actions)
+
+    def test_approval_shows_the_same_maximum_as_the_resumed_reservation(self):
+        self.budget(60)
+        rc, view = self.review([CHECK], "--spot-checks", "normal", "--preview-policy")
+        self.assertEqual(rc, 0, view)
+        preview = view["spot_preview"]
+        self.assertTrue(preview["needs_approval"])
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK, timeout=600)
+        self.assertEqual(self.ctx["spot_report"]["reserved_usd"], preview["reserved_usd"])
+        spot.approve(self.ctx)
+        self.batch(CHECK, timeout=600)
+        self.assertEqual(self.ctx["spot_report"]["reserved_usd"], preview["reserved_usd"])
+        self.assertEqual(self.ctx["spot_report"]["routes"], [C, A, B])

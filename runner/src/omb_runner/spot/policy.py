@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,6 +14,7 @@ import stat
 import time
 
 USD = 1_000_000
+IDLE_SECONDS = 45 * 60
 ZONES = ("asia-northeast3-c", "asia-northeast3-a", "asia-northeast3-b")
 
 
@@ -23,6 +24,10 @@ class Unavailable(RuntimeError):
 
 class ApprovalRequired(Unavailable):
     """No new paid work without an operator decision."""
+
+    def __init__(self, message, quote):
+        super().__init__(message)
+        self.quote = quote
 
 
 def _private_json(path: Path) -> dict:
@@ -51,6 +56,7 @@ class Policy:
     commands: list[str]
     spot_rate: int
     standard_rate: int
+    local_commands: list[str] = field(default_factory=list)
 
     @classmethod
     def read(cls, repo: str) -> Policy:
@@ -58,6 +64,7 @@ class Policy:
         if directory.resolve().is_relative_to(Path(repo).resolve()):
             raise ValueError("spot configuration must be outside the checkout")
         cfg = _private_json(directory / "spot.json")
+        cfg.setdefault("local_commands", [])
         if cfg.keys() != cls.__annotations__.keys():
             raise ValueError("invalid spot configuration keys")
         policy = cls(**cfg)
@@ -74,11 +81,19 @@ class Policy:
                 raise ValueError(f"invalid spot field: {field}")
         if not isinstance(policy.key, str) or not Path(policy.key).is_absolute():
             raise ValueError("absolute SSH identity path required")
+        for key_path in (Path(policy.key), Path(policy.key + ".pub")):
+            if key_path.resolve().is_relative_to(Path(repo).resolve()):
+                raise ValueError("SSH identity must be outside the checkout")
         if policy.repo != str(Path(repo).resolve()):
             raise ValueError("spot checkout does not match operator configuration")
-        if (not isinstance(policy.commands, list) or not policy.commands
-                or not all(isinstance(x, str) and x.strip() and "\0" not in x for x in policy.commands)):
-            raise ValueError("explicit replayable commands required")
+        for commands in (policy.commands, policy.local_commands):
+            if not isinstance(commands, list) or not all(
+                isinstance(x, str) and x.strip() and "\0" not in x and len(json.dumps(x)) < 60000
+                for x in commands
+            ):
+                raise ValueError("invalid command list")
+        if not policy.commands or set(policy.commands).intersection(policy.local_commands):
+            raise ValueError("explicit, disjoint Linux and local commands required")
         for rate in (policy.spot_rate, policy.standard_rate):
             if type(rate) is not int or not 0 < rate <= 100 * USD:
                 raise ValueError("positive integer micro-USD hourly rate required")
@@ -101,27 +116,65 @@ class Reservation:
     zones: tuple[str, ...]
     hold: int
     estimate: int
+    needs_approval: bool
     used: int = 0
+    receipt: int | None = None
 
     def summary(self) -> dict:
         return {
             "estimated_month_usd": self.estimate / USD,
-            "credit_warning": self.estimate >= 40 * USD,
+            "credit_warning": self.estimate + self.hold >= 40 * USD,
+            "projected_month_usd": (self.estimate + self.hold) / USD,
+            "needs_approval": self.needs_approval,
+            "receipt": self.receipt,
             "reserved_usd": self.hold / USD,
             "routes": list(self.zones),
         }
 
 
-@contextmanager
-def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None = None,
-            standard_only: bool = False):
-    """Commit a hold before any VM call. Interrupted controllers leave their hold intact."""
+def _budget(policy):
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     budget = _private_json(Path.home() / ".config/omb-runner/spot-budget.json")
     other = budget.get("other_micro_usd")
     if (budget.get("month") != month or budget.get("project") != policy.project
             or type(other) is not int or not 0 <= other <= 1_000_000 * USD):
         raise Unavailable("supply a current UTC month/project and non-negative other_micro_usd")
+    return month, other
+
+
+def _booked(db, month):
+    return db.execute(
+        "SELECT COALESCE(SUM(amount),0) FROM charges WHERE month=?", (month,)
+    ).fetchone()[0]
+
+
+def quote(policy, duration, *, urgent, estimate, approved=False, standard_only=False):
+    spot = 0 if standard_only else 2 * charge(policy.spot_rate, duration)
+    # b is shared. Its operator's idle timer, not this client, owns shutdown.
+    standard = charge(policy.standard_rate, duration + IDLE_SECONDS)
+    allow_standard = approved or urgent or estimate + spot + standard <= 50 * USD
+    pause = not approved and (standard_only or (
+        estimate + spot + (standard if allow_standard else 0) > 60 * USD
+    ))
+    # An override enables the full route. Show the operator the full cost before asking.
+    routes = ZONES if allow_standard or pause else ZONES[:2]
+    hold = spot + (standard if ZONES[-1] in routes else 0)
+    return Reservation(ZONES[2:] if standard_only else routes, hold, estimate, pause)
+
+
+def preview_cost(policy, duration, urgent):
+    month, estimate = _budget(policy)
+    if policy.ledger.exists():
+        with closing(sqlite3.connect(policy.ledger.as_uri() + "?mode=ro", uri=True)) as db:
+            estimate += _booked(db, month)
+    return quote(policy, duration, urgent=urgent, estimate=estimate)
+
+
+@contextmanager
+def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None = None,
+            standard_only: bool = False):
+    """Commit a hold before any VM call. Interrupted controllers leave their hold intact."""
+    month, other = _budget(policy)
     path = policy.ledger
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with closing(sqlite3.connect(path, timeout=10)) as db:
@@ -129,29 +182,19 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
             month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
             settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""")
         db.execute("BEGIN IMMEDIATE")
-        booked, = db.execute(
-            "SELECT COALESCE(SUM(amount),0) FROM charges WHERE month=?", (month,)
-        ).fetchone()
-        estimate = booked + other
-        spot = 0 if standard_only else 2 * charge(policy.spot_rate, duration)
-        # b is shared. Its operator's idle timer, not this client, owns shutdown.
-        standard = charge(policy.standard_rate, duration + 45 * 60)
-        if standard_only and not approval:
-            raise Unavailable("missing fallback approval")
-        allow_standard = approval or urgent or estimate + spot + standard <= 50 * USD
-        hold = spot + (standard if allow_standard else 0)
-        if not approval and estimate + hold > 60 * USD:
+        ticket = quote(policy, duration, urgent=urgent, estimate=other + _booked(db, month),
+                       approved=bool(approval), standard_only=standard_only)
+        if ticket.needs_approval:
             raise ApprovalRequired(
-                f"estimated ${estimate/USD:.2f} plus up to ${hold/USD:.2f} exceeds $60"
+                f"Estimated month ${ticket.estimate/USD:.2f}. Approve up to "
+                f"${ticket.hold/USD:.4f} for this batch including standard b?", ticket,
             )
-        routes = ZONES if allow_standard else ZONES[:2]
-        ticket = Reservation(ZONES[2:] if standard_only else routes, hold, estimate)
-        row = db.execute(
+        ticket.receipt = db.execute(
             "INSERT INTO charges(month,started,amount,approval) VALUES(?,?,?,?)",
-            (month, int(time.time()), hold, approval),
+            (month, int(time.time()), ticket.hold, approval),
         ).lastrowid
         db.commit()
         yield ticket
         # Leave the full reservation in place on crash, interruption or uncertain cleanup.
-        db.execute("UPDATE charges SET amount=?, settled=1 WHERE rowid=?", (ticket.used, row))
+        db.execute("UPDATE charges SET amount=?, settled=1 WHERE rowid=?", (ticket.used, ticket.receipt))
         db.commit()

@@ -1,4 +1,6 @@
 """One-shot guest program. Shipped over SSH with process_groups.py, no Runner DB."""
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import io
 import json
@@ -7,16 +9,49 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
+
+
+@contextmanager
+def _slot(standard):
+    # Coordinate with the existing b-zone Runner and its idle shutdown timer.
+    if not standard:
+        yield
+        return
+    locks = Path.home() / "Developer/agent_machinery/runner/state/locks"
+    if locks.is_symlink() or not locks.parent.is_dir() or locks.parent.is_symlink():
+        raise ValueError("missing standard Runner state")
+    locks.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(locks / "run-slot-0.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as slot:
+        deadline = time.monotonic() + 45
+        while True:
+            try:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
+        yield
 
 
 def execute(wait_group, terminate_group):
     header = json.loads(sys.stdin.buffer.readline(65536))
+    with _slot(header["standard"]):
+        _check(header, wait_group, terminate_group)
+
+
+def _check(header, wait_group, terminate_group):
     data = sys.stdin.buffer.read()
     if hashlib.sha256(data).hexdigest() != header["snapshot"]:
         raise ValueError("incomplete checkout")
     with tempfile.TemporaryDirectory(prefix="omb-check-") as scratch, tempfile.TemporaryFile() as log:
-        root = Path(scratch).resolve()
+        root = Path(scratch).resolve() / "repo"
+        home = root.parent / "home"
+        home.mkdir(mode=0o700)
+        root.mkdir(mode=0o700)
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             for entry in archive.infolist():
                 path = root / entry.filename
@@ -32,7 +67,7 @@ def execute(wait_group, terminate_group):
             cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
             env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
-                 "HOME": str(Path.home()), "PYTHONDONTWRITEBYTECODE": "1",
+                 "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
                  "NO_COLOR": "1", **header["env"]},
         )
         timed_out = False

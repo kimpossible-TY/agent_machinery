@@ -13,7 +13,7 @@ import time
 import uuid
 
 from . import gce, snapshot
-from .policy import ApprovalRequired, Policy, USD, Unavailable, charge, reserve
+from .policy import ApprovalRequired, IDLE_SECONDS, Policy, USD, Unavailable, charge, preview_cost, quote, reserve
 
 
 def bind(ctx, repo, mode, stage):
@@ -25,6 +25,37 @@ def bind(ctx, repo, mode, stage):
     ctx["spot_checks"] = {"mode": mode, "policy": policy.fingerprint()}
 
 
+def _duration(count, timeout):
+    seconds = gce.BOOT_SECONDS + 180 + count * (timeout + gce.TRANSFER_SECONDS)
+    if seconds > 86400:
+        raise Unavailable("Spot check batch exceeds 24 hours")
+    return seconds
+
+
+def preview(repo, mode, stage, commands, timeout):
+    """Show routing and cost without reserving money or contacting GCP."""
+    if not mode:
+        return {}
+    if stage == "merge":
+        raise ValueError("Spot checks cannot override merge evidence")
+    report = {"mode": mode, "status": "unconfigured"}
+    try:
+        policy = Policy.read(repo)
+        routing = ["spot" if cmd in policy.commands else
+                   "local" if cmd in policy.local_commands else "blocked" for cmd in commands]
+        report["commands"] = [{"command": cmd, "target": target} for cmd, target in zip(commands, routing)]
+        if "blocked" in routing:
+            report["status"] = "command_not_allowed"
+        elif "spot" not in routing:
+            report["status"] = "local_only"
+        else:
+            ticket = preview_cost(policy, _duration(len(commands), timeout), mode == "urgent")
+            report.update(ticket.summary(), status="preview")
+    except (OSError, ValueError, sqlite3.Error, Unavailable) as exc:
+        report["message"] = str(exc)
+    return {"spot_preview": report}
+
+
 def approve(ctx):
     pending = ctx.pop("pending_spot", None)
     if not pending:
@@ -32,7 +63,17 @@ def approve(ctx):
     ctx["spot_approval"] = {**pending, "token": uuid.uuid4().hex}
 
 
-def _execute(policy, ticket, commands, paths, data, env, timeout, duration, report, completed):
+def _execute(policy, ticket, commands, paths, data, env, timeout, duration, report, completed, local):
+    def local_prefix():
+        while len(completed) < len(commands) and commands[len(completed)] in policy.local_commands:
+            index = len(completed)
+            code, timed_out = local(index)
+            completed.append({"code": code, "timed_out": timed_out, "zone": "local",
+                              "log_sha256": hashlib.sha256(paths[index].read_bytes()).hexdigest()})
+
+    local_prefix()  # A Git preflight does not need a running VM.
+    if len(completed) == len(commands):
+        return
     for zone in ticket.zones:
         worker = gce.Worker(policy, zone)
         attempt = {"zone": zone, "worker": worker.name, "from_index": len(completed), "state": "starting"}
@@ -56,6 +97,7 @@ def _execute(policy, ticket, commands, paths, data, env, timeout, duration, repo
                         "zone": zone, "attempt_id": attempt_id,
                         "log_sha256": hashlib.sha256(result.log).hexdigest(),
                     })
+                    local_prefix()
             attempt["state"] = "finished"
         except gce.Capacity:
             attempt["state"] = "capacity"
@@ -64,13 +106,13 @@ def _execute(policy, ticket, commands, paths, data, env, timeout, duration, repo
             attempt["state"] = "lost"
         elapsed = math.ceil(time.monotonic() - start)
         if worker.started:
-            elapsed += 45 * 60
+            elapsed += IDLE_SECONDS
         ticket.used += charge(policy.spot_rate if worker.spot else policy.standard_rate, elapsed)
         if len(completed) == len(commands):
             break
 
 
-def _batch(run, ctx, commands, paths, env, timeout):
+def _batch(run, ctx, commands, paths, env, timeout, local):
     repo = run["repo_root"]
     policy = Policy.read(repo)
     options = ctx["spot_checks"]
@@ -78,8 +120,10 @@ def _batch(run, ctx, commands, paths, env, timeout):
         raise Unavailable("Spot policy changed since run creation")
     if ctx.get("dry_run") or not run["authorized"] or ctx.get("merge_candidate"):
         raise Unavailable("this run is ineligible for Spot checks")
-    if not all(cmd in policy.commands and len(json.dumps(cmd)) < 60000 for cmd in commands):
-        raise Unavailable("checks must be explicitly approved for Linux replay")
+    if not all(cmd in policy.commands or cmd in policy.local_commands for cmd in commands):
+        raise Unavailable("explicitly allow every command as a Linux or local check")
+    if not any(cmd in policy.commands for cmd in commands):
+        return None
     if (set(env) - {"OMB_DIFF_BASE", "PYTHONDONTWRITEBYTECODE"}
             or env.get("PYTHONDONTWRITEBYTECODE", "1") != "1"
             or ("OMB_DIFF_BASE" in env and not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", env["OMB_DIFF_BASE"]))):
@@ -98,9 +142,7 @@ def _batch(run, ctx, commands, paths, env, timeout):
         path = paths[index]
         if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != record["log_sha256"]:
             raise Unavailable("previous Spot evidence changed")
-    duration = gce.BOOT_SECONDS + 180 + (len(commands) - len(completed)) * (timeout + gce.TRANSFER_SECONDS)
-    if duration > 86400:
-        raise Unavailable("Spot check batch exceeds 24 hours")
+    duration = _duration(len(commands) - len(completed), timeout)
     report = ctx["spot_report"] = {
         "revision": run["current_sha"], "snapshot": digest, "attempts": list(grant.get("attempts", [])),
     }
@@ -108,23 +150,30 @@ def _batch(run, ctx, commands, paths, env, timeout):
         with reserve(policy, duration, urgent=options["mode"] == "urgent",
                      approval=grant.get("token"), standard_only=grant.get("standard_only", False)) as ticket:
             report.update(ticket.summary())
-            _execute(policy, ticket, commands, paths, data, env, timeout, duration, report, completed)
+            _execute(policy, ticket, commands, paths, data, env, timeout, duration, report, completed, local)
             report["batch_estimate_usd"] = ticket.used / USD
-    except ApprovalRequired:
+    except ApprovalRequired as exc:
+        report.update(exc.quote.summary())
         ctx["pending_spot"] = {"batch": batch}
         raise
     if len(completed) != len(commands):
         ctx["pending_spot"] = {"batch": batch, "completed": completed,
                                "attempts": report["attempts"], "standard_only": True}
-        raise ApprovalRequired("Spot routes exhausted. Approve remaining checks on standard b?")
+        fallback = quote(policy, _duration(len(commands) - len(completed), timeout),
+                         urgent=False, estimate=ticket.estimate + ticket.used, standard_only=True)
+        report["fallback"] = fallback.summary()
+        raise ApprovalRequired(
+            f"Spot routes exhausted. Approve up to ${fallback.hold/USD:.4f} "
+            "for remaining checks on standard b?", fallback,
+        )
     if data != snapshot.package(repo, run["current_sha"]):
         raise Unavailable("candidate changed during Spot checks")
     return completed
 
 
-def run_checks(run, ctx, commands, paths: list[Path], env, timeout):
+def run_checks(run, ctx, commands, paths: list[Path], env, timeout, local=None):
     try:
-        return _batch(run, ctx, commands, paths, env, timeout)
+        return _batch(run, ctx, commands, paths, env, timeout, local)
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
             subprocess.SubprocessError, sqlite3.Error) as exc:
         raise Unavailable(f"Spot configuration, staging or transport error ({type(exc).__name__})") from exc
