@@ -200,6 +200,9 @@
               "properties": {
                 "track": {
                   "const": "future"
+                },
+                "origin": {
+                  "const": "planned"
                 }
               }
             },
@@ -208,6 +211,11 @@
                 "track": {
                   "not": {
                     "const": "future"
+                  }
+                },
+                "origin": {
+                  "not": {
+                    "const": "planned"
                   }
                 }
               }

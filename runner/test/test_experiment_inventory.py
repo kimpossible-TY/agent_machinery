@@ -4,15 +4,17 @@ import os
 import runpy
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from inspect import cleandoc
 from pathlib import Path
 from unittest import mock
 
 from omb_runner.experiments import cli
 from omb_runner.experiments import inventory as inventory_mod
 from omb_runner.experiments.inventory import MAX_SOURCE_BYTES, inventory, warning_names
-from omb_runner.experiments.registry import Registry, parse_registry, read_json, read_repo_regular_bytes
+from omb_runner.experiments.registry import DATA, Registry, parse_registry, read_json, read_repo_regular_bytes
 
 
 def _ident(experiment_id, revision=1, project="agent_machinery"):
@@ -311,7 +313,7 @@ class ExperimentInventory(unittest.TestCase):
         finder.parent.mkdir(parents=True)
         finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\nflag = "OMB_FINDER_SHADOW"\n')
 
-        with mock.patch.object(inventory_mod, "_files", return_value=[]):
+        with mock.patch.object(inventory_mod, "_inventory_paths", return_value=([], set(), set())):
             report = inventory(self.reg, self.root, project="agent_machinery")
         self.assertIn("runner/src/omb_runner/review_shadow.py", report["unscanned"])
         self.assertNotIn(_ident("finder-ranking"), report["missing"])
@@ -407,9 +409,9 @@ class ExperimentInventory(unittest.TestCase):
         seen = []
         original = inventory_mod._integrated_sources
 
-        def record(repo, sources):
+        def record(repo, sources, indexed):
             seen.append(set(sources))
-            return original(repo, sources)
+            return original(repo, sources, indexed)
 
         with mock.patch.object(inventory_mod, "_integrated_sources", side_effect=record):
             inventory(self.reg, self.root, project="agent_machinery")
@@ -515,7 +517,9 @@ class ExperimentInventory(unittest.TestCase):
         bad_path = b"bad\xff.py".decode("utf-8", "surrogateescape")
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with mock.patch.object(inventory_mod, "_files", return_value=[bad_path]), mock.patch.object(
+        with mock.patch.object(
+            inventory_mod, "_inventory_paths", return_value=([bad_path], set(), set())
+        ), mock.patch.object(
             inventory_mod,
             "read_repo_regular_bytes",
             return_value=b'print("OMB_UNKNOWN_SHADOW")\n',
@@ -530,7 +534,9 @@ class ExperimentInventory(unittest.TestCase):
         bad_path = b"bad\xff.py".decode("utf-8", "surrogateescape")
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with mock.patch.object(inventory_mod, "_files", return_value=[bad_path]), mock.patch.object(
+        with mock.patch.object(
+            inventory_mod, "_inventory_paths", return_value=([bad_path], set(), set())
+        ), mock.patch.object(
             inventory_mod,
             "read_repo_regular_bytes",
             side_effect=PermissionError("mock opaque read failure"),
@@ -870,7 +876,9 @@ class ExperimentInventory(unittest.TestCase):
             "demo?.py": b"x = 1\n",
             bad_path: b'VERSION = "v-good"\nflag = "OMB_FINDER_SHADOW"\n',
         }
-        with mock.patch.object(inventory_mod, "_files", return_value=["demo?.py", bad_path]), mock.patch.object(
+        with mock.patch.object(
+            inventory_mod, "_inventory_paths", return_value=(["demo?.py", bad_path], set(), set())
+        ), mock.patch.object(
             inventory_mod, "read_repo_regular_bytes", side_effect=lambda root, rel, limit: contents[rel]
         ):
             report = inventory(reg, self.root, project="agent_machinery")
@@ -1147,6 +1155,294 @@ class ExperimentInventory(unittest.TestCase):
                 self.assertEqual(report["unregistered"], [])
                 for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
                     self.assertNotIn(_ident(experiment_id), report["missing"])
+
+    def test_escaped_shadow_registration_is_unscanned(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for registration, invocation, domain in (
+            (
+                'def register(review):\n'
+                '    review.add_argument("domain", choices=("acceptance", "egm", "extra"))\n',
+                'register(review)\n',
+                'extra',
+            ),
+            (
+                'def register(scopes):\n'
+                '    scopes.add_parser("extra")\n',
+                'scopes = review.add_subparsers(dest="domain")\n'
+                'register([None, scopes][1])\n',
+                'extra',
+            ),
+            (
+                'def delegate():\n    yield review\n',
+                'next(delegate()).add_argument("domain", choices=("extra",))\n',
+                'extra',
+            ),
+            (
+                'def delegate():\n    yield from [review]\n',
+                'next(delegate()).add_argument("domain", choices=("extra",))\n',
+                'extra',
+            ),
+            (
+                'class Registrar:\n'
+                '    def register(self, review):\n'
+                '        self.scopes = review.add_subparsers(dest="domain")\n'
+                '        self.add_domains()\n'
+                '    def add_domains(self):\n'
+                '        self.scopes.add_parser("extra")\n',
+                'Registrar().register(review)\n',
+                'extra',
+            ),
+            (
+                'class Registrar:\n'
+                '    def add_domains(self):\n'
+                '        self.scopes.add_parser("extra")\n',
+                'registrar = Registrar()\n'
+                'registrar.scopes = review.add_subparsers(dest="domain")\n'
+                'registrar.add_domains()\n',
+                'extra',
+            ),
+            (
+                'class Registrar:\n'
+                '    def __init__(self, subparsers):\n'
+                '        review = subparsers.add_parser("shadow-nested")\n'
+                '        self.scopes = review.add_subparsers(dest="domain")\n'
+                '    def add_domains(self):\n'
+                '        self.scopes.add_parser("extra")\n',
+                'registrar = Registrar(subparsers)\nregistrar.add_domains()\n',
+                'extra',
+            ),
+            (
+                'def mutate(domains):\n    domains.append("extra")\n',
+                'domains = ["acceptance"]\n'
+                'review.add_argument("domain", choices=domains)\n'
+                'mutate(domains)\n',
+                'extra',
+            ),
+            (
+                '',
+                'action = review.add_argument("domain", choices=["acceptance"])\n'
+                'action.choices.append("extra")\n',
+                'extra',
+            ),
+        ):
+            with self.subTest(invocation=invocation):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'subparsers = parser.add_subparsers()\n'
+                    'review = subparsers.add_parser("shadow-review")\n'
+                    + registration + invocation
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                command = "shadow-nested" if "shadow-nested" in registration else "shadow-review"
+                self.assertEqual(parser.parse_args([command, domain]).domain, domain)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                for domain in ("acceptance", "egm", "math"):
+                    self.assertNotIn(_ident(f"shadow-review-{domain}"), report["missing"])
+
+    def test_conditional_choice_bindings_do_not_select_the_last_branch(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for choices in (
+            '''if enabled:
+                   domains = ("extra",)
+               else:
+                   domains = ("acceptance",)
+            ''',
+            '''domains = ("acceptance",)
+               if enabled:
+                   domains = ("extra",)
+            ''',
+            '''
+               match enabled:
+                   case True:
+                       domains = ("extra",)
+                   case False:
+                       domains = ("acceptance",)
+            ''',
+            '''domains = ("extra",) if enabled else ("acceptance",)
+            ''',
+            '''domains = ("acceptance",)
+               enabled and (domains := ("extra",))
+            ''',
+        ):
+            with self.subTest(choices=choices):
+                source.write_text(
+                    'import argparse\n'
+                    'def make_parser(enabled):\n'
+                    '    parser = argparse.ArgumentParser()\n'
+                    '    review = parser.add_subparsers().add_parser("shadow-review")\n'
+                    + textwrap.indent(cleandoc(choices), "    ")
+                    + '\n    review.add_argument("domain", choices=domains)\n    return parser\n'
+                )
+                make_parser = runpy.run_path(str(source))["make_parser"]
+                for enabled, domain in ((True, "extra"), (False, "acceptance")):
+                    self.assertEqual(make_parser(enabled).parse_args(["shadow-review", domain]).domain, domain)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertTrue(
+                    rel in report["unscanned"]
+                    or {"marker": "shadow-review extra", "files": [rel]} in report["unregistered"]
+                )
+
+    def test_lexical_bindings_do_not_borrow_shadowed_choices(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for registration in (
+            """def register(cfg):
+                   parser.add_subparsers().add_parser("shadow-review").add_argument(
+                       "domain", choices=cfg.domains)
+               register(SimpleNamespace(domains=("extra",)))
+            """,
+            """def register():
+                   parser.add_subparsers().add_parser("shadow-review").add_argument(
+                       "domain", choices=cfg.domains)
+                   cfg = None
+               try:
+                   register()
+               except UnboundLocalError:
+                   pass
+            """,
+            """def register():
+                   [(parser.add_subparsers().add_parser("shadow-review").add_argument(
+                       "domain", choices=scope)) for scope in [("extra",)]]
+               register()
+            """,
+            """def register():
+                   (lambda scope: parser.add_subparsers().add_parser("shadow-review").add_argument(
+                       "domain", choices=scope))(("extra",))
+               register()
+            """,
+            """def register():
+                   match ("extra",):
+                       case scope:
+                           parser.add_subparsers().add_parser("shadow-review").add_argument(
+                               "domain", choices=scope)
+               register()
+            """,
+            """def outer():
+                   cfg = SimpleNamespace(domains=("acceptance",))
+                   def register():
+                       global cfg
+                       parser.add_subparsers().add_parser("shadow-review").add_argument(
+                           "domain", choices=cfg.domains)
+                   register()
+               cfg.domains = ("extra",)
+               outer()
+            """,
+        ):
+            with self.subTest(registration=registration):
+                source.write_text(
+                    'import argparse\nfrom types import SimpleNamespace\n'
+                    'cfg = SimpleNamespace()\ncfg.domains = ("acceptance",)\n'
+                    'scope = ("acceptance",)\nparser = argparse.ArgumentParser()\n'
+                    + cleandoc(registration) + "\n"
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parser.parse_args(["shadow-review", "acceptance"])
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertTrue(
+                    rel in report["unscanned"] or _ident("shadow-review-acceptance") in report["missing"]
+                )
+
+        source.write_text(textwrap.dedent('''
+            import argparse
+            from types import SimpleNamespace
+            cfg = SimpleNamespace()
+            cfg.domains = ("acceptance",)
+            parser = argparse.ArgumentParser()
+            def use_local_cfg():
+                cfg = None
+            def register():
+                parser.add_subparsers().add_parser("shadow-review").add_argument(
+                    "domain", choices=cfg.domains)
+            use_local_cfg()
+            register()
+        '''))
+        parser = runpy.run_path(str(source))["parser"]
+        self.assertEqual(parser.parse_args(["shadow-review", "acceptance"]).domain, "acceptance")
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertNotIn(rel, report["unscanned"])
+        self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+
+    def test_shadow_registration_in_definition_time_expressions(self):
+        source = self.root / "arguments.py"
+        for declaration in (
+            '@decorate(subparsers.add_parser(name))\nclass Example:\n    pass\n',
+            'class Example(base(subparsers.add_parser(name))):\n    pass\n',
+            'class Example(metaclass=meta(subparsers.add_parser(name))):\n    pass\n',
+            'def register(parser=subparsers.add_parser(name)):\n    pass\n',
+            'async def register(*, parser=subparsers.add_parser(name)):\n    pass\n',
+            'register = lambda parser=subparsers.add_parser(name): None\n',
+        ):
+            with self.subTest(declaration=declaration):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'subparsers = parser.add_subparsers(dest="name")\n'
+                    'name = "shadow-" + "extra"\n'
+                    'def decorate(parser):\n    return lambda cls: cls\n'
+                    'def base(parser):\n    return object\n'
+                    'def meta(parser):\n    return type\n'
+                    + declaration
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                self.assertEqual(parser.parse_args(["shadow-extra"]).name, "shadow-extra")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertTrue(
+                    "arguments.py" in report["unscanned"]
+                    or {"marker": "shadow-extra", "files": ["arguments.py"]} in report["unregistered"]
+                )
+
+    def test_sparse_sources_and_marker_paths_are_distinct_from_deletions(self):
+        observer = "runner-observer-mcp/events.py"
+        finder = "runner/src/omb_runner/review_shadow.py"
+        config = "runner/src/omb_runner/config.py"
+        source_files = {
+            observer: 'class ShadowEvaluator: pass\nclass ShadowStore: pass\n',
+            finder: 'VERSION = "mix/ppr-cited-s-0.5@1"\n',
+            config: 'flag = "OMB_FINDER_SHADOW"\n',
+        }
+        for path, contents in source_files.items():
+            source = self.root / path
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(contents)
+        subprocess.run(["git", "-C", str(self.root), "add", *source_files], check=True)
+        for omitted in (finder, config):
+            with self.subTest(omitted=omitted):
+                subprocess.run(
+                    ["git", "-C", str(self.root), "update-index", "--skip-worktree", observer, omitted],
+                    check=True,
+                )
+                for path in (observer, omitted):
+                    (self.root / path).unlink()
+                sparse_report = inventory(self.reg, self.root, project="agent_machinery")
+                subprocess.run(
+                    ["git", "-C", str(self.root), "update-index", "--no-skip-worktree", observer, omitted],
+                    check=True,
+                )
+                deleted_report = inventory(self.reg, self.root, project="agent_machinery")
+                for path in (observer, omitted):
+                    (self.root / path).write_text(source_files[path])
+                self.assertEqual(set(sparse_report["unscanned"]), {observer, omitted})
+                self.assertNotIn(_ident("observer-shadow"), sparse_report["missing"])
+                self.assertNotIn(_ident("finder-ranking"), sparse_report["missing"])
+                self.assertEqual(deleted_report["unscanned"], [])
+                self.assertIn(_ident("observer-shadow"), deleted_report["missing"])
+                self.assertIn(_ident("finder-ranking"), deleted_report["missing"])
+
+    def test_planned_definitions_are_excluded_from_local_inventory(self):
+        obj = read_json(DATA / "registry.json")
+        planned = next(row for row in obj["entries"] if row["category"] == "planned")
+        local = {**planned, "id": "local-experiment", "category": "named", "track": "candidate", "origin": "main"}
+        registry = Registry(parse_registry({**obj, "entries": [planned, local]}), {})
+        report = inventory(registry, self.root)
+        self.assertEqual(report["missing"], [_ident("local-experiment", project=local["project"])])
+        self.assertEqual(report["pending_source"], [])
+        self.assertEqual(report["unscanned"], [])
 
     def test_version_annotations_and_final_overwritten_values(self):
         source = self.root / "runner/src/omb_runner/review_shadow.py"

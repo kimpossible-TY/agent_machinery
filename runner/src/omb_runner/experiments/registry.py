@@ -144,6 +144,10 @@ def read_json(path: Path):
     )
 
 
+def is_planned(row):
+    return row["category"] == "planned"
+
+
 def _entry(row):
     required = TEXT | {"revision", "entry_points"}
     if (
@@ -189,7 +193,8 @@ def _entry(row):
             raise ValueError(f"invalid {field}") from None
     if row["category"] == "warn" and (row["track"], row["origin"]) != ("unconfirmed", "external"):
         raise ValueError("warning rule cannot imply a rollout")
-    if (row["category"] == "planned") != (row["track"] == "future"):
+    planned = is_planned(row)
+    if planned != (row["track"] == "future") or planned != (row["origin"] == "planned"):
         raise ValueError("planned entry must remain unstarted")
 
 

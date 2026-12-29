@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..repo_profile import _validate_profile_dict
 from ..utf8_safe import sanitize_utf8_text
-from .registry import PROJECT, read_repo_regular_bytes, repo_path_is_absent, repo_path_state
+from .registry import PROJECT, is_planned, read_repo_regular_bytes, repo_path_is_absent, repo_path_state
 
 FLAG = re.compile(r"[A-Z][A-Z0-9_]*_SHADOW(?:_[A-Z0-9_]+)?|OMB_REVIEW_CAPTURE|OMB_DECISION_REPORT")
 COMMAND = re.compile(r"(?:--)?shadow(?:-[a-z0-9]+)*")
@@ -22,22 +22,6 @@ MAX_SOURCE_BYTES = 2**21
 MAX_STATIC_CHARS = 262144
 MAX_STATIC_ITEMS = 8192
 MAX_STATIC_WORK = 4 * 1024 * 1024
-MUTATING_LIST_METHODS = frozenset(
-    {
-        "append",
-        "extend",
-        "insert",
-        "remove",
-        "pop",
-        "clear",
-        "sort",
-        "reverse",
-        "__setitem__",
-        "__delitem__",
-        "__iadd__",
-        "__imul__",
-    }
-)
 
 
 def _docstring_nodes(tree):
@@ -85,6 +69,14 @@ class _ShadowSubparsers:
 @dataclass(frozen=True)
 class _ShadowSubcommandParser:
     command: str
+
+
+@dataclass(frozen=True)
+class _ShadowDomainAction:
+    command: str
+
+
+ESCAPING_DECLARATIONS = (_ShadowParser, _ShadowSubparsers, _ShadowDomainAction)
 
 
 def _targets_name(target, name: str) -> bool:
@@ -184,28 +176,106 @@ def _binding_key(node):
     return None
 
 
-def _key_is_descendant(key, base):
-    if not isinstance(key, tuple):
-        return False
-    current = key
-    while isinstance(current, tuple) and len(current) == 3 and current[0] == "attr":
-        current = current[1]
-        if current == base:
-            return True
-    return False
+def _binding_parents(key):
+    while isinstance(key, tuple):
+        _, key, _ = key
+        yield key
+
+
+def _function_header(node):
+    args = node.args
+    yield from args.defaults
+    yield from (value for value in args.kw_defaults if value is not None)
+
+
+class _LocalNames(ast.NodeVisitor):
+    """Collect names Python binds throughout a function, without entering child scopes."""
+
+    def __init__(self):
+        self.names = set()
+        self.globals = set()
+        self.nonlocals = set()
+        self.attributes = set()
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.names.add(node.id)
+
+    def visit_Global(self, node):
+        self.globals.update(node.names)
+
+    def visit_Nonlocal(self, node):
+        self.nonlocals.update(node.names)
+
+    def visit_Attribute(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            key = _binding_key(node)
+            if key is not None:
+                self.attributes.add(key)
+        self.generic_visit(node)
+
+    def visit_Import(self, node):
+        self.names.update(alias.asname or alias.name.split(".", 1)[0] for alias in node.names)
+
+    visit_ImportFrom = visit_Import
+
+    def visit_FunctionDef(self, node):
+        self.names.add(node.name)
+        for expr in node.decorator_list:
+            self.visit(expr)
+        self.visit_Lambda(node)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Lambda(self, node):
+        for expr in _function_header(node):
+            self.visit(expr)
+
+    def visit_ClassDef(self, node):
+        self.names.add(node.name)
+        for expr in (*node.decorator_list, *node.bases, *node.keywords):
+            self.visit(expr)
+
+    def visit_comprehension(self, node):
+        # The iteration target has its own scope. Walrus targets belong to the
+        # containing scope and can still occur in the filters or result.
+        self.visit(node.iter)
+        for expr in node.ifs:
+            self.visit(expr)
+
+    def visit_ExceptHandler(self, node):
+        if node.name is not None:
+            self.names.add(node.name)
+        self.generic_visit(node)
+
+    def visit_MatchAs(self, node):
+        if node.name is not None:
+            self.names.add(node.name)
+        self.generic_visit(node)
+
+    visit_MatchStar = visit_MatchAs
+
+    def visit_MatchMapping(self, node):
+        if node.rest is not None:
+            self.names.add(node.rest)
+        self.generic_visit(node)
 
 
 class _ShadowChoices(ast.NodeVisitor):
     """Resolve local argparse declarations and literal constants without running the source."""
 
+    _GLOBAL_NAMES = object()
+
     def __init__(self):
         self.bindings = ChainMap()
         self.function_bindings = self.bindings
+        self.named_bindings = self.bindings
         self.functions = []
         self.domains = {}
         self.unresolved = set()
         self.commands = set()
         self.choice_sources = []
+        self.invalid_lists = {}
         self.work = 0
 
     def visit_Module(self, node):
@@ -221,69 +291,83 @@ class _ShadowChoices(ast.NodeVisitor):
             raise ValueError("static evaluation limit exceeded")
 
     def _mark_unresolved(self, command):
+        if command in self.unresolved:
+            return
         self.unresolved.add(command)
         self.domains.pop(command, None)
+        self._charge(len(self.choice_sources))
         self.choice_sources = [
             (source, owner) for source, owner in self.choice_sources if owner != command
         ]
 
-    def _drop_descendants(self, key):
-        for mapping in self.bindings.maps:
-            for existing in [item for item in mapping if _key_is_descendant(item, key)]:
-                del mapping[existing]
-
     def _bind(self, key, value):
-        self._drop_descendants(key)
+        mapping = self.bindings.maps[0]
+        self._charge(len(mapping))
+        for existing in [item for item in mapping if key in _binding_parents(item)]:
+            del mapping[existing]
         self.bindings[key] = value
 
-    def _invalidate_identity(self, value):
-        for mapping in self.bindings.maps:
-            for key, bound in list(mapping.items()):
-                if bound is value:
-                    mapping[key] = None
-
-    def _mutate(self, value):
-        if isinstance(value, list):
-            for source, command in list(self.choice_sources):
-                if source is value:
-                    self._mark_unresolved(command)
-            self.choice_sources = [
-                (source, command) for source, command in self.choice_sources if source is not value
-            ]
-            self._invalidate_identity(value)
-
-    def _invalidate_key(self, key):
-        if key is None:
-            return
+    def _lookup(self, key):
+        parents = tuple(_binding_parents(key))
+        root = parents[-1] if parents else key
         for mapping in self.bindings.maps:
             if key in mapping:
-                mapping[key] = None
+                value = mapping[key]
+                return None if id(value) in self.invalid_lists else value
+            if any(parent in mapping for parent in parents):
                 break
+            if root in mapping.get(self._GLOBAL_NAMES, ()):
+                value = self.bindings.maps[-1].get(key)
+                return None if id(value) in self.invalid_lists else value
+        return None
+
+    def _mutate(self, value):
+        if id(value) in self.invalid_lists:
+            return
+        self.invalid_lists[id(value)] = value
+        self._charge(len(value) + len(self.choice_sources))
+        for source, command in list(self.choice_sources):
+            if source is value:
+                self._mark_unresolved(command)
+
+    def _escape_value(self, value):
+        if isinstance(value, ESCAPING_DECLARATIONS):
+            self._mark_unresolved(value.command)
+        elif isinstance(value, list):
+            self._mutate(value)
+
+    def _escape(self, node):
+        self._escape_value(self._resolve(node))
+        key = _binding_key(node)
+        if key is None:
+            return
+        # An opaque consumer of a holder can access the attributes stored on it.
+        for mapping in self.bindings.maps:
+            self._charge(len(mapping))
+            for descendant in tuple(mapping):
+                if key in _binding_parents(descendant):
+                    self._escape_value(self._lookup(descendant))
 
     def _invalidate_container(self, node):
         key = _binding_key(node)
-        value = self.bindings.get(key) if key is not None else None
-        if isinstance(value, list):
-            self._mutate(value)
-        elif key is not None:
-            self._invalidate_key(key)
+        self._escape(node)
+        if key is not None:
+            self._bind(key, None)
 
     def _resolve(self, node):
+        self._charge(1)
         if isinstance(node, ast.Name):
-            return self.bindings.get(node.id)
+            return self._lookup(node.id)
         if isinstance(node, ast.Attribute):
             if not isinstance(node.ctx, ast.Load):
                 return None
             key = _binding_key(node)
-            return self.bindings.get(key) if key is not None else None
+            return self._lookup(key) if key is not None else None
         if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
             values = []
             for element in node.elts:
                 if isinstance(element, ast.Starred):
                     items = self._resolve(element.value)
-                    if isinstance(items, _ShadowSubparsers):
-                        self._mark_unresolved(items.command)
-                        return None
                     if not isinstance(items, (tuple, list, frozenset)):
                         return None
                     if len(values) + len(items) > MAX_STATIC_ITEMS:
@@ -292,9 +376,6 @@ class _ShadowChoices(ast.NodeVisitor):
                     values.extend(items)
                 else:
                     item = self._resolve(element)
-                    if isinstance(item, _ShadowSubparsers):
-                        self._mark_unresolved(item.command)
-                        return None
                     if not isinstance(item, str):
                         return None
                     if len(values) + 1 > MAX_STATIC_ITEMS:
@@ -306,22 +387,9 @@ class _ShadowChoices(ast.NodeVisitor):
             if isinstance(node, ast.Set):
                 return frozenset(values)
             return tuple(values)
-        if isinstance(node, ast.Dict):
-            for key, value in zip(node.keys, node.values):
-                for part in (key, value):
-                    if part is not None:
-                        resolved = self._resolve(part)
-                        if isinstance(resolved, _ShadowSubparsers):
-                            self._mark_unresolved(resolved.command)
-                            return None
-            return None
         if isinstance(node, ast.BinOp):
             left = self._resolve(node.left)
             right = self._resolve(node.right)
-            for value in (left, right):
-                if isinstance(value, _ShadowSubparsers):
-                    self._mark_unresolved(value.command)
-                    return None
             if isinstance(node.op, ast.Add) and (
                 (isinstance(left, tuple) and isinstance(right, tuple))
                 or (isinstance(left, list) and isinstance(right, list))
@@ -363,10 +431,19 @@ class _ShadowChoices(ast.NodeVisitor):
                     if isinstance(target, _ShadowParser):
                         return _ShadowSubparsers(target.command)
                     return None
+                if node.func.attr == "add_argument":
+                    target = self._resolve(node.func.value)
+                    if (
+                        isinstance(target, _ShadowParser)
+                        and node.args
+                        and self._resolve(node.args[0]) == "domain"
+                    ):
+                        return _ShadowDomainAction(target.command)
+                    return None
             elif (
                 isinstance(node.func, ast.Name)
                 and node.func.id == "command"
-                and self.bindings.get("command") is None
+                and self._lookup("command") is None
             ):
                 name = self._resolve(node.args[0] if node.args else _keyword(node, "name"))
                 if isinstance(name, str) and name.startswith("shadow-") and COMMAND.fullmatch(name):
@@ -382,44 +459,42 @@ class _ShadowChoices(ast.NodeVisitor):
                 key = _binding_key(target)
                 if key is not None:
                     self._bind(key, value)
-                elif isinstance(value, _ShadowSubparsers):
-                    self._mark_unresolved(value.command)
+                else:
+                    self._escape_value(value)
             elif isinstance(target, (ast.Tuple, ast.List)):
                 self._assign(target.elts, None)
-                if isinstance(value, _ShadowSubparsers):
-                    self._mark_unresolved(value.command)
+                self._escape_value(value)
             elif isinstance(target, ast.Starred):
                 self._assign([target.value], None)
-                if isinstance(value, _ShadowSubparsers):
-                    self._mark_unresolved(value.command)
+                self._escape_value(value)
             elif isinstance(target, ast.Subscript):
                 self._invalidate_container(target.value)
-                if isinstance(value, _ShadowSubparsers):
-                    self._mark_unresolved(value.command)
+                self._escape_value(value)
+
+    def _visit_assignment(self, targets, expr):
+        self.visit(expr)
+        value = self._resolve(expr)
+        if value is None:
+            self._escape(expr)
+        self._assign(targets, value)
 
     def visit_Assign(self, node):
-        self.visit(node.value)
-        self._assign(node.targets, self._resolve(node.value))
+        self._visit_assignment(node.targets, node.value)
 
     def visit_AnnAssign(self, node):
         if node.value is not None:
-            self.visit(node.value)
-            self._assign([node.target], self._resolve(node.value))
+            self._visit_assignment([node.target], node.value)
 
     def visit_AugAssign(self, node):
         self.visit(node.value)
+        self._escape(node.value)
         target = node.target
         if isinstance(target, ast.Subscript):
             self._invalidate_container(target.value)
         elif isinstance(target, ast.Name):
-            old = self.bindings.get(target.id)
-            if isinstance(old, list):
-                self._mutate(old)
+            self._escape(target)
         elif isinstance(target, ast.Attribute):
-            key = _binding_key(target)
-            old = self.bindings.get(key) if key is not None else None
-            if isinstance(old, list):
-                self._mutate(old)
+            self._escape_value(self._lookup(_binding_key(target)))
         self._assign([target], None)
 
     def _delete_target(self, target):
@@ -441,19 +516,125 @@ class _ShadowChoices(ast.NodeVisitor):
         for target in node.targets:
             self._delete_target(target)
 
+    def _visit_body(self, body):
+        for stmt in body:
+            self.visit(stmt)
+
+    def _branches(self, *branches):
+        """Visit alternatives from the same bindings and keep only agreeing values."""
+        current = self.bindings.maps[0]
+        initial = current.copy()
+        outcomes = []
+        for branch in branches:
+            self._charge(len(initial) + 1)
+            current.clear()
+            current.update(initial)
+            branch()
+            self._charge(len(current))
+            outcomes.append(current.copy())
+        current.clear()
+        first, *others = outcomes
+        keys = set().union(*(outcome.keys() for outcome in outcomes))
+        self._charge(len(keys) * len(outcomes))
+        for key in keys:
+            value = first.get(key)
+            alternatives = [outcome.get(key) for outcome in others]
+            if all(self._same_value(value, other) for other in alternatives):
+                current[key] = value
+            else:
+                for possible in (value, *alternatives):
+                    if isinstance(possible, ESCAPING_DECLARATIONS):
+                        self._mark_unresolved(possible.command)
+                    elif isinstance(possible, list):
+                        # A later mutation through the ambiguous binding could
+                        # affect an earlier argparse declaration.
+                        self._mutate(possible)
+                current[key] = None
+
+    def _same_value(self, left, right):
+        if left is right:
+            return True
+        if type(left) is type(right) and isinstance(left, (str, tuple, frozenset)):
+            self._charge(len(left) + len(right))
+            return left == right
+        return False
+
+    def _visit_and_escape(self, node):
+        self.visit(node)
+        self._escape(node)
+
+    def visit_If(self, node):
+        self._visit_and_escape(node.test)
+        if isinstance(node.test, ast.Constant):
+            self._visit_body(node.body if node.test.value else node.orelse)
+        else:
+            self._branches(lambda: self._visit_body(node.body), lambda: self._visit_body(node.orelse))
+
+    def visit_IfExp(self, node):
+        self._visit_and_escape(node.test)
+        self._branches(lambda: self._visit_and_escape(node.body), lambda: self._visit_and_escape(node.orelse))
+
+    def visit_BoolOp(self, node):
+        first, *remaining = node.values
+        self._visit_and_escape(first)
+        for expr in remaining:
+            self._branches(lambda: None, lambda: self._visit_and_escape(expr))
+
+    def visit_Match(self, node):
+        self._visit_and_escape(node.subject)
+
+        def visit_case(case):
+            names = _LocalNames()
+            names.visit(case.pattern)
+            for name in names.names:
+                self._bind(name, None)
+            if case.guard is not None:
+                self._visit_and_escape(case.guard)
+            self._visit_body(case.body)
+
+        self._branches(lambda: None, *(lambda case=case: visit_case(case) for case in node.cases))
+
+    def visit_Try(self, node):
+        def visit_success():
+            self._visit_body(node.body)
+            self._visit_body(node.orelse)
+
+        # A handler may run after only a prefix of the body. Its reads cannot
+        # assume bindings written anywhere along the normal path.
+        def visit_handler(handler):
+            names = _LocalNames()
+            for stmt in node.body:
+                names.visit(stmt)
+            for key in names.names | names.attributes:
+                self._escape_value(self._lookup(key))
+                self._bind(key, None)
+            self.visit(handler)
+
+        self._branches(visit_success, *(lambda h=h: visit_handler(h) for h in node.handlers))
+        self._visit_body(node.finalbody)
+
+    visit_TryStar = visit_Try
+
     def visit_For(self, node):
-        self.visit(node.iter)
-        self._assign([node.target], None)
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
+        self._visit_and_escape(node.iter)
+
+        def iteration():
+            self._assign([node.target], None)
+            self._visit_body(node.body)
+
+        self._branches(lambda: None, iteration)
+        self._visit_body(node.orelse)
 
     visit_AsyncFor = visit_For
 
+    def visit_While(self, node):
+        self._visit_and_escape(node.test)
+        self._branches(lambda: None, lambda: self._visit_body(node.body))
+        self._visit_body(node.orelse)
+
     def visit_With(self, node):
         for item in node.items:
-            self.visit(item.context_expr)
+            self._visit_and_escape(item.context_expr)
             if item.optional_vars is not None:
                 self._assign([item.optional_vars], None)
         for stmt in node.body:
@@ -463,7 +644,16 @@ class _ShadowChoices(ast.NodeVisitor):
 
     def visit_NamedExpr(self, node):
         self.visit(node.value)
-        self._assign([node.target], self._resolve(node.value))
+        value = self._resolve(node.value)
+        outer, self.bindings = self.bindings, self.named_bindings
+        if outer is not self.bindings:
+            # A comprehension may assign into its enclosing scope zero or more
+            # times. It cannot establish a definite value there.
+            self._escape_value(value)
+            self._escape_value(self._lookup(node.target.id))
+            value = None
+        self._assign([node.target], value)
+        self.bindings = outer
 
     def visit_ExceptHandler(self, node):
         if node.type is not None:
@@ -472,6 +662,8 @@ class _ShadowChoices(ast.NodeVisitor):
             self._bind(node.name, None)
         for stmt in node.body:
             self.visit(stmt)
+        if node.name is not None:
+            self._bind(node.name, None)
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -480,36 +672,89 @@ class _ShadowChoices(ast.NodeVisitor):
     visit_ImportFrom = visit_Import
 
     def visit_FunctionDef(self, node):
-        for decorator in node.decorator_list:
-            self.visit(decorator)
-            self._resolve(decorator)
+        self._visit_function_header(node)
         self._bind(node.name, None)
         self.functions.append((node, self.function_bindings))
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
+    def _visit_function_header(self, node):
+        for expr in getattr(node, "decorator_list", ()):
+            self.visit(expr)
+        for expr in _function_header(node):
+            self._visit_and_escape(expr)
+
     def _visit_function_body(self, node, enclosing):
         args = node.args
         params = args.posonlyargs + args.args + args.kwonlyargs
-        outer = self.bindings
-        self.bindings = enclosing.new_child({param.arg: None for param in params})
-        self.function_bindings = self.bindings
-        for param in (args.vararg, args.kwarg):
-            if param is not None:
-                self.bindings[param.arg] = None
-        for stmt in node.body:
-            self.visit(stmt)
-        self.bindings = self.function_bindings = outer
+        params += [param for param in (args.vararg, args.kwarg) if param is not None]
+        body = [node.body] if isinstance(node, ast.Lambda) else node.body
+        locals_ = _LocalNames()
+        for stmt in body:
+            locals_.visit(stmt)
+        parameters = {param.arg for param in params}
+        names = (locals_.names - locals_.globals - locals_.nonlocals) | parameters
+        local_bindings = dict.fromkeys(names)
+        local_bindings[self._GLOBAL_NAMES] = locals_.globals
+        previous = self.bindings, self.function_bindings, self.named_bindings
+        self.bindings = self.function_bindings = self.named_bindings = enclosing.new_child(local_bindings)
+        self._visit_body(body)
+        if isinstance(node, ast.Lambda):
+            self._escape(node.body)
+        # Attribute writes through parameters persist beyond this invocation.
+        # A separate method can consume them without a visible parser argument.
+        for key, value in local_bindings.items():
+            parents = tuple(_binding_parents(key))
+            if parents and parents[-1] in parameters:
+                self._escape_value(value)
+        self.bindings, self.function_bindings, self.named_bindings = previous
+
+    def visit_Lambda(self, node):
+        self._visit_function_header(node)
+        self.functions.append((node, self.function_bindings))
 
     def visit_ClassDef(self, node):
-        outer = self.bindings
+        for expr in (*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)):
+            self._visit_and_escape(expr)
+        outer, named = self.bindings, self.named_bindings
         # A class namespace is visible in its own body, while methods close over
         # the nearest enclosing function or the module.
-        self.bindings = self.function_bindings.new_child()
-        for stmt in node.body:
-            self.visit(stmt)
-        self.bindings = outer
+        self.bindings = self.named_bindings = self.function_bindings.new_child()
+        self._visit_body(node.body)
+        for value in self.bindings.maps[0].values():
+            self._escape_value(value)
+        self.bindings, self.named_bindings = outer, named
         self._bind(node.name, None)
+
+    def _visit_comprehension(self, node, results):
+        first, *others = node.generators
+        self._visit_and_escape(first.iter)
+
+        def evaluate():
+            previous = self.bindings, self.function_bindings
+            self.bindings = self.function_bindings = self.function_bindings.new_child()
+            # All iteration variables are local, including those not yet assigned.
+            for generator in node.generators:
+                self._assign([generator.target], None)
+            for test in first.ifs:
+                self._visit_and_escape(test)
+            for generator in others:
+                self._visit_and_escape(generator.iter)
+                for test in generator.ifs:
+                    self._visit_and_escape(test)
+            for expr in results:
+                self._visit_and_escape(expr)
+            self.bindings, self.function_bindings = previous
+
+        self._branches(lambda: None, evaluate)
+
+    def visit_ListComp(self, node):
+        self._visit_comprehension(node, (node.elt,))
+
+    visit_SetComp = visit_GeneratorExp = visit_ListComp
+
+    def visit_DictComp(self, node):
+        self._visit_comprehension(node, (node.key, node.value))
 
     def _add_command_marker(self, command, marker):
         if command not in self.unresolved:
@@ -529,61 +774,95 @@ class _ShadowChoices(ast.NodeVisitor):
             self._mark_unresolved(command)
 
     def visit_Expr(self, node):
+        self.visit(node.value)
         resolved = self._resolve(node.value)
         if isinstance(resolved, _ShadowSubparsers):
             self._mark_unresolved(resolved.command)
-        self.generic_visit(node)
 
     def visit_Return(self, node):
         if node.value is not None:
-            resolved = self._resolve(node.value)
-            if isinstance(resolved, _ShadowSubparsers):
-                self._mark_unresolved(resolved.command)
-        self.generic_visit(node)
+            self._visit_and_escape(node.value)
+
+    visit_Yield = visit_YieldFrom = visit_Return
+
+    def generic_visit(self, node):
+        super().generic_visit(node)
+        if isinstance(node, ast.expr):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.expr):
+                    self._escape(child)
+
+    def visit_Attribute(self, node):
+        self.visit(node.value)
+        # Access to a parser member other than the declarations handled in
+        # visit_Call may expose a method or the parser's internal action state.
+        self._escape_value(self._resolve(node.value))
+
+    def visit_Subscript(self, node):
+        self.visit(node.value)
+        self._visit_and_escape(node.slice)
+        if not isinstance(self._resolve(node.value), list):
+            self._escape(node.value)
+
+    def visit_List(self, node):
+        for element in node.elts:
+            if isinstance(element, ast.Starred):
+                self.visit(element.value)
+                # A known string collection is copied by unpacking.
+                if not isinstance(self._resolve(element.value), (list, tuple, frozenset)):
+                    self._escape(element.value)
+            else:
+                self._visit_and_escape(element)
+
+    visit_Tuple = visit_Set = visit_List
+
+    def visit_BinOp(self, node):
+        self.visit(node.left)
+        self.visit(node.right)
+        if self._resolve(node) is None:
+            self._escape(node.left)
+            self._escape(node.right)
 
     def visit_Call(self, node):
         # The positional domain or subparsers extend the command identity.
         # Other choices are options or data.
+        choices_node = None
+        self.visit(node.func.value if isinstance(node.func, ast.Attribute) else node.func)
+        for arg in (*node.args, *(kw.value for kw in node.keywords)):
+            self.visit(arg)
         if isinstance(node.func, ast.Attribute):
             receiver = self._resolve(node.func.value)
-            if isinstance(receiver, list) and node.func.attr in MUTATING_LIST_METHODS:
-                self._mutate(receiver)
-            if (
-                node.func.attr == "add_argument"
-                and node.args
-                and self._resolve(node.args[0]) == "domain"
-            ):
-                parser = self._resolve(node.func.value)
-                if isinstance(parser, _ShadowParser):
-                    choices_node = _keyword(node, "choices")
-                    values = self._resolve(choices_node) if choices_node is not None else None
-                    self._record_values(parser.command, values)
-            elif node.func.attr == "add_subparsers":
-                parser = self._resolve(node.func.value)
-                if isinstance(parser, _ShadowParser) and parser.command not in self.unresolved:
-                    self.domains.setdefault(parser.command, set())
-            elif node.func.attr == "add_parser":
-                subparsers = self._resolve(node.func.value)
-                if isinstance(subparsers, _ShadowSubparsers):
-                    if subparsers.command not in self.unresolved:
-                        self.domains.setdefault(subparsers.command, set())
-                    name_node = node.args[0] if node.args else _keyword(node, "name")
-                    name = self._resolve(name_node)
-                    if isinstance(name, str):
-                        marker = f"{subparsers.command} {name}"
-                        if SUBCOMMAND.fullmatch(marker):
-                            self._add_command_marker(subparsers.command, marker)
-                    else:
-                        self._mark_unresolved(subparsers.command)
-                    aliases_node = _keyword(node, "aliases")
-                    if aliases_node is not None:
-                        self._record_values(subparsers.command, self._resolve(aliases_node))
+            method = node.func.attr
+            if isinstance(receiver, _ShadowParser) and method == "add_argument":
+                choices_node = _keyword(node, "choices")
+                name = self._resolve(node.args[0]) if node.args else None
+                if name == "domain":
+                    self._record_values(receiver.command, self._resolve(choices_node))
+                elif node.args and not isinstance(name, str):
+                    self._mark_unresolved(receiver.command)
+            elif isinstance(receiver, _ShadowParser) and method == "add_subparsers":
+                if receiver.command not in self.unresolved:
+                    self.domains.setdefault(receiver.command, set())
+            elif isinstance(receiver, _ShadowSubparsers) and method == "add_parser":
+                name_node = node.args[0] if node.args else _keyword(node, "name")
+                name = self._resolve(name_node)
+                if isinstance(name, str) and not any(kw.arg is None for kw in node.keywords):
+                    marker = f"{receiver.command} {name}"
+                    if SUBCOMMAND.fullmatch(marker):
+                        self._add_command_marker(receiver.command, marker)
+                    choices_node = _keyword(node, "aliases")
+                    if choices_node is not None:
+                        self._record_values(receiver.command, self._resolve(choices_node))
+                else:
+                    self._mark_unresolved(receiver.command)
+            elif not (isinstance(receiver, _ShadowParser) and method == "set_defaults"):
+                self._escape(node.func.value)
+        else:
+            self._escape(node.func)
         for arg in (*node.args, *(kw.value for kw in node.keywords)):
-            resolved = self._resolve(arg)
-            if isinstance(resolved, _ShadowSubparsers):
-                self._mark_unresolved(resolved.command)
+            if arg is not choices_node or not isinstance(self._resolve(arg), list):
+                self._escape(arg)
         self._resolve(node)
-        self.generic_visit(node)
 
 
 def _string(node):
@@ -688,17 +967,26 @@ def _require_git_root(root: Path) -> Path:
     return resolved
 
 
-def _files(root: Path):
-    out = _git(root, "ls-files", "-co", "--exclude-standard", "-z", "--", "*.py")
-    return sorted({os.fsdecode(p) for p in out.split(b"\0") if p})
+def _inventory_paths(root: Path):
+    out = _git(root, "ls-files", "--cached", "-t", "-z")
+    indexed, sparse = set(), set()
+    for item in out.split(b"\0"):
+        if not item:
+            continue
+        path = os.fsdecode(item[2:])
+        indexed.add(path)
+        if item.startswith(b"S "):
+            sparse.add(path)
+    out = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", "*.py")
+    untracked = {os.fsdecode(p) for p in out.split(b"\0") if p}
+    python_paths = {path for path in indexed if path.endswith(".py")}
+    return sorted(python_paths | untracked), sparse, indexed
 
 
-def _integrated_sources(root: Path, sources: set[str]) -> tuple[set[str], set[str]]:
+def _integrated_sources(root: Path, sources: set[str], indexed: set[str]) -> tuple[set[str], set[str]]:
     """Return paths proven integrated and paths with insufficient history."""
     if not sources:
         return set(), set()
-    out = _git(root, "ls-files", "--cached", "-z")
-    indexed = {os.fsdecode(p) for p in out.split(b"\0") if p}
     integrated = sources & indexed
     remaining = sources - integrated
     if not remaining:
@@ -775,7 +1063,8 @@ def inventory(registry, root: Path, *, profile=None, project=None):
     missed = []
     scanned_files = set()
     scanned = 0
-    for name in _files(root):
+    files, sparse, indexed = _inventory_paths(root)
+    for name in files:
         if set(Path(name).parts) & EXCLUDED or name.startswith("runner/src/omb_runner/experiments/"):
             continue
         try:
@@ -783,7 +1072,7 @@ def inventory(registry, root: Path, *, profile=None, project=None):
             tree = ast.parse(raw, filename=name)
             symbols, unresolved = _scan_ast(tree)
         except (OSError, SyntaxError, ValueError, RecursionError):
-            if not repo_path_is_absent(root, name):
+            if name in sparse or not repo_path_is_absent(root, name):
                 missed.append(name)
             continue
         scanned += 1
@@ -800,7 +1089,7 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         for row in registry.entries.values()
         if project is None or row["project"] == project
     ]
-    local_rows = [row for row in rows if row["origin"] not in ("external", "planned")]
+    local_rows = [row for row in rows if row["origin"] != "external" and not is_planned(row)]
     paths = {
         path for row in local_rows
         for path in (row["source"], *row.get("marker_sources", []), *row.get("marker_references", []))
@@ -810,13 +1099,15 @@ def inventory(registry, root: Path, *, profile=None, project=None):
     availability = {path: state == "regular" for path, state in states.items()}
     unscanned.update(
         path for path, state in states.items()
-        if state == "unverified" or (state == "regular" and path.endswith(".py") and path not in scanned_files)
+        if state == "unverified"
+        or (state == "absent" and path in sparse)
+        or (state == "regular" and path.endswith(".py") and path not in scanned_files)
     )
     absent_non_main_sources = {
         row["source"] for row in local_rows
-        if row["origin"] != "main" and states.get(row["source"]) == "absent"
+        if row["origin"] != "main" and states.get(row["source"]) == "absent" and row["source"] not in unscanned
     }
-    integrated, unknown = _integrated_sources(root, absent_non_main_sources)
+    integrated, unknown = _integrated_sources(root, absent_non_main_sources, indexed)
     missing, pending, changed = [], [], []
     aliases = set()
     for row in local_rows:

@@ -249,6 +249,8 @@ class ExperimentRegistry(unittest.TestCase):
             {**base, "category": "warn", "track": "unconfirmed", "origin": "main"},
             {**base, "category": "planned", "track": "candidate"},
             {**base, "category": "named", "track": "future"},
+            {**base, "category": "planned", "track": "future", "origin": "main"},
+            {**base, "category": "named", "track": "candidate", "origin": "planned"},
         ]
         for case in invalid_cases:
             with self.subTest(case=case):
@@ -259,7 +261,7 @@ class ExperimentRegistry(unittest.TestCase):
             base,
             {**base, "marker_sources": ["config.py", "pkg/arguments.py"]},
             {**base, "category": "warn", "track": "unconfirmed", "origin": "external"},
-            {**base, "category": "planned", "track": "future"},
+            {**base, "category": "planned", "track": "future", "origin": "planned"},
         ]
         for case in valid_cases:
             self.assertTrue(matches_schema_rules(case))
