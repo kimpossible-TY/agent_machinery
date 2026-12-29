@@ -5,7 +5,7 @@ from collections import Counter
 from decimal import Decimal
 
 from .common import digest, normalize
-from .registry import positive
+from .registry import label, positive
 
 # Same digest inputs as #14 review_capture. Local paths are deliberately not identities.
 PROJECT_KEY = digest(["github", "kimpossible-ty/agent_machinery"])
@@ -132,10 +132,10 @@ def _finder(entry, obj):
         # The export count includes rounds outside the evaluated PR scope.
         if status == "complete" and plan == "ranked":
             if comparison is None:
-                omissions[version if isinstance(version, str) else None] += 1
+                omissions[version if label(version) else None] += 1
             else:
                 area = _area(comparison)
-                if area is not None and isinstance(version, str) and version and not has_error:
+                if area is not None and label(version) and not has_error:
                     comparison_versions.add(version)
         if row.get("project_key") != PROJECT_KEY or not positive(row.get("pr")):
             counts["unbound_rounds"] += 1
@@ -161,6 +161,9 @@ def _finder(entry, obj):
             continue
         if plan is None:
             counts["disabled"] += 1
+            continue
+        if not label(version):
+            issues.add("measurement_gap")
             continue
         if version != entry["version"]:
             counts["other_version"] += 1

@@ -320,6 +320,25 @@ class Adapters(unittest.TestCase):
         )
         self.assertEqual(overcounted["issues"], ["measurement_gap"])
 
+    def test_invalid_shadow_version_is_a_measurement_gap_not_other_version(self):
+        for version in ("", " ", [], 42, True):
+            for comparison in (False, True):
+                with self.subTest(version=version, comparison=comparison):
+                    row = self.row(3, previous_id=2, version=version)
+                    if not comparison:
+                        del row["comparison"]
+                    evaluated = assess(
+                        self.finder,
+                        self.reg.policy,
+                        self.payload(self.row(), self.row(2), row),
+                        as_of="2026-12-26T00:00:00Z",
+                        started_at="2026-12-25T00:00:00Z",
+                    )
+                    observation = evaluated["observation"]
+                    self.assertEqual(observation["counts"].get("other_version", 0), 0)
+                    self.assertEqual(observation["issues"], ["measurement_gap"])
+                    self.assertEqual(evaluated["priority"], "measurement_blocked")
+
     def test_disabled_predecessor_is_observed_and_not_a_missing_plan(self):
         for status in ("complete", "synth_skipped"):
             with self.subTest(status=status):
