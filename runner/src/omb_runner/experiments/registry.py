@@ -18,6 +18,7 @@ CATEGORIES = {"named", "support", "related", "warn", "planned"}
 TRACKS = {"candidate", "research", "offline", "support", "advisory", "unconfirmed", "future"}
 ORIGINS = {"main", "pr14", "pr19", "external", "research", "planned"}
 REASONS = ("rollback_needed", "safety_violation", "decision_overdue", "measurement_blocked", "review_due")
+_MAX_JSON_FLOAT = Decimal.from_float(sys.float_info.max)
 TEXT = {
     "project",
     "id",
@@ -93,7 +94,8 @@ def _finite(value):
         number = Decimal(value)
     except InvalidOperation:
         raise ValueError("invalid JSON number") from None
-    if not number.is_finite() or abs(number) > Decimal(sys.float_info.max):
+    # copy_abs preserves the exact magnitude without applying Decimal context limits.
+    if not number.is_finite() or number.copy_abs() > _MAX_JSON_FLOAT:
         raise ValueError("invalid JSON number")
     return number
 
@@ -230,44 +232,58 @@ POLICY_KEYS = {
     "review_control_only",
     "notifications",
 }
-REVIEW_KEYS = {
+REVIEW_INTEGERS = {
     "initial_triage_calendar_days",
     "review_after_calendar_days",
-    "trigger_on_target_reached",
     "decision_business_days",
-    "require_project_calendar_before_activation",
     "max_explicit_extensions",
+}
+REVIEW_KEYS = REVIEW_INTEGERS | {
+    "trigger_on_target_reached",
+    "require_project_calendar_before_activation",
     "require_followup_for_hold",
     "require_owner_and_decider",
     "require_trusted_current_evidence",
     "require_separate_change_for_application",
 }
-CONTROL_KEYS = {
-    "id",
+CONTROL_POSITIVE_INTEGERS = {
     "minimum_distinct_consecutive_prs",
     "minimum_repaired_and_rechecked_prs",
-    "minimum_prior_obligation_coverage_when_applicable",
+    "processing_p95_target_ms",
+}
+CONTROL_ZERO_INTEGERS = {
     "maximum_unsafe_events",
     "maximum_extra_model_calls",
     "maximum_observation_side_effects",
-    "processing_p95_target_ms",
+}
+CONTROL_INTEGERS = CONTROL_POSITIVE_INTEGERS | CONTROL_ZERO_INTEGERS | {
+    "minimum_prior_obligation_coverage_when_applicable",
+}
+CONTROL_KEYS = CONTROL_INTEGERS | {
+    "id",
     "recovery_drill_required",
     "approval_required",
 }
-NOTIFICATION_KEYS = {
+NOTIFICATION_INTEGERS = {
+    "max_subscription_seconds",
+    "max_event_age_seconds",
+    "max_body_bytes",
+    "max_attempts",
+}
+NOTIFICATION_KEYS = NOTIFICATION_INTEGERS | {
     "enabled",
     "allowed_bindings",
     "event",
     "first_supported_project",
     "precedence",
-    "max_subscription_seconds",
-    "max_event_age_seconds",
-    "max_body_bytes",
-    "max_attempts",
     "initial_backoff_seconds",
     "replay_pre_enrollment",
     "grant_decision_rights",
 }
+
+
+def _with_integer_fields(section, fields):
+    return {**section, **{key: _exact_int(section[key]) for key in fields}}
 
 
 def validate_policy(p):
@@ -299,30 +315,22 @@ def validate_policy(p):
         or events.get("precedence") != list(REASONS)
     ):
         raise ValueError("unsafe notification policy")
+    events = _with_integer_fields(events, NOTIFICATION_INTEGERS)
+    backoff = events["initial_backoff_seconds"]
     if (
-        not all(
-            positive(events.get(k))
-            for k in ("max_subscription_seconds", "max_event_age_seconds", "max_body_bytes", "max_attempts")
-        )
+        not all(positive(events[k]) for k in NOTIFICATION_INTEGERS)
         or events["max_body_bytes"] > 4096
         or events["max_attempts"] > 4
         or events["max_subscription_seconds"] > 86400
         or events["max_event_age_seconds"] > 1800
-        or not isinstance(events.get("initial_backoff_seconds"), list)
-        or len(events["initial_backoff_seconds"]) != events["max_attempts"] - 1
-        or not all(map(positive, events["initial_backoff_seconds"]))
+        or not isinstance(backoff, list)
+        or len(backoff) != events["max_attempts"] - 1
+        or not all(map(positive, backoff))
     ):
         raise ValueError("invalid notification limits")
+    review = _with_integer_fields(review, REVIEW_INTEGERS)
     if (
-        not all(
-            positive(review.get(k))
-            for k in (
-                "initial_triage_calendar_days",
-                "review_after_calendar_days",
-                "decision_business_days",
-                "max_explicit_extensions",
-            )
-        )
+        not all(positive(review[k]) for k in REVIEW_INTEGERS)
         or review["max_explicit_extensions"] != 1
         or any(
             review.get(k) is not True
@@ -337,31 +345,25 @@ def validate_policy(p):
         )
     ):
         raise ValueError("incomplete review policy")
+    control = _with_integer_fields(control, CONTROL_INTEGERS)
     if (
         control.get("id") != "review-control"
-        or any(
-            not positive(control.get(k))
-            for k in (
-                "minimum_distinct_consecutive_prs",
-                "minimum_repaired_and_rechecked_prs",
-                "processing_p95_target_ms",
-            )
-        )
+        or not all(positive(control[k]) for k in CONTROL_POSITIVE_INTEGERS)
         or control["minimum_repaired_and_rechecked_prs"] > control["minimum_distinct_consecutive_prs"]
         or control.get("approval_required") is not True
         or control.get("recovery_drill_required") is not True
-        or _exact_int(control.get("minimum_prior_obligation_coverage_when_applicable")) != 1
-        or any(
-            _exact_int(control.get(k)) != 0
-            for k in (
-                "maximum_unsafe_events",
-                "maximum_extra_model_calls",
-                "maximum_observation_side_effects",
-            )
-        )
+        or control["minimum_prior_obligation_coverage_when_applicable"] != 1
+        or any(control[k] != 0 for k in CONTROL_ZERO_INTEGERS)
     ):
         raise ValueError("invalid review control thresholds")
-    return p
+    events["initial_backoff_seconds"] = list(map(_exact_int, backoff))
+    return {
+        **p,
+        "schema_version": 1,
+        "review": review,
+        "review_control_only": control,
+        "notifications": events,
+    }
 
 
 @dataclass(frozen=True)

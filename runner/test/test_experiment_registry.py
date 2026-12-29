@@ -134,6 +134,48 @@ class ExperimentRegistry(unittest.TestCase):
             with self.assertRaises(OSError):
                 read_json(link)
 
+    def test_cli_reports_oversized_decimal_exponents_in_both_inputs(self):
+        obj = read_json(DATA / "registry.json")
+        row = {**obj["entries"][0], "revision": 1}
+        registry_text = json.dumps({**obj, "entries": [row]})
+        policy_text = json.dumps(read_json(DATA / "policy.json"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for token in ("1e1000000", "-1e1000000"):
+                oversized_revision = registry_text.replace('"revision": 1', f'"revision": {token}')
+                oversized_attempts = policy_text.replace('"max_attempts": 4', f'"max_attempts": {token}')
+                for document, registry_input, policy_input in (
+                    ("registry", oversized_revision, policy_text),
+                    ("policy", registry_text, oversized_attempts),
+                ):
+                    (root / "registry.json").write_text(registry_input, encoding="utf-8")
+                    (root / "policy.json").write_text(policy_input, encoding="utf-8")
+                    with mock.patch.object(registry_mod, "DATA", root):
+                        for argv in (["list"], ["status", "--id", row["id"]]):
+                            with self.subTest(document=document, token=token, argv=argv):
+                                stdout, stderr = io.StringIO(), io.StringIO()
+                                with redirect_stdout(stdout), redirect_stderr(stderr):
+                                    self.assertEqual(cli.main(argv), 2)
+                                self.assertEqual(stdout.getvalue(), "")
+                                self.assertEqual(
+                                    json.loads(stderr.getvalue()),
+                                    {"error": "invalid JSON number", "execution_authorized": False},
+                                )
+
+    def test_load_normalizes_all_policy_integers_for_json_output(self):
+        policy_text = (DATA / "policy.json").read_text(encoding="utf-8")
+        policy_with_floats = json.loads(policy_text, parse_int=float)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "registry.json").write_bytes((DATA / "registry.json").read_bytes())
+            (root / "policy.json").write_text(json.dumps(policy_with_floats), encoding="utf-8")
+            with mock.patch.object(registry_mod, "DATA", root):
+                policy = Registry.load().policy
+        self.assertEqual(
+            json.dumps(policy, sort_keys=True),
+            json.dumps(json.loads(policy_text), sort_keys=True),
+        )
+
     def test_policy_rejects_extra_keys_and_unused_digest_removed(self):
         self.assertFalse(hasattr(registry_mod, "digest"))
         cases = [
