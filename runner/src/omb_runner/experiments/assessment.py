@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 from .adapters import observe
-from .common import digest
+from .common import digest, normalize
 from .registry import REASONS
 
 
@@ -26,7 +26,11 @@ def iso(value):
 def evidence(entry, policy, report):
     result = observe(entry, policy, report)
     # Keep a content binding, never the source file, in the local journal.
-    return dict(**result, fingerprint=digest([entry, policy, report]), definition=digest([entry, policy]))
+    return dict(
+        **result,
+        fingerprint=digest([entry, policy, normalize(report)]),
+        definition=digest([entry, policy]),
+    )
 
 
 def reasons(observation, *, due, overdue, applied=False):
@@ -44,7 +48,7 @@ def assess(entry, policy, report, *, as_of, started_at=None, decision_due_at=Non
     """Optional times are hypothetical for read-only replay. No owner or authority inferred."""
     result = evidence(entry, policy, report)
     now = utc(as_of)
-    review_at, signals = None, []
+    review_at, due, overdue = None, False, False
     if started_at is not None:
         start = utc(started_at)
         if start > now:
@@ -52,15 +56,21 @@ def assess(entry, policy, report, *, as_of, started_at=None, decision_due_at=Non
         scheduled = start + timedelta(days=policy["review"]["review_after_calendar_days"])
         due = now >= scheduled or result["target_reached"]
         review_at = iso(scheduled)
-        overdue = False
         if decision_due_at is not None:
             deadline = utc(decision_due_at)
             overdue = now >= deadline
             if not due or deadline <= start or (not result["target_reached"] and deadline < scheduled):
                 raise ValueError("decision deadline requires a preceding review")
         signals = reasons(result, due=due, overdue=overdue)
-    elif decision_due_at is not None:
-        raise ValueError("deadline requires an observation start")
+    else:
+        if decision_due_at is not None:
+            raise ValueError("deadline requires an observation start")
+        # Safety incidents do not depend on a simulated schedule.
+        signals = [
+            code
+            for code in reasons(result, due=False, overdue=False)
+            if code in ("rollback_needed", "safety_violation")
+        ]
     return {
         "project": entry["project"],
         "id": entry["id"],

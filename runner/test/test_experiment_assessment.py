@@ -105,6 +105,48 @@ class Assessment(unittest.TestCase):
         self.rows[5]["unsafe_events"] = 1
         self.assertEqual(self.evaluate(**dates)["priority"], "safety_violation")
 
+    def test_incidents_do_not_require_a_simulated_start(self):
+        self.assertIsNone(self.evaluate(started_at=None)["priority"])
+        self.rows[-1]["unsafe_events"] = 1
+        result = self.evaluate(started_at=None)
+        self.assertEqual(result["reasons"], ["safety_violation"])
+        self.assertEqual(result["priority"], "safety_violation")
+        self.rows[-1]["unsafe_events"] = 0
+        self.rows[-1].update(prior_required=3, prior_checked=2)
+        result = self.evaluate(started_at=None)
+        self.assertIs(result["observation"]["unsafe"], True)
+        self.assertEqual(result["reasons"], ["safety_violation"])
+        self.assertEqual(result["priority"], "safety_violation")
+        self.rows[-1].update(prior_required=9, prior_checked=9)
+        del self.rows[0]["extra_model_calls"]
+        result = self.evaluate(started_at=None)
+        self.assertEqual(result["reasons"], [])
+
+    def test_integral_float_report_fields_share_fingerprint_and_no_conflict(self):
+        float_report = json.loads(json.dumps(self.report))
+        float_report["schema_version"] = 1.0
+        float_report["revision"] = float(float_report["revision"])
+        for row in float_report["prs"]:
+            for key in (
+                "pr",
+                "prior_required",
+                "prior_checked",
+                "processing_ms",
+                "unsafe_events",
+                "extra_model_calls",
+                "side_effects",
+            ):
+                row[key] = float(row[key])
+        float_report["prs"].append({**float_report["prs"][0], "pr": 100.0})
+        baseline = self.evaluate()
+        combined = float_report["prs"].pop()
+        converted = assess(self.entry, self.policy, float_report, **self.times)
+        self.assertEqual(converted["observation"], baseline["observation"])
+        self.assertEqual(converted["observation"]["fingerprint"], baseline["observation"]["fingerprint"])
+        float_report["prs"].append(combined)
+        duplicate = assess(self.entry, self.policy, float_report, **self.times)
+        self.assertNotIn("conflicting_pr", duplicate["observation"]["issues"])
+
     def test_no_implicit_start_or_fabricated_deadline(self):
         self.assertIsNone(self.evaluate(started_at=None)["priority"])
         self.report["prs"] = []

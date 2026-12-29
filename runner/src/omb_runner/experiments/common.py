@@ -5,7 +5,17 @@ import json
 import math
 from pathlib import Path
 
-from .registry import _finite, _read_json
+from .registry import _exact_int, _finite, _read_json
+
+
+def normalize(value):
+    """Canonicalize exact JSON integers so numeric parity does not depend on JSON spelling."""
+    if isinstance(value, dict):
+        return {key: normalize(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [normalize(item) for item in value]
+    exact = _exact_int(value)
+    return exact if exact is not None else value
 
 
 def digest(value):

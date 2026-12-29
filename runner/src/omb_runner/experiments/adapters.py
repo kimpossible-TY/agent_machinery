@@ -3,7 +3,7 @@
 import math
 from collections import Counter
 
-from .common import digest
+from .common import digest, normalize
 from .registry import positive
 
 # Same digest inputs as #14 review_capture. Local paths are deliberately not identities.
@@ -77,11 +77,12 @@ def _archive(rows):
             or row["plans_in_db"] != 0
         ):
             raise ValueError("expected isolated archival rounds without plans")
+        fingerprint = digest(row)
         if head in heads:
-            if heads[head] != row:
+            if heads[head] != fingerprint:
                 raise ValueError("conflicting archival observations")
             continue
-        heads[head] = row
+        heads[head] = fingerprint
         counts["rounds"] += 1
         counts["no_predecessor"] += 1
         counts["no_plan"] += 1
@@ -118,11 +119,15 @@ def _finder(entry, obj):
             counts["unbound_rounds"] += 1
             continue
         counts["rounds"] += 1
-        if row.get("status") != "complete":
+        status = row.get("status")
+        if status == "complete":
+            counts["complete"] += 1
+        elif status == "synth_skipped":
+            counts["synth_skipped"] += 1
+        else:
             counts["incomplete"] += 1
-            continue
-        counts["complete"] += 1
-        if "measurement_error" not in row or row["measurement_error"] is not None:
+        error = "measurement_error" not in row or row["measurement_error"] is not None
+        if error:
             kind = (
                 "tokenizer_unavailable"
                 if row.get("measurement_error") == "tokenizer_unavailable"
@@ -130,7 +135,6 @@ def _finder(entry, obj):
             )
             counts[kind] += 1
             issues.add(kind)
-            continue
         plan = row.get("plan_status")
         if plan is None:
             counts["no_plan"] += 1
@@ -142,24 +146,31 @@ def _finder(entry, obj):
         if plan == "baseline" and "previous_id" in row and row["previous_id"] is None:
             counts["baselines"] += 1
             continue
+        if status not in ("complete", "synth_skipped"):
+            continue
+        if error:
+            continue
         if plan != "ranked":
             issues.add("unmeasured")
             continue
+        prev = row.get("previous_id")
+        prior = index.get(prev) if positive(prev) and prev < key else None
+        verified_prior = bool(
+            prior
+            and prior.get("project_key") == PROJECT_KEY
+            and positive(prior.get("pr"))
+            and prior["pr"] == row["pr"]
+            and prior.get("status") in ("complete", "synth_skipped")
+            and prior.get("version") == entry["version"]
+        )
         # The producer omits comparison on repeated heads. Never manufacture one
         # from the top-level summary, a different export, or a neighboring PR.
         if "comparison" not in row:
             counts["not_scored"] += 1
+            if not verified_prior:
+                issues.add("unverified_predecessor")
             continue
-        prev = row.get("previous_id")
-        prior = index.get(prev) if positive(prev) and prev < key else None
-        if (
-            not prior
-            or prior.get("project_key") != PROJECT_KEY
-            or not positive(prior.get("pr"))
-            or prior["pr"] != row["pr"]
-            or prior.get("status") not in ("complete", "synth_skipped")
-            or prior.get("version") != entry["version"]
-        ):
+        if not verified_prior:
             issues.add("unverified_predecessor")
             continue
         area = _area(row["comparison"])
@@ -175,8 +186,12 @@ def _finder(entry, obj):
     if not (counts["baselines"] or counts["transitions"]):
         issues.add("no_current_measurement")
     notes = obj.get("selection_notes")
+    repeated = 0
     if isinstance(notes, dict) and _count(notes.get("repeated_heads")):
         counts["export_repeated_heads"] = notes["repeated_heads"]
+        repeated = notes["repeated_heads"]
+    if counts["not_scored"] > repeated:
+        issues.add("measurement_gap")
     size = counts["residual_anchors"]
     auc = {name: math.fsum(totals) / size for name, totals in areas.items()} if size else None
     return _result(
@@ -185,17 +200,13 @@ def _finder(entry, obj):
 
 
 def _ops(domain, obj):
-    # Accept the sanitized audit summary. Copy locations are not additional experiments.
+    # The audit summary is already globally deduplicated by original report JSON.
+    # Each row is one report identity; equal public fields are not duplicate reports.
     rows = _rows(obj, "globally_deduplicated_by_report_json")
-    seen = set()
     counts = Counter(reports=0, cases=0)
     for row in rows:
         if row.get("domain") != domain or row.get("mode") != "shadow":
             continue
-        fingerprint = digest({k: v for k, v in row.items() if k != "origins"})
-        if fingerprint in seen:
-            continue
-        seen.add(fingerprint)
         counts["reports"] += 1
         if row.get("status") == "complete" and _count(row.get("n")):
             counts["cases"] += row["n"]
@@ -288,6 +299,7 @@ def observe(entry, policy, report):
         return _result("unconnected", issues=["no_report"])
     if not isinstance(report, dict) or entry["project"] != "agent_machinery":
         raise ValueError("unsupported report or project")
+    report = normalize(report)
     key = entry["id"]
     if key == "finder-ranking":
         return _finder(entry, report)

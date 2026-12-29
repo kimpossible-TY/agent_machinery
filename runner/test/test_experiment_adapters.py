@@ -97,19 +97,109 @@ class Adapters(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.report(self.row(), self.row(pr=22))
 
-    def test_copies_of_four_reports_are_four_non_independent_reports(self):
+    def test_report_identity_is_preserved_for_equal_public_fields(self):
         batch = read_report_json(DATA / "decision_ops.json")
         rows = batch["globally_deduplicated_by_report_json"]
-        rows.extend([{**row, "origins": ["another_copy"]} for row in rows])
-        total = 0
+        for row in rows:
+            row["origins"] = ["original"]
+        totals = {}
         for domain in ("acceptance", "selector", "egm"):
             result = observe(
                 self.reg.resolve("agent_machinery", "ops-shadow-" + domain), self.reg.policy, batch
             )
             self.assertEqual(result["counts"]["not_independent"], result["counts"]["reports"])
             self.assertEqual(result["promotion_samples"], 0)
-            total += result["counts"]["reports"]
-        self.assertEqual(total, 4)
+            totals[domain] = (result["counts"]["reports"], result["counts"]["cases"])
+        self.assertEqual(totals["acceptance"], (1, 8))
+        self.assertEqual(totals["selector"], (2, 27))
+        self.assertEqual(totals["egm"], (1, 8))
+        base = {
+            "mode": "shadow",
+            "domain": "acceptance",
+            "status": "complete",
+            "simulation": False,
+            "independent": False,
+            "recorded_calls": 6,
+            "execution_authorized": False,
+            "n": 3,
+        }
+        identical = {
+            "globally_deduplicated_by_report_json": [
+                {**base, "origins": ["first-original-json"]},
+                {**base, "origins": ["second-original-json"]},
+            ]
+        }
+        result = observe(
+            self.reg.resolve("agent_machinery", "ops-shadow-acceptance"), self.reg.policy, identical
+        )
+        self.assertEqual(result["counts"]["reports"], 2)
+        self.assertEqual(result["counts"]["cases"], 6)
+        identical["globally_deduplicated_by_report_json"][0]["origins"].append("copy-location")
+        result = observe(
+            self.reg.resolve("agent_machinery", "ops-shadow-acceptance"), self.reg.policy, identical
+        )
+        self.assertEqual(result["counts"]["reports"], 2)
+        self.assertEqual(result["counts"]["cases"], 6)
+
+    def test_archive_conflict_detects_json_type_difference(self):
+        data = read_report_json(DATA / "finder.json")
+        data["rounds"].append({**data["rounds"][0], "snapshot_matched": True})
+        with self.assertRaises(ValueError):
+            observe(self.finder, self.reg.policy, data)
+
+    def test_baseline_is_recorded_with_status_and_measurement_error(self):
+        skipped = self.report(self.row(status="synth_skipped"))
+        self.assertEqual(skipped["counts"]["baselines"], 1)
+        self.assertEqual(skipped["counts"].get("incomplete", 0), 0)
+        self.assertEqual(skipped["counts"]["synth_skipped"], 1)
+        self.assertEqual(skipped["issues"], [])
+        unavailable = self.report(self.row(measurement_error="tokenizer_unavailable"))
+        self.assertEqual(unavailable["counts"]["baselines"], 1)
+        self.assertEqual(unavailable["counts"]["tokenizer_unavailable"], 1)
+        self.assertIn("tokenizer_unavailable", unavailable["issues"])
+        self.assertNotIn("no_current_measurement", unavailable["issues"])
+
+    def test_missing_comparison_check_predecessor_and_repeated_heads(self):
+        no_prior = self.row(2, previous_id=None)
+        del no_prior["comparison"]
+        result = self.report(self.row(), no_prior)
+        self.assertIn("unverified_predecessor", result["issues"])
+        self.assertIn("measurement_gap", result["issues"])
+        unexplained = self.row(2)
+        del unexplained["comparison"]
+        result = self.report(self.row(), unexplained)
+        self.assertEqual(result["issues"], ["measurement_gap"])
+        result = self.report(
+            self.row(), unexplained, selection_notes={"repeated_heads": 1}
+        )
+        self.assertEqual(result["issues"], [])
+        bad_prior = unexplained
+        result = self.report(
+            self.row(version="old"), bad_prior, selection_notes={"repeated_heads": 1}
+        )
+        self.assertIn("unverified_predecessor", result["issues"])
+
+    def test_integral_report_numbers_are_normalized_consistently(self):
+        row = self.row(1.0, id=1.0, pr=14.0)
+        row["previous_id"] = None
+        payload = {
+            "schema_version": 1.0,
+            "projection_failures": 0.0,
+            "unlinked_deep_attempts": 0.0,
+            "rounds": [row],
+        }
+        result = observe(self.finder, self.reg.policy, payload)
+        self.assertEqual(result["counts"]["baselines"], 1)
+        self.assertEqual(result["issues"], [])
+        with self.assertRaises(ValueError):
+            observe(self.finder, self.reg.policy, {**payload, "schema_version": 1.5})
+        batch = read_report_json(DATA / "decision_ops.json")
+        batch["globally_deduplicated_by_report_json"][0]["n"] = 8.0
+        result = observe(
+            self.reg.resolve("agent_machinery", "ops-shadow-acceptance"), self.reg.policy, batch
+        )
+        self.assertEqual(result["counts"]["cases"], 8)
+        self.assertIs(type(result["counts"]["cases"]), int)
 
     def test_all_fifty_readable_without_connecting(self):
         for entry in self.reg.entries.values():
