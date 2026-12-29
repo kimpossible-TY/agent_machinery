@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -341,6 +342,11 @@ class GuiPlanHandoffBlockerTests(unittest.TestCase):
             "context": {
                 "gui_background_plan_source": "stale.json",
                 "gui_background_plan_digest": "stale-digest",
+                "gui_background_handoffs": {
+                    "gui-background": {"plan_source": "stale.json",
+                                       "deferred_cases": ["c1"],
+                                       "target_roles": ["gui-live"]},
+                },
                 "fix_feedback": {},
             },
         }
@@ -355,6 +361,7 @@ class GuiPlanHandoffBlockerTests(unittest.TestCase):
         self.assertIsNone(captured["context"]["gui_background_plan_source"])
         self.assertIsNone(captured["context"]["gui_background_plan_digest"])
         self.assertEqual(captured["context"]["gui_bound_acceptance_plans"], {})
+        self.assertEqual(captured["context"]["gui_background_handoffs"], {})
 
 
 def _design_plan(path, case_ids):
@@ -543,6 +550,58 @@ def _exercise_gui_verify(root, ctx, spec, runner, *, run_id):
             )
 
 
+def _candidate_git_repo(root):
+    repo = root / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+             *args], cwd=repo, text=True).strip()
+    git("init", "-q")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git("add", "src/app.py")
+    git("commit", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD")
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    git("add", "src/app.py")
+    git("commit", "-qm", "candidate")
+    current_sha = git("rev-parse", "HEAD")
+    return repo, base_sha, current_sha
+
+
+def _real_verifying_run(root, repo, base_sha, current_sha, ctx, *, run_id, config):
+    conn = store.connect(root / "runner.sqlite3")
+    try:
+        run = store.create_run(
+            conn,
+            run_id=run_id,
+            plan_id="p",
+            task_id="t1",
+            repo_root=str(repo),
+            base_sha=base_sha,
+            context=ctx,
+            authorized=True,
+            max_retries=0,
+            now=1000,
+        )
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED"):
+            store.commit_step(
+                conn, run_id, next_state=state, reason="fixture",
+                context=ctx, current_sha=current_sha, now=1000)
+        run = store.load_run(conn, run_id)
+        with patch.object(repo_profile, "load_run_profile", return_value={}):
+            state_machine._verification_preflight(
+                conn, config, run, dict(run["context"]), lambda: 1000)
+        run = store.load_run(conn, run_id)
+        assert run["state"] == "VERIFYING", run["state"]
+        assert run["context"].get("verification_preflight")
+        return conn, run
+    except Exception:
+        conn.close()
+        raise
+
+
 class GuiBoundPlanCacheRegressionTests(unittest.TestCase):
     def test_matching_explicit_plan_preserves_background_bound_artifact(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -654,17 +713,165 @@ class GuiBoundPlanCacheRegressionTests(unittest.TestCase):
             self.assertEqual(ctx["verification_results"]["gui-live"]["verdict"], "pass")
 
 
+class GuiMultiPlanDeferredRegressionTests(unittest.TestCase):
+    def test_independent_live_role_not_blocked_by_other_plan_deferral(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan_a = _design_plan(root / "plan-a.json", ["c1", "c2"])
+            plan_b = _design_plan(root / "plan-b.json", ["b1"])
+            ctx = {
+                "task_snapshot": {},
+                "verification_results": {},
+                "verification_specs": [
+                    {"role": "gui-live-b", "strategy": "gui-live",
+                     "only_unresolved": True, "required": True,
+                     "read_only": False, "resources": [], "profile": None,
+                     "acceptance_plan_path": str(plan_b)},
+                    {"role": "gui-live-a", "strategy": "gui-live",
+                     "only_unresolved": True, "required": True,
+                     "read_only": False, "resources": [], "profile": None,
+                     "acceptance_plan_path": str(plan_a)},
+                ],
+                "live_gui_authorized": True,
+            }
+            runner = _FakeGuiRunner()
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_passed_row(plan_data, contracts, "c1", shot),
+                 _blocked_row(plan_data, "c2")], "blocked"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-background", "strategy": "gui-background",
+                 "required": True, "acceptance_plan_path": str(plan_a)},
+                runner, run_id="r-multi-bg",
+            )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(ctx["verification_results"]["gui-background"]["verdict"], "pass")
+            self.assertEqual(ctx["gui_deferred_cases"], ["c2"])
+            bg_a_bound = ctx["gui_bound_acceptance_plan_path"]
+            handoff_a = ctx["gui_background_handoffs"]["gui-background"]
+            self.assertEqual(handoff_a["deferred_cases"], ["c2"])
+            self.assertEqual(handoff_a["target_roles"], ["gui-live-a"])
+
+            # Plan B's live role must run on its own plan without inheriting A's
+            # deferred obligation or A's passed evidence.
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_passed_row(plan_data, contracts, "b1", shot)], "pass"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-live-b", "strategy": "gui-live",
+                 "only_unresolved": True, "required": True,
+                 "acceptance_plan_path": str(plan_b)},
+                runner, run_id="r-multi-live-b",
+            )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(ctx["verification_results"]["gui-live-b"]["verdict"], "pass")
+            self.assertEqual(
+                [c["id"] for c in runner.calls[-1]["bound_plan"]["cases"]],
+                ["b1"])
+            merged_b = json.loads(
+                (root / "state" / "runs" / "r-multi-live-b" / "reports"
+                 / "acceptance-results.json").read_text(encoding="utf-8"))
+            self.assertEqual([c["id"] for c in merged_b["cases"]], ["b1"])
+            # A's pending obligation remains attributed and un-dropped.
+            self.assertEqual(ctx["gui_deferred_cases"], ["c2"])
+            self.assertEqual(
+                ctx["gui_background_handoffs"]["gui-background"]["deferred_cases"],
+                ["c2"])
+
+            # The actual owner still reuses its bound artifact and deferred case.
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_passed_row(plan_data, contracts, "c2", shot)], "pass"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-live-a", "strategy": "gui-live",
+                 "only_unresolved": True, "required": True,
+                 "acceptance_plan_path": str(plan_a)},
+                runner, run_id="r-multi-live-a",
+            )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(ctx["verification_results"]["gui-live-a"]["verdict"], "pass")
+            self.assertEqual(str(runner.calls[-1]["bound_path"]), bg_a_bound)
+            merged_a = json.loads(
+                (root / "state" / "runs" / "r-multi-live-a" / "reports"
+                 / "acceptance-results.json").read_text(encoding="utf-8"))
+            self.assertEqual([c["id"] for c in merged_a["cases"]], ["c1", "c2"])
+            self.assertTrue(all(c["status"] == "passed" for c in merged_a["cases"]))
+
+    def test_changed_plan_blocks_attributed_owner_but_not_other_plan_live(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan_a = _design_plan(root / "plan-a.json", ["c1", "c2"])
+            plan_b = _design_plan(root / "plan-b.json", ["b1"])
+            ctx = {
+                "task_snapshot": {},
+                "verification_results": {},
+                "verification_specs": [
+                    {"role": "gui-live-a", "strategy": "gui-live",
+                     "only_unresolved": True, "required": True,
+                     "read_only": False, "resources": [], "profile": None,
+                     "acceptance_plan_path": str(plan_a)},
+                    {"role": "gui-live-b", "strategy": "gui-live",
+                     "only_unresolved": True, "required": True,
+                     "read_only": False, "resources": [], "profile": None,
+                     "acceptance_plan_path": str(plan_b)},
+                ],
+                "live_gui_authorized": True,
+            }
+            runner = _FakeGuiRunner()
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_passed_row(plan_data, contracts, "c1", shot),
+                 _blocked_row(plan_data, "c2")], "blocked"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-background", "strategy": "gui-background",
+                 "required": True, "acceptance_plan_path": str(plan_a)},
+                runner, run_id="r-mismatch-bg",
+            )
+            self.assertEqual(outcome, "done")
+
+            _design_plan(plan_a, ["c1", "c2", "c3"])
+            calls_before = len(runner.calls)
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-live-a", "strategy": "gui-live",
+                 "only_unresolved": True, "required": True,
+                 "acceptance_plan_path": str(plan_a)},
+                runner, run_id="r-mismatch-live-a",
+            )
+            self.assertEqual(outcome, "done")
+            blocked = ctx["verification_results"]["gui-live-a"]
+            self.assertEqual(blocked["verdict"], "blocked")
+            self.assertTrue(any(
+                "gui_deferred_cases_plan_mismatch:c2" in f
+                for f in blocked["findings"]))
+            self.assertEqual(len(runner.calls), calls_before)
+
+            # B remains independent and runs even though A's plan changed and
+            # A's role is now blocked.
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_passed_row(plan_data, contracts, "b1", shot)], "pass"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-live-b", "strategy": "gui-live",
+                 "only_unresolved": True, "required": True,
+                 "acceptance_plan_path": str(plan_b)},
+                runner, run_id="r-mismatch-live-b",
+            )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(ctx["verification_results"]["gui-live-b"]["verdict"], "pass")
+
+
 class GuiLiveLeaseRegressionTests(unittest.TestCase):
     def test_changed_plan_after_skip_selection_acquires_foreground_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            repo = root / "repo"
-            repo.mkdir()
-            sha = "a" * 40
+            repo, base_sha, sha = _candidate_git_repo(root)
             plan = _design_plan(root / "plan.json", ["c1"])
             ctx = {
-                "task_snapshot": {"task_id": "t1", "write_paths": [], "resources": []},
-                "verification_preflight": {"fingerprint": "fp", "dirty": True},
+                "task_snapshot": {
+                    "task_id": "t1", "write_paths": [], "resources": [],
+                    "verification": ["true"],
+                },
                 "verification_specs": [{
                     "role": "gui-live", "strategy": "gui-live",
                     "read_only": False, "resources": ["os:foreground-focus"],
@@ -685,45 +892,48 @@ class GuiLiveLeaseRegressionTests(unittest.TestCase):
                 "acceptance_plan_path": str(plan),
             }
             config = RunnerConfig(state_dir=root / "state", db_path=root / "runner.sqlite3")
-            with closing(store.connect(root / "runner.sqlite3")) as conn:
-                run = store.create_run(
-                    conn,
-                    run_id="r-changed-plan",
-                    plan_id="p",
-                    task_id="t1",
-                    repo_root=str(repo),
-                    base_sha=sha,
-                    context=ctx,
-                    authorized=True,
-                    max_retries=0,
-                    now=1000,
-                )
+            conn, run = _real_verifying_run(
+                root, repo, base_sha, sha, ctx,
+                run_id="r-changed-plan", config=config)
+            try:
                 observed = {}
 
                 class _StopAtPrepare:
                     name = "mock-gui"
 
                     def prepare_session(self, *args, **kwargs):
+                        observed["prepare_calls"] = observed.get("prepare_calls", 0) + 1
                         observed["lease_rows"] = conn.execute(
                             "SELECT resource_key, run_id FROM resource_leases "
-                            "WHERE run_id=? AND resource_key=? AND expires_at>?",
-                            ("r-changed-plan", "res:os:foreground-focus", 1000),
+                            "WHERE run_id=? AND expires_at>?",
+                            ("r-changed-plan", 1000),
                         ).fetchall()
+                        observed["source_plan_cases"] = [
+                            c["id"] for c in json.loads(plan.read_text(encoding="utf-8"))["cases"]
+                        ]
                         raise RuntimeError("stop_at_prepare")
 
                 backend = _StopAtPrepare()
                 original = verifiers.run_specialized_verifier
+                original_skip = state_machine.verifiers.skip_live_after_background
+                observed["initial_skip"] = []
+
+                def wrapped_skip(*args, **kwargs):
+                    value = original_skip(*args, **kwargs)
+                    observed["initial_skip"].append(value)
+                    return value
 
                 def mutate_plan_then_run(conn_arg, config_arg, run_arg, ctx_arg, spec_arg, **kwargs):
                     _design_plan(plan, ["c1", "c2"])
                     return original(conn_arg, config_arg, run_arg, ctx_arg, spec_arg, **kwargs)
 
                 with (
-                    patch.object(state_machine, "_policy_snapshot", return_value="fp"),
                     patch.object(repo_profile, "load_run_profile", return_value={}),
                     patch.object(gui_backends, "resolve_gui_backend", return_value=(
                         backend, SimpleNamespace(
                             ready=True, reason="", next_step=None, details={}), None)),
+                    patch.object(state_machine.verifiers, "skip_live_after_background",
+                                 side_effect=wrapped_skip),
                     patch.object(state_machine.verifiers, "run_specialized_verifier",
                                  side_effect=mutate_plan_then_run),
                     patch.object(state_machine.store, "acquire_leases",
@@ -731,6 +941,9 @@ class GuiLiveLeaseRegressionTests(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(RuntimeError, "stop_at_prepare"):
                         state_machine._handle_verifying(conn, config, run, lambda: 1000)
+                self.assertEqual(observed.get("prepare_calls"), 1)
+                self.assertEqual(observed.get("initial_skip"), [True])
+                self.assertEqual(observed.get("source_plan_cases"), ["c1", "c2"])
                 self.assertEqual(acquire.call_count, 1)
                 self.assertEqual(
                     [tuple(row) for row in observed.get("lease_rows", [])],
@@ -740,6 +953,196 @@ class GuiLiveLeaseRegressionTests(unittest.TestCase):
                         "SELECT count(*) FROM resource_leases WHERE run_id=?",
                         ("r-changed-plan",)).fetchone()[0],
                     0)
+            finally:
+                conn.close()
+
+    def test_vm_capacity_fallback_preserves_overlapping_task_leases_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, base_sha, sha = _candidate_git_repo(root)
+            plan = _design_plan(root / "plan.json", ["c1"])
+            task = {
+                "task_id": "t1",
+                "write_paths": ["src/app.py"],
+                "resources": ["os:foreground-focus"],
+                "verification": ["true"],
+            }
+            ctx = {
+                "task_snapshot": task,
+                "verification_specs": [{
+                    "role": "gui-live", "strategy": "gui-live",
+                    "read_only": False,
+                    "resources": ["os:foreground-focus", "device"],
+                    "profile": None, "required": True,
+                }],
+                "verification_results": {},
+                "candidates": [{
+                    "id": "mock", "executor": "opencode", "model": "mock",
+                    "effort": None, "environment": "local", "quota_group": "mock-group",
+                }],
+                "verifier_profile_id": "mock",
+                "live_gui_authorized": True,
+                "gui_background_completed": True,
+                "gui_deferred_cases": [],
+                "gui_passed_cases": {"c1": {"status": "passed"}},
+                "gui_background_plan_source": str(plan),
+                "gui_background_plan_digest": plan_source_digest(plan),
+                "acceptance_plan_path": str(plan),
+            }
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "runner.sqlite3")
+            conn, run = _real_verifying_run(
+                root, repo, base_sha, sha, ctx,
+                run_id="r-vm-failure", config=config)
+            try:
+                task_keys = store.build_resource_keys(
+                    str(repo), task["write_paths"], task["resources"])
+                ok, _ = store.acquire_leases(
+                    conn, run_id="r-vm-failure", owner_step="EXECUTING",
+                    resource_keys=task_keys, now=1000,
+                    ttl_sec=config.default_lease_ttl_sec)
+                self.assertTrue(ok)
+                observed = {}
+
+                class _StopAtPrepare:
+                    name = "mock-gui"
+
+                    def prepare_session(self, config_arg, *args, **kwargs):
+                        observed["guard"] = config_arg.verifier_lease_guard
+                        observed["leases_at_prepare"] = sorted(
+                            (row[0], row[1]) for row in conn.execute(
+                                "SELECT resource_key, run_id FROM resource_leases "
+                                "WHERE run_id=? AND expires_at>?",
+                                ("r-vm-failure", 1000)))
+                        raise RuntimeError("stop_at_prepare")
+
+                original = verifiers.run_specialized_verifier
+
+                def mutate_plan_then_run(conn_arg, config_arg, run_arg, ctx_arg, spec_arg, **kwargs):
+                    _design_plan(plan, ["c1", "c2"])
+                    return original(conn_arg, config_arg, run_arg, ctx_arg, spec_arg, **kwargs)
+
+                with patch.dict(os.environ, OMB_VM_CAPACITY="1"), (
+                    patch.object(repo_profile, "load_run_profile", return_value={})
+                ), (
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(
+                        _StopAtPrepare(), SimpleNamespace(
+                            ready=True, reason="", next_step=None, details={}), None))
+                ), (
+                    patch.object(state_machine.verifiers, "run_specialized_verifier",
+                                 side_effect=mutate_plan_then_run)
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "stop_at_prepare"):
+                        state_machine._handle_verifying(conn, config, run, lambda: 1000)
+                self.assertIsNotNone(observed.get("guard"))
+                self.assertEqual(
+                    observed.get("leases_at_prepare"),
+                    sorted((key, "r-vm-failure") for key in task_keys + ["res:device"]))
+                self.assertEqual(
+                    sorted(row[0] for row in conn.execute(
+                        "SELECT resource_key FROM resource_leases WHERE run_id=?",
+                        ("r-vm-failure",))),
+                    sorted(task_keys))
+            finally:
+                conn.close()
+
+    def test_vm_capacity_transient_retry_keeps_task_lease_renewable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, base_sha, sha = _candidate_git_repo(root)
+            plan = _design_plan(root / "plan.json", ["c1"])
+            task = {
+                "task_id": "t1",
+                "write_paths": ["src/app.py"],
+                "resources": ["os:foreground-focus"],
+                "verification": ["true"],
+            }
+            ctx = {
+                "task_snapshot": task,
+                "verification_specs": [{
+                    "role": "gui-live", "strategy": "gui-live",
+                    "read_only": False,
+                    "resources": ["os:foreground-focus", "device"],
+                    "profile": None, "required": True,
+                }],
+                "verification_results": {},
+                "candidates": [{
+                    "id": "mock", "executor": "opencode", "model": "mock",
+                    "effort": None, "environment": "local", "quota_group": "mock-group",
+                }],
+                "verifier_profile_id": "mock",
+                "live_gui_authorized": True,
+                "gui_background_completed": True,
+                "gui_deferred_cases": [],
+                "gui_passed_cases": {"c1": {"status": "passed"}},
+                "gui_background_plan_source": str(plan),
+                "gui_background_plan_digest": plan_source_digest(plan),
+                "acceptance_plan_path": str(plan),
+            }
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "runner.sqlite3")
+            conn, run = _real_verifying_run(
+                root, repo, base_sha, sha, ctx,
+                run_id="r-vm-retry", config=config)
+            try:
+                task_keys = store.build_resource_keys(
+                    str(repo), task["write_paths"], task["resources"])
+                ok, _ = store.acquire_leases(
+                    conn, run_id="r-vm-retry", owner_step="EXECUTING",
+                    resource_keys=task_keys, now=1000,
+                    ttl_sec=config.default_lease_ttl_sec)
+                self.assertTrue(ok)
+
+                class _PreparedBackend:
+                    name = "mock-gui"
+
+                    def prepare_session(self, *args, **kwargs):
+                        return SimpleNamespace(
+                            env_overrides=(),
+                            audit_log_path=str(root / "audit.jsonl"))
+
+                    def build_tool_instructions(self, *args, **kwargs):
+                        return ""
+
+                original = verifiers.run_specialized_verifier
+
+                def mutate_plan_then_run(conn_arg, config_arg, run_arg, ctx_arg, spec_arg, **kwargs):
+                    _design_plan(plan, ["c1", "c2"])
+                    return original(conn_arg, config_arg, run_arg, ctx_arg, spec_arg, **kwargs)
+
+                with patch.dict(os.environ, OMB_VM_CAPACITY="1"), (
+                    patch.object(repo_profile, "load_run_profile", return_value={})
+                ), (
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(
+                        _PreparedBackend(), SimpleNamespace(
+                            ready=True, reason="", next_step=None, details={}), None))
+                ), (
+                    patch.object(gui_mod._pkg(), "_capture_diff_bundle",
+                                 return_value={"changed_files": []})
+                ), (
+                    patch.object(gui_mod._pkg(), "_snapshot_worktree_files", return_value={})
+                ), (
+                    patch.object(gui_backends, "probe_frontmost_app", return_value={})
+                ), (
+                    patch.object(gui_mod._pkg(), "run_cli",
+                                 return_value=CliResult(
+                                     "transient_error", 1, None, None, "", "",
+                                     "transient backend failure", None))
+                ), (
+                    patch.object(state_machine.verifiers, "run_specialized_verifier",
+                                 side_effect=mutate_plan_then_run)
+                ):
+                    result = state_machine._handle_verifying(
+                        conn, config, run, lambda: 1000)
+                self.assertEqual(result["state"], "VERIFYING")
+                self.assertEqual(
+                    sorted(row[0] for row in conn.execute(
+                        "SELECT resource_key FROM resource_leases WHERE run_id=?",
+                        ("r-vm-retry",))),
+                    sorted(task_keys))
+                self.assertTrue(store.renew_run_leases(
+                    conn, "r-vm-retry", task_keys, now=1001,
+                    ttl_sec=config.default_lease_ttl_sec, state="VERIFYING"))
+            finally:
+                conn.close()
 
 
 class GuiPlanReadBoundaryTests(unittest.TestCase):

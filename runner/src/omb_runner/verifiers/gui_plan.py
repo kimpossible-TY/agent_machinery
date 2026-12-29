@@ -96,7 +96,12 @@ def _valid_source(value):
     return isinstance(value, str) and bool(value)
 
 
-def live_plan_source(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+_UNSET = object()
+
+
+def live_plan_source(
+        ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
+        background_source=_UNSET):
     """Resolved live plan, or the inherited background plan when unspecified.
 
     Raises ValueError for an invalid explicit path (via resolve). Returns
@@ -107,14 +112,17 @@ def live_plan_source(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
         repo_root, ctx, spec, gui_cfg or {})
     if live_source is not None:
         return Path(live_source)
-    bg_source = ctx.get("gui_background_plan_source")
-    if _valid_source(bg_source):
-        return Path(bg_source)
+    if background_source is _UNSET:
+        background_source = ctx.get("gui_background_plan_source")
+    if _valid_source(background_source):
+        return Path(background_source)
     return None
 
 
-def background_plan_matches_live(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
-    """True only when live may rely on background evidence for the same plan bytes.
+def plan_matches_background(
+        ctx, spec, *, background_source, background_digest,
+        plan_src=None, repo_root=None, gui_cfg=None):
+    """True only when live may rely on the attributed background plan bytes.
 
     Fail closed: whenever either side names a plan, both the background
     source (non-empty str equal to the live source) and its digest
@@ -124,25 +132,34 @@ def background_plan_matches_live(ctx, spec, *, plan_src=None, repo_root=None, gu
     recorded.
     """
     ctx = ctx or {}
-    bg_source = ctx.get("gui_background_plan_source")
-    bg_digest = ctx.get("gui_background_plan_digest")
     try:
         live_source = live_plan_source(
-            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+            background_source=background_source)
     except ValueError:
         return False
     if live_source is None:
-        if bg_source is not None:
+        if background_source is not None:
             return False
         bound = ctx.get("gui_bound_acceptance_plan_path")
         if _valid_source(bound):
             return False
-        return bg_digest is None
-    if not _valid_source(bg_source) or str(live_source) != bg_source:
+        return background_digest is None
+    if not _valid_source(background_source) or str(live_source) != background_source:
         return False
-    if not _valid_source(bg_digest):
+    if not _valid_source(background_digest):
         return False
-    return plan_source_digest(live_source) == bg_digest
+    return plan_source_digest(live_source) == background_digest
+
+
+def background_plan_matches_live(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+    """True only when live may rely on the global background evidence plan."""
+    ctx = ctx or {}
+    return plan_matches_background(
+        ctx, spec,
+        background_source=ctx.get("gui_background_plan_source"),
+        background_digest=ctx.get("gui_background_plan_digest"),
+        plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
 
 
 def required_case_ids_from_plan(path):

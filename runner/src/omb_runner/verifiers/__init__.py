@@ -81,6 +81,7 @@ from .gui import (
 )
 from .gui_plan import (
     background_plan_matches_live,
+    plan_matches_background,
     plan_source_digest,
     read_plan_bytes,
     required_case_ids_from_plan,

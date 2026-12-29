@@ -270,6 +270,7 @@ def _build_initial_context(
         "gui_background_results_path": None,
         "gui_passed_cases": {},
         "gui_deferred_cases": [],
+        "gui_background_handoffs": {},
         "gui_built_sha": None,
     }
 
@@ -3373,6 +3374,7 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["gui_background_results_path"] = None
     ctx["gui_passed_cases"] = {}
     ctx["gui_deferred_cases"] = []
+    ctx["gui_background_handoffs"] = {}
     ctx["gui_built_sha"] = None
     ctx["gui_bound_acceptance_plan_path"] = None
     ctx["gui_bound_plan_sha"] = None

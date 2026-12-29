@@ -15,6 +15,7 @@ from .gui_plan import (
     background_plan_matches_live,
     live_plan_source,
     plan_digest_from_bytes,
+    plan_matches_background,
     plan_source_digest,
     read_plan_bytes,
     required_case_ids_from_plan,
@@ -117,6 +118,245 @@ def _plan_source_digest(path) -> str | None:
 def _background_plan_matches_live(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None) -> bool:
     return background_plan_matches_live(
         ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+
+
+_GUI_HANDOFFS_KEY = "gui_background_handoffs"
+_NO_LIVE_SOURCE = object()
+
+
+def _nonempty_str(value):
+    return isinstance(value, str) and bool(value)
+
+
+def _scoped_handoff_records(ctx):
+    raw = (ctx or {}).get(_GUI_HANDOFFS_KEY)
+    if isinstance(raw, dict):
+        return [record for record in raw.values() if isinstance(record, dict)]
+    return []
+
+
+def _legacy_handoff_record(ctx):
+    ctx = ctx or {}
+    return {
+        "legacy": True,
+        "role": None,
+        "plan_source": ctx.get("gui_background_plan_source"),
+        "plan_digest": ctx.get("gui_background_plan_digest"),
+        "completed": bool(ctx.get("gui_background_completed")),
+        "results_path": ctx.get("gui_background_results_path"),
+        "passed_cases": dict(ctx.get("gui_passed_cases") or {}),
+        "deferred_cases": list(ctx.get("gui_deferred_cases") or []),
+        "target_roles": None,
+    }
+
+
+def _explicit_live_plan_source(ctx, spec, *, plan_src, repo_root, gui_cfg):
+    if plan_src is not None:
+        return Path(plan_src)
+    return resolve_gui_plan_source(repo_root, ctx or {}, spec or {}, gui_cfg or {})
+
+
+def _record_matches_source(record, ctx, live_source, *, scoped):
+    bg_source = record.get("plan_source")
+    bg_digest = record.get("plan_digest")
+    if live_source is _NO_LIVE_SOURCE:
+        return False
+    if live_source is None:
+        if bg_source is not None:
+            return False
+        if scoped:
+            return bg_digest is None
+        if _nonempty_str((ctx or {}).get("gui_bound_acceptance_plan_path")):
+            return False
+        return bg_digest is None
+    if not _nonempty_str(bg_source) or str(live_source) != bg_source:
+        return False
+    if not _nonempty_str(bg_digest):
+        return False
+    return plan_source_digest(live_source) == bg_digest
+
+
+def _pending_live_specs(ctx):
+    results = (ctx or {}).get("verification_results") or {}
+    return [
+        spec for spec in ((ctx or {}).get("verification_specs") or [])
+        if isinstance(spec, dict)
+        and spec.get("strategy") == "gui-live"
+        and spec.get("role") not in results
+    ]
+
+
+def _matching_pending_gui_live_roles(ctx, repo_root, gui_cfg, *, source, digest):
+    roles = []
+    for spec in _pending_live_specs(ctx):
+        role = spec.get("role")
+        if not isinstance(role, str):
+            continue
+        if plan_matches_background(
+                ctx, spec, background_source=source, background_digest=digest,
+                repo_root=repo_root, gui_cfg=gui_cfg):
+            roles.append(role)
+    return roles
+
+
+def _spec_matches_record(record, ctx, spec, repo_root, gui_cfg):
+    try:
+        explicit_source = _explicit_live_plan_source(
+            ctx, spec, plan_src=None, repo_root=repo_root, gui_cfg=gui_cfg)
+    except ValueError:
+        return False
+    scoped = not record.get("legacy")
+    targets = record.get("target_roles")
+    role = spec.get("role")
+    owned = scoped and isinstance(targets, list) and role in targets
+    if explicit_source is not None:
+        live_source = explicit_source
+    elif owned or (scoped and len(_scoped_handoff_records(ctx)) == 1
+                   and not (isinstance(targets, list) and targets)) or not scoped:
+        live_source = (
+            Path(record["plan_source"])
+            if _nonempty_str(record.get("plan_source")) else None)
+    else:
+        live_source = _NO_LIVE_SOURCE
+    if _record_matches_source(record, ctx, live_source, scoped=scoped):
+        return True
+    background_source = record.get("plan_source")
+    return (
+        live_source is not _NO_LIVE_SOURCE
+        and live_source is not None
+        and _nonempty_str(background_source)
+        and str(live_source) == background_source
+        and not (isinstance(targets, list) and targets)
+    )
+
+
+def _record_has_pending_owner(record, ctx, *, exclude_role, repo_root, gui_cfg):
+    pending = _pending_live_specs(ctx)
+    targets = record.get("target_roles")
+    if isinstance(targets, list):
+        for spec in pending:
+            if spec.get("role") != exclude_role and spec.get("role") in targets:
+                return True
+    for spec in pending:
+        if spec.get("role") == exclude_role:
+            continue
+        if _spec_matches_record(record, ctx, spec, repo_root, gui_cfg):
+            return True
+    return False
+
+
+def _record_settled(record, ctx):
+    targets = record.get("target_roles")
+    if isinstance(targets, list) and targets:
+        results = (ctx or {}).get("verification_results") or {}
+        return any(role in results for role in targets)
+    return False
+
+
+def _unique_case_ids(values):
+    ordered = []
+    seen = set()
+    for value in values:
+        key = str(value)
+        if key not in seen:
+            ordered.append(value)
+            seen.add(key)
+    return ordered
+
+
+def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+    """Attribute background handoff state to the plan and live role that own it."""
+    ctx = ctx or {}
+    spec = spec or {}
+    role = spec.get("role")
+    scoped_records = _scoped_handoff_records(ctx)
+    scoped = bool(scoped_records)
+    records = scoped_records if scoped else [_legacy_handoff_record(ctx)]
+    try:
+        explicit_source = _explicit_live_plan_source(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+    except ValueError:
+        return {
+            "invalid": True,
+            "matches_background": False,
+            "background_completed": False,
+            "selected_record": None,
+            "background_source_record": None,
+            "owned_record": None,
+            "passed_cases": {},
+            "deferred_cases": [],
+            "mismatch_deferred": [],
+            "without_plan_deferred": [],
+        }
+    owned_records = []
+    matching_records = []
+    for record in records:
+        targets = record.get("target_roles")
+        owned = scoped and isinstance(targets, list) and role in targets
+        inherit = (
+            not scoped
+            or owned
+            or (scoped and len(scoped_records) == 1
+                and not (isinstance(targets, list) and targets))
+        )
+        if explicit_source is not None:
+            live_source = explicit_source
+        elif inherit:
+            live_source = (
+                Path(record["plan_source"])
+                if _nonempty_str(record.get("plan_source")) else None)
+        else:
+            live_source = _NO_LIVE_SOURCE
+        matches = _record_matches_source(record, ctx, live_source, scoped=scoped)
+        if owned:
+            owned_records.append((record, matches))
+        if matches:
+            matching_records.append((record, owned))
+
+    selected = None
+    for record, owned in matching_records:
+        if owned:
+            selected = record
+            break
+    if selected is None and matching_records:
+        selected = matching_records[0][0]
+
+    owned_mismatch = [record for record, matches in owned_records if not matches]
+    owned_record = owned_records[0][0] if owned_records else None
+    passed_cases = dict(selected.get("passed_cases") or {}) if selected else {}
+    deferred_cases = list(selected.get("deferred_cases") or []) if selected else []
+    mismatch_deferred = []
+    for record in owned_mismatch:
+        mismatch_deferred.extend(record.get("deferred_cases") or [])
+    matching_ids = {id(record) for record, _ in matching_records}
+    owned_ids = {id(record) for record, _ in owned_records}
+    for record in records:
+        if id(record) in matching_ids or id(record) in owned_ids:
+            continue
+        record_deferred = list(record.get("deferred_cases") or [])
+        if not record_deferred:
+            continue
+        if _record_settled(record, ctx):
+            continue
+        if _record_has_pending_owner(
+                record, ctx, exclude_role=role, repo_root=repo_root, gui_cfg=gui_cfg):
+            continue
+        mismatch_deferred.extend(record_deferred)
+    mismatch_deferred = _unique_case_ids(mismatch_deferred)
+    without_plan_deferred = _unique_case_ids(
+        [*deferred_cases, *mismatch_deferred])
+    return {
+        "invalid": False,
+        "matches_background": selected is not None,
+        "background_completed": bool(selected and selected.get("completed")),
+        "selected_record": selected,
+        "background_source_record": selected or owned_record,
+        "owned_record": owned_record,
+        "passed_cases": passed_cases,
+        "deferred_cases": deferred_cases,
+        "mismatch_deferred": mismatch_deferred,
+        "without_plan_deferred": without_plan_deferred,
+    }
 
 
 def _blocked_plan_result(ctx, role, run, findings, evidence=None):
@@ -389,10 +629,12 @@ def _build_gui_verifier_prompt(
     return "\n".join(lines)
 
 def reuse_background_cases(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
-    return (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
-            and not (ctx.get("merge_candidate") and spec.get("required", True))
-            and _pkg()._background_plan_matches_live(
-                ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg))
+    if not (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
+            and not (ctx.get("merge_candidate") and spec.get("required", True))):
+        return False
+    view = _live_handoff_view(
+        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+    return bool(view["matches_background"])
 
 
 def _bound_plan_cache_key(source, digest, sha):
@@ -461,14 +703,25 @@ def _plan_binding_target(ctx, spec, run, *, mode, resolved_plan_src, repo_root, 
         source = Path(resolved_plan_src)
         return source, source, None
     sha = run["current_sha"]
-    bg_source_raw = ctx.get("gui_background_plan_source")
-    bg_source = Path(bg_source_raw) if isinstance(bg_source_raw, str) and bg_source_raw else None
-    bg_digest = ctx.get("gui_background_plan_digest")
-    try:
-        matches_background = _pkg()._background_plan_matches_live(
+    if _scoped_handoff_records(ctx):
+        view = _live_handoff_view(
             ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
-    except ValueError:
-        matches_background = False
+        matches_background = bool(view["matches_background"])
+        source_record = view["background_source_record"] or view["owned_record"]
+        bg_source_raw = source_record.get("plan_source") if source_record else None
+        bg_source = (
+            Path(bg_source_raw)
+            if isinstance(bg_source_raw, str) and bg_source_raw else None)
+        bg_digest = source_record.get("plan_digest") if source_record else None
+    else:
+        bg_source_raw = ctx.get("gui_background_plan_source")
+        bg_source = Path(bg_source_raw) if isinstance(bg_source_raw, str) and bg_source_raw else None
+        bg_digest = ctx.get("gui_background_plan_digest")
+        try:
+            matches_background = _pkg()._background_plan_matches_live(
+                ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        except ValueError:
+            matches_background = False
     if (
         matches_background
         and bg_source is not None
@@ -513,6 +766,13 @@ def _effective_plan_source(ctx, spec, run, *, mode, resolved_plan_src, repo_root
 
 def _has_pending_matching_gui_live(ctx, repo_root, gui_cfg):
     """True when a pending gui-live verifier inherits/matches the background plan."""
+    if _scoped_handoff_records(ctx):
+        for spec in _pending_live_specs(ctx):
+            view = _live_handoff_view(
+                ctx, spec, repo_root=repo_root, gui_cfg=gui_cfg)
+            if view["matches_background"]:
+                return True
+        return False
     results = ctx.get("verification_results") or {}
     for s in ctx.get("verification_specs") or []:
         if s.get("strategy") != "gui-live" or s.get("role") in results:
@@ -540,17 +800,26 @@ def _guard_fallback_verifier_leases(conn, config, run, keys, now_fn):
 
 
 def skip_live_after_background(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+    view = _live_handoff_view(
+        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
     if not (reuse_background_cases(ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
-            and ctx.get("gui_background_completed")
-            and not ctx.get("gui_deferred_cases")):
+            and view["background_completed"]
+            and not view["deferred_cases"]
+            and not view["mismatch_deferred"]):
         return False
     # Verify required-case coverage against the resolved live plan (which
-    # inherits the background plan only when unspecified); fail closed
-    # when that plan is missing/unreadable. A merely empty deferred list
-    # does not prove coverage.
+    # inherits the attributed background plan only when unspecified); fail
+    # closed when that plan is missing/unreadable. A merely empty deferred
+    # list does not prove coverage.
+    selected = view["selected_record"]
     try:
-        coverage_path = live_plan_source(
-            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        if selected is not None:
+            coverage_path = live_plan_source(
+                ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+                background_source=selected.get("plan_source"))
+        else:
+            coverage_path = live_plan_source(
+                ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
     except ValueError:
         return False
     if coverage_path is None:
@@ -559,7 +828,7 @@ def skip_live_after_background(ctx, spec, *, plan_src=None, repo_root=None, gui_
     required_ids = _pkg().required_case_ids_from_plan(coverage_path)
     if required_ids is None:
         return False
-    passed = ctx.get("gui_passed_cases") or {}
+    passed = view["passed_cases"]
     return not any(cid not in passed for cid in required_ids)
 
 
@@ -632,8 +901,18 @@ def _run_gui_verify(
 
     if mode == "background":
         # A fresh background attempt must not inherit a previous attempt's
-        # stamped source/digest; they are re-stamped only on a successful
-        # bind of this attempt's explicit plan below.
+        # stamped source/digest or deferred obligation for this role; they
+        # are re-stamped only on a successful bind/completion below.
+        handoffs = ctx.get(_GUI_HANDOFFS_KEY)
+        if isinstance(handoffs, dict) and role in handoffs:
+            updated = dict(handoffs)
+            updated.pop(role, None)
+            ctx[_GUI_HANDOFFS_KEY] = updated
+            if not updated:
+                ctx["gui_background_completed"] = False
+                ctx["gui_background_results_path"] = None
+                ctx["gui_passed_cases"] = {}
+                ctx["gui_deferred_cases"] = []
         ctx["gui_background_plan_source"] = None
         ctx["gui_background_plan_digest"] = None
 
@@ -674,6 +953,9 @@ def _run_gui_verify(
     effective_plan_src, plan_binding_source, plan_binding_digest = _plan_binding_target(
         ctx, spec, run, mode=mode, resolved_plan_src=resolved_plan_src,
         repo_root=repo_root, gui_cfg=gui_cfg)
+    live_handoff = _live_handoff_view(
+        ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+    ) if mode == "live" else None
 
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
@@ -692,8 +974,8 @@ def _run_gui_verify(
                     "backend": requested_backend,
                     "resources": spec.get("resources", []),
                     "acceptance_plan_path": str(handoff_plan) if handoff_plan else None,
-                    "deferred_cases": list(ctx.get("gui_deferred_cases") or []) if reusable_bg else [],
-                    "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()) if reusable_bg else [],
+                    "deferred_cases": list(live_handoff["deferred_cases"]) if reusable_bg else [],
+                    "passed_background_cases": sorted(live_handoff["passed_cases"].keys()) if reusable_bg else [],
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -705,17 +987,18 @@ def _run_gui_verify(
 
     # Required deferred cases must go through the exact bound plan's
     # acceptance-check; without any plan source live must not pass ad-hoc.
-    if mode == "live" and ctx.get("gui_deferred_cases") and effective_plan_src is None:
-        deferred = ",".join(str(c) for c in ctx.get("gui_deferred_cases") or [])
+    if mode == "live" and live_handoff["without_plan_deferred"] and effective_plan_src is None:
+        deferred = ",".join(str(c) for c in live_handoff["without_plan_deferred"])
         return _pkg()._blocked_plan_result(
             ctx, role, run,
             [f"gui_deferred_cases_without_acceptance_plan:{deferred}"])
 
-    # Deferred required cases belong to the background plan; a live run on
-    # a different (or unverifiable) plan must not silently drop them.
-    if mode == "live" and ctx.get("gui_deferred_cases") and not _pkg()._background_plan_matches_live(
-            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg):
-        deferred = ",".join(str(c) for c in ctx.get("gui_deferred_cases") or [])
+    # Deferred required cases belong to the background plan and its
+    # responsible live role; a different plan or unverifiable plan must
+    # not silently drop an owned/orphaned obligation, but another pending
+    # role's obligation must not block this independent live role.
+    if mode == "live" and live_handoff["mismatch_deferred"]:
+        deferred = ",".join(str(c) for c in live_handoff["mismatch_deferred"])
         return _pkg()._blocked_plan_result(
             ctx, role, run,
             [f"gui_deferred_cases_plan_mismatch:{deferred}"])
@@ -860,8 +1143,9 @@ def _run_gui_verify(
             artifact_id = bound_plan.get("artifact_id")
 
     if mode == "live" and bound_plan is None and (
-            ctx.get("gui_deferred_cases") or ctx.get("gui_background_plan_source")):
-        deferred = ",".join(str(c) for c in ctx.get("gui_deferred_cases") or [])
+            live_handoff["without_plan_deferred"] or live_handoff["matches_background"]):
+        deferred = ",".join(str(c) for c in (
+            live_handoff["without_plan_deferred"] or live_handoff["deferred_cases"]))
         return _pkg()._blocked_plan_result(
             ctx, role, run,
             [f"gui_deferred_cases_without_acceptance_plan:{deferred}"])
@@ -873,6 +1157,7 @@ def _run_gui_verify(
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
     fallback_lease_keys: list[str] = []
+    fallback_new_lease_keys: list[str] = []
     try:
         if (
             mode == "live"
@@ -889,6 +1174,13 @@ def _run_gui_verify(
                 return _pkg()._blocked_plan_result(
                     ctx, role, run, ["gui_live_foreground_lease_unavailable"])
             lease_now = int(now_fn()) if callable(now_fn) else int(time.time())
+            preexisting_leases = {
+                row[0] for row in conn.execute(
+                    "SELECT resource_key FROM resource_leases "
+                    "WHERE run_id=? AND expires_at>?",
+                    (run_id, lease_now),
+                ).fetchall()
+            }
             ok, conflicts = store.acquire_leases(
                 conn,
                 run_id=run_id,
@@ -901,6 +1193,9 @@ def _run_gui_verify(
                 ctx["pending_approval_step"] = "VERIFYING"
                 ctx["lease_conflicts"] = conflicts
                 return [], "paused_approval", "verifier_resource_conflict"
+            fallback_new_lease_keys = [
+                key for key in fallback_lease_keys if key not in preexisting_leases
+            ]
             config = _guard_fallback_verifier_leases(
                 conn, config, run, fallback_lease_keys, now_fn)
         session = backend.prepare_session(
@@ -918,13 +1213,17 @@ def _run_gui_verify(
         for k, v in isolated_env_cfg.items():
             env_pairs.append((str(k), str(v)))
 
-        already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(
-            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg) else {}
+        already_passed_map: dict[str, dict] = (
+            dict(live_handoff["passed_cases"])
+            if mode == "live" and reuse_background_cases(
+                ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            else {})
         target_case_ids: list[str] | None = None
         if bound_plan:
             all_case_ids = [str(c["id"]) for c in (bound_plan.get("cases") or []) if isinstance(c, dict) and isinstance(c.get("id"), str)]
             if already_passed_map:
-                deferred = [cid for cid in (ctx.get("gui_deferred_cases") or []) if cid in all_case_ids]
+                deferred_cases = live_handoff["deferred_cases"] if live_handoff is not None else []
+                deferred = [cid for cid in deferred_cases if cid in all_case_ids]
                 remaining = [cid for cid in all_case_ids if cid not in already_passed_map]
                 target_case_ids = list(dict.fromkeys([*deferred, *remaining]))
             else:
@@ -1053,9 +1352,19 @@ def _run_gui_verify(
 
         # Deferral-with-pass is allowed only when a pending gui-live verifier
         # resolves to this same plan (or omits its plan to inherit it).
+        background_record_source = (
+            str(plan_source_for_stamp)
+            if plan_source_for_stamp is not None
+            else (str(plan_binding_source) if plan_binding_source is not None else None))
+        background_record_digest = plan_source_stamp_digest
+        if background_record_digest is None and background_record_source is not None:
+            background_record_digest = binding_source_digest
         has_pending_gui_live = (
             mode == "background"
-            and _has_pending_matching_gui_live(ctx, repo_root, gui_cfg)
+            and bool(_matching_pending_gui_live_roles(
+                ctx, repo_root, gui_cfg,
+                source=background_record_source,
+                digest=background_record_digest))
         )
 
         if bound_plan_path and bound_plan:
@@ -1104,6 +1413,29 @@ def _run_gui_verify(
                     ctx["gui_background_results_path"] = str(tier_results_path)
                     ctx["gui_passed_cases"] = passed_map
                     ctx["gui_deferred_cases"] = deferred_case_ids
+                    record_source = (
+                        str(plan_source_for_stamp)
+                        if plan_source_for_stamp is not None
+                        else (str(plan_binding_source) if plan_binding_source is not None else None))
+                    record_digest = plan_source_stamp_digest
+                    if record_digest is None and record_source is not None:
+                        record_digest = binding_source_digest
+                    handoffs = ctx.get(_GUI_HANDOFFS_KEY)
+                    handoffs = dict(handoffs) if isinstance(handoffs, dict) else {}
+                    handoffs[role] = {
+                        "role": role,
+                        "plan_source": record_source,
+                        "plan_digest": record_digest,
+                        "completed": True,
+                        "failed": bool(failed_case_ids),
+                        "results_path": str(tier_results_path),
+                        "passed_cases": dict(passed_map),
+                        "deferred_cases": list(deferred_case_ids),
+                        "target_roles": _matching_pending_gui_live_roles(
+                            ctx, repo_root, gui_cfg,
+                            source=record_source, digest=record_digest),
+                    }
+                    ctx[_GUI_HANDOFFS_KEY] = handoffs
 
                     if not deferred_case_ids and not failed_case_ids:
                         # All required cases passed in Tier 1 -> run full acceptance-check immediately.
@@ -1244,5 +1576,5 @@ def _run_gui_verify(
         ctx["verification_results"] = results
         return attempt_records, "done", None
     finally:
-        if fallback_lease_keys and conn is not None:
-            store.release_resource_keys(conn, run_id, fallback_lease_keys)
+        if fallback_new_lease_keys and conn is not None:
+            store.release_resource_keys(conn, run_id, fallback_new_lease_keys)
