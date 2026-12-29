@@ -113,7 +113,8 @@ class Reservation:
 
 
 @contextmanager
-def reserve(policy: Policy, duration: int, *, urgent: bool, approved: bool):
+def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None = None,
+            standard_only: bool = False):
     """Commit a hold before any VM call. Interrupted controllers leave their hold intact."""
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     budget = _private_json(Path.home() / ".config/omb-runner/spot-budget.json")
@@ -126,25 +127,28 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approved: bool):
     with closing(sqlite3.connect(path, timeout=10)) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS charges (
             month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
-            settled INTEGER NOT NULL DEFAULT 0)""")
+            settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""")
         db.execute("BEGIN IMMEDIATE")
         booked, = db.execute(
             "SELECT COALESCE(SUM(amount),0) FROM charges WHERE month=?", (month,)
         ).fetchone()
         estimate = booked + other
-        spot = 2 * charge(policy.spot_rate, duration)
+        spot = 0 if standard_only else 2 * charge(policy.spot_rate, duration)
         # b is shared. Its operator's idle timer, not this client, owns shutdown.
         standard = charge(policy.standard_rate, duration + 45 * 60)
-        allow_standard = approved or urgent or estimate + spot + standard <= 50 * USD
+        if standard_only and not approval:
+            raise Unavailable("missing fallback approval")
+        allow_standard = approval or urgent or estimate + spot + standard <= 50 * USD
         hold = spot + (standard if allow_standard else 0)
-        if not approved and estimate + hold > 60 * USD:
+        if not approval and estimate + hold > 60 * USD:
             raise ApprovalRequired(
                 f"estimated ${estimate/USD:.2f} plus up to ${hold/USD:.2f} exceeds $60"
             )
-        ticket = Reservation(ZONES if allow_standard else ZONES[:2], hold, estimate)
+        routes = ZONES if allow_standard else ZONES[:2]
+        ticket = Reservation(ZONES[2:] if standard_only else routes, hold, estimate)
         row = db.execute(
-            "INSERT INTO charges(month,started,amount) VALUES(?,?,?)",
-            (month, int(time.time()), hold),
+            "INSERT INTO charges(month,started,amount,approval) VALUES(?,?,?,?)",
+            (month, int(time.time()), hold, approval),
         ).lastrowid
         db.commit()
         yield ticket

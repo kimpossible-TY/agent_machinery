@@ -1,0 +1,203 @@
+"""GCE lifecycle for disposable Spot instances and one pinned, shared fallback."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+import uuid
+
+from .policy import Policy, Unavailable, ZONES
+
+BOOT_SECONDS = 180
+TRANSFER_SECONDS = 120
+
+
+class Capacity(Unavailable):
+    """Creation explicitly failed because this zone is out of capacity."""
+
+
+class Lost(Unavailable):
+    """The specific Spot instance has disappeared or stopped."""
+
+
+@dataclass(frozen=True)
+class Result:
+    code: int
+    timed_out: bool
+    log: bytes
+
+
+def _call(argv, *, timeout, data=b""):
+    return subprocess.run(argv, input=data, capture_output=True, timeout=timeout)
+
+
+def _decode(output: bytes, request: dict) -> Result:
+    header, separator, log = output.partition(b"\n")
+    if not separator or len(header) > 1024 or len(log) > 16 * 1024 * 1024:
+        raise Unavailable("incomplete or oversized guest result")
+    result = json.loads(header)
+    if (not isinstance(result, dict) or result.get("id") != request["id"]
+            or result.get("snapshot") != request["snapshot"]
+            or type(result.get("code")) is not int or type(result.get("timeout")) is not bool
+            or result.get("log_sha256") != hashlib.sha256(log).hexdigest()):
+        raise Unavailable("mismatched guest result")
+    return Result(result["code"], result["timeout"], log)
+
+
+def _guest_program() -> str:
+    here = Path(__file__).parent
+    return "\n".join(((here.parent / "process_groups.py").read_text(),
+                      (here / "guest.py").read_text(),
+                      "execute(wait_group, terminate_process_group)"))
+
+
+class Worker:
+    def __init__(self, policy: Policy, zone: str):
+        self.policy = policy
+        self.zone = zone
+        self.spot = zone != ZONES[-1]
+        self.token = uuid.uuid4().hex
+        self.name = "omb-spot-" + self.token if self.spot else policy.standard
+        self.instance_id = None if self.spot else policy.standard_id
+        self.started = False
+
+    def _gcloud(self, action, *options, timeout=30):
+        result = _call([
+            "gcloud", "compute", "instances", action, self.name,
+            "--project=" + self.policy.project, "--zone=" + self.zone,
+            "--quiet", "--format=json", *options,
+        ], timeout=timeout)
+        if result.returncode:
+            error = result.stderr.decode(errors="replace")
+            if action == "create" and re.search(r"\bZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?\b", error):
+                raise Capacity("Spot capacity unavailable")
+            if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
+                return []
+            if (action == "describe" and self.spot and "was not found" in error
+                    and f"/zones/{self.zone}/instances/{self.name}'" in error):
+                raise Lost("Spot instance no longer exists")
+            # Never persist SDK diagnostics that could contain operator data.
+            raise Unavailable(f"gcloud {action} failed in {self.zone} (exit {result.returncode})")
+        return json.loads(result.stdout or b"null")
+
+    def _describe(self):
+        vm = self._gcloud("describe")
+        if (not isinstance(vm, dict) or vm.get("name") != self.name
+                or str(vm.get("zone", "")).split("/")[-1] != self.zone
+                or str(vm.get("machineType", "")).split("/")[-1] != "e2-standard-8"
+                or not re.fullmatch(r"[0-9]+", str(vm.get("id", "")))
+                or (self.instance_id and str(vm["id"]) != self.instance_id)
+                or vm.get("scheduling", {}).get("provisioningModel") != ("SPOT" if self.spot else "STANDARD")
+                or (self.spot and vm.get("labels", {}).get("omb-attempt") != self.token)):
+            raise Unavailable("unexpected GCE instance identity or configuration")
+        self.instance_id = str(vm["id"])
+        return vm
+
+    def _create(self, directory: Path, duration: int):
+        pubkey = Path(self.policy.key + ".pub").read_text().split()
+        if (len(pubkey) < 2 or pubkey[0] != "ssh-ed25519"
+                or not re.fullmatch(r"[a-zA-Z0-9+/]+=*", pubkey[1])):
+            raise Unavailable("dedicated ed25519 identity required")
+        metadata = directory / "keys"
+        metadata.write_text(f"{self.policy.user}:ssh-ed25519 {pubkey[1]} {self.policy.user}\n")
+        _, project, _, _, image = self.policy.image.split("/")
+        self._gcloud(
+            "create", "--machine-type=e2-standard-8", "--image=" + image, "--image-project=" + project,
+            "--provisioning-model=SPOT", "--maintenance-policy=TERMINATE", "--no-restart-on-failure",
+            "--instance-termination-action=DELETE", f"--max-run-duration={duration}s",
+            "--boot-disk-type=pd-balanced", "--boot-disk-size=30GB", "--boot-disk-auto-delete",
+            "--no-service-account", "--no-scopes", "--labels=omb-attempt=" + self.token,
+            "--metadata=block-project-ssh-keys=TRUE,enable-guest-attributes=TRUE,enable-oslogin=FALSE",
+            "--metadata-from-file=ssh-keys=" + str(metadata), timeout=120,
+        )
+
+    def _host_key(self):
+        if not self.spot:
+            return self.policy.standard_key
+        attributes = self._gcloud("get-guest-attributes", "--query-path=hostkeys/")
+        for item in attributes:
+            if item.get("namespace") == "hostkeys" and item.get("key") == "ssh-ed25519":
+                value = item["value"].split()[0]
+                if not re.fullmatch(r"[a-zA-Z0-9+/]+=*", value):
+                    raise Unavailable("invalid guest host key")
+                return "ssh-ed25519 " + value
+        return None
+
+    def _running(self):
+        vm = self._describe()
+        if self.spot and vm["status"] in ("STOPPING", "TERMINATED"):
+            raise Lost("Spot instance stopped")
+        return vm
+
+    def _ready(self, directory: Path):
+        deadline = time.monotonic() + BOOT_SECONDS
+        while time.monotonic() < deadline:
+            vm = self._running()
+            if vm["status"] == "RUNNING" and (key := self._host_key()):
+                address = ipaddress.IPv4Address(vm["networkInterfaces"][0]["accessConfigs"][0]["natIP"])
+                hosts = directory / "hosts"
+                hosts.write_text(f"omb-{self.instance_id} {key}\n")
+                self.ssh = [
+                    "ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                    "-o", "ForwardAgent=no", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+                    "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"UserKnownHostsFile={hosts}",
+                    "-o", f"HostKeyAlias=omb-{self.instance_id}", "-i", self.policy.key,
+                    f"{self.policy.user}@{address}",
+                ]
+                probe = _call([*self.ssh, "true"], timeout=15)
+                if not probe.returncode:
+                    return
+                if b"Host key verification failed" in probe.stderr:
+                    raise Unavailable("SSH host identity mismatch")
+            time.sleep(3)
+        raise Unavailable(f"worker unavailable during startup in {self.zone}")
+
+    @contextmanager
+    def open(self, duration: int):
+        with tempfile.TemporaryDirectory(prefix="omb-gce-") as scratch:
+            directory = Path(scratch)
+            if self.spot:
+                self._create(directory, duration)
+            else:
+                status = self._describe()["status"]
+                if status == "TERMINATED":
+                    self._gcloud("start", timeout=120)
+                    self.started = True
+                elif status != "RUNNING":
+                    raise Unavailable("standard worker unavailable")
+            try:
+                self._ready(directory)
+                yield self
+            finally:
+                if self.spot:
+                    try:
+                        self._describe()
+                    except Lost:
+                        pass
+                    else:
+                        self._gcloud("delete", timeout=120)
+
+    def check(self, command, snapshot, env, timeout, attempt_id):
+        request = {"id": attempt_id, "command": command, "timeout": timeout, "env": env,
+                   "snapshot": hashlib.sha256(snapshot).hexdigest()}
+        payload = json.dumps(request).encode() + b"\n" + snapshot
+        remote = "python3 -I -c " + shlex.quote(_guest_program())
+        try:
+            proc = _call([*self.ssh, remote], data=payload, timeout=timeout + TRANSFER_SECONDS)
+        except subprocess.TimeoutExpired:
+            if self.spot:
+                self._running()  # raises Lost only on confirmed disappearance
+            raise Unavailable("remote check response timed out") from None
+        if proc.returncode:
+            if self.spot and proc.returncode == 255:
+                self._running()
+            raise Unavailable(f"remote check transport failed in {self.zone}")
+        return _decode(proc.stdout, request)

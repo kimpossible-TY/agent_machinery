@@ -1,0 +1,359 @@
+"""Exercise the Runner and the actual guest process without a GCP account."""
+from contextlib import closing, redirect_stdout
+from datetime import datetime, timezone
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+from omb_runner import cli, spot, state_machine
+from omb_runner.spot import gce, policy, snapshot
+from runner_test_case import IsolatedRunnerTestCase
+
+C, A, B = policy.ZONES
+CHECK = "test -x ./check && ./check"
+OTHER = "test ! -e previous && echo next"
+
+
+class Cloud:
+    """Only replace the SDK and SSH transport. Run the shipped guest over pipes."""
+    def __init__(self):
+        self.actions = []
+        self.checks = []
+        self.requests = []
+        self.fail = {}
+        self.lost = set()
+        self.standard_id = "103"
+        self.stopped = True
+        self.edit = None
+
+    def __call__(self, argv, *, timeout, data=b""):
+        def reply(obj=None, code=0, error=""):
+            return subprocess.CompletedProcess(argv, code, json.dumps(obj).encode(), error.encode())
+
+        if argv[0] == "gcloud":
+            action, name = argv[3:5]
+            zone = next(v.split("=")[1] for v in argv if v.startswith("--zone="))
+            self.actions.append((zone, action))
+            self.requests.append(argv)
+            if (zone, action) in self.fail:
+                return reply(code=1, error=self.fail[zone, action])
+            if zone in self.lost:
+                return reply(code=1, error=f"The resource 'projects/test-01/zones/{zone}/instances/{name}' was not found")
+            if action == "describe":
+                return reply({
+                    "name": name, "zone": "zones/" + zone, "machineType": "machineTypes/e2-standard-8",
+                    "labels": {"omb-attempt": name.removeprefix("omb-spot-")},
+                    "id": {C: "101", A: "102", B: self.standard_id}[zone],
+                    "status": "TERMINATED" if zone == B and self.stopped else "RUNNING",
+                    "scheduling": {"provisioningModel": "STANDARD" if zone == B else "SPOT"},
+                    "networkInterfaces": [{"accessConfigs": [{"natIP": "192.0.2.1"}]}],
+                })
+            if action == "get-guest-attributes":
+                return reply([{"namespace": "hostkeys", "key": "ssh-ed25519", "value": "YWJj"}])
+            if action == "start":
+                self.stopped = False
+            if action not in ("create", "start", "delete"):
+                raise AssertionError(action)
+            return reply([])
+        assert argv[0] == "ssh" and "StrictHostKeyChecking=yes" in argv
+        if argv[-1] == "true":
+            return reply()
+        zone = self.actions[-1][0]
+        header = json.loads(data.split(b"\n", 1)[0])
+        self.checks.append((zone, header["command"]))
+        fault = self.fail.get(self.checks[-1])
+        if fault in ("lost", "ssh"):
+            if fault == "lost":
+                self.lost.add(zone)
+            return reply(code=255)
+        proc = subprocess.run([sys.executable, *shlex.split(argv[-1])[1:]],
+                              input=data, timeout=timeout, capture_output=True)
+        if proc.returncode:
+            raise AssertionError(proc.stderr.decode())
+        if fault == "truncate":
+            proc.stdout = proc.stdout[:-1]
+        if fault == "stale":
+            proc.stdout = proc.stdout.replace(header["id"].encode(), b"other-id")
+        if self.edit:
+            self.edit()
+        return proc
+
+
+class SpotTests(IsolatedRunnerTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), NEVER_FORWARD="private"))
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        self.state = self.home / "state"
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Test Runner")
+        self.git("config", "user.email", "test@example.org")
+        (self.repo / ".gitignore").write_text("ignored\n")
+        (self.repo / "ignored").write_text("must not leave the host")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Base")
+        self.git("checkout", "-qb", "test")
+        check = self.repo / "check"
+        check.write_text(
+            "#!/bin/bash\nset -eu\ntest ! -e .git\ntest ! -e ignored\n"
+            'test -z "${NEVER_FORWARD-}"\ntouch previous\necho checked\n'
+        )
+        check.chmod(0o755)
+        self.git("add", ".")
+        self.git("commit", "-qm", "Add check")
+        self.sha = self.git("rev-parse", "HEAD")
+        self.directory = self.home / ".config/omb-runner"
+        self.directory.mkdir(parents=True)
+        (self.home / "id.pub").write_text("ssh-ed25519 YWJj test\n")
+        self.settings = dict(
+            project="test-01", repo=str(self.repo), image="projects/test-01/global/images/linux-1",
+            user="runner", key=str(self.home / "id"), standard="fallback", standard_id="103",
+            standard_key="ssh-ed25519 YWJj", commands=[CHECK, OTHER, "exit 255", "sleep 5"],
+            spot_rate=180_000, standard_rate=350_000,
+        )
+        self.write("spot.json", self.settings)
+        self.budget(15)
+        self.cloud = Cloud()
+        self.enterContext(patch.object(gce, "_call", self.cloud))
+        self.run_info = {"repo_root": str(self.repo), "current_sha": self.sha,
+                         "run_id": "r1", "state": "VERIFYING", "authorized": True}
+        self.ctx = {}
+        spot.bind(self.ctx, str(self.repo), "normal", "pr")
+        self.paths = [self.home / "logs" / f"{i}.log" for i in range(3)]
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
+
+    def write(self, name, value):
+        path = self.directory / name
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+
+    def budget(self, usd):
+        self.write("spot-budget.json", {
+            "project": "test-01", "month": datetime.now(timezone.utc).strftime("%Y-%m"),
+            "other_micro_usd": int(usd * policy.USD),
+        })
+
+    def batch(self, *commands, timeout=10):
+        return spot.run_checks(self.run_info, self.ctx, list(commands),
+                               self.paths[:len(commands)], {}, timeout)
+
+    def test_guest_executes_fresh_snapshots_on_one_ephemeral_worker(self):
+        results = self.batch(CHECK, OTHER)
+        self.assertEqual([r["code"] for r in results], [0, 0])
+        self.assertEqual([p.read_bytes() for p in self.paths[:2]], [b"checked\n", b"next\n"])
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER)])
+        self.assertEqual(self.cloud.actions.count((C, "create")), 1)
+        self.assertEqual(self.cloud.actions[-1], (C, "delete"))
+        self.assertFalse((self.repo / "previous").exists())
+        request = self.cloud.requests[0]
+        for flag in ("--boot-disk-auto-delete", "--no-service-account", "--instance-termination-action=DELETE",
+                     "--machine-type=e2-standard-8", "--provisioning-model=SPOT"):
+            self.assertIn(flag, request)
+        self.assertTrue(any(s.startswith("--max-run-duration=") for s in request))
+
+    def test_capacity_then_interruption_replays_only_the_interrupted_check(self):
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"
+        self.cloud.fail[A, OTHER] = "lost"
+        results = self.batch(CHECK, OTHER)
+        self.assertEqual([r["zone"] for r in results], [A, B])
+        self.assertEqual(self.cloud.checks, [(A, CHECK), (A, OTHER), (B, OTHER)])
+        self.assertIn((B, "start"), self.cloud.actions)
+        self.assertNotIn((B, "delete"), self.cloud.actions)
+        self.assertNotIn((B, "stop"), self.cloud.actions)
+        self.assertEqual([a["state"] for a in self.ctx["spot_report"]["attempts"]],
+                         ["capacity", "lost", "finished"])
+
+    def test_exit_255_is_a_check_failure_not_a_transport_error(self):
+        result, = self.batch("exit 255")
+        self.assertEqual((result["code"], result["timed_out"]), (255, False))
+        self.assertEqual(self.cloud.checks, [(C, "exit 255")])
+
+    def test_guest_timeout_does_not_replay(self):
+        result, = self.batch("sleep 5", timeout=1)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(self.cloud.checks, [(C, "sleep 5")])
+
+    def test_transport_and_evidence_errors_do_not_replay_or_accept_logs(self):
+        for fault in ("ssh", "stale", "truncate"):
+            with self.subTest(fault=fault):
+                self.cloud.fail[C, CHECK] = fault
+                with self.assertRaises(spot.Unavailable):
+                    self.batch(CHECK)
+                self.assertFalse(self.paths[0].exists())
+                self.assertEqual(self.cloud.actions[-1], (C, "delete"))
+        self.assertEqual(self.cloud.checks, [(C, CHECK)] * 3)
+
+    def test_wrong_fallback_id_blocks_start(self):
+        self.cloud.fail = {(z, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED" for z in (C, A)}
+        self.cloud.standard_id = "999999"
+        with self.assertRaisesRegex(spot.Unavailable, "identity"):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.actions, [(C, "create"), (A, "create"), (B, "describe")])
+
+    def test_auth_error_is_terminal_and_redacted(self):
+        self.cloud.fail[C, "create"] = "permission denied sensitive diagnostics"
+        with self.assertRaises(spot.Unavailable) as error:
+            self.batch(CHECK)
+        self.assertNotIn("sensitive", str(error.exception))
+        self.assertEqual(self.cloud.actions, [(C, "create")])
+
+    def test_ambiguous_cleanup_leaves_conservative_hold(self):
+        self.cloud.fail[C, "delete"] = "timeout"
+        with self.assertRaisesRegex(spot.Unavailable, "delete"):
+            self.batch(CHECK)
+        with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 0)
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_refuse_dirty_untracked_or_linked_checkout_before_spending(self):
+        file = self.repo / "extra"
+        file.write_text("not tracked")
+        with self.assertRaises(spot.Unavailable):
+            self.batch(CHECK)
+        file.unlink()
+        file.symlink_to(self.home / "id.pub")
+        self.git("add", ".")
+        self.git("commit", "-qm", "link")
+        self.run_info["current_sha"] = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(spot.Unavailable, "links"):
+            self.batch(CHECK)
+        self.assertFalse(self.cloud.actions)
+
+    def test_clean_status_does_not_hide_mismatched_bytes(self):
+        self.git("update-index", "--assume-unchanged", "check")
+        (self.repo / "check").write_text("uncommitted")
+        self.assertFalse(self.git("status", "--porcelain"))
+        with self.assertRaisesRegex(spot.Unavailable, "bytes"):
+            snapshot.package(str(self.repo), self.sha)
+
+    def test_bad_configuration_or_unapproved_command_never_calls_provider(self):
+        with self.assertRaises(spot.Unavailable):
+            self.batch(CHECK, "echo unapproved")
+        self.write("spot.json", {**self.settings, "spot_rate": 1})
+        with self.assertRaisesRegex(spot.Unavailable, "changed"):
+            self.batch(CHECK)
+        (self.directory / "spot.json").chmod(0o644)
+        with self.assertRaises(ValueError):
+            policy.Policy.read(str(self.repo))
+        self.assertFalse(self.cloud.actions)
+
+    def test_reject_changes_while_check_runs(self):
+        self.cloud.edit = lambda: (self.repo / "check").write_text("edited")
+        with self.assertRaises(spot.Unavailable):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.actions[-1], (C, "delete"))
+
+    def test_stale_budget_and_dry_run_cannot_start_worker(self):
+        self.write("spot-budget.json", dict(project="test-01", month="2000-01", other_micro_usd=0))
+        with self.assertRaisesRegex(spot.Unavailable, "month"):
+            self.batch(CHECK)
+        self.ctx["dry_run"] = True
+        with self.assertRaisesRegex(spot.Unavailable, "ineligible"):
+            self.batch(CHECK)
+        self.assertFalse(self.cloud.actions)
+
+    def test_second_controller_sees_in_flight_reservation(self):
+        self.budget(59.5)
+        cfg = policy.Policy.read(str(self.repo))
+        with policy.reserve(cfg, 3600, urgent=False) as first:
+            self.assertEqual(first.zones, (C, A))
+            self.assertTrue(first.summary()["credit_warning"])
+            with self.assertRaises(spot.ApprovalRequired):
+                with policy.reserve(cfg, 3600, urgent=False):
+                    self.fail("overcommitted a concurrent hold")
+        with policy.reserve(cfg, 3600, urgent=False) as later:
+            self.assertEqual(later.estimate, 59_500_000)
+
+    def test_urgent_can_use_standard_at_fifty_but_still_pauses_at_sixty(self):
+        self.budget(50)
+        self.cloud.fail = {(z, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED" for z in (C, A)}
+        self.cloud.stopped = False
+        self.ctx["spot_checks"]["mode"] = "urgent"
+        self.assertEqual(self.batch(CHECK)[0]["zone"], B)
+        self.assertNotIn((B, "start"), self.cloud.actions)
+        self.budget(60)
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK)
+        self.assertEqual(len(self.cloud.checks), 1)
+
+    def test_no_reuse_of_approval_for_a_different_batch(self):
+        self.budget(60)
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK)
+        spot.approve(self.ctx)
+        with self.assertRaisesRegex(spot.Unavailable, "batch changed"):
+            self.batch(OTHER)
+        self.assertFalse(self.cloud.actions)
+
+    def command(self, *args):
+        f = io.StringIO()
+        with redirect_stdout(f):
+            status = cli.main(["--state-dir", str(self.state), *args])
+        return status, json.loads(f.getvalue())
+
+    def review(self, commands, *extra):
+        profile = self.state / "repo-profiles/repo.json"
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text(json.dumps({
+            "branch_base_ref": "main",
+            "verification_policy": {
+                "version": 1, "merge_review_profile": "codex-sol",
+                "stages": {"slice": {}, "pr": {"test_commands": commands},
+                           "merge": {"test_commands": ["true"]}},
+            },
+        }))
+        return self.command("review", "--repo", str(self.repo), "--stage", "pr", *extra)
+
+    def test_cli_credit_pause_and_resume_one_batch(self):
+        self.budget(60)
+        rc, paused = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 11, paused)
+        self.assertEqual(paused["pause_reason"], "spot_budget_approval")
+        self.assertFalse(self.cloud.actions)
+        rc, done = self.command("approve", "--run-id", paused["run_id"], "--run-now")
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+        self.assertEqual(done["gate_summary"]["checks"]["verification"][0]["spot"]["zone"], C)
+
+    def test_cli_after_partial_preemption_approve_only_remaining_work(self):
+        self.budget(51)
+        self.cloud.fail[C, OTHER] = "lost"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        rc, paused = self.review([CHECK, OTHER], "--spot-checks", "normal")
+        self.assertEqual(rc, 11, paused)
+        self.assertNotIn((B, "describe"), self.cloud.actions)
+        rc, done = self.command("approve", "--run-id", paused["run_id"], "--run-now")
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER), (B, OTHER)])
+
+    def test_cli_infrastructure_failure_cannot_enter_fix_loop(self):
+        self.cloud.fail[C, CHECK] = "ssh"
+        rc, blocked = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 1, blocked)
+        self.assertEqual(blocked["state"], "BLOCKED")
+        self.assertIn("transport", blocked["spot_report"]["message"])
+        self.assertIsNone(blocked["gate_summary"])
+
+    def test_cli_preview_and_default_do_not_need_cloud_configuration(self):
+        (self.directory / "spot.json").unlink()
+        rc, preview = self.review(["true"], "--spot-checks", "normal", "--preview-policy")
+        self.assertEqual(rc, 0, preview)
+        rc, done = self.review(["true"])
+        self.assertEqual(rc, 0, done)
+        self.assertNotIn("spot_report", done)
+        self.assertFalse(self.cloud.actions)

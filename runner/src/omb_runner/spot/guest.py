@@ -16,7 +16,7 @@ def execute(wait_group, terminate_group):
     if hashlib.sha256(data).hexdigest() != header["snapshot"]:
         raise ValueError("incomplete checkout")
     with tempfile.TemporaryDirectory(prefix="omb-check-") as scratch, tempfile.TemporaryFile() as log:
-        root = Path(scratch)
+        root = Path(scratch).resolve()
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             for entry in archive.infolist():
                 path = root / entry.filename

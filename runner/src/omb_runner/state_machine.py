@@ -22,7 +22,7 @@ from .selection_policy import next_candidate as _pick_next_candidate
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
-from . import capacity, integrations
+from . import capacity, integrations, spot
 from .preflight import review_evidence_lines
 from .prompts import (
     FIX_RETRY_GUIDANCE,
@@ -368,6 +368,7 @@ def start_run(
     review_base: str | None = None,
     stage: str | None = None,
     preview_policy: bool = False,
+    spot_checks: str | None = None,
     now_fn=time.time,
 ) -> dict:
     plan_file, plan, task = _read_plan_task(plan_path, task_id)
@@ -472,6 +473,7 @@ def start_run(
 
     context.update(work_items.planner_display(task))
     context["live_egm"] = live_egm
+    spot.bind(context, target_repo, spot_checks, stage)
     if verification_plan is not None:
         context["verification_policy"] = policy
         context["verification_repo_profile"] = profile
@@ -573,6 +575,7 @@ def start_review_run(
     strict_unittest_log: bool = False,
     stage: str | None = None,
     preview_policy: bool = False,
+    spot_checks: str | None = None,
     now_fn=time.time,
 ) -> dict:
     """Start a read-only branch-wide verification run (no worker execution or repo mutations)."""
@@ -760,6 +763,7 @@ def start_review_run(
 
     context.update(work_items.planner_display(task))
     context["live_egm"] = live_egm
+    spot.bind(context, target_repo, spot_checks, stage)
     if verification_plan is not None:
         context["verification_policy"] = policy
         context["verification_repo_profile"] = profile
@@ -2132,13 +2136,22 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
     if base_sha:
         command_env["OMB_DIFF_BASE"] = base_sha
     command_options = {"env_overrides": command_env} if command_env else {}
+    paths = [rdir / "logs" / f"{log_prefix}-{index}.log" for index in range(len(commands))]
+    remote = None
+    if commands and ctx.get("spot_checks"):
+        remote = spot.run_checks(run, ctx, commands, paths, command_env, config.default_gate_timeout_sec)
     for index, command in enumerate(commands):
-        log_path = rdir / "logs" / f"{log_prefix}-{index}.log"
-        code, timed_out = integrations.run_verification_command(
-            command, repo_root=run["repo_root"], log_path=log_path,
-            timeout_sec=config.default_gate_timeout_sec, **command_options,
-        )
+        log_path = paths[index]
+        if remote is not None:
+            code, timed_out = remote[index]["code"], remote[index]["timed_out"]
+        else:
+            code, timed_out = integrations.run_verification_command(
+                command, repo_root=run["repo_root"], log_path=log_path,
+                timeout_sec=config.default_gate_timeout_sec, **command_options,
+            )
         record = {"command": command, "exit_code": code, "timed_out": timed_out, "log_path": str(log_path)}
+        if remote is not None:
+            record["spot"] = {k: remote[index][k] for k in ("zone", "attempt_id", "log_sha256")}
         if timed_out or code != 0:
             failures.append({"gate": "verification", "reason": "verification_command_failed", **record})
         else:
@@ -2152,6 +2165,19 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
                     failures.append({"gate": "test_log", "reason": f"{log_format}_log_unverified", **record})
         records.append(record)
     return records, failures
+
+
+def _spot_interrupted(conn, run, ctx, exc, now_fn):
+    pause = isinstance(exc, spot.ApprovalRequired)
+    reason = "spot_budget_approval" if pause else "spot_unavailable"
+    if pause:
+        ctx["pending_approval_step"] = run["state"]
+        ctx["question"] = str(exc)
+    ctx.setdefault("spot_report", {})["message"] = str(exc)
+    return store.commit_step(
+        conn, run["run_id"], next_state="PAUSED_APPROVAL" if pause else "BLOCKED",
+        reason=reason, pause_reason=reason if pause else None, context=ctx, now=int(now_fn()),
+    )
 
 
 def _policy_snapshot(repo: str, head: str) -> str | None:
@@ -2297,10 +2323,13 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         return None
     # Python imports can otherwise create untracked files during the check.
     preflight_env = {"PYTHONDONTWRITEBYTECODE": "1"}
-    results, failures = _run_plan_commands(
-        config, run, ctx, commands, f"policy-preflight-{number}",
-        base_sha=base_sha if policy is not None else None, env_overrides=preflight_env,
-    )
+    try:
+        results, failures = _run_plan_commands(
+            config, run, ctx, commands, f"policy-preflight-{number}",
+            base_sha=base_sha if policy is not None else None, env_overrides=preflight_env,
+        )
+    except spot.Unavailable as exc:
+        return _spot_interrupted(conn, run, ctx, exc, now_fn)
     invariant_results, warnings, invariant_failures = _run_invariant_commands(
         config, run, profile, invariant_rules, base_sha, f"policy-invariant-{number}",
         env_overrides=preflight_env,
@@ -3087,9 +3116,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     else:
-        verify_results, command_failures = _run_plan_commands(
-            config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
-        )
+        try:
+            verify_results, command_failures = _run_plan_commands(
+                config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
+            )
+        except spot.Unavailable as exc:
+            return _spot_interrupted(conn, run, ctx, exc, now_fn)
         failures.extend(command_failures)
     gate_checks["verification"] = verify_results
 
@@ -3664,6 +3696,8 @@ def approve_run(
         ctx["live_gui_authorized"] = True
     ctx["dry_run"] = False
     pending = ctx.get("pending_approval_step") or "MODEL_SELECTED"
+    if run["pause_reason"] == "spot_budget_approval":
+        spot.approve(ctx)
 
     spec_grant = None
     if allow_spec_successors and (pending != "GATING" or not ctx.get("pending_spec_approval")):
@@ -3765,6 +3799,7 @@ def build_summary(conn, run_id: str) -> dict:
         "pause_reason": run["pause_reason"],
         "resume_after": run["resume_after"],
         "question": ctx.get("question"),
+        **({"spot_report": ctx["spot_report"]} if "spot_report" in ctx else {}),
         **({"selector_diagnostic": ctx["selector_diagnostic"]} if ctx.get("selector_diagnostic") else {}),
         **({"verification_plan_error": ctx["verification_plan_error"]} if "verification_plan_error" in ctx else {}),
         "last_attempt": {

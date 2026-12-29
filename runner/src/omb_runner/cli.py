@@ -128,6 +128,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--strict-unittest-log", action="store_true")
 
     for command in (p_start, p_review):
+        command.add_argument("--spot-checks", choices=("normal", "urgent"),
+                             help="Run operator-allowlisted Linux plan checks on Seoul workers")
         command.add_argument("--live-egm", action="store_true",
                              help="Send pinned document, code and test snippets to Gemini for codebase-details ordering")
         command.add_argument("--stage", choices=sm.verification_policy.STAGES)
@@ -363,6 +365,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
+                    spot_checks=args.spot_checks,
                     plan_path=args.plan,
                     task_id=args.task_id,
                     repo_root=args.repo,
@@ -415,6 +418,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
+                    spot_checks=args.spot_checks,
                     repo_root=args.repo,
                     plan_path=args.plan,
                     task_id=args.task_id,
