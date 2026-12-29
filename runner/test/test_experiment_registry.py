@@ -1,5 +1,6 @@
 import re
 import tempfile
+import unicodedata
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -110,11 +111,28 @@ class ExperimentRegistry(unittest.TestCase):
         self.assertIsNone(title_re.fullmatch(" line"))
         self.assertIsNotNone(title_re.fullmatch("정상 제목"))
         for key in ("baseline", "decision_role_proposed", "metric", "next_action", "owner_role_proposed",
-                    "review", "rollback", "stop_condition", "title", "unit", "version"):
+                    "review", "rollback", "source", "stop_condition", "title", "unit", "version"):
             pattern = re.compile(item_schema["properties"][key]["pattern"])
             self.assertIsNone(pattern.fullmatch("internal\ttab"), msg=key)
+            for bad in ("a\u061cb", "a\u0600b", "a\u180eb", "a\u205fb", "a\ufff9b", "a\ufffeb"):
+                self.assertIsNone(pattern.fullmatch(bad), msg=(key, repr(bad)))
         entry_point_re = re.compile(item_schema["properties"]["entry_points"]["items"]["pattern"])
         self.assertIsNone(entry_point_re.fullmatch("internal\ttab"))
+        for bad in ("a\u061cb", "a\u0600b", "a\u180eb", "a\u205fb", "a\ufff9b", "a\ufffeb"):
+            self.assertIsNone(entry_point_re.fullmatch(bad), msg=repr(bad))
+        self.assertEqual(item_schema["properties"]["title"]["pattern"], item_schema["properties"]["entry_points"]["items"]["pattern"])
+        for cp in range(0x10000):
+            if 0xD800 <= cp <= 0xDFFF:
+                continue
+            ch = chr(cp)
+            if unicodedata.category(ch) == "Cn":
+                continue
+            for sample in (ch, f"a{ch}b"):
+                self.assertEqual(
+                    bool(title_re.fullmatch(sample)),
+                    registry_mod.label(sample),
+                    msg=(hex(cp), unicodedata.category(ch), repr(sample)),
+                )
 
         obj = read_json(DATA / "registry.json")
         for row in obj["entries"]:
@@ -124,14 +142,15 @@ class ExperimentRegistry(unittest.TestCase):
             if not source_re.fullmatch(entry["source"]):
                 return False
             for key, spec in item_schema["properties"].items():
-                if key not in entry or not isinstance(spec, dict) or "pattern" not in spec:
+                if key not in entry or not isinstance(spec, dict):
                     continue
                 if key == "entry_points":
                     pattern = re.compile(spec["items"]["pattern"])
                     if not all(pattern.fullmatch(item) for item in entry[key]):
                         return False
-                elif isinstance(entry[key], str) and not re.fullmatch(spec["pattern"], entry[key]):
-                    return False
+                elif "pattern" in spec and isinstance(entry[key], str):
+                    if not re.fullmatch(spec["pattern"], entry[key]):
+                        return False
             for rule in item_schema["allOf"]:
                 cond = rule["if"]["properties"]
                 matched = all(entry.get(k) == spec["const"] for k, spec in cond.items())
@@ -150,6 +169,9 @@ class ExperimentRegistry(unittest.TestCase):
             {**base, "source": "../src"},
             {**base, "source": "runner/src/omb_runner/dashboard.py/"},
             {**base, "title": "tab\tinside"},
+            {**base, "title": "a\u061cb"},
+            {**base, "entry_points": ["ok", "a\u061cb"]},
+            {**base, "entry_points": ["internal\ttab"]},
             {**base, "category": "warn", "track": "candidate", "origin": "external"},
             {**base, "category": "warn", "track": "unconfirmed", "origin": "main"},
             {**base, "category": "planned", "track": "candidate"},

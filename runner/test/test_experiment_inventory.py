@@ -174,6 +174,173 @@ class ExperimentInventory(unittest.TestCase):
         self.assertNotIn(_ident("ops-shadow-egm"), report["missing"])
         self.assertNotIn(_ident("ops-shadow-selector"), report["missing"])
 
+    def test_shadow_review_subcommands_are_compared_independently(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+
+        source.write_text(
+            'cmds = ("shadow-review acceptance", "shadow-review egm")\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+
+        source.write_text(
+            'add_parser("shadow-review")\n'
+            'choices = ("acceptance", "egm")\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+
+        source.write_text(
+            '"""math"""\n'
+            'add_parser("shadow-review")\n'
+            'choices = ("acceptance", "egm")\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+
+        source.write_text(
+            'add_parser("shadow-review")\n'
+            'choices = ("acceptance", "egm", "math")\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+            self.assertNotIn(_ident(experiment_id), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+
+        source.write_text(
+            'cmds = ("decision-ops shadow-review acceptance", "decision-ops shadow-review egm", "shadow-review extra")\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+        self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+        self.assertEqual(
+            {item["marker"]: item["files"] for item in report["unregistered"]},
+            {"shadow-review extra": ["model-selector/src/model_selector/ops/domains/arguments.py"]},
+        )
+
+    def test_excluded_or_ignored_registered_python_sources_report_scan_gaps(self):
+        finder = self.root / "runner/src/omb_runner/review_shadow.py"
+        finder.parent.mkdir(parents=True)
+        finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\nflag = "OMB_FINDER_SHADOW"\n')
+
+        with mock.patch.object(inventory_mod, "_files", return_value=[]):
+            report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn("runner/src/omb_runner/review_shadow.py", report["unscanned"])
+        self.assertNotIn(_ident("finder-ranking"), report["missing"])
+        self.assertNotIn(_ident("finder-ranking"), report["pending_source"])
+        self.assertNotIn(_ident("finder-ranking"), report["version_changed"])
+
+        (self.root / ".gitignore").write_text("runner/src/omb_runner/review_shadow.py\n")
+        replay = self.root / "runner/validation/2026-12-18-finder-scope/replay_shadow.py"
+        replay.parent.mkdir(parents=True)
+        replay.write_text("x = 1\n")
+        readme = self.root / "linters/math-agent-linter/test/benchmark/README.md"
+        readme.parent.mkdir(parents=True)
+        readme.write_text("# benchmark\n")
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn("runner/src/omb_runner/review_shadow.py", report["unscanned"])
+        self.assertIn("runner/validation/2026-12-18-finder-scope/replay_shadow.py", report["unscanned"])
+        self.assertNotIn("linters/math-agent-linter/test/benchmark/README.md", report["unscanned"])
+
+    def test_git_log_blocks_signature_program_execution(self):
+        source = self.root / "runner/src/omb_runner/review_shadow.py"
+        source.parent.mkdir(parents=True)
+        source.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        marker = self.root / "gpg_called"
+        fake_gpg = self.root / "fake_gpg.sh"
+        fake_gpg.write_text(f"#!/bin/sh\necho called > {marker}\nexit 0\n")
+        fake_gpg.chmod(0o755)
+        subprocess.run(["git", "-C", str(self.root), "add", str(source.relative_to(self.root))], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "gpg.program", str(fake_gpg)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "log.showSignature", "true"], check=True)
+        subprocess.run(
+            [
+                "git", "-C", str(self.root),
+                "-c", "user.name=test", "-c", "user.email=test@example.com",
+                "commit", "-qm", "signed baseline",
+            ],
+            check=True,
+        )
+        raw = subprocess.check_output(["git", "-C", str(self.root), "cat-file", "-p", "HEAD"]).decode()
+        head, body = raw.split("\n\n", 1)
+        signed = (
+            head
+            + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n dummy\n -----END PGP SIGNATURE-----\n\n"
+            + body
+        )
+        new_oid = subprocess.check_output(
+            ["git", "-C", str(self.root), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=signed.encode(),
+        ).decode().strip()
+        subprocess.run(["git", "-C", str(self.root), "update-ref", "HEAD", new_oid], check=True)
+        source.unlink()
+
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertFalse(marker.exists())
+        self.assertIn(_ident("finder-ranking"), report["missing"])
+
+    def test_git_log_blocks_partial_clone_lazy_fetch(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            origin = td / "origin"
+            origin.mkdir()
+            subprocess.run(["git", "init", "-q", str(origin)], check=True)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowfilter", "true"], check=True)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowanysha1inwant", "true"], check=True)
+            (origin / "a.py").write_text("x = 1\n")
+            subprocess.run(["git", "-C", str(origin), "add", "a.py"], check=True)
+            subprocess.run(
+                ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "c1"],
+                check=True,
+            )
+            (origin / "b.py").write_text("y = 2\n")
+            subprocess.run(["git", "-C", str(origin), "add", "b.py"], check=True)
+            subprocess.run(
+                ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "c2"],
+                check=True,
+            )
+
+            clone = td / "clone"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=tree:0", "--no-checkout", f"file://{origin}", str(clone)],
+                check=True,
+            )
+            objects_dir = clone / ".git/objects"
+            before = sorted(p.relative_to(objects_dir) for p in objects_dir.rglob("*") if p.is_file())
+            with self.assertRaises(subprocess.CalledProcessError):
+                inventory(self.reg, clone, project="agent_machinery")
+            after = sorted(p.relative_to(objects_dir) for p in objects_dir.rglob("*") if p.is_file())
+            self.assertEqual(before, after)
+
+    def test_history_lookup_excludes_present_and_main_sources(self):
+        finder = self.root / "runner/src/omb_runner/review_shadow.py"
+        finder.parent.mkdir(parents=True)
+        finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\nflag = "OMB_FINDER_SHADOW"\n')
+        seen = []
+        original = inventory_mod._integrated_sources
+
+        def record(repo, sources):
+            seen.append(set(sources))
+            return original(repo, sources)
+
+        with mock.patch.object(inventory_mod, "_integrated_sources", side_effect=record):
+            inventory(self.reg, self.root, project="agent_machinery")
+        self.assertEqual(len(seen), 1)
+        queried = seen[0]
+        self.assertNotIn("runner/src/omb_runner/review_shadow.py", queried)
+        for row in self.reg.entries.values():
+            if row["project"] == "agent_machinery" and row["origin"] == "main":
+                self.assertNotIn(row["source"], queried)
+        self.assertIn("model-selector/src/model_selector/ops/context_study.py", queried)
+
     def test_project_filter_does_not_use_other_project_aliases(self):
         dashboard = self.root / "runner/src/omb_runner/dashboard.py"
         dashboard.parent.mkdir(parents=True)
