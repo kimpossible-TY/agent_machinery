@@ -11,6 +11,11 @@ VM = runpy.run_path(str(ROOT / "bin/omb-vm-merge-gate"))
 GATE = VM["publisher"](ROOT.parent)
 
 
+STRICT = [{"type": "required_status_checks", "ruleset_id": 123, "parameters": {
+    "strict_required_status_checks_policy": True, "required_status_checks": [{"context": GATE.CONTEXT}]}}]
+ENFORCED = {"enforcement": "active", "target": "branch", "bypass_actors": []}
+
+
 class VMMergeTests(unittest.TestCase):
     def setUp(self):
         self.c = GATE.Candidate("a"*40, "b"*40, "c"*40)
@@ -141,27 +146,40 @@ class VMMergeTests(unittest.TestCase):
             gate.github.side_effect = [ok, {"statuses": []}]
             with self.assertRaises(ValueError):
                 VM["publish_once"](*args, merge=True)
-            gate.github.side_effect = [ok, ok]
+            gate.github.side_effect = [ok, ok, STRICT, ENFORCED]
             gate.resolve_candidate.side_effect = [self.c, None]
             with self.assertRaises(ValueError):
                 VM["publish_once"](*args, merge=True)
             gate.resolve_candidate.side_effect = None
-            gate.github.side_effect = [ok, ok, {"merged": True, "sha": "f"*40}]
+            gate.github.side_effect = [ok, ok, STRICT, ENFORCED, {"merged": True, "sha": "f"*40}]
             with patch("builtins.print"):
                 VM["publish_once"](*args, merge=True)
             gate.publish.assert_called_once()
             self.assertIn("sha=" + self.c.head, gate.github.call_args.args)
             self.assertIn("PUT", gate.github.call_args.args)
-            gate.github.side_effect = [ok, ok]
+            gate.github.side_effect = [ok, ok, STRICT, ENFORCED]
             with self.assertRaises(FileExistsError):
                 VM["publish_once"](*args, merge=True)
+
+    def test_server_must_enforce_current_main_without_bypass(self):
+        gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY)
+        for rules, detail in [
+            ([], ENFORCED),
+            ([dict(STRICT[0], parameters={})], ENFORCED),
+            (STRICT, dict(ENFORCED, enforcement="evaluate")),
+            (STRICT, dict(ENFORCED, bypass_actors=[{"actor_id": 1}])),
+            (STRICT, {}),
+        ]:
+            gate.github.side_effect = [rules, detail]
+            with self.assertRaises(ValueError):
+                VM["require_strict_main"](gate)
 
     def test_merge_lost_response_stops_reissue(self):
         gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY, PULL_ENDPOINT=GATE.PULL_ENDPOINT)
         ok = {"statuses": [{"context": GATE.CONTEXT, "state": "success",
                             "target_url": f"https://github.com/{GATE.REPOSITORY}/pull/1"}]}
         gate.resolve_candidate.return_value = self.c
-        gate.github.side_effect = [ok, ok, TimeoutError, ok, ok]
+        gate.github.side_effect = [ok, ok, STRICT, ENFORCED, TimeoutError, ok, ok, STRICT, ENFORCED]
         with tempfile.TemporaryDirectory() as d:
             args = (gate, Path(d), 1, self.c, "success", "r")
             with self.assertRaises(TimeoutError):

@@ -86,6 +86,15 @@ def workload(run, *, coding=False):
     return "merge" if run.get("context", {}).get("merge_candidate") else "review"
 
 
+def memory_class(kind):
+    # Scheduling lanes change between retries. Retain the pre-lane peak keys.
+    if kind in ("implement", "fix"):
+        return "worker"
+    if kind in ("review", "merge", "reverify"):
+        return "verifier"
+    return kind
+
+
 def usage(db, now):
     # Decay rather than accumulating an unbounded debt during idle periods.
     return {kind: seconds * 0.5 ** (max(0, now - updated) / 300)
@@ -171,7 +180,10 @@ def select_ticket(db, config, free, now, runs):
     budget = free - config.linux_critical_mem_available_mb
     budget -= db.execute("SELECT coalesce(sum(reserved),0) FROM tickets WHERE active=1").fetchone()[0]
     limit = config.max_parallel_verifiers
-    peaks = dict(db.execute("SELECT kind,mb FROM peaks"))
+    peaks = {}
+    for kind, mb in db.execute("SELECT kind,mb FROM peaks"):
+        key = memory_class(kind)
+        peaks[key] = max(peaks.get(key, 0), mb)
 
     def reservation(peak):
         amount = max(1536, math.ceil(peak * 1.2))
@@ -198,7 +210,7 @@ def select_ticket(db, config, free, now, runs):
         cap = 1 if group in config.serialized_quota_groups else min(limit, q["ceiling"])
         if now < q["until_ts"] or sum(a["bucket"] == group for a in active) >= cap:
             continue
-        reserve = reservation(peaks.get(row["kind"], 0))
+        reserve = reservation(peaks.get(memory_class(row["kind"]), 0))
         if budget >= reserve:
             return row["id"], reserve, q["generation"]
     return None
@@ -216,7 +228,7 @@ def finish(db, ticket, result, config, now, peak):
         if peak:
             db.execute("""INSERT INTO peaks VALUES (?,?) ON CONFLICT(kind)
                           DO UPDATE SET mb=max(excluded.mb,cast(mb*0.9 AS INTEGER))""",
-                       (row["kind"], peak))
+                       (memory_class(row["kind"]), peak))
         group = row["bucket"]
         if result and result.status == "quota_429":
             delay = result.retry_after_sec or config.default_quota_cooldown_sec

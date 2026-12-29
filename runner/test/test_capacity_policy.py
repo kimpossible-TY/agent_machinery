@@ -47,6 +47,16 @@ class SharedCapacity(IsolatedRunnerTestCase):
             self.add(job, active=1)
         self.assertIsNone(self.pick())
 
+    def test_retry_lanes_share_worker_and_verifier_peaks(self):
+        for original, retry in [("implement", "fix"), ("review", "reverify"), ("verifier", "merge")]:
+            key = self.add("a", kind=original, active=1)
+            capacity.finish(self.db, key, None, self.config, 110, 4000)
+            self.add("b", kind=retry)
+            self.assertIsNone(self.pick(free=7000))
+            self.assertEqual(self.pick()[1], 4800)
+            self.db.execute("DELETE FROM tickets")
+            self.db.execute("DELETE FROM peaks")
+
     def test_run_limit_and_peak_budget(self):
         key = self.add("a", active=1)
         capacity.finish(self.db, key, None, self.config, 101, 4000)
@@ -490,3 +500,46 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                 result = state_machine.resume_run(db, cfg, "r", now_fn=lambda: clock[0])
             self.assertEqual(result["state"], "DONE")
             self.assertEqual(db.execute("SELECT count(*) FROM resource_leases").fetchone()[0], 0)
+
+    def test_quota_checkpoint_accepts_partial_work_but_rejects_later_edits(self):
+        from contextlib import closing
+        import subprocess
+        from omb_runner import state_machine, store
+        with tempfile.TemporaryDirectory() as home, closing(store.connect(Path(home) / "run.db")) as db:
+            root = Path(home) / "repo"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Fixture",
+                    "-c", "user.email=test@example.invalid", *args], cwd=root, text=True).strip()
+            git("init", "-q")
+            git("commit", "-qm", "base", "--allow-empty")
+            base = git("rev-parse", "HEAD")
+            cfg = RunnerConfig(state_dir=Path(home) / "state")
+            path = root / "a"
+            path.write_text("new commit")
+            git("add", "a")
+            git("commit", "-qm", "partial")
+            path.write_text("index")
+            git("add", "a")
+            path.write_text("worktree")
+            extra = root / "new"
+            extra.write_text("untracked")
+            ctx = {"task_snapshot": {"write_paths": ["a"], "resources": []}}
+            run = store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=str(root),
+                                   base_sha=base, context=ctx, authorized=True)
+            with patch.dict(os.environ, OMB_VM_CAPACITY="1"):
+                state_machine._checkpoint_worker(run, ctx)
+            self.assertNotEqual(ctx["coding_checkpoint"]["head"], base)
+            for state in ["PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "PAUSED_QUOTA"]:
+                store.commit_step(db, "r", next_state=state, reason="fixture", context=ctx)
+            with patch.object(state_machine, "drive") as drive:
+                for file in (path, extra):
+                    saved = file.read_text()
+                    file.write_text("later edits")
+                    with self.assertRaises(state_machine.RunnerError):
+                        state_machine.resume_run(db, cfg, "r")
+                    file.write_text(saved)
+                drive.assert_not_called()
+                state_machine.resume_run(db, cfg, "r")
+                drive.assert_called_once()
+            self.assertEqual(store.load_run(db, "r")["state"], "EXECUTING")
