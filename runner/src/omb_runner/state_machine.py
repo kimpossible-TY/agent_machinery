@@ -826,8 +826,7 @@ def start_review_run(
             if review_cache.review_goal_id(prior_ctx) != review_cache.review_goal_id(context):
                 raise RunnerError(f"review_run_identity_mismatch:{run_id}")
             if (previous.get("state") in ("DONE", "BLOCKED", "FAILED", "CANCELLED")
-                    and ("catalog_sha256" not in prior_ctx
-                         or review_cache._verified_catalog_sha256(prior_ctx) is None)):
+                    and "catalog_sha256" not in prior_ctx):
                 # Preserve the legacy audit record and issue a distinct review
                 # under a deterministic successor ID.
                 context["retry_of_legacy_run"] = run_id
@@ -4270,6 +4269,77 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
+def _approval_input_evidence_state(run, ctx, old_plan_sha):
+    """Classify stored verification evidence as match, revalidatable input drift, or invalid."""
+    preflight = ctx.get("verification_preflight")
+    snapshot = ctx.get("review_checked_snapshot")
+    if preflight is None and snapshot is None:
+        return "fail"
+    if _stored_verification_evidence_malformed(ctx):
+        return "fail"
+    current_fingerprint = _policy_snapshot(run["repo_root"], run["current_sha"])
+    if not isinstance(current_fingerprint, str) or not current_fingerprint:
+        return "fail"
+    ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
+    if ignored_paths:
+        current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths)
+        if not isinstance(current_ignored_fp, str) or not current_ignored_fp:
+            return "fail"
+    else:
+        current_ignored_fp = None
+    requested_ignored = None
+    if ctx.get("review_only") or "review_ignored_inputs_sha256" in ctx:
+        if "review_ignored_inputs_sha256" not in ctx:
+            return "fail"
+        requested_ignored = ctx.get("review_ignored_inputs_sha256")
+        if ignored_paths:
+            if not isinstance(requested_ignored, str) or not requested_ignored:
+                return "fail"
+        elif requested_ignored is not None:
+            return "fail"
+    current_catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
+    if ctx.get("review_only"):
+        recorded_catalog = ctx.get("review_verified_catalog_sha256")
+        if recorded_catalog is not None and recorded_catalog != current_catalog_fp:
+            return "fail"
+        recorded_plan = ctx.get("review_verified_acceptance_plan_sha256")
+        if recorded_plan is not None and recorded_plan != old_plan_sha:
+            return "fail"
+    expected_base = _policy_base_sha(run, ctx)
+    changed = requested_ignored != current_ignored_fp
+    for kind, evidence in (("preflight", preflight), ("snapshot", snapshot)):
+        if evidence is None:
+            continue
+        if not isinstance(evidence, dict) or not evidence:
+            return "fail"
+        if kind == "preflight":
+            if evidence.get("candidate_sha") != run["current_sha"]:
+                return "fail"
+            if evidence.get("base_sha") != expected_base:
+                return "fail"
+        else:
+            if evidence.get("head") != run["current_sha"]:
+                return "fail"
+        if type(evidence.get("dirty")) is not bool:
+            return "fail"
+        if "fingerprint" not in evidence or not isinstance(evidence.get("fingerprint"), str):
+            return "fail"
+        if "ignored_inputs_sha256" not in evidence:
+            return "fail"
+        if "catalog_sha256" not in evidence or evidence.get("catalog_sha256") != current_catalog_fp:
+            return "fail"
+        if "acceptance_plan_sha256" not in evidence or evidence.get("acceptance_plan_sha256") != old_plan_sha:
+            return "fail"
+        recorded_ignored = evidence.get("ignored_inputs_sha256")
+        if ignored_paths and not isinstance(recorded_ignored, str):
+            return "fail"
+        if (ctx.get("review_only") or "review_ignored_inputs_sha256" in ctx) and recorded_ignored != requested_ignored:
+            return "fail"
+        if evidence.get("fingerprint") != current_fingerprint or recorded_ignored != current_ignored_fp:
+            changed = True
+    return "revalidate" if changed else "match"
+
+
 def approve_run(
     conn,
     config: RunnerConfig,
@@ -4295,6 +4365,9 @@ def approve_run(
     if acceptance_plan_path:
         old_plan_path = ctx.get("acceptance_plan_path")
         old_plan_sha = ctx.get("acceptance_plan_sha256")
+        evidence_plan_sha = old_plan_sha
+        if evidence_plan_sha is None:
+            evidence_plan_sha = _acceptance_plan_fingerprint(config, run, ctx)
         new_plan_path = str(Path(acceptance_plan_path).resolve())
         ctx["acceptance_plan_path"] = new_plan_path
         plan_sha = _acceptance_plan_fingerprint(config, run, ctx)
@@ -4307,14 +4380,51 @@ def approve_run(
                 and spec.get("strategy") in ("gui-external", "gui-background", "gui-live", "gui-design")
             }
             results = dict(ctx.get("verification_results") or {})
-            for role in list(results):
-                if role in dependent_roles:
-                    results.pop(role, None)
-                    cleared_plan_roles.add(role)
-            ctx["verification_results"] = results
             substeps = dict(ctx.get("verifier_substeps") or {})
-            for role in dependent_roles:
-                substeps.pop(role, None)
+            retained_completed = (
+                any(role not in dependent_roles for role in results)
+                or any(role not in dependent_roles for role in substeps)
+            )
+            evidence_state = (
+                _approval_input_evidence_state(run, ctx, evidence_plan_sha)
+                if retained_completed and ctx.get("review_only") else "match"
+            )
+            if evidence_state == "fail":
+                # Never replace trusted evidence on a changed candidate or
+                # tampered stored provenance; let normal verification checks fail closed.
+                pending = run["context"].get("pending_approval_step") or "MODEL_SELECTED"
+                next_state = (
+                    pending
+                    if pending in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING")
+                    else "GATING"
+                )
+                store.commit_step(
+                    conn, run_id, next_state=next_state, reason="operator_approved",
+                    context=dict(run["context"]), authorized=True,
+                    pause_reason=None, resume_after=None, now=now,
+                )
+                return drive(conn, config, run_id, now_fn=now_fn)
+            if evidence_state == "revalidate":
+                for role in list(results):
+                    result = results[role]
+                    if (role in dependent_roles or not isinstance(result, dict)
+                            or result.get("verdict") == "pass"):
+                        results.pop(role, None)
+                        cleared_plan_roles.add(role)
+                for role in list(substeps):
+                    if role not in results:
+                        cleared_plan_roles.add(role)
+                substeps = {}
+                ctx.pop("work_item_role_checkouts", None)
+                ctx.pop("work_item_verified_checkout", None)
+            else:
+                for role in list(results):
+                    if role in dependent_roles:
+                        results.pop(role, None)
+                        cleared_plan_roles.add(role)
+                for role in dependent_roles:
+                    substeps.pop(role, None)
+            ctx["verification_results"] = results
             ctx["verifier_substeps"] = substeps
             ctx.pop("verification_preflight", None)
             ctx.pop("review_checked_snapshot", None)

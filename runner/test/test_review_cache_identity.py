@@ -1537,6 +1537,419 @@ class ReviewCacheIdentityIntegrationTest(IsolatedRunnerTestCase):
                     event = store.list_transition_events(conn, run_id)[-1]
                     self.assertEqual(event["reason"], "policy_candidate_changed")
 
+    def _approval_plan_files(self, head, prefix):
+        root = self.state.parent
+        plan_a = root / f"{prefix}-plan-a.json"
+        plan_b = root / f"{prefix}-plan-b.json"
+        plan_a.write_text(json.dumps(_bound_acceptance_plan(head, "original")), encoding="utf-8")
+        plan_b_payload = _bound_acceptance_plan(head, "replacement")
+        plan_b.write_text(json.dumps(plan_b_payload), encoding="utf-8")
+        results_b = root / f"{prefix}-results-b.json"
+        results_b.write_text(json.dumps(_acceptance_results(plan_b_payload)), encoding="utf-8")
+        return plan_a, plan_b, results_b
+
+    def _approval_spec(self, prefix, roles):
+        spec_file = self.state.parent / f"{prefix}-spec.json"
+        specs = []
+        for role in roles:
+            if role == "code-tester":
+                specs.append({
+                    "role": role, "strategy": "code-test-isolated",
+                    "profile": "codex-sol", "copy_ignored_paths": [".env"],
+                    "test_commands": ["true"], "required": True,
+                })
+            elif role == "code-reviewer":
+                specs.append({
+                    "role": role, "strategy": "code-review-deep",
+                    "profile": "codex-sol", "copy_ignored_paths": [".env"],
+                    "required": True,
+                })
+            elif role == "gui-live-checker":
+                specs.append({
+                    "role": role, "strategy": "gui-live",
+                    "profile": "codex-sol", "required": True,
+                })
+            else:
+                specs.append({
+                    "role": role, "strategy": "standard", "read_only": True,
+                    "profile": "codex-sol", "required": True,
+                })
+        spec_file.write_text(json.dumps(specs), encoding="utf-8")
+        return spec_file
+
+    def test_approve_plan_replacement_reuses_completed_code_checks_for_unchanged_inputs(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        (self.repo / ".git" / "info" / "exclude").write_text(".env\n", encoding="utf-8")
+        env_file = self.repo / ".env"
+        env_file.write_text("TOKEN=original\n", encoding="utf-8")
+        plan_a, plan_b, results_b = self._approval_plan_files(head, "reuse")
+        spec_file = self._approval_spec("reuse", ["code-tester", "code-reviewer", "gui-live-checker"])
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        calls = []
+
+        def fake_specialized(conn, config, run, ctx, spec, **kwargs):
+            role = spec["role"]
+            calls.append(role)
+            if role == "gui-live-checker" and not ctx.get("live_gui_authorized"):
+                return [], "paused_approval", "awaiting_live_gui_authorization"
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "pass", "findings": [],
+                "checked_sha": run["current_sha"], "evidence": ["fixture"],
+                "unverified_items": [], "review_base_sha": self.base_sha,
+            }
+            if role == "code-reviewer":
+                ctx.setdefault("verifier_substeps", {})[role] = {
+                    "finders": {
+                        "finder1": {"verdict": "pass", "call": calls.count(role)},
+                        "finder2": {"verdict": "pass"},
+                    },
+                }
+            return [], "done", None
+
+        args = (
+            "review", "--repo", str(self.repo), "--stage", "pr",
+            "--base", self.base_sha, "--run-id", "run-approve-reuse",
+            "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_a),
+            "--catalog", str(catalog),
+        )
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
+            code, paused = self.runner(*args)
+            self.assertEqual(code, 11, paused)
+            self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+            self.assertEqual(calls, ["code-tester", "code-reviewer", "gui-live-checker"])
+            with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                old_ctx = store.load_run(conn, "run-approve-reuse")["context"]
+            old_results = old_ctx["verification_results"]
+            old_substeps = old_ctx["verifier_substeps"]
+            approve_code, approved = self.runner(
+                "approve", "--run-id", "run-approve-reuse",
+                "--acceptance-plan", str(plan_b), "--acceptance-results", str(results_b),
+                "--run-now",
+            )
+        self.assertEqual(approve_code, 0, approved)
+        self.assertEqual(approved["state"], "DONE")
+        self.assertEqual(calls[3:], ["gui-live-checker"])
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            ctx = store.load_run(conn, "run-approve-reuse")["context"]
+        self.assertEqual(ctx["verification_results"]["code-tester"], old_results["code-tester"])
+        self.assertEqual(ctx["verification_results"]["code-reviewer"], old_results["code-reviewer"])
+        self.assertEqual(ctx["verifier_substeps"], old_substeps)
+        self.assertEqual(
+            ctx["verifier_substeps"]["code-reviewer"]["finders"]["finder1"]["call"], 1,
+        )
+        evidence = ctx.get("verification_preflight") or ctx.get("review_checked_snapshot")
+        self.assertIsInstance(evidence, dict)
+        self.assertEqual(
+            evidence.get("ignored_inputs_sha256"),
+            state_machine.snapshot_ignored_paths(self.repo, [".env"]),
+        )
+
+    def test_approve_plan_replacement_with_changed_ignored_input_revalidates_completed_checks(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        (self.repo / ".git" / "info" / "exclude").write_text(".env\n", encoding="utf-8")
+        env_file = self.repo / ".env"
+        env_file.write_text("TOKEN=original\n", encoding="utf-8")
+        plan_a, plan_b, results_b = self._approval_plan_files(head, "changed")
+        spec_file = self._approval_spec("changed", ["code-tester", "code-reviewer", "gui-live-checker"])
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        calls = []
+
+        def fake_specialized(conn, config, run, ctx, spec, **kwargs):
+            role = spec["role"]
+            calls.append(role)
+            if role == "gui-live-checker" and not ctx.get("live_gui_authorized"):
+                return [], "paused_approval", "awaiting_live_gui_authorization"
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "pass", "findings": [],
+                "checked_sha": run["current_sha"], "evidence": ["fixture"],
+                "unverified_items": [], "review_base_sha": self.base_sha,
+            }
+            if role == "code-reviewer":
+                ctx.setdefault("verifier_substeps", {})[role] = {
+                    "finders": {
+                        "finder1": {"verdict": "pass", "call": calls.count(role)},
+                        "finder2": {"verdict": "pass"},
+                    },
+                }
+            return [], "done", None
+
+        args = (
+            "review", "--repo", str(self.repo), "--stage", "pr",
+            "--base", self.base_sha, "--run-id", "run-approve-changed",
+            "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_a),
+            "--catalog", str(catalog),
+        )
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
+            code, paused = self.runner(*args)
+            self.assertEqual(code, 11, paused)
+            self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+            self.assertEqual(calls, ["code-tester", "code-reviewer", "gui-live-checker"])
+            before = list(calls)
+            with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                old_ctx = store.load_run(conn, "run-approve-changed")["context"]
+                old_attempts = store.list_step_attempts(conn, "run-approve-changed")
+                old_events = store.list_transition_events(conn, "run-approve-changed")
+            old_evidence = old_ctx.get("verification_preflight") or old_ctx.get("review_checked_snapshot")
+            self.assertIsInstance(old_evidence, dict)
+            new_ignored_fp = None
+            env_file.write_text("TOKEN=changed\n", encoding="utf-8")
+            new_ignored_fp = state_machine.snapshot_ignored_paths(self.repo, [".env"])
+            self.assertNotEqual(old_evidence.get("ignored_inputs_sha256"), new_ignored_fp)
+            approve_code, approved = self.runner(
+                "approve", "--run-id", "run-approve-changed",
+                "--acceptance-plan", str(plan_b), "--acceptance-results", str(results_b),
+                "--run-now",
+            )
+        self.assertEqual(approve_code, 0, approved)
+        self.assertEqual(approved["state"], "DONE")
+        self.assertEqual(
+            calls[len(before):], ["code-tester", "code-reviewer", "gui-live-checker"],
+        )
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            stored = store.load_run(conn, "run-approve-changed")
+            events = store.list_transition_events(conn, "run-approve-changed")
+            attempts = store.list_step_attempts(conn, "run-approve-changed")
+        self.assertEqual(events[:len(old_events)], old_events)
+        self.assertEqual(attempts[:len(old_attempts)], old_attempts)
+        ctx = stored["context"]
+        self.assertEqual(ctx.get("acceptance_plan_path"), str(plan_b.resolve()))
+        self.assertEqual(
+            ctx["verifier_substeps"]["code-reviewer"]["finders"]["finder1"]["call"], 2,
+        )
+        evidence = ctx.get("verification_preflight") or ctx.get("review_checked_snapshot")
+        self.assertIsInstance(evidence, dict)
+        self.assertEqual(evidence.get("ignored_inputs_sha256"), new_ignored_fp)
+        self.assertTrue(stored["context"]["gate_summary"]["passed"])
+
+    def test_approve_plan_replacement_with_changed_input_preserves_failure_record(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        (self.repo / ".git" / "info" / "exclude").write_text(".env\n", encoding="utf-8")
+        env_file = self.repo / ".env"
+        env_file.write_text("TOKEN=original\n", encoding="utf-8")
+        plan_a, plan_b, results_b = self._approval_plan_files(head, "failure")
+        spec_file = self._approval_spec("failure", ["code-tester", "gui-live-checker"])
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        calls = []
+
+        def fake_specialized(conn, config, run, ctx, spec, **kwargs):
+            role = spec["role"]
+            calls.append(role)
+            if role == "gui-live-checker" and not ctx.get("live_gui_authorized"):
+                return [], "paused_approval", "awaiting_live_gui_authorization"
+            verdict = "fail" if role == "code-tester" else "pass"
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": verdict,
+                "findings": ["BLOCKER: stale failure"] if verdict == "fail" else [],
+                "checked_sha": run["current_sha"], "evidence": ["fixture"],
+                "unverified_items": [], "review_base_sha": self.base_sha,
+            }
+            return [], "done", None
+
+        args = (
+            "review", "--repo", str(self.repo), "--stage", "pr",
+            "--base", self.base_sha, "--run-id", "run-approve-failure",
+            "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_a),
+            "--catalog", str(catalog),
+        )
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
+            code, paused = self.runner(*args)
+            self.assertEqual(code, 11, paused)
+            before = list(calls)
+            with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                old_ctx = store.load_run(conn, "run-approve-failure")["context"]
+            env_file.write_text("TOKEN=changed\n", encoding="utf-8")
+            approve_code, blocked = self.runner(
+                "approve", "--run-id", "run-approve-failure",
+                "--acceptance-plan", str(plan_b), "--acceptance-results", str(results_b),
+                "--run-now",
+            )
+        self.assertEqual(approve_code, 1, blocked)
+        self.assertEqual(blocked["state"], "BLOCKED")
+        self.assertEqual(calls[len(before):], ["gui-live-checker"])
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            ctx = store.load_run(conn, "run-approve-failure")["context"]
+        self.assertEqual(
+            ctx["verification_results"]["code-tester"],
+            old_ctx["verification_results"]["code-tester"],
+        )
+        self.assertEqual(ctx["verification_results"]["code-tester"]["verdict"], "fail")
+        self.assertIn("BLOCKER: stale failure", ctx["verification_results"]["code-tester"]["findings"])
+        evidence = ctx.get("verification_preflight") or ctx.get("review_checked_snapshot")
+        self.assertEqual(
+            evidence.get("ignored_inputs_sha256"),
+            state_machine.snapshot_ignored_paths(self.repo, [".env"]),
+        )
+
+    def test_approve_plan_replacement_with_changed_candidate_blocks_and_preserves_evidence(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        plan_a, plan_b, results_b = self._approval_plan_files(head, "candidate")
+        spec_file = self._approval_spec("candidate", ["code-tester", "gui-live-checker"])
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        calls = []
+
+        def fake_specialized(conn, config, run, ctx, spec, **kwargs):
+            role = spec["role"]
+            calls.append(role)
+            if role == "gui-live-checker" and not ctx.get("live_gui_authorized"):
+                return [], "paused_approval", "awaiting_live_gui_authorization"
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "pass", "findings": [],
+                "checked_sha": run["current_sha"], "evidence": ["fixture"],
+                "unverified_items": [], "review_base_sha": self.base_sha,
+            }
+            return [], "done", None
+
+        args = (
+            "review", "--repo", str(self.repo), "--stage", "pr",
+            "--base", self.base_sha, "--run-id", "run-approve-candidate",
+            "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_a),
+            "--catalog", str(catalog),
+        )
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
+            code, paused = self.runner(*args)
+            self.assertEqual(code, 11, paused)
+            before = list(calls)
+            with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                old_ctx = store.load_run(conn, "run-approve-candidate")["context"]
+            self.commit("docs/new-candidate.md", "# Changed while waiting")
+            approve_code, blocked = self.runner(
+                "approve", "--run-id", "run-approve-candidate",
+                "--acceptance-plan", str(plan_b), "--acceptance-results", str(results_b),
+                "--run-now",
+            )
+        self.assertEqual(approve_code, 1, blocked)
+        self.assertEqual(blocked["state"], "BLOCKED")
+        self.assertEqual(calls, before)
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            stored = store.load_run(conn, "run-approve-candidate")
+            event = store.list_transition_events(conn, "run-approve-candidate")[-1]
+        self.assertEqual(event["reason"], "policy_candidate_changed")
+        self.assertEqual(stored["context"], old_ctx)
+        self.assertEqual(stored["context"].get("acceptance_plan_path"), str(plan_a.resolve()))
+
+    def test_merge_init_gui_blocked_same_request_reuses_explicit_and_default_ids(self):
+        candidate = self.commit("docs/review.md", "# Candidate")
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        failure = {"gui-merge": {"reason": "missing_gui_evidence"}}
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(state_machine.merge_gui, "check", return_value=failure):
+            for requested_id in (None, "run-gui-blocked"):
+                seen = []
+                for _ in range(3):
+                    args = [
+                        "review", "--repo", str(self.repo), "--stage", "merge",
+                        "--base", self.base_sha, "--candidate-sha", candidate,
+                        "--catalog", str(catalog),
+                    ]
+                    if requested_id is not None:
+                        args.extend(["--run-id", requested_id])
+                    code, result = self.runner(*args)
+                    self.assertEqual(code, 1, result)
+                    self.assertEqual(result["state"], "BLOCKED")
+                    self.assertEqual(result["gate_summary"]["failures"][0]["reason"], "missing_gui_evidence")
+                    seen.append(result["run_id"])
+                self.assertEqual(len(set(seen)), 1, seen)
+                if requested_id is not None:
+                    self.assertEqual(seen[0], requested_id)
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            rows = conn.execute("SELECT run_id, context_json FROM runs").fetchall()
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            ctx = json.loads(row["context_json"])
+            self.assertNotIn("retry_of_legacy_run", ctx)
+            self.assertIn("catalog_sha256", ctx)
+
+    def test_merge_init_gui_blocked_legacy_run_gets_single_successor_and_preserves_audit(self):
+        candidate = self.commit("docs/review.md", "# Candidate")
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        failure = {"gui-merge": {"reason": "missing_gui_evidence"}}
+        args = [
+            "review", "--repo", str(self.repo), "--stage", "merge",
+            "--base", self.base_sha, "--candidate-sha", candidate,
+            "--catalog", str(catalog), "--run-id", "run-gui-legacy",
+        ]
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(state_machine.merge_gui, "check", return_value=failure):
+            code, original = self.runner(*args)
+            self.assertEqual(code, 1, original)
+            with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                row = store.load_run(conn, "run-gui-legacy")
+                ctx = row["context"]
+                ctx.pop("catalog_sha256", None)
+                ctx.pop("review_verified_catalog_sha256", None)
+                with store.transaction(conn):
+                    conn.execute(
+                        "UPDATE runs SET context_json=? WHERE run_id=?",
+                        (json.dumps(ctx, ensure_ascii=False), "run-gui-legacy"),
+                    )
+            code, successor = self.runner(*args)
+            self.assertEqual(code, 1, successor)
+            self.assertNotEqual(successor["run_id"], "run-gui-legacy")
+            self.assertEqual(successor["state"], "BLOCKED")
+            code, repeated = self.runner(*args)
+        self.assertEqual(code, 1, repeated)
+        self.assertEqual(repeated["run_id"], successor["run_id"])
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            kept = store.load_run(conn, "run-gui-legacy")
+            new = store.load_run(conn, successor["run_id"])
+            count = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+        self.assertEqual(count, 2)
+        self.assertEqual(kept["state"], "BLOCKED")
+        self.assertNotIn("catalog_sha256", kept["context"])
+        self.assertEqual(kept["context"]["gate_summary"]["failures"][0]["reason"], "missing_gui_evidence")
+        self.assertEqual(new["context"].get("retry_of_legacy_run"), "run-gui-legacy")
+        self.assertIn("catalog_sha256", new["context"])
+
+    def test_merge_init_gui_blocked_stale_or_restored_catalog_fails_closed_then_reuses(self):
+        candidate = self.commit("docs/review.md", "# Candidate")
+        catalog = self._write_catalog()
+        original_catalog = catalog.read_text(encoding="utf-8")
+        readiness = self.state / "no-readiness.json"
+        failure = {"gui-merge": {"reason": "missing_gui_evidence"}}
+        args = [
+            "review", "--repo", str(self.repo), "--stage", "merge",
+            "--base", self.base_sha, "--candidate-sha", candidate,
+            "--catalog", str(catalog), "--run-id", "run-gui-stale",
+        ]
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(state_machine.merge_gui, "check", return_value=failure):
+            code, first = self.runner(*args)
+            self.assertEqual(code, 1, first)
+            catalog.write_text(json.dumps({"profiles": [{
+                "id": "codex-sol", "executor": "codex", "model": "changed-model",
+                "effort": "high", "environment": "local", "quota_group": "test-group",
+                "availability": "available", "capability_tier": 2,
+                "tools": ["repository", "shell"],
+            }]}), encoding="utf-8")
+            code, collision = self.runner(*args)
+            self.assertEqual(code, 2, collision)
+            self.assertEqual(collision.get("error"), "review_run_identity_mismatch:run-gui-stale")
+            with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                stored = store.load_run(conn, "run-gui-stale")
+            self.assertEqual(stored["state"], "BLOCKED")
+            self.assertEqual(stored["context"]["gate_summary"]["failures"][0]["reason"], "missing_gui_evidence")
+            catalog.write_text(original_catalog, encoding="utf-8")
+            code, reused = self.runner(*args)
+            self.assertEqual(code, 1, reused)
+            self.assertEqual(reused["run_id"], "run-gui-stale")
+            self.assertEqual(reused["state"], "BLOCKED")
+            code, goal_collision = self.runner(*args, "--goal", "A different merge goal")
+            self.assertEqual(code, 2, goal_collision)
+            self.assertEqual(goal_collision.get("error"), "review_run_identity_mismatch:run-gui-stale")
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+        self.assertEqual(count, 1)
+
     def test_approve_settings_fingerprint_includes_live_gui_authorization(self):
         head = self.commit("docs/review.md", "# Candidate")
         root = self.state.parent
