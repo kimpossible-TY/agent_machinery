@@ -1,9 +1,11 @@
 """GUI verification strategies (`gui-background`, `gui-live`, `gui-external`)."""
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 import re
 import sys
+import time
 
 from ..adapters import CliRequest
 from ..capacity import workload
@@ -186,8 +188,10 @@ def _prepare_bound_acceptance_plan(
             needs_rewrite = True
 
     if needs_rewrite:
-        effective_path = reports_dir / "gui-bound-acceptance-plan.json"
-        effective_path.write_text(json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        serialized = json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n"
+        name_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+        effective_path = reports_dir / f"gui-bound-acceptance-plan-{name_digest}.json"
+        effective_path.write_text(serialized, encoding="utf-8")
     else:
         effective_path = plan_src
 
@@ -391,31 +395,120 @@ def reuse_background_cases(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=
                 ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg))
 
 
-def _effective_plan_source(ctx, spec, run, *, mode, resolved_plan_src, repo_root, gui_cfg):
-    """Single fallback resolution for an unspecified plan.
+def _bound_plan_cache_key(source, digest, sha):
+    return hashlib.sha256(
+        f"{sha}\0{source}\0{digest}".encode("utf-8")).hexdigest()
 
-    Only live mode inherits. The cached bound copy is reused only when it
-    still corresponds to the verified background plan; otherwise the exact
-    background source is bound fresh (or None when there is no background
+
+def _lookup_bound_plan(ctx, source, digest, sha):
+    registry = ctx.get("gui_bound_acceptance_plans")
+    if not isinstance(registry, dict):
+        return None
+    record = registry.get(_bound_plan_cache_key(str(source), digest, sha))
+    if not isinstance(record, dict):
+        return None
+    if (
+        record.get("source") != str(source)
+        or record.get("digest") != digest
+        or record.get("sha") != sha
+    ):
+        return None
+    path = record.get("path")
+    if not isinstance(path, str) or not path:
+        return None
+    bound_path = Path(path)
+    if not bound_path.is_file():
+        return None
+    expected_hash = record.get("bound_sha256")
+    if not isinstance(expected_hash, str) or not expected_hash:
+        return None
+    data = _pkg().read_plan_bytes(bound_path)
+    if data is None or hashlib.sha256(data).hexdigest() != expected_hash:
+        return None
+    return bound_path
+
+
+def _register_bound_plan(ctx, *, source, digest, sha, bound_path):
+    if source is None or not digest or not bound_path:
+        return
+    data = _pkg().read_plan_bytes(Path(bound_path))
+    if data is None:
+        return
+    registry = ctx.get("gui_bound_acceptance_plans")
+    registry = dict(registry) if isinstance(registry, dict) else {}
+    registry[_bound_plan_cache_key(str(source), digest, sha)] = {
+        "path": str(bound_path),
+        "source": str(source),
+        "digest": digest,
+        "sha": sha,
+        "bound_sha256": hashlib.sha256(data).hexdigest(),
+    }
+    ctx["gui_bound_acceptance_plans"] = registry
+
+
+def _plan_binding_target(ctx, spec, run, *, mode, resolved_plan_src, repo_root, gui_cfg):
+    """Resolve (bind_src, source, source_digest) for the plan to bind.
+
+    Only live mode inherits the background plan. A cached bound copy is used
+    only when its registry entry links the exact background source/digest/sha
+    and its file content hash still matches; separate plans never share a
+    cache slot. Explicit matching plans reuse the same bound artifact binding
+    as the verified background plan.
+    """
+    if mode != "live":
+        if resolved_plan_src is None:
+            return None, None, None
+        source = Path(resolved_plan_src)
+        return source, source, None
+    sha = run["current_sha"]
+    bg_source_raw = ctx.get("gui_background_plan_source")
+    bg_source = Path(bg_source_raw) if isinstance(bg_source_raw, str) and bg_source_raw else None
+    bg_digest = ctx.get("gui_background_plan_digest")
+    try:
+        matches_background = _pkg()._background_plan_matches_live(
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+    except ValueError:
+        matches_background = False
+    if (
+        matches_background
+        and bg_source is not None
+        and isinstance(bg_digest, str) and bg_digest
+    ):
+        cached = _lookup_bound_plan(ctx, bg_source, bg_digest, sha)
+        if cached is not None:
+            return cached, bg_source, bg_digest
+        registry = ctx.get("gui_bound_acceptance_plans")
+        has_registry = isinstance(registry, dict) and bool(registry)
+        if not has_registry:
+            legacy = ctx.get("gui_bound_acceptance_plan_path")
+            if (
+                isinstance(legacy, str) and legacy
+                and ctx.get("gui_bound_plan_sha") == sha
+                and Path(legacy).is_file()
+            ):
+                return Path(legacy), bg_source, bg_digest
+        # Missing or tampered cache entry: bind the exact background source fresh.
+        return bg_source, bg_source, None
+    if resolved_plan_src is not None:
+        source = Path(resolved_plan_src)
+        return source, source, None
+    if bg_source is not None:
+        return bg_source, bg_source, None
+    return None, None, None
+
+
+def _effective_plan_source(ctx, spec, run, *, mode, resolved_plan_src, repo_root, gui_cfg):
+    """Single fallback resolution for the source used to bind a plan.
+
+    Only live mode inherits. A cached bound copy is reused only when it is
+    still linked to the verified background source/digest at this revision;
+    otherwise the exact source is bound fresh (or None when there is no
     source to bind).
     """
-    if resolved_plan_src is not None:
-        return Path(resolved_plan_src)
-    if mode != "live":
-        return None
-    bg_source = ctx.get("gui_background_plan_source")
-    cached_bound = ctx.get("gui_bound_acceptance_plan_path")
-    if (
-        isinstance(cached_bound, str) and cached_bound
-        and ctx.get("gui_bound_plan_sha") == run["current_sha"]
-        and Path(cached_bound).is_file()
-        and _pkg()._background_plan_matches_live(
-            ctx, spec, plan_src=None, repo_root=repo_root, gui_cfg=gui_cfg)
-    ):
-        return Path(cached_bound)
-    if isinstance(bg_source, str) and bg_source:
-        return Path(bg_source)
-    return None
+    bind_src, _, _ = _plan_binding_target(
+        ctx, spec, run, mode=mode, resolved_plan_src=resolved_plan_src,
+        repo_root=repo_root, gui_cfg=gui_cfg)
+    return bind_src
 
 
 def _has_pending_matching_gui_live(ctx, repo_root, gui_cfg):
@@ -428,6 +521,22 @@ def _has_pending_matching_gui_live(ctx, repo_root, gui_cfg):
                 ctx, s, repo_root=repo_root, gui_cfg=gui_cfg):
             return True
     return False
+
+
+def _guard_fallback_verifier_leases(conn, config, run, keys, now_fn):
+    """Extend lease renewal for a foreground lease acquired inside the verifier."""
+    if conn is None or not keys:
+        return config
+    from .. import state_machine as _sm
+    effective_now = now_fn if callable(now_fn) else (lambda: int(time.time()))
+    guarded = _sm._guard_verifier_leases(conn, config, run, keys, effective_now)
+    new_guard = guarded.verifier_lease_guard
+    old_guard = config.verifier_lease_guard
+    if new_guard is not None and old_guard is not None and new_guard is not old_guard:
+        def combined(duration, _old=old_guard, _new=new_guard):
+            return bool(_old(duration)) and bool(_new(duration))
+        return replace(config, verifier_lease_guard=combined)
+    return guarded
 
 
 def skip_live_after_background(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
@@ -562,7 +671,7 @@ def _run_gui_verify(
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = resolved_plan_src
-    effective_plan_src = _effective_plan_source(
+    effective_plan_src, plan_binding_source, plan_binding_digest = _plan_binding_target(
         ctx, spec, run, mode=mode, resolved_plan_src=resolved_plan_src,
         repo_root=repo_root, gui_cfg=gui_cfg)
 
@@ -696,8 +805,9 @@ def _run_gui_verify(
     plan_source_for_stamp = plan_src
     # Read the source plan exactly once when binding: the stamp digest is
     # computed from the same bytes handed to the binder, never a re-read.
-    # Only an unspecified live plan inherits (via _effective_plan_source);
-    # a specified live plan is never masked and background never inherits.
+    # Only live mode inherits (via _plan_binding_target); background never
+    # inherits, and explicit live plans reuse the bound copy only when they
+    # match the verified background plan source and digest.
     bind_src = effective_plan_src
     plan_bytes_for_bind = (
         _pkg().read_plan_bytes(Path(bind_src)) if bind_src is not None else None)
@@ -706,6 +816,14 @@ def _run_gui_verify(
         if mode == "background" and plan_source_for_stamp is not None
         and bind_src is not None and Path(bind_src) == Path(plan_source_for_stamp)
         else None)
+    binding_source_digest = plan_binding_digest
+    if (
+        binding_source_digest is None
+        and bind_src is not None
+        and plan_binding_source is not None
+        and Path(bind_src) == Path(plan_binding_source)
+    ):
+        binding_source_digest = plan_digest_from_bytes(plan_bytes_for_bind)
     if bind_src is not None:
         prepare_fn = _pkg()._prepare_bound_acceptance_plan
         bind_kwargs = (
@@ -728,6 +846,13 @@ def _run_gui_verify(
         if bound_plan_path:
             ctx["gui_bound_acceptance_plan_path"] = str(bound_plan_path)
             ctx["gui_bound_plan_sha"] = run["current_sha"]
+            _register_bound_plan(
+                ctx,
+                source=plan_binding_source,
+                digest=binding_source_digest,
+                sha=run["current_sha"],
+                bound_path=bound_plan_path,
+            )
         if mode == "background" and plan_source_for_stamp is not None:
             ctx["gui_background_plan_source"] = str(plan_source_for_stamp)
             ctx["gui_background_plan_digest"] = plan_source_stamp_digest
@@ -747,343 +872,377 @@ def _run_gui_verify(
 
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
-    session = backend.prepare_session(
-        config,
-        run_id=run_id,
-        role=role,
-        attempt=attempt,
-        mode=mode,
-        run_dir=run_dir,
-        artifacts_dir=artifacts_dir,
-    )
-
-    isolated_env_cfg = gui_cfg.get("isolated_env") if isinstance(gui_cfg.get("isolated_env"), dict) else {}
-    env_pairs: list[tuple[str, str]] = list(session.env_overrides)
-    for k, v in isolated_env_cfg.items():
-        env_pairs.append((str(k), str(v)))
-
-    already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(
-        ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg) else {}
-    target_case_ids: list[str] | None = None
-    if bound_plan:
-        all_case_ids = [str(c["id"]) for c in (bound_plan.get("cases") or []) if isinstance(c, dict) and isinstance(c.get("id"), str)]
-        if already_passed_map:
-            deferred = [cid for cid in (ctx.get("gui_deferred_cases") or []) if cid in all_case_ids]
-            remaining = [cid for cid in all_case_ids if cid not in already_passed_map]
-            target_case_ids = list(dict.fromkeys([*deferred, *remaining]))
-        else:
-            target_case_ids = all_case_ids
-
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir)
-    changed_files = diff_bundle["changed_files"]
-    launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
-
-    prompt = _pkg()._build_gui_verifier_prompt(
-        task=task,
-        run=run,
-        role=role,
-        mode=mode,
-        backend_instructions=backend.build_tool_instructions(session, artifacts_dir=artifacts_dir),
-        changed_files=changed_files,
-        artifacts_dir=artifacts_dir,
-        results_output_path=tier_results_path,
-        bound_plan_path=bound_plan_path,
-        bound_plan=bound_plan,
-        contracts=contracts,
-        artifact_id=artifact_id,
-        launch_cmd=launch_cmd,
-        target_case_ids=target_case_ids,
-        already_passed_case_ids=sorted(already_passed_map.keys()),
-    )
-
-    before_snap = _pkg()._snapshot_worktree_files(repo_root)
-    frontmost_before = _pkg().gui_backends.probe_frontmost_app()
-
-    started_at = int(now_fn())
-    res = _pkg().run_cli(
-        CliRequest(
-            workload=workload(run),
+    fallback_lease_keys: list[str] = []
+    try:
+        if (
+            mode == "live"
+            and ctx.get("live_gui_authorized")
+            and not ctx.get("gui_background_failed")
+            and not ctx.get("_gui_live_lease_held")
+        ):
+            lease_resources = list(spec.get("resources") or [])
+            if gui_backends.LIVE_GUI_FOCUS_RESOURCE not in lease_resources:
+                lease_resources.append(gui_backends.LIVE_GUI_FOCUS_RESOURCE)
+            fallback_lease_keys = store.build_resource_keys(
+                run["repo_root"], [], lease_resources)
+            if conn is None:
+                return _pkg()._blocked_plan_result(
+                    ctx, role, run, ["gui_live_foreground_lease_unavailable"])
+            lease_now = int(now_fn()) if callable(now_fn) else int(time.time())
+            ok, conflicts = store.acquire_leases(
+                conn,
+                run_id=run_id,
+                owner_step=f"verify:{role}",
+                resource_keys=fallback_lease_keys,
+                now=lease_now,
+                ttl_sec=config.default_lease_ttl_sec,
+            )
+            if not ok:
+                ctx["pending_approval_step"] = "VERIFYING"
+                ctx["lease_conflicts"] = conflicts
+                return [], "paused_approval", "verifier_resource_conflict"
+            config = _guard_fallback_verifier_leases(
+                conn, config, run, fallback_lease_keys, now_fn)
+        session = backend.prepare_session(
+            config,
             run_id=run_id,
-            step_name=step_name,
-            repo_root=str(repo_root),
-            executor=cand["executor"],
-            model=cand["model"],
-            effort=cand.get("effort"),
-            prompt=prompt,
-            resume_session_id=None,
-            output_schema_path=str(config.verifier_schema_path),
-            timeout_sec=config.default_gui_timeout_sec,
-            read_only=False,
-            log_dir=str(logs_dir),
+            role=role,
             attempt=attempt,
-            result_kind="verifier",
-            quota_group=cand.get("quota_group"),
-            env_overrides=tuple(env_pairs),
-        ),
-        config,
-    )
-    finished_at = int(now_fn())
-    frontmost_after = _pkg().gui_backends.probe_frontmost_app()
-    after_snap = _pkg()._snapshot_worktree_files(repo_root)
-    attempt_records = [_pkg()._make_attempt_record(step_name, attempt, cand, started_at, finished_at, res)]
+            mode=mode,
+            run_dir=run_dir,
+            artifacts_dir=artifacts_dir,
+        )
 
-    if res.status in ("quota_429", "auth_error"):
-        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
-        return attempt_records, "retry", None
-    if res.status == "transient_error":
-        transient_retries = dict(ctx.get("verifier_transient_retries", {}))
-        key = f"{role}:{cand['id']}"
-        prev_retries = int(transient_retries.get(key, 0))
-        if prev_retries < 1:
-            transient_retries[key] = prev_retries + 1
-            ctx["verifier_transient_retries"] = transient_retries
-        else:
-            disabled = list(ctx.get("disabled_profiles", []))
-            if cand["id"] not in disabled:
-                disabled.append(cand["id"])
-            ctx["disabled_profiles"] = disabled
-        return attempt_records, "retry", None
+        isolated_env_cfg = gui_cfg.get("isolated_env") if isinstance(gui_cfg.get("isolated_env"), dict) else {}
+        env_pairs: list[tuple[str, str]] = list(session.env_overrides)
+        for k, v in isolated_env_cfg.items():
+            env_pairs.append((str(k), str(v)))
 
-    if res.status != "ok" or not isinstance(res.structured_output, dict):
-        results = dict(ctx.get("verification_results") or {})
-        results[role] = {
-            "role": role,
-            "verdict": "blocked",
-            "findings": [res.error_detail or res.status],
-            "checked_sha": run["current_sha"],
-            "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path, str(session.audit_log_path)) if p],
-            "unverified_items": [role],
-            "next_action": "inspect GUI verifier CLI logs",
-        }
-        ctx["verification_results"] = results
-        return attempt_records, "done", None
+        already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg) else {}
+        target_case_ids: list[str] | None = None
+        if bound_plan:
+            all_case_ids = [str(c["id"]) for c in (bound_plan.get("cases") or []) if isinstance(c, dict) and isinstance(c.get("id"), str)]
+            if already_passed_map:
+                deferred = [cid for cid in (ctx.get("gui_deferred_cases") or []) if cid in all_case_ids]
+                remaining = [cid for cid in all_case_ids if cid not in already_passed_map]
+                target_case_ids = list(dict.fromkeys([*deferred, *remaining]))
+            else:
+                target_case_ids = all_case_ids
 
-    out = dict(res.structured_output)
-    findings = list(out.get("findings") or [])
-    unverified_items = list(out.get("unverified_items") or [])
-    evidence = list(out.get("evidence") or [])
-    llm_verdict = out.get("verdict", "unverified")
+        diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir)
+        changed_files = diff_bundle["changed_files"]
+        launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
 
-    # Hard Gate 1: Repo immutability check
-    modified_repo_paths: list[str] = []
-    for rel in sorted(set(before_snap.keys()) | set(after_snap.keys())):
-        if before_snap.get(rel) != after_snap.get(rel):
-            modified_repo_paths.append(rel)
+        prompt = _pkg()._build_gui_verifier_prompt(
+            task=task,
+            run=run,
+            role=role,
+            mode=mode,
+            backend_instructions=backend.build_tool_instructions(session, artifacts_dir=artifacts_dir),
+            changed_files=changed_files,
+            artifacts_dir=artifacts_dir,
+            results_output_path=tier_results_path,
+            bound_plan_path=bound_plan_path,
+            bound_plan=bound_plan,
+            contracts=contracts,
+            artifact_id=artifact_id,
+            launch_cmd=launch_cmd,
+            target_case_ids=target_case_ids,
+            already_passed_case_ids=sorted(already_passed_map.keys()),
+        )
 
-    hard_unverified = False
-    if modified_repo_paths:
-        hard_unverified = True
-        findings.append(f"gui_tester_modified_repo:{', '.join(modified_repo_paths[:20])}")
-        unverified_items.append(f"{role}:repo_immutability")
+        before_snap = _pkg()._snapshot_worktree_files(repo_root)
+        frontmost_before = _pkg().gui_backends.probe_frontmost_app()
 
-    # Hard Gate 2: Backend trace audit (policy enforcement + anti-fabrication check)
-    trace_audit = backend.audit_trace(session)
-    if trace_audit.policy_violations:
-        hard_unverified = True
-        for viol in trace_audit.policy_violations:
-            findings.append(f"gui_policy_violation:{viol}")
-        unverified_items.append(f"{role}:policy_violation")
-    if trace_audit.total_calls == 0 and llm_verdict == "pass":
-        hard_unverified = True
-        findings.append("gui_no_tool_calls_recorded: verifier claimed pass with zero GUI CLI calls in audit trace")
-        unverified_items.append(f"{role}:no_gui_calls")
+        started_at = int(now_fn())
+        res = _pkg().run_cli(
+            CliRequest(
+                workload=workload(run),
+                run_id=run_id,
+                step_name=step_name,
+                repo_root=str(repo_root),
+                executor=cand["executor"],
+                model=cand["model"],
+                effort=cand.get("effort"),
+                prompt=prompt,
+                resume_session_id=None,
+                output_schema_path=str(config.verifier_schema_path),
+                timeout_sec=config.default_gui_timeout_sec,
+                read_only=False,
+                log_dir=str(logs_dir),
+                attempt=attempt,
+                result_kind="verifier",
+                quota_group=cand.get("quota_group"),
+                env_overrides=tuple(env_pairs),
+            ),
+            config,
+        )
+        finished_at = int(now_fn())
+        frontmost_after = _pkg().gui_backends.probe_frontmost_app()
+        after_snap = _pkg()._snapshot_worktree_files(repo_root)
+        attempt_records = [_pkg()._make_attempt_record(step_name, attempt, cand, started_at, finished_at, res)]
 
-    # Hard Gate 3: Acceptance results + evidence verification + tiered deferral
-    final_verdict = llm_verdict
-    acceptance_check_ok: bool | None = None
-    tier_data: dict | None = None
-    failed_case_ids: list[str] = []
-    deferred_case_ids: list[str] = []
+        if res.status in ("quota_429", "auth_error"):
+            _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
+            return attempt_records, "retry", None
+        if res.status == "transient_error":
+            transient_retries = dict(ctx.get("verifier_transient_retries", {}))
+            key = f"{role}:{cand['id']}"
+            prev_retries = int(transient_retries.get(key, 0))
+            if prev_retries < 1:
+                transient_retries[key] = prev_retries + 1
+                ctx["verifier_transient_retries"] = transient_retries
+            else:
+                disabled = list(ctx.get("disabled_profiles", []))
+                if cand["id"] not in disabled:
+                    disabled.append(cand["id"])
+                ctx["disabled_profiles"] = disabled
+            return attempt_records, "retry", None
 
-    # Deferral-with-pass is allowed only when a pending gui-live verifier
-    # resolves to this same plan (or omits its plan to inherit it).
-    has_pending_gui_live = (
-        mode == "background"
-        and _has_pending_matching_gui_live(ctx, repo_root, gui_cfg)
-    )
+        if res.status != "ok" or not isinstance(res.structured_output, dict):
+            results = dict(ctx.get("verification_results") or {})
+            results[role] = {
+                "role": role,
+                "verdict": "blocked",
+                "findings": [res.error_detail or res.status],
+                "checked_sha": run["current_sha"],
+                "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path, str(session.audit_log_path)) if p],
+                "unverified_items": [role],
+                "next_action": "inspect GUI verifier CLI logs",
+            }
+            ctx["verification_results"] = results
+            return attempt_records, "done", None
 
-    if bound_plan_path and bound_plan:
-        if tier_results_path.is_file():
-            try:
-                loaded_tier = json.loads(tier_results_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_tier, dict):
-                    tier_data = loaded_tier
-            except (OSError, ValueError) as exc:
-                findings.append(f"gui_acceptance_results_invalid_json:{exc}")
-                hard_unverified = True
-        else:
-            findings.append(f"gui_acceptance_results_missing:{tier_results_path}")
+        out = dict(res.structured_output)
+        findings = list(out.get("findings") or [])
+        unverified_items = list(out.get("unverified_items") or [])
+        evidence = list(out.get("evidence") or [])
+        llm_verdict = out.get("verdict", "unverified")
+
+        # Hard Gate 1: Repo immutability check
+        modified_repo_paths: list[str] = []
+        for rel in sorted(set(before_snap.keys()) | set(after_snap.keys())):
+            if before_snap.get(rel) != after_snap.get(rel):
+                modified_repo_paths.append(rel)
+
+        hard_unverified = False
+        if modified_repo_paths:
             hard_unverified = True
+            findings.append(f"gui_tester_modified_repo:{', '.join(modified_repo_paths[:20])}")
+            unverified_items.append(f"{role}:repo_immutability")
 
-        if tier_data is not None:
-            tier_cases = [c for c in (tier_data.get("cases") or []) if isinstance(c, dict)]
-            ev_errors = _pkg()._verify_gui_evidence_files(tier_cases, artifacts_dir)
-            if ev_errors:
+        # Hard Gate 2: Backend trace audit (policy enforcement + anti-fabrication check)
+        trace_audit = backend.audit_trace(session)
+        if trace_audit.policy_violations:
+            hard_unverified = True
+            for viol in trace_audit.policy_violations:
+                findings.append(f"gui_policy_violation:{viol}")
+            unverified_items.append(f"{role}:policy_violation")
+        if trace_audit.total_calls == 0 and llm_verdict == "pass":
+            hard_unverified = True
+            findings.append("gui_no_tool_calls_recorded: verifier claimed pass with zero GUI CLI calls in audit trace")
+            unverified_items.append(f"{role}:no_gui_calls")
+
+        # Hard Gate 3: Acceptance results + evidence verification + tiered deferral
+        final_verdict = llm_verdict
+        acceptance_check_ok: bool | None = None
+        tier_data: dict | None = None
+        failed_case_ids: list[str] = []
+        deferred_case_ids: list[str] = []
+
+        # Deferral-with-pass is allowed only when a pending gui-live verifier
+        # resolves to this same plan (or omits its plan to inherit it).
+        has_pending_gui_live = (
+            mode == "background"
+            and _has_pending_matching_gui_live(ctx, repo_root, gui_cfg)
+        )
+
+        if bound_plan_path and bound_plan:
+            if tier_results_path.is_file():
+                try:
+                    loaded_tier = json.loads(tier_results_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_tier, dict):
+                        tier_data = loaded_tier
+                except (OSError, ValueError) as exc:
+                    findings.append(f"gui_acceptance_results_invalid_json:{exc}")
+                    hard_unverified = True
+            else:
+                findings.append(f"gui_acceptance_results_missing:{tier_results_path}")
                 hard_unverified = True
-                findings.extend(ev_errors)
-                unverified_items.append(f"{role}:missing_evidence")
 
-            if mode == "background":
-                passed_map: dict[str, dict] = {}
-                reported_by_id = {str(c.get("id")): c for c in tier_cases if isinstance(c.get("id"), str)}
-                for pcase in bound_plan.get("cases") or []:
-                    if not isinstance(pcase, dict) or not isinstance(pcase.get("id"), str):
-                        continue
-                    cid = pcase["id"]
-                    is_req = pcase.get("required", True) is not False
-                    row = reported_by_id.get(cid)
-                    if row is None:
-                        if is_req:
+            if tier_data is not None:
+                tier_cases = [c for c in (tier_data.get("cases") or []) if isinstance(c, dict)]
+                ev_errors = _pkg()._verify_gui_evidence_files(tier_cases, artifacts_dir)
+                if ev_errors:
+                    hard_unverified = True
+                    findings.extend(ev_errors)
+                    unverified_items.append(f"{role}:missing_evidence")
+
+                if mode == "background":
+                    passed_map: dict[str, dict] = {}
+                    reported_by_id = {str(c.get("id")): c for c in tier_cases if isinstance(c.get("id"), str)}
+                    for pcase in bound_plan.get("cases") or []:
+                        if not isinstance(pcase, dict) or not isinstance(pcase.get("id"), str):
+                            continue
+                        cid = pcase["id"]
+                        is_req = pcase.get("required", True) is not False
+                        row = reported_by_id.get(cid)
+                        if row is None:
+                            if is_req:
+                                deferred_case_ids.append(cid)
+                            continue
+                        st = row.get("status")
+                        if st == "passed":
+                            passed_map[cid] = row
+                        elif st == "failed":
+                            failed_case_ids.append(cid)
+                        elif is_req:
                             deferred_case_ids.append(cid)
-                        continue
-                    st = row.get("status")
-                    if st == "passed":
-                        passed_map[cid] = row
-                    elif st == "failed":
-                        failed_case_ids.append(cid)
-                    elif is_req:
-                        deferred_case_ids.append(cid)
 
-                ctx["gui_background_completed"] = True
-                ctx["gui_background_results_path"] = str(tier_results_path)
-                ctx["gui_passed_cases"] = passed_map
-                ctx["gui_deferred_cases"] = deferred_case_ids
+                    ctx["gui_background_completed"] = True
+                    ctx["gui_background_results_path"] = str(tier_results_path)
+                    ctx["gui_passed_cases"] = passed_map
+                    ctx["gui_deferred_cases"] = deferred_case_ids
 
-                if not deferred_case_ids and not failed_case_ids:
-                    # All required cases passed in Tier 1 -> run full acceptance-check immediately.
+                    if not deferred_case_ids and not failed_case_ids:
+                        # All required cases passed in Tier 1 -> run full acceptance-check immediately.
+                        unified_results_path.write_text(
+                            json.dumps(tier_data, indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8",
+                        )
+                        rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
+                            config,
+                            str(bound_plan_path),
+                            str(unified_results_path),
+                        )
+                        rev_ok = tier_data.get("revision") == run["current_sha"]
+                        acceptance_check_ok = (rc_ac == 0 and rev_ok)
+                        if not acceptance_check_ok:
+                            hard_unverified = True
+                            findings.append(
+                                f"acceptance_check_failed:{json.dumps((ac_out or {}).get('result') or ac_err[:300], ensure_ascii=False)}"
+                            )
+                            unverified_items.append(f"{role}:acceptance_check")
+                    elif failed_case_ids:
+                        final_verdict = "fail"
+                        ctx["gui_background_failed"] = True
+                        findings.append(f"gui_cases_failed:{', '.join(failed_case_ids)}")
+                    elif has_pending_gui_live and not hard_unverified:
+                        # Cleanly defer remaining background-blocked/headed cases to Tier 2 (`gui-live`).
+                        final_verdict = "pass"
+                        for cid in deferred_case_ids:
+                            tag = f"deferred_to_gui_live:{cid}"
+                            if tag not in unverified_items:
+                                unverified_items.append(tag)
+                    else:
+                        final_verdict = "blocked"
+                        findings.append(f"gui_cases_unresolved_in_background:{', '.join(deferred_case_ids)}")
+                        for cid in deferred_case_ids:
+                            unverified_items.append(f"{role}:unresolved:{cid}")
+                else:
+                    # Tier 2 (`gui-live`): merge background passed cases + newly executed live cases and run full acceptance-check.
+                    merged = _pkg()._merge_acceptance_results(
+                        bound_plan,
+                        already_passed_map,
+                        tier_data,
+                        current_sha=run["current_sha"],
+                        artifact_id=artifact_id or str(bound_plan.get("artifact_id") or ""),
+                    )
                     unified_results_path.write_text(
-                        json.dumps(tier_data, indent=2, ensure_ascii=False) + "\n",
+                        json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
                         encoding="utf-8",
                     )
+                    for row in merged.get("cases") or []:
+                        if isinstance(row, dict) and row.get("status") == "failed":
+                            failed_case_ids.append(str(row.get("id")))
                     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
                         config,
                         str(bound_plan_path),
                         str(unified_results_path),
                     )
-                    rev_ok = tier_data.get("revision") == run["current_sha"]
+                    rev_ok = merged.get("revision") == run["current_sha"]
                     acceptance_check_ok = (rc_ac == 0 and rev_ok)
-                    if not acceptance_check_ok:
-                        hard_unverified = True
+                    if failed_case_ids:
+                        final_verdict = "fail"
+                        findings.append(f"gui_cases_failed:{', '.join(failed_case_ids)}")
+                    elif not acceptance_check_ok:
+                        final_verdict = "fail" if llm_verdict == "fail" else "unverified"
                         findings.append(
                             f"acceptance_check_failed:{json.dumps((ac_out or {}).get('result') or ac_err[:300], ensure_ascii=False)}"
                         )
                         unverified_items.append(f"{role}:acceptance_check")
-                elif failed_case_ids:
-                    final_verdict = "fail"
-                    ctx["gui_background_failed"] = True
-                    findings.append(f"gui_cases_failed:{', '.join(failed_case_ids)}")
-                elif has_pending_gui_live and not hard_unverified:
-                    # Cleanly defer remaining background-blocked/headed cases to Tier 2 (`gui-live`).
-                    final_verdict = "pass"
-                    for cid in deferred_case_ids:
-                        tag = f"deferred_to_gui_live:{cid}"
-                        if tag not in unverified_items:
-                            unverified_items.append(tag)
-                else:
-                    final_verdict = "blocked"
-                    findings.append(f"gui_cases_unresolved_in_background:{', '.join(deferred_case_ids)}")
-                    for cid in deferred_case_ids:
-                        unverified_items.append(f"{role}:unresolved:{cid}")
-            else:
-                # Tier 2 (`gui-live`): merge background passed cases + newly executed live cases and run full acceptance-check.
-                merged = _pkg()._merge_acceptance_results(
-                    bound_plan,
-                    already_passed_map,
-                    tier_data,
-                    current_sha=run["current_sha"],
-                    artifact_id=artifact_id or str(bound_plan.get("artifact_id") or ""),
-                )
-                unified_results_path.write_text(
-                    json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
-                for row in merged.get("cases") or []:
-                    if isinstance(row, dict) and row.get("status") == "failed":
-                        failed_case_ids.append(str(row.get("id")))
-                rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
-                    config,
-                    str(bound_plan_path),
-                    str(unified_results_path),
-                )
-                rev_ok = merged.get("revision") == run["current_sha"]
-                acceptance_check_ok = (rc_ac == 0 and rev_ok)
-                if failed_case_ids:
-                    final_verdict = "fail"
-                    findings.append(f"gui_cases_failed:{', '.join(failed_case_ids)}")
-                elif not acceptance_check_ok:
-                    final_verdict = "fail" if llm_verdict == "fail" else "unverified"
-                    findings.append(
-                        f"acceptance_check_failed:{json.dumps((ac_out or {}).get('result') or ac_err[:300], ensure_ascii=False)}"
-                    )
-                    unverified_items.append(f"{role}:acceptance_check")
-                elif not hard_unverified:
-                    final_verdict = "pass"
+                    elif not hard_unverified:
+                        final_verdict = "pass"
 
-    if hard_unverified:
-        final_verdict = "fail" if failed_case_ids else "unverified"
+        if hard_unverified:
+            final_verdict = "fail" if failed_case_ids else "unverified"
 
-    for ev_path in (
-        report_path,
-        session.audit_log_path,
-        tier_results_path if tier_results_path.is_file() else None,
-        unified_results_path if unified_results_path.is_file() else None,
-        build_log_path,
-    ):
-        if ev_path is not None and str(ev_path) not in evidence:
-            evidence.append(str(ev_path))
+        for ev_path in (
+            report_path,
+            session.audit_log_path,
+            tier_results_path if tier_results_path.is_file() else None,
+            unified_results_path if unified_results_path.is_file() else None,
+            build_log_path,
+        ):
+            if ev_path is not None and str(ev_path) not in evidence:
+                evidence.append(str(ev_path))
 
-    report_lines = [
-        f"# GUI Verification Report ({mode})",
-        "",
-        "gui_status=complete",
-        f"role={role}",
-        f"mode={mode}",
-        f"backend={backend.name}",
-        f"backend_fallback={fallback_note or 'none'}",
-        f"task_id={run['task_id']}",
-        f"revision={run['current_sha']}",
-        f"artifact_id={artifact_id or 'none'}",
-        f"repo_immutability={'verified' if not modified_repo_paths else 'violated'}",
-        f"trace_total_calls={trace_audit.total_calls}",
-        f"trace_observation_calls={trace_audit.observation_calls}",
-        f"trace_action_calls={trace_audit.action_calls}",
-        f"policy_violations={json.dumps(list(trace_audit.policy_violations), ensure_ascii=False)}",
-        f"frontmost_before={json.dumps(frontmost_before, ensure_ascii=False)}",
-        f"frontmost_after={json.dumps(frontmost_after, ensure_ascii=False)}",
-        f"acceptance_check_ok={acceptance_check_ok}",
-        f"deferred_to_gui_live={json.dumps(deferred_case_ids, ensure_ascii=False)}",
-        f"verdict={final_verdict}",
-        "",
-        "## Findings",
-        *([f"- {f}" for f in findings] or ["- (none)"]),
-    ]
-    if unverified_items:
-        report_lines.extend(["", "## Unverified / Deferred Items", *[f"- {u}" for u in unverified_items]])
-    report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+        report_lines = [
+            f"# GUI Verification Report ({mode})",
+            "",
+            "gui_status=complete",
+            f"role={role}",
+            f"mode={mode}",
+            f"backend={backend.name}",
+            f"backend_fallback={fallback_note or 'none'}",
+            f"task_id={run['task_id']}",
+            f"revision={run['current_sha']}",
+            f"artifact_id={artifact_id or 'none'}",
+            f"repo_immutability={'verified' if not modified_repo_paths else 'violated'}",
+            f"trace_total_calls={trace_audit.total_calls}",
+            f"trace_observation_calls={trace_audit.observation_calls}",
+            f"trace_action_calls={trace_audit.action_calls}",
+            f"policy_violations={json.dumps(list(trace_audit.policy_violations), ensure_ascii=False)}",
+            f"frontmost_before={json.dumps(frontmost_before, ensure_ascii=False)}",
+            f"frontmost_after={json.dumps(frontmost_after, ensure_ascii=False)}",
+            f"acceptance_check_ok={acceptance_check_ok}",
+            f"deferred_to_gui_live={json.dumps(deferred_case_ids, ensure_ascii=False)}",
+            f"verdict={final_verdict}",
+            "",
+            "## Findings",
+            *([f"- {f}" for f in findings] or ["- (none)"]),
+        ]
+        if unverified_items:
+            report_lines.extend(["", "## Unverified / Deferred Items", *[f"- {u}" for u in unverified_items]])
+        report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
-    results = dict(ctx.get("verification_results") or {})
-    results[role] = {
-        "role": role,
-        "verdict": final_verdict,
-        "findings": findings,
-        "checked_sha": out.get("checked_sha") or run["current_sha"],
-        "evidence": evidence,
-        "unverified_items": unverified_items,
-        "next_action": out.get("next_action") or ("fix failed GUI cases and re-run" if final_verdict != "pass" else None),
-        "gui_backend": backend.name,
-        "gui_mode": mode,
-    }
-    if (mode == "background" and final_verdict == "pass" and acceptance_check_ok is True
-            and artifact_rel and gui_backends.trace_supports_receipt(
-                trace_audit.raw_events, backend.name, bound_plan["cases"])
-            and out.get("checked_sha") == run["current_sha"] and not unverified_items):
-        # Stored by the verifier, never taken from model-supplied proof fields.
-        results[role]["gui_receipt"] = {
-            "artifact_id": artifact_id, "target_surface": bound_plan.get("target_surface"),
-            "results_sha256": hashlib.sha256(tier_results_path.read_bytes()).hexdigest(),
-            "captures_sha256": capture_digest(tier_data["cases"], artifacts_dir),
-            "trace_sha256": hashlib.sha256(session.audit_log_path.read_bytes()).hexdigest(),
-            "attempt": attempt,
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": final_verdict,
+            "findings": findings,
+            "checked_sha": out.get("checked_sha") or run["current_sha"],
+            "evidence": evidence,
+            "unverified_items": unverified_items,
+            "next_action": out.get("next_action") or ("fix failed GUI cases and re-run" if final_verdict != "pass" else None),
+            "gui_backend": backend.name,
+            "gui_mode": mode,
         }
-    ctx["verification_results"] = results
-    return attempt_records, "done", None
+        if (mode == "background" and final_verdict == "pass" and acceptance_check_ok is True
+                and artifact_rel and gui_backends.trace_supports_receipt(
+                    trace_audit.raw_events, backend.name, bound_plan["cases"])
+                and out.get("checked_sha") == run["current_sha"] and not unverified_items):
+            # Stored by the verifier, never taken from model-supplied proof fields.
+            results[role]["gui_receipt"] = {
+                "artifact_id": artifact_id, "target_surface": bound_plan.get("target_surface"),
+                "results_sha256": hashlib.sha256(tier_results_path.read_bytes()).hexdigest(),
+                "captures_sha256": capture_digest(tier_data["cases"], artifacts_dir),
+                "trace_sha256": hashlib.sha256(session.audit_log_path.read_bytes()).hexdigest(),
+                "attempt": attempt,
+            }
+        ctx["verification_results"] = results
+        return attempt_records, "done", None
+    finally:
+        if fallback_lease_keys and conn is not None:
+            store.release_resource_keys(conn, run_id, fallback_lease_keys)

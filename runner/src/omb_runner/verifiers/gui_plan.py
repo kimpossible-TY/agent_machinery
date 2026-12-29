@@ -6,6 +6,9 @@ import stat
 from pathlib import Path
 
 
+MAX_PLAN_BYTES = 16 * 1024 * 1024
+
+
 def resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg):
     """Resolve the configured plan, reserving None for an unspecified plan.
 
@@ -44,20 +47,31 @@ def resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg):
 
 
 def read_plan_bytes(path):
-    """Read a regular file without following a final symlink; None if unsafe."""
+    """Read a regular file without following a final symlink; None if unsafe or oversized.
+
+    Both the declared file size and the cumulative bytes actually read are
+    bounded by MAX_PLAN_BYTES, so a file that grows while being read cannot
+    bypass the limit or consume unbounded memory.
+    """
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_PLAN_BYTES:
             return None
         chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
+        total = 0
+        while total <= MAX_PLAN_BYTES:
+            remaining = MAX_PLAN_BYTES + 1 - total
+            chunk = os.read(fd, min(65536, remaining))
             if not chunk:
                 break
+            total += len(chunk)
+            if total > MAX_PLAN_BYTES:
+                return None
             chunks.append(chunk)
         return b"".join(chunks)
     except OSError:

@@ -2748,6 +2748,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     now=now,
                 )
 
+        ctx["_gui_live_lease_held"] = bool(res_keys)
         try:
             if res_keys:
                 config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
@@ -2762,6 +2763,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 now_fn=now_fn,
             )
         finally:
+            ctx.pop("_gui_live_lease_held", None)
             if res_keys:
                 store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
 
@@ -3374,6 +3376,7 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["gui_built_sha"] = None
     ctx["gui_bound_acceptance_plan_path"] = None
     ctx["gui_bound_plan_sha"] = None
+    ctx["gui_bound_acceptance_plans"] = {}
     ctx["gui_background_plan_source"] = None
     ctx["gui_background_plan_digest"] = None
     retry_count = run["retry_count"] + 1
