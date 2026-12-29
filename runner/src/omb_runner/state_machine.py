@@ -2461,7 +2461,14 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         )
     if ignored_paths and isinstance(ctx.get("review_ignored_inputs_sha256"), str) and ctx.get("review_ignored_inputs_sha256"):
         # Bind the review request to the ignored bytes this preflight actually checked.
-        ctx["review_ignored_inputs_sha256"] = ignored_fp
+        if ctx.get("review_ignored_inputs_sha256") != ignored_fp:
+            ctx["review_ignored_inputs_sha256"] = ignored_fp
+            if ctx.get("review_only"):
+                ctx["review_settings_id"] = review_cache.review_settings_id(ctx)
+            if ctx.get("merge_candidate") is not None or "merge_settings_id" in ctx:
+                ctx["merge_settings_id"] = review_cache.merge_settings_id(ctx)
+    if ctx.get("review_only") and not ctx.get("merge_candidate") and "review_worktree" in ctx:
+        ctx["review_worktree"] = fingerprint if snapshot.get("dirty") is True else None
     plan_fp = _acceptance_plan_fingerprint(config, run, ctx, profile)
     catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
     recorded_catalog = ctx.get("review_verified_catalog_sha256")
@@ -4287,8 +4294,9 @@ def _approval_input_evidence_state(run, ctx, old_plan_sha):
             return "fail"
     else:
         current_ignored_fp = None
+    track_request_ignored = bool(ctx.get("review_only") or "review_ignored_inputs_sha256" in ctx)
     requested_ignored = None
-    if ctx.get("review_only") or "review_ignored_inputs_sha256" in ctx:
+    if track_request_ignored:
         if "review_ignored_inputs_sha256" not in ctx:
             return "fail"
         requested_ignored = ctx.get("review_ignored_inputs_sha256")
@@ -4306,7 +4314,7 @@ def _approval_input_evidence_state(run, ctx, old_plan_sha):
         if recorded_plan is not None and recorded_plan != old_plan_sha:
             return "fail"
     expected_base = _policy_base_sha(run, ctx)
-    changed = requested_ignored != current_ignored_fp
+    changed = track_request_ignored and requested_ignored != current_ignored_fp
     for kind, evidence in (("preflight", preflight), ("snapshot", snapshot)):
         if evidence is None:
             continue
@@ -4333,11 +4341,33 @@ def _approval_input_evidence_state(run, ctx, old_plan_sha):
         recorded_ignored = evidence.get("ignored_inputs_sha256")
         if ignored_paths and not isinstance(recorded_ignored, str):
             return "fail"
-        if (ctx.get("review_only") or "review_ignored_inputs_sha256" in ctx) and recorded_ignored != requested_ignored:
+        if track_request_ignored and recorded_ignored != requested_ignored:
             return "fail"
         if evidence.get("fingerprint") != current_fingerprint or recorded_ignored != current_ignored_fp:
             changed = True
     return "revalidate" if changed else "match"
+
+
+def _refresh_review_identity_after_revalidation(config, run, ctx):
+    """Keep stored review request identity aligned with revalidated trusted inputs."""
+    if not ctx.get("review_only"):
+        return
+    ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
+    if ignored_paths and ("review_ignored_inputs_sha256" in ctx or ctx.get("review_only")):
+        current_ignored = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths)
+        if isinstance(current_ignored, str) and current_ignored:
+            ctx["review_ignored_inputs_sha256"] = current_ignored
+    if ctx.get("merge_candidate") is None and "review_worktree" in ctx:
+        rc, status, _ = integrations.repo_status(config, run["repo_root"])
+        if rc == 0 and isinstance(status, dict) and status.get("status") == "ok":
+            result = status.get("result") or {}
+            if result.get("head") == run["current_sha"]:
+                if result.get("dirty") is True:
+                    fingerprint = _policy_snapshot(run["repo_root"], result["head"])
+                    if isinstance(fingerprint, str) and fingerprint:
+                        ctx["review_worktree"] = fingerprint
+                else:
+                    ctx["review_worktree"] = None
 
 
 def approve_run(
@@ -4387,7 +4417,7 @@ def approve_run(
             )
             evidence_state = (
                 _approval_input_evidence_state(run, ctx, evidence_plan_sha)
-                if retained_completed and ctx.get("review_only") else "match"
+                if retained_completed else "match"
             )
             if evidence_state == "fail":
                 # Never replace trusted evidence on a changed candidate or
@@ -4405,6 +4435,7 @@ def approve_run(
                 )
                 return drive(conn, config, run_id, now_fn=now_fn)
             if evidence_state == "revalidate":
+                _refresh_review_identity_after_revalidation(config, run, ctx)
                 for role in list(results):
                     result = results[role]
                     if (role in dependent_roles or not isinstance(result, dict)
