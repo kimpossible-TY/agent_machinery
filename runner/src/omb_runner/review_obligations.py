@@ -325,7 +325,9 @@ def closure_rejection(*, complete: bool, rereported: bool, prior_status: str | N
         return "non_blocking_prior"
     context = (prior_base_sha, prior_policy_id, prior_spec_id,
                base_sha, policy_id, spec_id, prior_candidate_sha, candidate_sha)
-    if any(type(v) is not str or not v or v != v.strip() for v in context):
+    if any(type(v) is not str or not v
+           or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in v)
+           for v in context):
         return "invalid_closure_input"
     if (prior_base_sha, prior_policy_id, prior_spec_id) != (base_sha, policy_id, spec_id):
         return "context_changed"
@@ -448,7 +450,7 @@ def _normalize(rnd: Round) -> tuple[Round, str]:
                            observation_digest=digest, severity=sev,
                            related_prior_obligation_id=rel))
 
-    closures, seen_c = [], set()
+    closures, seen_c, seen_ident = [], set(), {}
     for item in _seq(rnd.closures, "closures"):
         if not isinstance(item, Closure):
             raise ValidationError("closures must contain Closure instances")
@@ -480,14 +482,19 @@ def _normalize(rnd: Round) -> tuple[Round, str]:
                           related_prior_obligation_id=_opt(
                               item.related_prior_obligation_id, "obligation",
                               "closure.related_prior_obligation_id"))
-        key = (cleaned.obligation_id, cleaned.attempt_id, cleaned.ref, cleaned.evidence_digest)
+        identity = (cleaned.obligation_id, cleaned.attempt_id, cleaned.ref)
+        key = (*identity, cleaned.evidence_digest)
         if key in seen_c:
             raise RoundConflictError("duplicate closure evidence")
+        if identity in seen_ident:
+            raise RoundConflictError("ambiguous closure evidence identity")
         seen_c.add(key)
+        seen_ident[identity] = cleaned.evidence_digest
         closures.append(cleaned)
 
     obs_t = tuple(sorted(obs, key=lambda o: (o.attempt_id, o.ref, o.cause_id)))
-    clo_t = tuple(sorted(closures, key=lambda c: (c.obligation_id, c.attempt_id, c.ref)))
+    clo_t = tuple(sorted(closures, key=lambda c: (
+        c.obligation_id, c.attempt_id, c.ref, c.evidence_digest)))
     clean = replace(rnd, **f, pr=pr, round_seq=seq, verdict=verdict, complete=complete,
                     previous_round_id=prev, repair_id=repair, incomplete_reasons=reasons,
                     observations=obs_t, closures=clo_t)
@@ -519,16 +526,40 @@ def _tx(conn):
     cur.row_factory = sqlite3.Row
     try:
         yield cur
-    except BaseException:
         cur.close()
-        if nested:
-            conn.execute("ROLLBACK TO SAVEPOINT omb_obl_sp")
-            conn.execute("RELEASE SAVEPOINT omb_obl_sp")
-        elif conn.in_transaction:
-            conn.execute("ROLLBACK")
+        conn.execute("RELEASE SAVEPOINT omb_obl_sp" if nested else "COMMIT")
+    except BaseException as exc:
+        cur.close()
+        try:
+            if conn.in_transaction:
+                if nested:
+                    conn.execute("ROLLBACK TO SAVEPOINT omb_obl_sp")
+                    conn.execute("RELEASE SAVEPOINT omb_obl_sp")
+                else:
+                    conn.execute("ROLLBACK")
+        except BaseException as cleanup:
+            exc.add_note(f"transaction cleanup failed: {cleanup}")
         raise
-    cur.close()
-    conn.execute("RELEASE SAVEPOINT omb_obl_sp" if nested else "COMMIT")
+
+
+@contextmanager
+def _read_snapshot(conn):
+    if not isinstance(conn, sqlite3.Connection):
+        raise ValidationError("expected a caller-owned sqlite3.Connection")
+    nested = conn.in_transaction
+    if not nested:
+        conn.execute("BEGIN")
+    try:
+        yield
+    except BaseException as exc:
+        try:
+            if not nested and conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except BaseException as cleanup:
+            exc.add_note(f"read transaction cleanup failed: {cleanup}")
+        raise
+    if not nested and conn.in_transaction:
+        conn.execute("ROLLBACK")
 
 
 def _schema(cur) -> None:
@@ -557,6 +588,7 @@ def _project(rounds: tuple[Round, ...], payloads: dict[str, str]):
     """Pure sequential projection: stored rounds -> views, states, closures."""
     states: dict[str, _State] = {}
     views, closures_out = [], []
+    candidate_closed: dict[tuple[str, str], set[str]] = {}
     prev: Round | None = None
     for rnd in rounds:
         gaps: set[str] = set()
@@ -611,6 +643,7 @@ def _project(rounds: tuple[Round, ...], payloads: dict[str, str]):
                                             clo.ref, clo.evidence_digest,
                                             clo.related_prior_obligation_id,
                                             reason is None, reason))
+        candidate_closed.setdefault((rnd.base_sha, rnd.head_sha), set()).update(closed_now)
         reopened, uncertain = set(), set()
         targets = {c.obligation_id for c in rnd.closures}
         ctx_now = (rnd.base_sha, rnd.candidate_sha, rnd.policy_id, rnd.spec_id)
@@ -636,7 +669,8 @@ def _project(rounds: tuple[Round, ...], payloads: dict[str, str]):
             rnd.round_id, rnd.round_seq, rnd.run_id, rnd.source_id, rnd.repo, rnd.pr,
             rnd.scope, rnd.base_sha, rnd.head_sha, rnd.candidate_sha, rnd.policy_id,
             rnd.spec_id, rnd.verdict, rnd.complete, rnd.repair_id, rnd.previous_round_id,
-            payloads[rnd.round_id], frozenset(blocking), frozenset(closed_now),
+            payloads[rnd.round_id], frozenset(blocking),
+            frozenset(candidate_closed[(rnd.base_sha, rnd.head_sha)]),
             frozenset(uncertain), frozenset(reopened), tuple(sorted(gaps))))
         prev = rnd
     return tuple(views), states, tuple(closures_out)
@@ -660,7 +694,8 @@ def _load(cur, repo: str, pr: int, scope: str) -> tuple[tuple[Round, ...], dict[
                          " JOIN obligations b USING(obligation_id)"
                          " JOIN obligation_rounds q USING(round_id)"
                          " WHERE q.repo=? AND q.pr=? AND q.scope=?"
-                         " ORDER BY c.obligation_id, c.attempt_id, c.ref", (repo, pr, scope)):
+                         " ORDER BY c.obligation_id, c.attempt_id, c.ref, c.evidence_digest",
+                         (repo, pr, scope)):
         q = by_id[r["round_id"]]
         clo.setdefault(r["round_id"], []).append(Closure(
             r["cause_id"], r["obligation_id"], q["repo"], q["pr"], q["scope"], q["base_sha"],
@@ -754,17 +789,16 @@ def get_scope_state(conn: sqlite3.Connection, *, repo: str, pr: int, scope: str)
     repo = _text(repo, "repo", "repo")
     pr = _pos_int(pr, "pr")
     scope = _text(scope, "ident", "scope")
-    if not isinstance(conn, sqlite3.Connection):
-        raise ValidationError("expected a caller-owned sqlite3.Connection")
-    cur = conn.cursor()
-    cur.row_factory = sqlite3.Row
-    try:
-        names = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"obligations", "obligation_rounds", "obligation_closures"}.issubset(names):
-            raise LedgerError("review obligation ledger schema is not initialized")
-        rounds, payloads = _load(cur, repo, pr, scope)
-    finally:
-        cur.close()
+    with _read_snapshot(conn):
+        cur = conn.cursor()
+        cur.row_factory = sqlite3.Row
+        try:
+            names = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"obligations", "obligation_rounds", "obligation_closures"}.issubset(names):
+                raise LedgerError("review obligation ledger schema is not initialized")
+            rounds, payloads = _load(cur, repo, pr, scope)
+        finally:
+            cur.close()
     views, states, closures = _project(rounds, payloads)
     observations = tuple(ObservationView(d.round_id, _obl(d, o.cause_id), o.cause_id,
                                          o.attempt_id, o.ref, o.observation_digest,
@@ -775,15 +809,19 @@ def get_scope_state(conn: sqlite3.Connection, *, repo: str, pr: int, scope: str)
         grouped[st.status].append(ObligationView(
             obl, st.cause_id, ObligationStatus(st.status), st.reopen_count,
             st.observation_count, st.last_closed_digest))
-    all_gaps = tuple(sorted({g for v in views for g in v.tracking_gaps})) or ("no_rounds_recorded",)
+    if views:
+        all_gaps = tuple(sorted({g for v in views for g in v.tracking_gaps}))
+        latest_gaps = views[-1].tracking_gaps
+        history_intact = not all_gaps
+    else:
+        all_gaps = latest_gaps = ("no_rounds_recorded",)
+        history_intact = False
     return ScopeState(
         repo, pr, scope, views[-1].round_id if views else None,
         views[-1].round_seq if views else None, len(views),
         tuple(grouped["open"]), tuple(grouped["verified_closed"]), tuple(grouped["uncertain"]),
         tuple(v for v in grouped["open"] if v.reopen_count > 0), tuple(grouped["non_blocking"]),
-        observations, closures, views, all_gaps,
-        views[-1].tracking_gaps if views else ("no_rounds_recorded",),
-        bool(views) and all_gaps == ())
+        observations, closures, views, all_gaps, latest_gaps, history_intact)
 
 
 __all__ = [

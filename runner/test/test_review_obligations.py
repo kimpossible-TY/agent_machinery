@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 
+from omb_runner import review_decision as rd
 from omb_runner import review_obligations as ro
 from omb_runner.review_obligations import (
     AUTHORIZES_MERGE, SHADOW_ONLY, Closure, ForeignEvidenceError, LedgerError,
@@ -502,6 +503,163 @@ class LedgerTests(unittest.TestCase):
                 record_round(self.conn, case)
         snap = record_round(self.conn, rnd(observations=(obs(CC),)))
         self.assertEqual(self.causes_of(snap.confirmed_open_ids), {CC})  # 'token' in a cause is fine
+
+    def test_scope_state_clean_history_does_not_report_no_rounds_recorded(self):
+        empty = self.state()
+        self.assertEqual(empty.tracking_gaps, ("no_rounds_recorded",))
+        self.assertEqual(empty.latest_round_gaps, ("no_rounds_recorded",))
+        self.assertFalse(empty.history_intact)
+        record_round(self.conn, rnd(verdict=RoundVerdict.PASS))
+        snap = self.state()
+        self.assertEqual(snap.round_count, 1)
+        self.assertEqual(snap.rounds[-1].tracking_gaps, ())
+        self.assertEqual(snap.tracking_gaps, ())
+        self.assertEqual(snap.latest_round_gaps, ())
+        self.assertTrue(snap.history_intact)
+
+    def test_scope_state_reads_one_snapshot_across_committed_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.sqlite3"
+            setup = sqlite3.connect(path)
+            try:
+                setup.execute("PRAGMA journal_mode=WAL")
+                ensure_schema(setup)
+                record_round(setup, rnd(observations=(obs(CA),)))
+            finally:
+                setup.close()
+            reader = sqlite3.connect(path, timeout=5.0)
+            fired = []
+
+            def commit_mid_read(sql):
+                if not fired and "FROM obligation_closures" in sql and "WHERE q.repo" in sql:
+                    fired.append(sql)
+                    writer = sqlite3.connect(path, timeout=5.0)
+                    try:
+                        record_round(writer, rnd(
+                            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+                            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),)))
+                    finally:
+                        writer.close()
+
+            reader.set_trace_callback(commit_mid_read)
+            try:
+                state = get_scope_state(reader, repo=REPO, pr=PR, scope=SCOPE)
+            finally:
+                reader.set_trace_callback(None)
+                reader.close()
+            self.assertEqual(len(fired), 1)
+            self.assertEqual(state.round_count, 1)
+            self.assertEqual(state.verified_closed, ())
+            check = sqlite3.connect(path)
+            try:
+                fresh = get_scope_state(check, repo=REPO, pr=PR, scope=SCOPE)
+            finally:
+                check.close()
+            self.assertEqual(fresh.round_count, 2)
+            self.assertEqual([o.cause_id for o in fresh.verified_closed], [CA])
+
+    def test_commit_failure_rolls_back_before_caller_commit_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "commit.sqlite3"
+            writer = sqlite3.connect(path, timeout=0.05)
+            blocker = sqlite3.connect(path, timeout=5.0)
+            blocker.isolation_level = None
+            try:
+                ensure_schema(writer)
+                record_round(writer, rnd(observations=(obs(CA),)))
+                held = []
+
+                def hold_reader(sql):
+                    if sql.strip().upper() == "COMMIT" and not held:
+                        blocker.execute("BEGIN")
+                        blocker.execute("SELECT COUNT(*) FROM obligations").fetchone()
+                        held.append(True)
+
+                writer.set_trace_callback(hold_reader)
+                try:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        record_round(writer, rnd(
+                            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+                            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),)))
+                finally:
+                    writer.set_trace_callback(None)
+                self.assertEqual(len(held), 1)
+                failed_in_tx = writer.in_transaction
+                blocker.execute("ROLLBACK")
+                writer.commit()
+                state = get_scope_state(writer, repo=REPO, pr=PR, scope=SCOPE)
+                self.assertFalse(failed_in_tx)
+                self.assertFalse(writer.in_transaction)
+                self.assertEqual(state.round_count, 1)
+                self.assertEqual(state.verified_closed, ())
+            finally:
+                blocker.close()
+                writer.close()
+
+    def test_ambiguous_closure_identity_rejected_in_either_order(self):
+        record_round(self.conn, rnd(observations=(obs(CA), obs(CB, ref="synth.2", tag="b1"))))
+        evidence_a = clo(CA, head=H2, cand=C2, round_id="r2", attempt=20, tag="evidence-a")
+        evidence_b = replace(evidence_a, evidence_digest=_d("evidence-b"))
+        for ordered in ((evidence_a, evidence_b), (evidence_b, evidence_a)):
+            with self.subTest(ordered=ordered):
+                with self.assertRaises(RoundConflictError):
+                    record_round(self.conn, rnd(
+                        "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+                        closures=ordered))
+        self.assertEqual(self.state().round_count, 1)
+        self.assertEqual(self.state().verified_closed, ())
+        valid = rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20, tag="evidence-a"),
+                      clo(CB, head=H2, cand=C2, round_id="r2", attempt=21,
+                          ref="synth.fix.2", tag="evidence-b")))
+        snap = record_round(self.conn, valid)
+        replay = record_round(self.conn, replace(valid, closures=tuple(reversed(valid.closures))))
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.payload_sha256, snap.payload_sha256)
+        self.assertEqual({o.cause_id for o in self.state().verified_closed}, {CA, CB})
+
+    def test_same_candidate_rereview_keeps_candidate_closures_for_progress(self):
+        oa = make_obligation_id(REPO, PR, CA)
+        record_round(self.conn, rnd(observations=(obs(CA),)))
+        record_round(self.conn, rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),)))
+        record_round(self.conn, rnd(
+            "r3", 3, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r2"))
+        state = self.state()
+        self.assertEqual(state.rounds[-1].tracking_gaps, ())
+        self.assertEqual(state.rounds[-1].verified_closed_ids, {oa})
+        self.assertEqual(state.rounds[-1].as_round_kwargs()["verified_closed"], {oa})
+        rows = tuple(rd.Round(**kw) for kw in state.decision_rounds())
+        self.assertIs(rd.progress(rows), rd.Progress.ACTIVE)
+
+    def test_pure_closure_rejection_rejects_internal_whitespace(self):
+        base = dict(prior_status="open", prior_base_sha=B1, prior_candidate_sha=C1,
+                    prior_policy_id=PA1, prior_spec_id=SA1, base_sha=B1,
+                    candidate_sha=C2, policy_id=PA1, spec_id=SA1)
+        self.assertIsNone(closure_rejection(complete=True, rereported=False, **base))
+        for prior, current in (("prior_policy_id", "policy_id"),
+                               ("prior_spec_id", "spec_id"),
+                               ("prior_base_sha", "base_sha")):
+            for ws in (" ", "\t", "\n"):
+                value = f"policy{ws}v1"
+                with self.subTest(pair=(prior, current), whitespace=repr(ws)):
+                    self.assertEqual(
+                        closure_rejection(complete=True, rereported=False,
+                                          **{**base, prior: value, current: value}),
+                        "invalid_closure_input")
+        for prior_candidate, candidate in (("cand A", "cand B"), ("cand\tv1", "cand\tv2")):
+            with self.subTest(candidate=(prior_candidate, candidate)):
+                self.assertEqual(
+                    closure_rejection(complete=True, rereported=False,
+                                      **{**base, "prior_candidate_sha": prior_candidate,
+                                         "candidate_sha": candidate}),
+                    "invalid_closure_input")
+        self.assertEqual(
+            closure_rejection(complete=True, rereported=False,
+                              **{**base, "prior_policy_id": "policy v1"}),
+            "invalid_closure_input")
 
 
 class HygieneTests(unittest.TestCase):

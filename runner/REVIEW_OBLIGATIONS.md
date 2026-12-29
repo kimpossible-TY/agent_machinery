@@ -26,6 +26,7 @@
 - `Closure`는 현재 회차에 사전 결합되어야 한다. 원장은 종결 증거의 `repo/pr/scope/base/head/candidate/policy/spec`가 회차와 모두 일치하는지, 그리고 `source_id/run_id/round_id`가 현재 회차의 신뢰된 출처와 일치하는지를 명시적으로 대조한다. 어느 하나라도 어긋나면(다른 회차·실행·출처의 근거를 같은 후보/스코프라는 이유로 재사용한 경우 포함) 해당 회차는 `ForeignEvidenceError`로 거부되며 종결로 승격하지 않는다.
 - 종결 증거의 `attempt_id`는 그 증거 자체의 시도이며 관측의 `attempt_id`와 다를 수 있다. 원장은 두 시도 ID의 일치를 강제하지 않지만, 양쪽 모두 양의 정수로 존재해야 한다.
 - 지적 원문, 로컬 절대 경로, 토큰 형태의 입력은 저장 전에 거부한다. 미검증 출처, 다른 repo·PR·스코프·기준·후보·정책·명세·의무를 가리키는 증거는 거부한다.
+- 같은 회차에서 `obligation_id`·`attempt_id`·`ref`가 같으면서 `evidence_digest`만 다른 종결 근거는 모호한 증거 정체성으로 보고 입력 순서와 무관하게 `RoundConflictError`로 거부한다. 정규화와 SQL 조회는 모두 `(obligation_id, attempt_id, ref, evidence_digest)` 전체 정렬 기준을 사용해 재투영 선택을 일치시킨다.
 
 ## 종결 조건과 상태
 
@@ -43,7 +44,7 @@
 Lean이 다룰 정확한 범위는 순수 함수 `closure_rejection`의 입력·출력 계약이다.
 
 - 입력: `complete`, `rereported`, `prior_status`, 마지막으로 열린 맥락(`prior_base_sha`, `prior_candidate_sha`, `prior_policy_id`, `prior_spec_id`)과 현재 회차의 후보 맥락(`base_sha`, `candidate_sha`, `policy_id`, `spec_id`).
-- 출력: 인정 시 `None`, 거부 시 이유 문자열. 잘못된 호출자 입력(`prior_status`가 `None`이거나 `open`/`uncertain`/`verified_closed`/`non_blocking`이 아닌 값, `rereported`가 불리언이 아닌 값, 누락·빈 문자열·공백을 포함한 맥락 필드)이 전달돼도 `None`을 반환하지 않는다.
+- 출력: 인정 시 `None`, 거부 시 이유 문자열. 잘못된 호출자 입력(`prior_status`가 `None`이거나 `open`/`uncertain`/`verified_closed`/`non_blocking`이 아닌 값, `rereported`가 불리언이 아닌 값, 누락·빈 문자열·앞뒤 또는 내부 공백·제어 문자를 포함한 맥락 필드)이 전달돼도 `None`을 반환하지 않는다.
 - 인정 가능한 선행 상태는 `open`과 `uncertain`뿐이다. `verified_closed`와 `non_blocking`은 전용 이유로 거부하고, 없음·미확인·비정상 상태는 `invalid_prior_status`로 거부한다.
 - 거부 우선순위: 같은 회차 재지적 > 재지적 플래그 무효 > 불완전 회차 > 선행 상태 무효 > 종결됨/비차단 선행 > 맥락 입력 불완전 > 기준·정책·명세 변경 > 동일 후보.
 
@@ -55,13 +56,13 @@ Lean이 다룰 정확한 범위는 순수 함수 `closure_rejection`의 입력·
 
 ## 원자성과 이력
 
-- 한 회차 기록은 호출자 연결의 한 트랜잭션 안에서 완료되며 중간 실패 시 전체 롤백한다. 호출자가 이미 트랜잭션 중이면 savepoint로 그 경계만 되돌린다.
+- 한 회차 기록은 호출자 연결의 한 트랜잭션 안에서 완료되며 중간 실패 시 전체 롤백한다. 호출자가 이미 트랜잭션 중이면 savepoint로 그 경계만 되돌린다. `COMMIT`이나 savepoint `RELEASE` 자체가 거부된 경우에도 즉시 롤백하므로 실패한 회차 행이 남아 이후 호출자의 커밋으로 저장되지 않는다.
 - 같은 회차의 정확히 같은 재전송은 멱등하게 반환한다. 키가 같은데 내용이 다르면 충돌, 순서가 역전되거나 낡은 선행 회차를 가리키면 거부한다.
-- 선행 회차 누락·미검증, 순번 공백, 맥락 변경 같은 이력 단절은 숨기지 않고 `tracking_gaps`에 노출한다.
+- 선행 회차 누락·미검증, 순번 공백, 맥락 변경 같은 이력 단절은 숨기지 않고 `tracking_gaps`에 노출한다. `no_rounds_recorded`는 실제 회차가 하나도 없을 때만 사용하며, 단절 없는 이력의 `history_intact`는 `True`다.
 
 ## 조회
 
-`get_scope_state(conn, repo=, pr=, scope=)` 한 번으로 확인된 미해결, 검증된 종결, 미확정, 재발, 추적 누락, 관측·종결 audit, 회차 이력을 읽는다. 각 회차는 `as_round_kwargs()`로 #27 `Round` 호환 입력(`base`, `head`, `open_ids`, `verified_closed`, `complete`, `repair_id`)을 제공한다. 이력 단절이 있으면 `complete=False`로 낮춘다.
+`get_scope_state(conn, repo=, pr=, scope=)` 한 번으로 확인된 미해결, 검증된 종결, 미확정, 재발, 추적 누락, 관측·종결 audit, 회차 이력을 읽는다. 스키마 확인과 회차·관측·종결 조회는 하나의 읽기 스냅샷 트랜잭션에서 수행하며, 호출자가 이미 트랜잭션 중이면 그 트랜잭션을 소유·종료하지 않고 같은 스냅샷만 읽는다. 각 회차는 `as_round_kwargs()`로 #27 `Round` 호환 입력(`base`, `head`, `open_ids`, `verified_closed`, `complete`, `repair_id`)을 제공한다. `verified_closed`는 그 후보(`base/head`)에서 지금까지 인정된 종결 집합을 누적해 유지하므로 동일 후보의 PASS 재검수에서도 이전 종결 근거를 잃지 않는다. 이력 단절이 있으면 `complete=False`로 낮춘다.
 
 ```sh
 cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_review_obligations.py
