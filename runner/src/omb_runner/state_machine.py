@@ -31,8 +31,10 @@ from .review_scope import (
     MALFORMED_LEASE_PREFIX,
     MALFORMED_VERIFICATION_PREFIX,
     checkpoint_acceptance_errors,
+    checkpoint_dict,
     lease_errors,
     lease_lists,
+    verification_commands,
     verification_errors,
 )
 from .prompts import (
@@ -128,17 +130,24 @@ def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
     merge = ctx.get("merge_candidate")
     if not merge:
         return False
+    if not isinstance(merge, dict):
+        return True
     if merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
         return True
-    v_results = ctx.get("verification_results") or {}
+    v_results = checkpoint_dict(ctx.get("verification_results"))
     for spec in ctx.get("verification_specs") or []:
+        if not isinstance(spec, dict):
+            return True
         if not spec.get("required", True) or spec.get("strategy") != "code-review-deep":
             continue
-        vr = v_results.get(spec["role"])
+        role = spec.get("role")
+        vr = v_results.get(role)
         if vr is None:
             if completed:
                 return True
             continue
+        if not isinstance(vr, dict):
+            return True
         if vr.get("verdict") == "pass" and (
             vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
             or vr.get("synthesizer_skipped")
@@ -884,12 +893,18 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     base_sha = status_out["result"]["head"]
 
     merge_candidate = ctx.get("merge_candidate")
-    if merge_candidate and merge_candidate.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+    if merge_candidate and (
+        not isinstance(merge_candidate, dict)
+        or merge_candidate.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+    ):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
             context=ctx, now=now,
         )
-    if merge_candidate and not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"]):
+    if isinstance(merge_candidate, dict) and merge_candidate and (
+        not isinstance(merge_candidate.get("candidate_sha"), str)
+        or not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"])
+    ):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
             context=ctx, now=now,
@@ -1624,7 +1639,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="coding_checkout_changed_during_quota_pause", context=ctx, now=now)
     packet_path = rdir / "dispatch-candidates.json"
-    dispatch_task = {**ctx["selector_input"], "verification": task["verification"]}
+    dispatch_task = {**ctx["selector_input"], "verification": verification_commands(task)}
     dispatch_assessment = dict(ctx.get("assessment", {}))
     fix_tier_override = ctx.get("fix_minimum_tier_override")
     if isinstance(fix_tier_override, int) and fix_tier_override >= 1:
@@ -2319,8 +2334,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             conn, run_id, next_state="BLOCKED", reason=MALFORMED_LEASE_PREFIX,
             context=ctx, now=now,
         )
-    _verification = _task_snapshot.get("verification", [])
-    commands = list(_verification)
+    commands = verification_commands(_task_snapshot)
     try:
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
@@ -2495,18 +2509,31 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
     if blocked is not None:
         return blocked
+    if "verification_results" in ctx and not isinstance(ctx.get("verification_results"), dict):
+        ctx["verification_results"] = {}
     if _is_stale_merge_run(ctx):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="stale_merge_review",
         )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
                                  context=ctx, now=now)
-    if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
+    preflight = ctx.get("verification_preflight")
+    if not isinstance(preflight, dict):
+        if "verification_preflight" in ctx:
+            ctx.pop("verification_preflight", None)
+        preflight = None
+    if not (preflight or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
             return transition
-    preflight = ctx.get("verification_preflight")
-    if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
+        refreshed_preflight = ctx.get("verification_preflight")
+        if isinstance(refreshed_preflight, dict):
+            preflight = refreshed_preflight
+        else:
+            if "verification_preflight" in ctx:
+                ctx.pop("verification_preflight", None)
+            preflight = None
+    if preflight and preflight.get("fingerprint") != _policy_snapshot(run["repo_root"], run["current_sha"]):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
         )
@@ -3226,7 +3253,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             })
         else:
             verify_results, command_failures = _run_plan_commands(
-                config, run, ctx, list(task.get("verification", [])), f"gate-attempt-{attempt}-verify",
+                config, run, ctx, verification_commands(task), f"gate-attempt-{attempt}-verify",
             )
             failures.extend(command_failures)
     gate_checks["verification"] = verify_results

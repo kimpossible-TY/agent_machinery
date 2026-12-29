@@ -89,6 +89,31 @@ def verification_errors(task_snapshot) -> list[str]:
     ]
 
 
+def verification_commands(task_snapshot) -> list[str]:
+    """Return validated optional verification commands as a list.
+
+    Omitted ``verification`` and an explicit empty list both resolve to ``[]``.
+    An explicitly present malformed value raises
+    :class:`MalformedCheckpointError` through the shared
+    :func:`verification_errors` contract instead of becoming an empty list.
+    """
+    errors = verification_errors(task_snapshot)
+    if errors:
+        raise MalformedCheckpointError(errors)
+    return list(task_snapshot.get("verification", []))
+
+
+def checkpoint_dict(value) -> dict:
+    """Return a copy of a stored checkpoint mapping, or ``{}`` for non-dicts.
+
+    Review evidence fields (plan, preflight, results, substeps) are treated as
+    absent when malformed/non-dict, matching the deep-review checkpoint
+    tolerance.  Malformed evidence is never promoted into a successful review
+    or used to skip required verification.
+    """
+    return dict(value) if isinstance(value, dict) else {}
+
+
 def acceptance_errors(task_snapshot) -> list[str]:
     """Return structured error codes for a task snapshot's acceptance/task data.
 

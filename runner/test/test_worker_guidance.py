@@ -109,6 +109,54 @@ class WorkerPromptTests(IsolatedRunnerTestCase):
                     self.assertNotIn("write_paths): [\"", worker_prompt)
                     self.assertNotIn("write_paths): [\"", verifier_prompt)
 
+    def test_omitted_verification_builds_worker_prompt_as_empty_list(self):
+        omitted = {key: value for key, value in TASK.items() if key != "verification"}
+        before = json.loads(json.dumps(omitted))
+        prompt = state_machine._build_worker_prompt(omitted)
+        self.assertIn("검증 명령(verification): []", prompt)
+        self.assertEqual(omitted, before)
+        self.assertNotIn("verification", omitted)
+
+    def test_explicit_empty_and_nonempty_verification_render_as_given(self):
+        for label, verification, expected in (
+            ("explicit_empty", [], []),
+            ("nonempty", ["echo ok", "true"], ["echo ok", "true"]),
+        ):
+            with self.subTest(case=label):
+                task = {**TASK, "verification": verification}
+                prompt = state_machine._build_worker_prompt(task)
+                self.assertIn(
+                    f"검증 명령(verification): {json.dumps(expected, ensure_ascii=False)}",
+                    prompt,
+                )
+                self.assertEqual(task["verification"], expected)
+
+    def test_prompts_reject_malformed_present_verification(self):
+        malformed = (
+            ("null", None),
+            ("false", False),
+            ("zero", 0),
+            ("empty_string", ""),
+            ("empty_dict", {}),
+            ("non_list_string", "echo ok"),
+            ("int", 7),
+            ("truthy_dict", {"echo ok": True}),
+            ("tuple", ("echo ok",)),
+            ("null_item", ["echo ok", None]),
+            ("blank_item", ["echo ok", "  "]),
+            ("empty_item", [""]),
+            ("int_item", [1]),
+            ("bool_item", [True]),
+            ("dict_item", [{"command": "echo ok"}]),
+            ("nested_item", [["echo ok"]]),
+            ("nul_item", ["echo\0ok"]),
+        )
+        for label, bad in malformed:
+            with self.subTest(case=label):
+                task = {**TASK, "verification": bad}
+                with self.assertRaises(MalformedCheckpointError):
+                    state_machine._build_worker_prompt(task)
+
     def test_prompts_reject_malformed_present_write_paths(self):
         spec = {"role": "code-reviewer", "resources": [], "read_only": True}
         malformed = (

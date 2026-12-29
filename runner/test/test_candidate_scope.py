@@ -6,6 +6,7 @@ and structured blocking of malformed checkpoint acceptance.
 """
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -437,6 +438,171 @@ class VerificationValidationTests(CandidateScopeTestCase):
                         self.assertTrue(summary["checks"]["verification_errors"])
             finally:
                 conn.close()
+
+    def test_executing_omitted_and_empty_verification_dispatch_without_crash(self):
+        cand = {
+            "id": "local-test", "executor": "codex", "model": "test-model",
+            "effort": "high", "environment": "local", "quota_group": "test-group",
+        }
+        for label, explicit_empty in (("omitted", False), ("explicit_empty", True)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(
+                    state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3",
+                )
+                conn = store.connect(config.db_path)
+                try:
+                    task = {
+                        "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                        "write_paths": [], "resources": [],
+                    }
+                    if explicit_empty:
+                        task["verification"] = []
+                    ctx = {
+                        "task_snapshot": task,
+                        "selector_input": {
+                            "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                            "required_tools": ["repository", "shell"],
+                        },
+                        "candidates": [cand],
+                        "active_candidate_idx": 0,
+                        "blocked_quota_groups": [],
+                        "disabled_profiles": [],
+                        "quota_resets": [],
+                        "resume_sessions": {},
+                        "catalog_path": str(Path(tmp) / "catalog.json"),
+                    }
+                    store.create_run(
+                        conn, run_id="run-verification", plan_id="p1", task_id="T",
+                        repo_root=tmp, base_sha="b" * 40, authorized=True,
+                        context=ctx, now=100,
+                    )
+                    run = None
+                    for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                        run = store.commit_step(
+                            conn, "run-verification", next_state=state, reason="setup",
+                            context=dict(run["context"]) if run else ctx,
+                            current_sha="c" * 40, now=101,
+                        )
+                    requests = []
+
+                    def _dispatch(req, cfg):
+                        requests.append(req)
+                        return CliResult(
+                            status="ok", exit_code=0, session_id=None,
+                            structured_output={
+                                "status": "completed", "changed_files": [],
+                                "commit_sha": None, "test_summary": "ok",
+                                "remaining_issues": [], "question": None,
+                            },
+                            stdout_log_path="", stderr_log_path="",
+                            error_detail=None, retry_after_sec=None,
+                        )
+
+                    with mock.patch.object(
+                        state_machine.integrations, "check_candidates",
+                        return_value=(0, {"candidates": [cand]}, ""),
+                    ), mock.patch.object(
+                        state_machine.integrations, "repo_status",
+                        return_value=(0, {"status": "ok", "result": {
+                            "head": "c" * 40, "dirty": False, "changes": [],
+                        }}, ""),
+                    ), mock.patch.object(
+                        state_machine, "run_cli", side_effect=_dispatch,
+                    ):
+                        out = state_machine._handle_executing(
+                            conn, config, run, now_fn=lambda: 300,
+                        )
+                    self.assertEqual(out["state"], "GATING", out)
+                    self.assertEqual(len(requests), 1)
+                    self.assertIn("검증 명령(verification): []", requests[0].prompt)
+                    packet = config.state_dir / "runs" / "run-verification" / "dispatch-candidates.json"
+                    self.assertEqual(
+                        json.loads(packet.read_text(encoding="utf-8"))["task"]["verification"], [],
+                    )
+                    self.assertEqual(
+                        store.load_run(conn, "run-verification")["context"]["task_snapshot"],
+                        task,
+                    )
+                finally:
+                    conn.close()
+
+    def test_executing_rejects_malformed_present_verification_before_dispatch(self):
+        cand = {
+            "id": "local-test", "executor": "codex", "model": "test-model",
+            "effort": "high", "environment": "local", "quota_group": "test-group",
+        }
+        malformed = (
+            ("null", None),
+            ("false", False),
+            ("zero", 0),
+            ("empty_string", ""),
+            ("empty_dict", {}),
+            ("non_list_string", "echo ok"),
+            ("int", 7),
+            ("truthy_dict", {"echo ok": True}),
+            ("null_item", ["echo ok", None]),
+            ("blank_item", ["  "]),
+            ("int_item", [1]),
+            ("nul_item", ["echo\0ok"]),
+        )
+        for index, (label, bad) in enumerate(malformed):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(
+                    state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3",
+                )
+                conn = store.connect(config.db_path)
+                try:
+                    ctx = {
+                        "task_snapshot": {
+                            "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                            "write_paths": [], "resources": [],
+                            "verification": bad,
+                        },
+                        "selector_input": {
+                            "task_id": "T", "goal": "Fix add", "acceptance": ["ok"],
+                            "required_tools": ["repository", "shell"],
+                        },
+                        "candidates": [cand],
+                        "active_candidate_idx": 0,
+                        "blocked_quota_groups": [],
+                        "disabled_profiles": [],
+                        "quota_resets": [],
+                        "resume_sessions": {},
+                        "catalog_path": str(Path(tmp) / "catalog.json"),
+                    }
+                    run_id = f"run-bad-verification-{index}"
+                    store.create_run(
+                        conn, run_id=run_id, plan_id="p1", task_id="T",
+                        repo_root=tmp, base_sha="b" * 40, authorized=True,
+                        context=ctx, now=100,
+                    )
+                    run = None
+                    for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                        run = store.commit_step(
+                            conn, run_id, next_state=state, reason="setup",
+                            context=dict(run["context"]) if run else ctx,
+                            current_sha="c" * 40, now=101,
+                        )
+                    with mock.patch.object(
+                        state_machine.integrations, "check_candidates",
+                        side_effect=AssertionError("malformed checkpoint must not dispatch"),
+                    ), mock.patch.object(
+                        state_machine.integrations, "repo_status",
+                        side_effect=AssertionError("repo status must not run"),
+                    ), mock.patch.object(
+                        state_machine, "run_cli",
+                        side_effect=AssertionError("model must not run"),
+                    ):
+                        out = state_machine._handle_executing(
+                            conn, config, run, now_fn=lambda: 200,
+                        )
+                    self.assertEqual(out["state"], "BLOCKED", out)
+                    self.assertEqual(
+                        store.list_transition_events(conn, run_id)[-1]["reason"],
+                        MALFORMED_VERIFICATION_PREFIX,
+                    )
+                finally:
+                    conn.close()
 
 
 class CurrentPrIdentityTests(CandidateScopeTestCase):
@@ -1386,6 +1552,259 @@ class MalformedCheckpointIntegrationTests(CandidateScopeTestCase):
             entry = ctx["verification_results"]["code-reviewer"]
             self.assertEqual(entry["verdict"], "pass")
             self.assertEqual(entry["checked_sha"], candidate_sha)
+
+    def _valid_merge_checkpoint(self):
+        return {
+            "base_sha": "b" * 40,
+            "candidate_sha": "c" * 40,
+            "merge_findings_version": MERGE_FINDINGS_VERSION,
+        }
+
+    def _create_verifying_run(self, conn, tmp, run_id, ctx):
+        store.create_run(
+            conn, run_id=run_id, plan_id="p1", task_id="BRANCH-REVIEW",
+            repo_root=tmp, base_sha="b" * 40, authorized=True,
+            context=ctx, now=100,
+        )
+        run = None
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+            run = store.commit_step(
+                conn, run_id, next_state=state, reason="setup",
+                context=dict(run["context"]) if run else ctx,
+                current_sha="c" * 40, now=101,
+            )
+        return run
+
+    def test_verifying_blocks_malformed_non_dict_merge_candidate_without_crashing(self):
+        for label, bad_merge in (
+            ("string", "malformed-merge"),
+            ("int", 7),
+            ("list", ["malformed-merge"]),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(
+                    state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3",
+                )
+                conn = store.connect(config.db_path)
+                try:
+                    ctx = branch_ctx(["check the diff"], merge_candidate=bad_merge)
+                    ctx["verification_results"] = {}
+                    run = self._create_verifying_run(conn, tmp, "run-bad-merge", ctx)
+                    forbidden = lambda *a, **k: (_ for _ in ()).throw(
+                        AssertionError("malformed merge checkpoint must block before work")
+                    )
+                    with mock.patch.object(
+                        state_machine, "_verification_preflight", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine, "_policy_snapshot", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine.integrations, "repo_status", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine.integrations, "run_verification_command",
+                        side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine, "_pick_verifier_candidate", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine, "run_cli", side_effect=forbidden,
+                    ):
+                        out = state_machine._handle_verifying(
+                            conn, config, run, now_fn=lambda: 200,
+                        )
+                    self.assertEqual(out["state"], "BLOCKED", out)
+                    self.assertEqual(
+                        store.list_transition_events(conn, "run-bad-merge")[-1]["reason"],
+                        "stale_merge_review",
+                    )
+                finally:
+                    conn.close()
+
+    def test_verifying_tolerates_non_dict_preflight(self):
+        for label, bad_preflight in (
+            ("string", "malformed-preflight"),
+            ("int", 7),
+            ("list", ["malformed-preflight"]),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(
+                    state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3",
+                )
+                conn = store.connect(config.db_path)
+                try:
+                    ctx = branch_ctx(
+                        ["check the diff"],
+                        merge_candidate=self._valid_merge_checkpoint(),
+                        verification_preflight=bad_preflight,
+                        verification_results={},
+                    )
+                    run = self._create_verifying_run(conn, tmp, "run-bad-preflight", ctx)
+                    forbidden = lambda *a, **k: (_ for _ in ()).throw(
+                        AssertionError("malformed preflight must refresh before downstream work")
+                    )
+                    with mock.patch.object(
+                        state_machine, "_verification_preflight",
+                        wraps=state_machine._verification_preflight,
+                    ) as preflight, mock.patch.object(
+                        state_machine, "_policy_snapshot", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine.integrations, "repo_status", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine.integrations, "run_verification_command",
+                        side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine, "_pick_verifier_candidate", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine, "run_cli", side_effect=forbidden,
+                    ):
+                        out = state_machine._handle_verifying(
+                            conn, config, run, now_fn=lambda: 200,
+                        )
+                    self.assertEqual(out["state"], "GATING", out)
+                    self.assertTrue(preflight.called)
+                    self.assertEqual(
+                        store.list_transition_events(conn, "run-bad-preflight")[-1]["reason"],
+                        "verifying_complete",
+                    )
+                    self.assertNotIn("verification_preflight", out["context"])
+                finally:
+                    conn.close()
+
+    def test_verifying_malformed_preflight_refreshes_required_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(
+                state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3",
+            )
+            conn = store.connect(config.db_path)
+            try:
+                ctx = branch_ctx(
+                    ["check the diff"],
+                    merge_candidate=self._valid_merge_checkpoint(),
+                    verification_preflight="malformed-preflight",
+                    verification_results={},
+                )
+                ctx["task_snapshot"]["verification"] = ["echo ok"]
+                run = self._create_verifying_run(conn, tmp, "run-refresh-preflight", ctx)
+                with mock.patch.object(
+                    state_machine, "_check_merge_checkout", return_value=True,
+                ), mock.patch.object(
+                    state_machine, "_policy_paths", return_value=[],
+                ), mock.patch.object(
+                    state_machine, "_policy_snapshot", return_value="fp",
+                ), mock.patch.object(
+                    state_machine.integrations, "repo_status",
+                    return_value=(0, {"status": "ok", "result": {
+                        "head": "c" * 40, "dirty": False, "changes": [],
+                    }}, ""),
+                ), mock.patch.object(
+                    state_machine.integrations, "run_verification_command",
+                    return_value=(0, False),
+                ) as run_command, mock.patch.object(
+                    state_machine, "_pick_verifier_candidate",
+                    side_effect=AssertionError("preflight should run commands before candidates"),
+                ), mock.patch.object(
+                    state_machine, "run_cli",
+                    side_effect=AssertionError("model must not run"),
+                ):
+                    out = state_machine._handle_verifying(
+                        conn, config, run, now_fn=lambda: 200,
+                    )
+                self.assertEqual(out["state"], "VERIFYING", out)
+                self.assertEqual(
+                    store.list_transition_events(conn, "run-refresh-preflight")[-1]["reason"],
+                    "policy_preflight_passed",
+                )
+                run_command.assert_called_once()
+                self.assertEqual(run_command.call_args.args[0], "echo ok")
+                self.assertIsInstance(out["context"]["verification_preflight"], dict)
+            finally:
+                conn.close()
+
+    def test_verifying_tolerates_non_dict_results(self):
+        for label, bad_results in (
+            ("string", "malformed-results"),
+            ("int", 42),
+            ("list", ["malformed-results"]),
+            ("none", None),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(
+                    state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3",
+                )
+                conn = store.connect(config.db_path)
+                try:
+                    ctx = branch_ctx(
+                        ["check the diff"],
+                        merge_candidate=self._valid_merge_checkpoint(),
+                        verification_results=bad_results,
+                    )
+                    ctx["verification_preflight_invalidated"] = True
+                    run = self._create_verifying_run(conn, tmp, "run-bad-results", ctx)
+                    forbidden = lambda *a, **k: (_ for _ in ()).throw(
+                        AssertionError("malformed results must not run downstream work")
+                    )
+                    with mock.patch.object(
+                        state_machine, "_verification_preflight", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine.integrations, "repo_status", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine, "_pick_verifier_candidate", side_effect=forbidden,
+                    ), mock.patch.object(
+                        state_machine, "run_cli", side_effect=forbidden,
+                    ):
+                        out = state_machine._handle_verifying(
+                            conn, config, run, now_fn=lambda: 200,
+                        )
+                    self.assertEqual(out["state"], "GATING", out)
+                    self.assertEqual(
+                        store.list_transition_events(conn, "run-bad-results")[-1]["reason"],
+                        "verifying_complete",
+                    )
+                    self.assertEqual(out["context"]["verification_results"], {})
+                finally:
+                    conn.close()
+
+    def test_verifying_malformed_results_do_not_skip_required_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(
+                state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3",
+            )
+            conn = store.connect(config.db_path)
+            try:
+                spec = {
+                    "role": "code-reviewer", "read_only": True, "resources": [],
+                    "profile": None, "required": True,
+                }
+                ctx = branch_ctx(
+                    ["check the diff"],
+                    merge_candidate=self._valid_merge_checkpoint(),
+                    verification_results="malformed-results",
+                    verification_specs=[spec],
+                )
+                ctx["verification_preflight_invalidated"] = True
+                run = self._create_verifying_run(conn, tmp, "run-results-required", ctx)
+                with mock.patch.object(
+                    state_machine, "_verification_preflight",
+                    side_effect=AssertionError("invalidated preflight must not refresh"),
+                ), mock.patch.object(
+                    state_machine.integrations, "repo_status",
+                    side_effect=AssertionError("blocked before checkout check"),
+                ), mock.patch.object(
+                    state_machine, "_pick_verifier_candidate", return_value=None,
+                ) as pick, mock.patch.object(
+                    state_machine, "run_cli",
+                    side_effect=AssertionError("model must not run"),
+                ):
+                    out = state_machine._handle_verifying(
+                        conn, config, run, now_fn=lambda: 200,
+                    )
+                self.assertEqual(out["state"], "BLOCKED", out)
+                self.assertEqual(
+                    store.list_transition_events(conn, "run-results-required")[-1]["reason"],
+                    "verifying_no_unblocked_candidates",
+                )
+                pick.assert_called_once()
+                self.assertEqual(pick.call_args.args[1], spec)
+            finally:
+                conn.close()
 
 
 MALFORMED_LEASE_VALUES = (
