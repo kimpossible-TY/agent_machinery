@@ -299,6 +299,96 @@ class GuiArtifactFreshnessUnitTest(IsolatedRunnerTestCase):
         self.assertEqual(gui_verifier._verify_fresh_gui_evidence_files(first, artifacts, before), [])
         self.assertEqual(gui_verifier._verify_fresh_gui_evidence_files(second, artifacts, before), [])
 
+    def test_gui_design_reused_relative_screenshots_are_role_bound_and_contained(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        reports = root / "reports"
+        background = reports / "gui-artifacts" / "gui-background"
+        live = reports / "gui-artifacts" / "gui-live"
+        background.mkdir(parents=True)
+        live.mkdir(parents=True)
+        bg_shot = background / "c-home.png"
+        bg_shot.write_bytes(b"\x89PNG\r\n\x1a\nbackground-current")
+        live_shot = live / "l-home.png"
+        live_shot.write_bytes(b"\x89PNG\r\n\x1a\nlive-current")
+        reports_root_shot = reports / "root.png"
+        reports_root_shot.write_bytes(b"\x89PNG\r\n\x1a\nroot")
+        artifacts_root_shot = reports / "gui-artifacts" / "top.png"
+        artifacts_root_shot.write_bytes(b"\x89PNG\r\n\x1a\ntop")
+        outside = root / "outside.png"
+        outside.write_bytes(b"\x89PNG\r\n\x1a\noutside")
+        (background / "escape.png").symlink_to(outside)
+        (background / "loop.png").symlink_to("loop.png")
+
+        background_results = reports / "gui-background-results.json"
+        background_results.write_text(json.dumps({"cases": [{
+            "id": "c-home", "status": "passed",
+            "evidence": ["c-home.png", "root.png", "top.png",
+                         "../gui-live/l-home.png", "escape.png", "loop.png",
+                         str(outside)],
+        }]}), encoding="utf-8")
+        live_results = reports / "gui-live-results.json"
+        live_results.write_text(json.dumps({"cases": [{
+            "id": "c-live", "status": "passed",
+            "evidence": ["l-home.png", "c-home.png", "../gui-background/c-home.png"],
+        }]}), encoding="utf-8")
+        background_verdict = {
+            "role": "gui-background", "verdict": "pass", "findings": [],
+            "checked_sha": "a" * 40, "evidence": ["c-home.png"],
+            "unverified_items": [], "next_action": None,
+        }
+        live_verdict = {
+            "role": "gui-live", "verdict": "pass", "findings": [],
+            "checked_sha": "a" * 40, "evidence": [str(live_results)],
+            "unverified_items": [], "next_action": None,
+        }
+        ctx = {
+            "verification_results": {
+                "gui-background": background_verdict,
+                "gui-live": live_verdict,
+            },
+            "gui_passed_cases": {
+                "c-home": {
+                    "id": "c-home", "status": "passed",
+                    "evidence": [
+                        "c-home.png", "root.png", "top.png", "escape.png", "loop.png",
+                        str(outside), str(bg_shot),
+                    ],
+                },
+            },
+            "gui_background_results_path": str(background_results),
+        }
+        reused = gui_design_verifier._current_attempt_reused_screenshots(reports, ctx)
+        self.assertEqual(set(reused), {str(bg_shot.resolve()), str(live_shot.resolve())})
+        self.assertNotIn(str(reports_root_shot.resolve()), reused)
+        self.assertNotIn(str(artifacts_root_shot.resolve()), reused)
+        self.assertNotIn(str(outside.resolve()), reused)
+
+        live_only = gui_design_verifier._current_attempt_reused_screenshots(reports, {
+            "verification_results": {"gui-live": live_verdict},
+            "gui_passed_cases": {},
+        })
+        self.assertEqual(live_only, [str(live_shot.resolve())])
+
+        failed_background = dict(background_verdict, verdict="fail")
+        self.assertEqual(
+            gui_design_verifier._current_attempt_reused_screenshots(reports, {
+                "verification_results": {"gui-background": failed_background},
+                "gui_passed_cases": ctx["gui_passed_cases"],
+                "gui_background_results_path": str(background_results),
+            }),
+            [],
+        )
+        mismatched_role = dict(live_verdict, role="gui-background")
+        self.assertEqual(
+            gui_design_verifier._current_attempt_reused_screenshots(reports, {
+                "verification_results": {"gui-live": mismatched_role},
+                "gui_passed_cases": {},
+            }),
+            [],
+        )
+
 
 class GuiVerifierRetryFreshnessTest(IsolatedRunnerTestCase):
     MODES = ("automated_test", "code_review", "document_review")

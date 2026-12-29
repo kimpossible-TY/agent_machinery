@@ -45,33 +45,44 @@ def _discover_existing_gui_screenshots(reports_dir: Path) -> list[str]:
 
 def _current_attempt_reused_screenshots(reports_dir: Path, ctx: dict) -> list[str]:
     """Collect screenshots explicitly shared by the current verification attempt."""
+    reports_resolved = reports_dir.resolve()
     base = (reports_dir / "gui-artifacts").resolve()
     found: list[str] = []
+    role_bases: dict[str, Path] = {}
 
-    def add_ref(ref) -> None:
+    def role_base(role: str) -> Path:
+        safe_role = _pkg()._safe_gui_token(role)
+        if safe_role not in role_bases:
+            role_bases[safe_role] = base / safe_role
+        return role_bases[safe_role]
+
+    def add_ref(ref, role: str) -> None:
         if not isinstance(ref, str) or not ref.strip() or "://" in ref:
             return
         ref_s = ref.strip()
         if Path(ref_s).is_absolute():
             candidates = [Path(ref_s)]
+            containment = base
         else:
-            candidates = [reports_dir / ref_s, base / ref_s]
+            exact_role_base = role_base(role)
+            candidates = [exact_role_base / ref_s]
+            containment = exact_role_base
         for candidate in candidates:
             try:
                 resolved = candidate.resolve()
-                if not resolved.is_relative_to(base):
+                if not resolved.is_relative_to(containment):
                     continue
                 if (not resolved.is_file() or resolved.suffix.lower() not in _IMAGE_EXTS
                         or resolved.stat().st_size <= 0):
                     continue
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
             value = str(resolved)
             if value not in found:
                 found.append(value)
             return
 
-    def add_rows(rows) -> None:
+    def add_rows(rows, role: str) -> None:
         if not isinstance(rows, list):
             return
         for row in rows:
@@ -79,11 +90,11 @@ def _current_attempt_reused_screenshots(reports_dir: Path, ctx: dict) -> list[st
                 evidence = row.get("evidence")
                 if isinstance(evidence, list):
                     for ref in evidence:
-                        add_ref(ref)
+                        add_ref(ref, role)
 
-    def add_results_payload(payload) -> None:
+    def add_results_payload(payload, role: str) -> None:
         if isinstance(payload, dict):
-            add_rows(payload.get("cases"))
+            add_rows(payload.get("cases"), role)
 
     verification_results = ctx.get("verification_results")
     background_result = (
@@ -98,28 +109,43 @@ def _current_attempt_reused_screenshots(reports_dir: Path, ctx: dict) -> list[st
     if background_trusted:
         passed = ctx.get("gui_passed_cases")
         if isinstance(passed, dict):
-            add_rows(list(passed.values()))
+            add_rows(list(passed.values()), "gui-background")
 
         background_results = ctx.get("gui_background_results_path")
         if isinstance(background_results, str) and background_results.strip():
             try:
-                add_results_payload(json.loads(Path(background_results).read_text(encoding="utf-8")))
-            except (OSError, ValueError):
+                results_path = Path(background_results.strip()).resolve()
+                if (results_path.is_relative_to(reports_resolved)
+                        and results_path.is_file()):
+                    add_results_payload(
+                        json.loads(results_path.read_text(encoding="utf-8")),
+                        "gui-background",
+                    )
+            except (OSError, ValueError, RuntimeError):
                 pass
 
     if isinstance(verification_results, dict):
-        for result in verification_results.values():
+        for role, result in verification_results.items():
+            if not isinstance(role, str):
+                continue
             if not isinstance(result, dict) or result.get("verdict") != "pass":
+                continue
+            reported_role = result.get("role")
+            if (isinstance(reported_role, str) and reported_role.strip()
+                    and reported_role.strip() != role):
                 continue
             for ref in result.get("evidence") or []:
                 if not isinstance(ref, str) or not ref.strip().lower().endswith(".json"):
                     continue
                 try:
                     path = Path(ref.strip()).resolve()
-                    if not path.is_relative_to(reports_dir.resolve()) or not path.is_file():
+                    if not path.is_relative_to(reports_resolved) or not path.is_file():
                         continue
-                    add_results_payload(json.loads(path.read_text(encoding="utf-8")))
-                except (OSError, ValueError):
+                    add_results_payload(
+                        json.loads(path.read_text(encoding="utf-8")),
+                        role,
+                    )
+                except (OSError, ValueError, RuntimeError):
                     continue
 
     return sorted(found)
@@ -140,7 +166,7 @@ def _fresh_gui_screenshots(reports_dir: Path, before: dict[str, tuple]) -> list[
                 continue
             if resolved.stat().st_size <= 0:
                 continue
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         if _is_fresh_artifact(before, p):
             found.append(str(resolved))

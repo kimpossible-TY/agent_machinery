@@ -1202,7 +1202,7 @@ def _resolve_ref_sha(repo: Path, ref: str) -> str | None:
             ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(repo), "rev-parse",
              "--verify", f"{ref}^{{commit}}"],
             capture_output=True, text=True, timeout=10, check=False,
-            env=repo_profile.clean_git_env(),
+            env=integrations.review_patch_env(repo_profile.clean_git_env()),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1303,6 +1303,48 @@ def _effective_repo_value(entries, repo_raw: str | None, plan: dict) -> str | No
     root = plan.get("project_root")
     if isinstance(root, str) and root.strip():
         return root.strip()
+    return None
+
+
+def _stage_base_blocker(
+    subcmd: str,
+    stage: str,
+    *,
+    candidate_sha: str | None,
+    explicit_base: str | None,
+    profile: dict | None,
+    head: str | None,
+    preview_policy: bool,
+) -> str | None:
+    """Mirror local Runner stage/base validation before any VM start."""
+    if subcmd not in ("start", "review"):
+        return None
+    from . import verification_policy
+    if stage not in verification_policy.STAGES:
+        return f"invalid verification stage: {stage}"
+    policy = (profile or {}).get("verification_policy")
+    branch_base = (profile or {}).get("branch_base_ref")
+    if subcmd == "start":
+        if stage == "merge":
+            return ("merge_stage_requires_review" if policy is not None
+                    else "verification_policy_required")
+        if stage == "pr" and policy is not None and not (explicit_base or branch_base):
+            return "review_base_required"
+        return None
+    if candidate_sha is not None:
+        if stage != "merge":
+            return "candidate_sha_requires_merge_stage"
+        if not _SHA_RE.fullmatch(candidate_sha):
+            return "merge_candidate_must_be_full_sha"
+        if not explicit_base or not _SHA_RE.fullmatch(explicit_base):
+            return "merge review requires a full SHA --base"
+        if head is not None and candidate_sha != head:
+            return "merge_requires_exact_clean_candidate"
+        return None
+    if stage == "merge" and not preview_policy:
+        return "merge_requires_candidate_sha"
+    if policy is not None and not (explicit_base or branch_base):
+        return "review_base_required"
     return None
 
 
@@ -1428,6 +1470,13 @@ def _dispatch_blocker_reason(
             profile, policy_commit = _load_vm_profile(entries, repo)
         except ValueError as exc:
             return str(exc)
+        reason = _stage_base_blocker(
+            subcmd, effective_stage, candidate_sha=candidate_sha,
+            explicit_base=explicit_base, profile=profile, head=head,
+            preview_policy="--preview-policy" in flags,
+        )
+        if reason:
+            return reason
         pinned_base = None
         if (repo / ".git").exists():
             try:
@@ -1462,6 +1511,14 @@ def _dispatch_blocker_reason(
                 changed_paths = None
             else:
                 write_scopes = scopes
+    else:
+        reason = _stage_base_blocker(
+            subcmd, effective_stage, candidate_sha=candidate_sha,
+            explicit_base=explicit_base, profile=profile, head=head,
+            preview_policy="--preview-policy" in flags,
+        )
+        if reason:
+            return reason
     reason = _repo_profile_blocker(
         repo, profile=profile, stage=effective_stage, changed_paths=changed_paths,
         write_scopes=write_scopes, explicit_specs=normalized_specs,
@@ -1667,12 +1724,21 @@ def _remote_checked(cfg, ip, command, data=None, timeout=120):
 
 def _validate_untracked_paths(root: Path, paths: bytes) -> None:
     """Reject sensitive/symlink untracked inputs without building an archive."""
+    try:
+        root_resolved = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("unsupported or sensitive untracked input; use --local") from exc
     for raw in paths.split(b"\0"):
         if not raw:
             continue
         rel = Path(os.fsdecode(raw))
-        path = root / rel
-        if (path.resolve() != path or not path.is_relative_to(root) or not path.is_file()
+        path = root_resolved / rel
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("unsupported or sensitive untracked input; use --local") from exc
+        if (rel.is_absolute() or ".." in rel.parts or resolved != path
+                or not resolved.is_relative_to(root_resolved) or not resolved.is_file()
                 or rel.name.startswith(".env") or rel.suffix in {".pem", ".key", ".sqlite3", ".db"}
                 or rel.name in {"auth.json", "credentials.json", "id_rsa", "id_ed25519"}):
             raise ValueError("unsupported or sensitive untracked input; use --local")
@@ -1691,19 +1757,21 @@ def _untracked_archive(root: Path, paths: bytes) -> bytes:
     return buf.getvalue()
 
 
-def _local_git(local_dir: Path, *args, env=None):
+def _local_git(local_dir: Path, *args, env=None, stderr=None):
     return subprocess.check_output(
         ["git", "--no-optional-locks", "-C", str(local_dir), *args],
-        timeout=120, env=env or repo_profile.clean_git_env())
+        timeout=120, stderr=stderr,
+        env=env or integrations.review_patch_env(repo_profile.clean_git_env()))
 
 
 def _repo_has_submodules(local_dir: Path, *, strict: bool = False) -> bool:
     """True when the index or HEAD tracks any Git submodule (mode 160000)."""
+    env = integrations.review_patch_env(repo_profile.clean_git_env())
     for git_args in (("ls-files", "--stage", "-z"), ("ls-tree", "-r", "-z", "HEAD")):
         try:
             proc = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(local_dir), *git_args],
-                capture_output=True, timeout=120, check=False, env=repo_profile.clean_git_env(),
+                capture_output=True, timeout=120, check=False, env=env,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             if strict:
@@ -1807,15 +1875,36 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
     root, credential-free origin, HEAD, and untracked-input sensitivity --
     but never builds/compresses the untracked archive (sync builds it once).
     """
-    local_dir = Path(local_repo_path).expanduser().resolve()
+    try:
+        local_dir = Path(local_repo_path).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve repository path: {local_repo_path}") from exc
     if not local_dir.is_dir():
         raise FileNotFoundError(f"Repository path not found: {local_dir}")
-    if Path(os.fsdecode(_local_git(local_dir, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != local_dir:
+    try:
+        toplevel = _local_git(
+            local_dir, "rev-parse", "--show-toplevel", stderr=subprocess.DEVNULL,
+        ).rstrip(b"\n")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"Repository path is not a readable Git worktree: {local_dir}") from exc
+    if Path(os.fsdecode(toplevel)).resolve() != local_dir:
         raise ValueError("sync requires the repository root")
-    origin = _local_git(local_dir, "remote", "get-url", "origin").decode().strip()
+    try:
+        origin = _local_git(
+            local_dir, "remote", "get-url", "origin", stderr=subprocess.DEVNULL,
+        ).decode().strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise ValueError("missing origin: expected a credential-free HTTPS or Git SSH origin") from exc
     if not _valid_git_origin(origin):
         raise ValueError("expected a credential-free HTTPS or Git SSH origin")
-    head = _local_git(local_dir, "rev-parse", "--verify", "HEAD").decode().strip()
+    try:
+        head = _local_git(
+            local_dir, "rev-parse", "--verify", "HEAD", stderr=subprocess.DEVNULL,
+        ).decode().strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot resolve local HEAD for VM transfer; use --local") from exc
+    if not head:
+        raise ValueError("cannot resolve local HEAD for VM transfer; use --local")
     # Git submodules (160000 gitlinks) cannot be reproduced by the detached
     # worktree sync: clean ones vanish silently, dirty ones break patch
     # application on the VM. Fail closed before billing, like other inputs.
@@ -1833,7 +1922,13 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
         raise ValueError("cannot inspect tracked file modes for VM transfer; use --local") from exc
     if filemode_reason:
         raise ValueError(f"{filemode_reason}; use --local")
-    others = _local_git(local_dir, "ls-files", "--others", "--exclude-standard", "-z")
+    try:
+        others = _local_git(
+            local_dir, "ls-files", "--others", "--exclude-standard", "-z",
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot inspect untracked inputs for VM transfer; use --local") from exc
     if others:
         _validate_untracked_paths(local_dir, others)
     return local_dir, head, origin, others
@@ -1956,9 +2051,10 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
                 obj_fmt = git("rev-parse", "--show-object-format").decode().strip() or "sha1"
             except subprocess.CalledProcessError:
                 obj_fmt = "sha1"
+            local_git_env = integrations.review_patch_env(repo_profile.clean_git_env())
             subprocess.check_call(
                 ["git", "init", "--bare", "--quiet", f"--object-format={obj_fmt}", str(bundle_repo)],
-                env=repo_profile.clean_git_env(), timeout=30,
+                env=local_git_env, timeout=30,
             )
             alternates: list[str] = [str(obj_dir)]
             src_alt = obj_dir / "info" / "alternates"
@@ -1979,7 +2075,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
             def bgit(*bargs):
                 return subprocess.check_output(
                     ["git", "--no-optional-locks", "-C", str(bundle_repo), *bargs],
-                    env=repo_profile.clean_git_env(), timeout=120,
+                    env=local_git_env, timeout=120,
                 )
 
             bundle_refs = []
@@ -1993,7 +2089,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
                     ["git", "--no-optional-locks", "-C", str(bundle_repo),
                      "cat-file", "-e", f"{hsha}^{{commit}}"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    env=repo_profile.clean_git_env(), timeout=10, check=False,
+                    env=local_git_env, timeout=10, check=False,
                 )
                 if check_proc.returncode == 0:
                     bgit("update-ref", f"refs/omb-vm-have/{idx}", f"{hsha}^{{commit}}")

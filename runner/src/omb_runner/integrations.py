@@ -54,11 +54,18 @@ REVIEW_DIFF_OPTIONS: tuple[str, ...] = (
 
 
 def review_patch_env(env=None):
-    return {k: v for k, v in (os.environ if env is None else env).items()
-            if k not in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIFF_OPTS")} | {
-                "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
-            }
+    source = os.environ if env is None else env
+    canonical = {
+        k: v for k, v in source.items()
+        if k not in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIFF_OPTS",
+                     "GIT_CONFIG_SYSTEM")
+        and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+    canonical.update({
+        "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
+    })
+    return canonical
 
 
 def canonical_git_diff_cmd(repo, *diff_args, patch: bool = False):
@@ -110,7 +117,7 @@ def sparse_checkout_omitted_paths(repo: str) -> list[str]:
     transfer screening; inspecting flags never changes the user's index or
     sparse configuration.
     """
-    env = repo_profile.clean_git_env()
+    env = review_patch_env(repo_profile.clean_git_env())
     _, skipped = _hidden_and_skipped_index_paths(repo, env)
     return [os.fsdecode(path) for path in _sparse_checkout_omitted(repo, env, skipped)]
 
@@ -118,7 +125,7 @@ def sparse_checkout_omitted_paths(repo: str) -> list[str]:
 @contextmanager
 def review_git_env(repo, *, include_sparse_omitted: bool = False):
     """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
-    env = repo_profile.clean_git_env()
+    env = review_patch_env(repo_profile.clean_git_env())
     hidden, skipped = _hidden_and_skipped_index_paths(repo, env)
     if not include_sparse_omitted:
         omitted = set(_sparse_checkout_omitted(repo, env, skipped))
@@ -156,7 +163,7 @@ def checkout_matches_revision(
     configuration, and working paths are never modified.
     """
     try:
-        env = repo_profile.clean_git_env()
+        env = review_patch_env(repo_profile.clean_git_env())
 
         def git_bytes(*args):
             return subprocess.check_output(
@@ -310,7 +317,7 @@ def policy_snapshot(repo: str, head: str) -> str | None:
     def git(*args):
         return subprocess.check_output(
             ["git", "--no-optional-locks", "-C", repo, *args],
-            env=repo_profile.clean_git_env(), timeout=30,
+            env=review_patch_env(repo_profile.clean_git_env()), timeout=30,
         )
 
     try:

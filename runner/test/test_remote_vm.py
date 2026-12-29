@@ -3743,6 +3743,211 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
             self.assertIn("invariant_rules", reason or "")
 
+    def test_ambient_git_config_cannot_hide_untracked_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            head = git("rev-parse", "HEAD").decode().strip()
+            self.assertEqual(
+                vm.integrations.policy_snapshot(str(repo), head),
+                vm.integrations.policy_snapshot(str(repo), head),
+            )
+            (repo / "secret.py").write_text("UNTRACKED = 1\n", encoding="utf-8")
+            exclude = root / "ambient-exclude"
+            exclude.write_text("secret.py\nauth.json\n", encoding="utf-8")
+            poisoned = {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.excludesFile",
+                "GIT_CONFIG_VALUE_0": str(exclude),
+            }
+            with patch.dict(os.environ, poisoned, clear=False):
+                baseline = vm.integrations.policy_snapshot(str(repo), head)
+                self.assertIsNotNone(baseline)
+                (repo / "auth.json").write_text("{}", encoding="utf-8")
+                self.assertNotEqual(
+                    vm.integrations.policy_snapshot(str(repo), head), baseline,
+                )
+                from omb_runner import verifiers
+                self.assertIn("secret.py", verifiers._collect_untracked_files(repo))
+                with patch.object(
+                    vm, "ensure_vm_running",
+                    side_effect=AssertionError("VM must not start"),
+                ) as start:
+                    with self.assertRaisesRegex(ValueError, "untracked input"):
+                        vm.run_remote_omb(
+                            self.cfg, ["review", "--repo", str(repo), "--base", "main"],
+                        )
+                start.assert_not_called()
+
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.excludesFile",
+                "GIT_CONFIG_VALUE_0": "/tmp/ambient",
+                "GIT_CONFIG_PARAMETERS": "'ignored'",
+                "GIT_CONFIG_SYSTEM": "/tmp/ambient-system",
+                "GIT_DIFF_OPTS": "--unified=0",
+            }
+            canonical = vm.integrations.review_patch_env(env)
+            self.assertEqual(canonical["PATH"], "/usr/bin:/bin")
+            self.assertEqual(canonical["GIT_CONFIG_GLOBAL"], os.devnull)
+            self.assertEqual(canonical["GIT_CONFIG_NOSYSTEM"], "1")
+            self.assertEqual(canonical["GIT_ATTR_NOSYSTEM"], "1")
+            self.assertEqual(canonical["LC_ALL"], "C")
+            for removed in (
+                "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_DIFF_OPTS",
+            ):
+                self.assertNotIn(removed, canonical)
+            self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+
+    def test_vm_preflight_rejects_missing_origin_and_untracked_symlink_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            git("remote", "remove", "origin")
+            with patch.object(
+                vm, "ensure_vm_running",
+                side_effect=AssertionError("VM must not start"),
+            ) as start:
+                with self.assertRaisesRegex(ValueError, "origin"):
+                    vm.run_remote_omb(
+                        self.cfg, ["review", "--repo", str(repo), "--base", "main"],
+                    )
+            start.assert_not_called()
+            with (patch.object(vm, "load_remote_config", return_value=self.cfg),
+                  patch.object(
+                      vm, "ensure_vm_running",
+                      side_effect=AssertionError("VM must not start"),
+                  ) as start):
+                with self.assertRaisesRegex(ValueError, "origin"):
+                    vm.main(["sync-repo", str(repo)])
+            start.assert_not_called()
+            git("remote", "add", "origin", "https://example.invalid/team/project.git")
+            (repo / "loop").symlink_to("loop")
+            with patch.object(
+                vm, "ensure_vm_running",
+                side_effect=AssertionError("VM must not start"),
+            ) as start:
+                with self.assertRaisesRegex(ValueError, "untracked input"):
+                    vm.run_remote_omb(
+                        self.cfg, ["review", "--repo", str(repo), "--base", "main"],
+                    )
+            start.assert_not_called()
+            target, _ = decide_dispatch(
+                ["review", "--repo", str(repo), "--base", "main"],
+                remote_cfg=self.cfg, local_db=root / "local.sqlite3",
+                mirror_db=root / "mirror.sqlite3", env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(target, "local")
+
+    def test_vm_preflight_stage_and_base_match_local_runner_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            policy = {
+                "verification_policy": {
+                    "version": 1, "merge_review_profile": "p",
+                    "stages": {
+                        "slice": {"test_commands": ["true"]},
+                        "pr": {"test_commands": ["true"]},
+                        "merge": {"test_commands": ["true"]},
+                    },
+                },
+            }
+            (repo / ".omb-runner.json").write_text(json.dumps(policy), encoding="utf-8")
+            git("add", ".omb-runner.json")
+            git("commit", "-qm", "policy")
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({
+                "project_id": "p", "project_root": str(repo), "goal": "g",
+                "tasks": [{"task_id": "T1", "goal": "g", "acceptance": ["a"],
+                           "required_tools": ["shell"], "write_paths": ["a.txt"],
+                           "verification": ["true"]}],
+            }), encoding="utf-8")
+            base_sha = git("rev-parse", "HEAD").decode().strip()
+            invalid = {
+                ("merge_stage_requires_review",): [
+                    "start", "--repo", str(repo), "--plan", str(plan),
+                    "--task-id", "T1", "--stage", "merge",
+                ],
+                ("review_base_required",): [
+                    "review", "--repo", str(repo),
+                ],
+                ("merge_requires_candidate_sha",): [
+                    "review", "--repo", str(repo), "--stage", "merge",
+                ],
+                ("review_base_required", "start"): [
+                    "start", "--repo", str(repo), "--plan", str(plan),
+                    "--task-id", "T1", "--stage", "pr",
+                ],
+                ("candidate_sha_requires_merge_stage",): [
+                    "review", "--repo", str(repo), "--stage", "pr",
+                    "--base", base_sha, "--candidate-sha", base_sha,
+                ],
+            }
+            for keys, argv in invalid.items():
+                with self.subTest(argv=argv):
+                    expected = keys[0]
+                    reason = vm._dispatch_blocker_reason(argv)
+                    self.assertIsNotNone(reason)
+                    self.assertIn(expected, reason)
+                    target, _ = decide_dispatch(
+                        argv, remote_cfg=self.cfg,
+                        local_db=root / "local.sqlite3",
+                        mirror_db=root / "mirror.sqlite3", env={},
+                        repo_has_remote_fn=lambda _: True,
+                    )
+                    self.assertEqual(target, "local")
+                    with patch.object(
+                        vm, "ensure_vm_running",
+                        side_effect=AssertionError("VM must not start"),
+                    ) as start:
+                        with self.assertRaisesRegex(ValueError, expected):
+                            vm.run_remote_omb(self.cfg, argv)
+                    start.assert_not_called()
+
+            (repo / "candidate.txt").write_text("candidate\n", encoding="utf-8")
+            git("add", "candidate.txt")
+            git("commit", "-qm", "candidate")
+            head = git("rev-parse", "HEAD").decode().strip()
+            valid_policy = dict(policy, branch_base_ref="main")
+            (repo / ".omb-runner.json").write_text(
+                json.dumps(valid_policy), encoding="utf-8",
+            )
+            git("commit", "-qam", "branch base profile")
+            # The candidate commit must match HEAD for main merge policy checks.
+            (repo / ".omb-runner.json").write_text(json.dumps(policy), encoding="utf-8")
+            git("commit", "-qam", "candidate policy")
+            head = git("rev-parse", "HEAD").decode().strip()
+            base_sha = git("rev-parse", "HEAD~1").decode().strip()
+            # Valid merge review and start PR with explicit base remain accepted.
+            merge_argv = [
+                "review", "--repo", str(repo), "--stage", "merge",
+                "--base", base_sha, "--candidate-sha", head,
+            ]
+            self.assertIsNone(vm._dispatch_blocker_reason(merge_argv))
+            (repo / ".omb-runner.json").write_text(
+                json.dumps(valid_policy), encoding="utf-8",
+            )
+            git("commit", "-qam", "restore branch base")
+            valid_review = ["review", "--repo", str(repo)]
+            valid_start = [
+                "start", "--repo", str(repo), "--plan", str(plan),
+                "--task-id", "T1", "--stage", "pr",
+            ]
+            self.assertIsNone(vm._dispatch_blocker_reason(valid_review))
+            self.assertIsNone(vm._dispatch_blocker_reason(valid_start))
+            for argv in (valid_review, valid_start):
+                target, _ = decide_dispatch(
+                    argv, remote_cfg=self.cfg,
+                    local_db=root / "local.sqlite3",
+                    mirror_db=root / "mirror.sqlite3", env={},
+                    repo_has_remote_fn=lambda _: True,
+                )
+                self.assertEqual(target, "vm")
+
     def test_admission_guard_rejects_fifo_lock_without_blocking(self):
         from dataclasses import replace
         self.assertTrue(hasattr(os, "mkfifo"))

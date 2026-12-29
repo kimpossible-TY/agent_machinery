@@ -104,7 +104,7 @@ def _collect_untracked_files(repo: Path) -> list[str]:
         ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
         capture_output=True,
         text=True,
-        env=_pkg().repo_profile.clean_git_env(),
+        env=_pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env()),
         timeout=30,
         check=False,
     )
@@ -846,7 +846,7 @@ def _create_isolated_worktree(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
         capture_output=True,
         text=True,
-        env=_pkg().repo_profile.clean_git_env(),
+        env=_pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env()),
         timeout=60,
         check=False,
     )
@@ -856,7 +856,7 @@ def _create_isolated_worktree(
     _pkg()._mirror_ignored_paths(repo_root, worktree_dir, list(copy_ignored_paths or []))
 
 def _cleanup_isolated_worktree(repo_root: Path, worktree_dir: Path) -> None:
-    git_env = _pkg().repo_profile.clean_git_env()
+    git_env = _pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env())
     subprocess.run(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree_dir)],
         capture_output=True,
