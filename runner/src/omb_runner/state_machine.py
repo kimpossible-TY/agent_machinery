@@ -571,22 +571,66 @@ def _start_run_impl(
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
-def _check_merge_checkout(repo: str, candidate_sha: str) -> bool:
+def _candidate_changed_gitlinks(repo: str, base_sha: str, candidate_sha: str) -> bool:
+    """True when candidate changes any root gitlink; fail closed on inspection error."""
+    try:
+        env = repo_profile.clean_git_env()
+
+        def links(revision):
+            output = subprocess.check_output(
+                ["git", "--no-optional-locks", "--no-replace-objects", "-C", repo,
+                 "ls-tree", "-r", "-z", "--full-tree", revision],
+                env=env, timeout=30, stderr=subprocess.DEVNULL,
+            )
+            entries = {}
+            for row in output.split(b"\0"):
+                if not row:
+                    continue
+                meta, sep, path = row.partition(b"\t")
+                if not sep:
+                    return None
+                mode, _kind, oid = meta.split()
+                if mode == b"160000":
+                    entries[path] = oid
+            return entries
+
+        base_links = links(base_sha)
+        candidate_links = links(candidate_sha)
+        return base_links is None or candidate_links is None or base_links != candidate_links
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+
+
+def _check_merge_checkout(
+    repo: str, candidate_sha: str, *, verify_gitlink_head: bool = True,
+) -> bool:
     proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", repo, "status", "--porcelain=v1", "--untracked-files=all"],
+        ["git", "--no-optional-locks", "--no-replace-objects", "-C", repo,
+         "status", "--porcelain=v1", "--untracked-files=all"],
         capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
     )
-    return proc.returncode == 0 and not proc.stdout and _policy_snapshot(repo, candidate_sha) is not None
+    return (
+        proc.returncode == 0 and not proc.stdout
+        and _policy_snapshot(repo, candidate_sha) is not None
+        and integrations.checkout_matches_revision(
+            repo, candidate_sha, verify_gitlink_head=verify_gitlink_head,
+        )
+    )
 
 
-def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str, *, vm=None) -> tuple[dict, dict]:
+def _merge_review_identity(
+    config, repo: str, base_sha: str, candidate_sha: str, *, vm=None,
+    verify_gitlink_head: bool | None = None,
+) -> tuple[dict, dict]:
     for name, sha in (("base", base_sha), ("candidate", candidate_sha)):
         if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
             raise RunnerError(f"merge_{name}_must_be_full_sha")
-    if not _check_merge_checkout(repo, candidate_sha):
+    if verify_gitlink_head is None:
+        verify_gitlink_head = _candidate_changed_gitlinks(repo, base_sha, candidate_sha)
+    if not _check_merge_checkout(repo, candidate_sha, verify_gitlink_head=verify_gitlink_head):
         raise RunnerError("merge_requires_exact_clean_candidate")
     proc = subprocess.run(
-        ["git", "-C", repo, "merge-base", "--is-ancestor", base_sha, candidate_sha],
+        ["git", "--no-replace-objects", "-C", repo, "merge-base", "--is-ancestor", base_sha, candidate_sha],
         capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
     )
     if proc.returncode != 0:
@@ -691,6 +735,7 @@ def _start_review_run_impl(
             raise RunnerError("merge_evidence_requires_base_policy_without_verifier_overrides")
         profile, merge_candidate = _merge_review_identity(
             config, target_repo, base_ref, candidate_sha, vm=vm_handoff.get("vm_inputs"),
+            verify_gitlink_head=True if preview_policy else None,
         )
         if head_sha != candidate_sha:
             raise RunnerError("merge_requires_exact_clean_candidate")
@@ -971,7 +1016,15 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
             context=ctx, now=now,
         )
-    if merge_candidate and not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"]):
+    merge_base_sha = (merge_candidate or {}).get("base_sha")
+    if merge_candidate and not _check_merge_checkout(
+        run["repo_root"], merge_candidate["candidate_sha"],
+        verify_gitlink_head=(
+            _candidate_changed_gitlinks(
+                run["repo_root"], merge_base_sha, merge_candidate["candidate_sha"],
+            ) if isinstance(merge_base_sha, str) else True
+        ),
+    ):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
             context=ctx, now=now,
@@ -2249,7 +2302,15 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             context=ctx, now=now,
         )
     merge = ctx.get("merge_candidate")
-    if merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
+    merge_base_sha = (merge or {}).get("base_sha")
+    if merge and not _check_merge_checkout(
+        run["repo_root"], merge["candidate_sha"],
+        verify_gitlink_head=(
+            _candidate_changed_gitlinks(
+                run["repo_root"], merge_base_sha, merge["candidate_sha"],
+            ) if isinstance(merge_base_sha, str) else True
+        ),
+    ):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="merge_candidate_changed",
         )

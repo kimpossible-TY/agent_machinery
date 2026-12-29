@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import selectors
 import time
@@ -84,18 +85,44 @@ def review_git_command(repo):
     ]
 
 
-@contextmanager
-def review_git_env(repo):
-    """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
-    env = repo_profile.clean_git_env()
+def _hidden_and_skipped_index_paths(repo, env):
     flags = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo, env=env, timeout=30)
     hidden = [row[2:] for row in flags.split(b"\0") if row[:1].islower()]
     skipped = [row[2:] for row in flags.split(b"\0") if row[:1].upper() == b"S"]
-    if skipped:
-        sparse = subprocess.run(["git", "config", "--bool", "core.sparseCheckout"], cwd=repo,
-                                env=env, capture_output=True, timeout=30)
-        if sparse.stdout.strip() == b"true":
-            skipped = [path for path in skipped if os.path.lexists(Path(repo) / os.fsdecode(path))]
+    return hidden, skipped
+
+
+def _sparse_checkout_omitted(repo, env, skipped):
+    if not skipped:
+        return []
+    sparse = subprocess.run(["git", "config", "--bool", "core.sparseCheckout"], cwd=repo,
+                            env=env, capture_output=True, timeout=30)
+    if sparse.returncode != 0 or sparse.stdout.strip() != b"true":
+        return []
+    return [path for path in skipped
+            if not os.path.lexists(Path(repo) / os.fsdecode(path))]
+
+
+def sparse_checkout_omitted_paths(repo: str) -> list[str]:
+    """Tracked paths intentionally absent from a sparse checkout worktree.
+
+    The single sparse-omission predicate shared by policy snapshots and VM
+    transfer screening; inspecting flags never changes the user's index or
+    sparse configuration.
+    """
+    env = repo_profile.clean_git_env()
+    _, skipped = _hidden_and_skipped_index_paths(repo, env)
+    return [os.fsdecode(path) for path in _sparse_checkout_omitted(repo, env, skipped)]
+
+
+@contextmanager
+def review_git_env(repo, *, include_sparse_omitted: bool = False):
+    """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
+    env = repo_profile.clean_git_env()
+    hidden, skipped = _hidden_and_skipped_index_paths(repo, env)
+    if not include_sparse_omitted:
+        omitted = set(_sparse_checkout_omitted(repo, env, skipped))
+        skipped = [path for path in skipped if path not in omitted]
     if not hidden and not skipped:
         yield env
         return
@@ -111,6 +138,126 @@ def review_git_env(repo):
                                 option, "-z", "--stdin"], input=b"\0".join(paths) + b"\0",
                                cwd=repo, env=env, check=True, timeout=30)
         yield env
+
+
+def checkout_matches_revision(
+    repo: str, revision: str, *, verify_gitlink_head: bool = True,
+) -> bool:
+    """True iff index and worktree exactly reproduce ``revision``'s tree.
+
+    Verifies every tracked entry's content through Git's clean/EOL filters,
+    plus its type (regular/symlink/gitlink) and executable bit directly from
+    the filesystem instead of relying only on ``git status``. Hidden
+    assume-unchanged/skip-worktree edits and sparse checkout omissions are
+    rejected, and nested gitlinks must be clean checkouts at the pinned
+    commit. With ``verify_gitlink_head=False`` an inherited gitlink whose
+    checkout is clean at its own HEAD is tolerated at admission time; the
+    final gate always re-checks the pinned commit. The user's index, sparse
+    configuration, and working paths are never modified.
+    """
+    try:
+        env = repo_profile.clean_git_env()
+
+        def git_bytes(*args):
+            return subprocess.check_output(
+                ["git", "--no-optional-locks", "--no-replace-objects", "-C", repo, *args],
+                env=env, timeout=30, stderr=subprocess.DEVNULL,
+            )
+
+        head = git_bytes("rev-parse", "--verify", "HEAD^{commit}").strip()
+        target = git_bytes("rev-parse", "--verify", f"{revision}^{{commit}}").strip()
+        if head != target:
+            return False
+
+        tree: dict[bytes, tuple[bytes, bytes]] = {}
+        for entry in git_bytes("ls-tree", "-r", "-z", "--full-tree", target).split(b"\0"):
+            if not entry:
+                continue
+            meta, sep, path = entry.partition(b"\t")
+            if not sep or not path:
+                return False
+            mode, kind, oid = meta.split()
+            if kind not in (b"blob", b"commit") or path in tree:
+                return False
+            tree[path] = (mode, oid)
+
+        index: dict[bytes, tuple[bytes, bytes]] = {}
+        for entry in git_bytes("ls-files", "--stage", "-z").split(b"\0"):
+            if not entry:
+                continue
+            meta, sep, path = entry.partition(b"\t")
+            if not sep or not path:
+                return False
+            mode, oid, stage = meta.split()
+            if stage != b"0" or path in index:
+                return False
+            index[path] = (mode, oid)
+        if index != tree:
+            return False
+        if git_bytes("ls-files", "--others", "--exclude-standard", "-z"):
+            return False
+
+        with review_git_env(repo, include_sparse_omitted=True) as raw_env:
+            diff_env = review_patch_env(raw_env)
+            diff_args = ["--raw", "-z", "--no-abbrev"]
+            if not verify_gitlink_head:
+                diff_args.append("--ignore-submodules=all")
+            diff_args.extend([target.decode("ascii"), "--"])
+            command = canonical_git_diff_cmd(repo, *diff_args)
+            proc = subprocess.run(
+                command, env=diff_env, capture_output=True, timeout=30, check=False,
+            )
+            if proc.returncode != 0 or proc.stdout:
+                return False
+
+        root = os.fsencode(repo)
+        verified_dirs: set[bytes] = set()
+
+        def parents_are_directories(path: bytes) -> bool:
+            parts = path.split(b"/")[:-1]
+            prefix = b""
+            for part in parts:
+                prefix = prefix + b"/" + part if prefix else part
+                if prefix in verified_dirs:
+                    continue
+                try:
+                    parent = os.lstat(os.path.join(root, prefix))
+                except OSError:
+                    return False
+                if not stat.S_ISDIR(parent.st_mode):
+                    return False
+                verified_dirs.add(prefix)
+            return True
+
+        for path, (mode, oid) in tree.items():
+            if not parents_are_directories(path):
+                return False
+            full = os.path.join(root, path)
+            try:
+                info = os.lstat(full)
+            except OSError:
+                return False
+            if mode == b"160000":
+                if not stat.S_ISDIR(info.st_mode):
+                    return False
+                sub_revision = oid.decode("ascii") if verify_gitlink_head else "HEAD"
+                if not checkout_matches_revision(
+                    os.fsdecode(full), sub_revision, verify_gitlink_head=True,
+                ):
+                    return False
+                continue
+            if mode == b"120000":
+                if not stat.S_ISLNK(info.st_mode):
+                    return False
+                continue
+            if mode not in (b"100644", b"100755") or not stat.S_ISREG(info.st_mode):
+                return False
+            if bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+                return False
+        return True
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return False
+
 
 
 def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limit=0, read_size=65536):
