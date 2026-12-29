@@ -1895,6 +1895,82 @@ class GuiPlanSourceLifecycleRegressionTests(unittest.TestCase):
             finally:
                 fixture["conn"].close()
 
+    def _approve_and_clear_deferred(self, fixture):
+        approved = self._approve_bound(fixture)
+        ctx = dict(approved["context"])
+        for record in (ctx.get("gui_background_handoffs") or {}).values():
+            if isinstance(record, dict):
+                record["deferred_cases"] = []
+                record["failed"] = False
+        ctx["gui_deferred_cases"] = []
+        store.commit_step(
+            fixture["conn"], fixture["run_id"], next_state="VERIFYING",
+            reason="fixture_clear_deferred", context=ctx,
+            current_sha=approved["current_sha"], now=1000)
+        return store.load_run(fixture["conn"], fixture["run_id"])
+
+    def _alter_bound_plan_valid_json(self, fixture):
+        bound = Path(fixture["handoff"]["acceptance_plan_path"])
+        data = json.loads(bound.read_text(encoding="utf-8"))
+        data["cases"] = data["cases"][:1]
+        bound.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def test_approval_of_altered_or_missing_source_or_bound_fails_closed_before_live(self):
+        mutations = (
+            ("source_altered_valid_json", lambda f: _design_plan(
+                f["plan"], ["c1", "c2", "c3"])),
+            ("source_missing", lambda f: f["plan"].unlink()),
+            ("bound_altered_valid_json", self._alter_bound_plan_valid_json),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                runner = _FakeGuiRunner()
+                fixture = _bound_approval_fixture(
+                    root, runner, run_id=f"r-approval-invalid-{name}")
+                try:
+                    mutate(fixture)
+                    approved = self._approve_and_clear_deferred(fixture)
+                    self._pass_all(runner)
+                    calls_before = len(runner.calls)
+                    _, outcome, _ = _exercise_gui_verify_db(
+                        root, fixture["conn"], fixture["cfg"], fixture["run"],
+                        approved["context"], fixture["live_spec"], runner)
+                    self.assertEqual(outcome, "done")
+                    result = approved["context"]["verification_results"]["gui-live"]
+                    self.assertEqual(result["verdict"], "blocked")
+                    self.assertEqual(len(runner.calls), calls_before)
+                finally:
+                    fixture["conn"].close()
+
+    def test_altered_or_missing_source_or_bound_after_approval_fails_closed_on_resume(self):
+        mutations = (
+            ("source_altered_valid_json", lambda f: _design_plan(
+                f["plan"], ["c1", "c2", "c3"])),
+            ("source_missing", lambda f: f["plan"].unlink()),
+            ("bound_altered_valid_json", self._alter_bound_plan_valid_json),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                runner = _FakeGuiRunner()
+                fixture = _bound_approval_fixture(
+                    root, runner, run_id=f"r-resume-invalid-{name}")
+                try:
+                    approved = self._approve_and_clear_deferred(fixture)
+                    mutate(fixture)
+                    self._pass_all(runner)
+                    calls_before = len(runner.calls)
+                    _, outcome, _ = _exercise_gui_verify_db(
+                        root, fixture["conn"], fixture["cfg"], fixture["run"],
+                        approved["context"], fixture["live_spec"], runner)
+                    self.assertEqual(outcome, "done")
+                    result = approved["context"]["verification_results"]["gui-live"]
+                    self.assertEqual(result["verdict"], "blocked")
+                    self.assertEqual(len(runner.calls), calls_before)
+                finally:
+                    fixture["conn"].close()
+
     def test_fix_loop_fails_closed_on_altered_or_missing_approved_binding(self):
         mutations = (
             ("bound_altered", lambda f: Path(

@@ -33,6 +33,13 @@ def _run_gui_external(
     spec: dict,
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     role = spec["role"]
+    approved_plan_error = _validate_approved_plan_origin(
+        ctx, approval_path=ctx.get("acceptance_plan_path"),
+        current_sha=run["current_sha"])
+    if approved_plan_error:
+        return _pkg()._blocked_plan_result(
+            ctx, role, run,
+            [f"gui_approved_plan_identity_invalid:{approved_plan_error}"])
     if ctx.get("merge_candidate") and spec.get("required", True):
         # Only the independent, base-scoped check can satisfy an external merge role.
         check = ctx.get("merge_gui", {}).get(role)
@@ -1142,6 +1149,47 @@ def record_approved_plan_path(ctx, approval_path, *, current_sha):
         ctx[_APPROVED_PLAN_ORIGIN_KEY] = origin
 
 
+def _validate_approved_plan_origin(ctx, *, approval_path, current_sha):
+    """Revalidate a recorded approval before any GUI plan use or live resume."""
+    origin = (ctx or {}).get(_APPROVED_PLAN_ORIGIN_KEY)
+    if not isinstance(origin, dict):
+        return None
+    if origin.get("status") != "bound":
+        reason = origin.get("reason")
+        return reason if _nonempty_str(reason) else "invalid_bound_plan_identity"
+    source = origin.get("source")
+    source_digest = origin.get("source_digest")
+    bound_path = origin.get("bound_path")
+    bound_digest = origin.get("bound_digest")
+    bound_sha = origin.get("bound_sha")
+    if not (
+        _nonempty_str(source)
+        and _nonempty_str(source_digest)
+        and _nonempty_str(bound_path)
+        and _nonempty_str(bound_digest)
+        and _nonempty_str(bound_sha)
+    ):
+        return "incomplete_approved_bound_identity"
+    if not _nonempty_str(approval_path) or not _same_path(approval_path, bound_path):
+        return "altered_approved_plan_path"
+    if not _nonempty_str(current_sha) or bound_sha != current_sha:
+        return "stale_approved_bound_sha"
+    fresh = _approved_plan_origin(
+        ctx, approval_path, current_sha=current_sha)
+    if not isinstance(fresh, dict) or fresh.get("status") != "bound":
+        reason = fresh.get("reason") if isinstance(fresh, dict) else None
+        return reason if _nonempty_str(reason) else "unconfirmed_approved_plan_identity"
+    if not (
+        _same_path(fresh.get("source"), source)
+        and fresh.get("source_digest") == source_digest
+        and _same_path(fresh.get("bound_path"), bound_path)
+        and fresh.get("bound_digest") == bound_digest
+        and fresh.get("bound_sha") == bound_sha
+    ):
+        return "altered_approved_plan_provenance"
+    return None
+
+
 def restore_fix_loop_plan_source(ctx):
     """Restore the original plan source for a bound handoff approved as-is.
 
@@ -1418,6 +1466,25 @@ def _run_gui_verify(
     except (ValueError, OSError):
         profile = None
     gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}
+
+    approved_plan_error = _validate_approved_plan_origin(
+        ctx, approval_path=ctx.get("acceptance_plan_path"),
+        current_sha=run["current_sha"])
+    if approved_plan_error:
+        findings = [f"gui_approved_plan_identity_invalid:{approved_plan_error}"]
+        try:
+            resolved_for_findings = _pkg()._resolve_gui_plan_source(
+                repo_root, ctx, spec, gui_cfg)
+        except ValueError:
+            resolved_for_findings = None
+        mismatch_view = _live_handoff_view(
+            ctx, spec, plan_src=resolved_for_findings, repo_root=repo_root,
+            gui_cfg=gui_cfg, current_sha=run["current_sha"])
+        mismatch_deferred = mismatch_view.get("mismatch_deferred") or []
+        if mismatch_deferred:
+            deferred = ",".join(str(cid) for cid in mismatch_deferred)
+            findings.append(f"gui_deferred_cases_plan_mismatch:{deferred}")
+        return _pkg()._blocked_plan_result(ctx, role, run, findings)
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already found a product failure, skip live screen interruption so FIX_LOOP/GATING runs immediately.
     if mode == "live" and ctx.get("gui_background_failed"):

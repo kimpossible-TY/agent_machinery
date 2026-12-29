@@ -3117,14 +3117,27 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 4. Run acceptance-check if acceptance plan is attached
     if ctx.get("acceptance_plan_path"):
-        rc_ac, ac_out, err_ac = integrations.acceptance_check(
-            config,
-            ctx["acceptance_plan_path"],
-            ctx.get("acceptance_results_path"),
-        )
-        gate_checks["acceptance_check"] = ac_out or {"error": err_ac[:300]}
-        if rc_ac != 0:
-            failures.append({"gate": "acceptance_check", "reason": "acceptance_check_failed"})
+        approved_plan_error = verifiers.gui._validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=cur_sha)
+        if approved_plan_error:
+            gate_checks["acceptance_check"] = {
+                "error": f"gui_approved_plan_identity_invalid:{approved_plan_error}",
+            }
+            failures.append({
+                "gate": "acceptance_check",
+                "reason": "gui_approved_plan_identity_invalid",
+                "detail": approved_plan_error,
+            })
+        else:
+            rc_ac, ac_out, err_ac = integrations.acceptance_check(
+                config,
+                ctx["acceptance_plan_path"],
+                ctx.get("acceptance_results_path"),
+            )
+            gate_checks["acceptance_check"] = ac_out or {"error": err_ac[:300]}
+            if rc_ac != 0:
+                failures.append({"gate": "acceptance_check", "reason": "acceptance_check_failed"})
 
     # 5. Run pm-packet check if handoff & selector results are attached
     if ctx.get("handoff_path") and ctx.get("selector_results_path"):
