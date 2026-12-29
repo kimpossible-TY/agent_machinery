@@ -1,6 +1,6 @@
 """Process-isolated CLI runner with timeout group kill, 429/auth classification, and output validation."""
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes
 from dataclasses import replace
 import fcntl
@@ -284,16 +284,53 @@ def _log_review_deadline(stream: BinaryIO, event: str, **details) -> None:
 EGM_EXPORT_LIMIT = 8 * 1024 * 1024
 
 
-def _export_completed_jobs(progress, config, cmd, env):
+def _prepare_export_ticket(slot) -> bool:
+    """Release a finished CLI group before reusing its still-active ticket."""
+    key = getattr(slot, "key", None)
+    root = getattr(slot, "root", None)
+    if key is None or root is None:
+        return True
+    try:
+        with closing(capacity.connect(root)) as db, capacity.transaction(db):
+            row = db.execute(
+                "SELECT pid,owner,active FROM tickets WHERE id=?", (key,),
+            ).fetchone()
+            pid = os.getpid()
+            if (
+                not row or not row["active"] or row["pid"] != pid
+                or row["owner"] != capacity.owner(pid)
+            ):
+                return False
+            group = db.execute(
+                "SELECT pgid,boot FROM cli_groups WHERE ticket=?", (key,),
+            ).fetchone()
+            if group is None:
+                return True
+            if capacity.group_alive(db, key):
+                return False
+            db.execute("DELETE FROM cli_groups WHERE ticket=?", (key,))
+            return True
+    except Exception:
+        return False
+
+
+def _export_completed_jobs(progress, config, cmd, env, slot=None):
     # OpenCode run omits synthetic completion events. Keep the standalone
     # session export private and bound both the process and the JSON input.
     sid = progress.raw_session_id
     if not sid or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", sid):
         return set()
     try:
+        if not _prepare_export_ticket(slot):
+            return set()
+        export_argv = _build_spawn_argv(
+            [config.opencode_bin, "session", "export", "--standalone", sid],
+            config.subprocess_nice,
+        )
+        spawn_argv = slot.command(export_argv) if slot is not None else export_argv
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(
-                [config.opencode_bin, "session", "export", "--standalone", sid],
+                spawn_argv,
                 cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
                 stderr=subprocess.DEVNULL, start_new_session=True,
             ) as proc:
@@ -806,7 +843,7 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 or progress is None
                 or not progress.raw_report_message_id
                 or not required.issubset(progress.launched_titles())
-                or not required.issubset(_export_completed_jobs(progress, config, cmd, env))
+                or not required.issubset(_export_completed_jobs(progress, config, cmd, env, slot))
             ):
                 return CliResult(
                     status="invalid_output", exit_code=exit_code, session_id=session_id,

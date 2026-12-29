@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import shutil
@@ -82,6 +83,38 @@ class StreamLaws(IsolatedRunnerTestCase):
                 with self.subTest(path=path), limit:
                     progress = read_review_progress(self.log, final=True)
                     self.assertEqual(progress.report if progress.report_is_current else None, expected)
+
+    def test_export_completed_jobs_uses_slot_command_and_nice(self):
+        from omb_runner import capacity
+        from omb_runner.adapters.opencode import OpenCodeReviewProgress
+        from omb_runner.cli_runner import _export_completed_jobs
+
+        binary = self.root / "mock-export"
+        binary.write_text(
+            f"#!{sys.executable} -B\nprint('{{}}')\n"
+        )
+        binary.chmod(0o755)
+        config = RunnerConfig(state_dir=self.root / "state", opencode_bin=str(binary),
+                              subprocess_nice=10, block_on_critical_memory_pressure=False)
+
+        class Slot(capacity.Ticket):
+            def __init__(self):
+                self.key = None
+                self.calls = []
+
+            def command(self, argv):
+                self.calls.append(list(argv))
+                return super().command(argv)
+
+        slot = Slot()
+        progress = OpenCodeReviewProgress(session_id="parent")
+        cmd = SimpleNamespace(cwd=str(self.root))
+        self.assertEqual(_export_completed_jobs(progress, config, cmd, {}, slot), set())
+        self.assertEqual(len(slot.calls), 1)
+        expected = ["/usr/bin/nice", "-n", "10"] if (
+            Path("/usr/bin/nice").is_file() and os.access("/usr/bin/nice", os.X_OK)
+        ) else []
+        self.assertEqual(slot.calls[0][:len(expected) + 1], [*expected, str(binary)])
 
     def test_verifier_log_paths_distinguish_lone_surrogates(self):
         binary = self.root / "mock-verifier"
