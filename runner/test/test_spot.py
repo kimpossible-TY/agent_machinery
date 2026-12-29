@@ -1583,10 +1583,70 @@ class SpotTests(IsolatedRunnerTestCase):
         (self.repo / "notes").mkdir()
         self.check_new_file_policy("notes", "notes/new.py", "**/notes/")
 
+    def test_tracked_file_replaced_by_directory_plans_rule_before_spot_worker(self):
+        file = self.repo / "notes"
+        file.write_text("tracked file\n")
+        self.git("add", "notes")
+        self.git("commit", "-qm", "Track notes as file")
+        self.check_new_file_policy("notes", "notes/new.py", "notes/new.py", replace_file=True)
+
     def test_missing_directory_scope_plans_nested_wildcard_rule_before_spot_worker(self):
         self.check_new_file_policy("runner/new", "runner/new/spot/new.py", "runner/**/spot/")
 
-    def check_new_file_policy(self, scope, new_path, pattern, *, existing=None):
+    def test_non_spot_worker_skips_potential_policy_ls_tree_calls(self):
+        from omb_runner.adapters import CliResult
+        from test_state_machine import _seed_readiness
+
+        (self.repo / "scope.py").write_text("# initial\n")
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "agy-neon-high",
+                "stages": {
+                    "slice": {"test_commands": ["git diff --check"]},
+                    "pr": {"test_commands": ["git diff --check"]},
+                    "merge": {"test_commands": ["git diff --check"]},
+                },
+            }
+        }))
+        self.git("add", ".")
+        self.git("commit", "-qm", "Add non-spot fixture")
+        self.sha = self.git("rev-parse", "HEAD")
+        task = dict(task_id="T1", title="Edit scope", goal="Update scope",
+                    acceptance=["Updated"], write_paths=["scope.py"], read_paths=[],
+                    resources=[], required_tools=["repository", "shell"], environment="local",
+                    role="worker", requested_profile="agy-neon-high",
+                    depends_on=[], verification=["git diff --check"])
+        plan = self.home / "plan-nonspot.json"
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="nonspot-test", project_root=str(self.repo),
+                                        goal="Test no spot ls-tree", tasks=[task])))
+        readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+
+        def coder(request, config):
+            (self.repo / "scope.py").write_text("# updated\n")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["scope.py"],
+                                 "commit_sha": None, "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        out = io.StringIO()
+        with (redirect_stdout(out),
+              patch.object(state_machine, "run_cli", side_effect=coder),
+              patch.object(state_machine, "_potential_policy_commands",
+                           side_effect=AssertionError("unexpected _potential_policy_commands call"))):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--stage", "slice", "--authorize", "--run-id", "nonspotrun",
+            ], now_fn=lambda: 1000)
+        done = json.loads(out.getvalue())
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+
+    def check_new_file_policy(self, scope, new_path, pattern, *, existing=None, replace_file=False):
         from omb_runner.adapters import CliResult
         from test_state_machine import _seed_readiness
 
@@ -1637,6 +1697,8 @@ class SpotTests(IsolatedRunnerTestCase):
 
         def coder(request, config):
             prompts.append(request.prompt)
+            if replace_file:
+                self.git("rm", "-q", scope)
             file = self.repo / new_path
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("# added\n")
@@ -2281,6 +2343,11 @@ class SpotTests(IsolatedRunnerTestCase):
             f"A e2-standard-8 VM instance with 1 persistent disk is currently unavailable in the {C} zone.",
             f"A e2-standard-8 VM instance with 2 persistent disks and\n1 local SSD is currently\n"
             f"unavailable in the {C} zone.",
+            f"An e2-standard-8 VM instance is currently unavailable in the {C} zone, because of high demand.",
+            f"A e2-standard-8 VM instance with 1 persistent disk is currently unavailable in the {C} zone "
+            f"because of insufficient capacity.",
+            f"A e2-standard-8 VM instance is currently\nunavailable in the 'projects/test-01/zones/{C}' zone,\n"
+            f"because of a temporary stockout.",
             f"The zone '{C}' does not have enough resources available to fulfill the request.",
         ]
         for msg in messages:
@@ -2289,10 +2356,14 @@ class SpotTests(IsolatedRunnerTestCase):
                 self.cloud.checks.clear()
                 self.cloud.fail[C, "create"] = msg
                 self.assertEqual(self.batch(CHECK)[0]["zone"], A)
+                with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM charges WHERE settled=0").fetchone()[0], 0)
         documented = messages[2]
         non_capacity = [
             documented.replace(C, A),
             documented.replace("e2-standard-8", "e2-standard-16"),
+            messages[4].replace(C, A),
+            messages[5].replace("e2-standard-8", "e2-standard-16"),
             f"Required 'compute.instances.create' permission in {C} for an e2-standard-8 VM instance.",
             f"An e2-standard-8 VM instance in the {C} zone failed to start for an unknown reason.",
         ]

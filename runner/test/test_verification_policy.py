@@ -57,6 +57,49 @@ class VerificationPolicyTest(IsolatedRunnerTestCase):
             with self.subTest(path=path, pattern=pattern):
                 self.assertTrue(match_posix_glob(path, [pattern]))
 
+    def test_directory_globs_do_not_classify_files_as_documentation(self):
+        for path, pattern in (
+            ("docs_builder.py", "docs*/"),
+            ("a/docs_builder.py", "**/docs*/"),
+            ("docs_builder.py", "**/docs*/"),
+            ("docs", "docs/"),
+            (".env", ".*/"),
+            ("docs1", "docs[0-9]/"),
+            ("a/b", "a/**/b/"),
+        ):
+            with self.subTest(file=path, pattern=pattern):
+                self.assertFalse(match_posix_glob(path, [pattern]))
+        for path, pattern in (
+            ("docs_v2/guide.md", "docs*/"),
+            ("a/docs_v2/guide.md", "**/docs*/"),
+            ("docs/guide.md", "docs/"),
+            ("docs1/guide.md", "docs[0-9]/"),
+            ("a/b/guide.md", "a/**/b/"),
+        ):
+            with self.subTest(child=path, pattern=pattern):
+                self.assertTrue(match_posix_glob(path, [pattern]))
+        for directory, pattern in (
+            ("docs_v2", "docs*/"),
+            ("docs", "docs/"),
+            ("docs1", "docs[0-9]/"),
+            ("a/b", "a/**/b/"),
+        ):
+            with self.subTest(directory=directory, pattern=pattern):
+                self.assertTrue(may_match_posix_glob_under(directory, [pattern]))
+
+        policy = make_policy()
+        policy["documentation_paths"] = ["docs*/", "docs/"]
+        policy["stages"]["merge"]["documentation_test_commands"] = ["check-links"]
+        for changed in (["docs_builder.py"], ["docs"]):
+            with self.subTest(changed=changed):
+                plan = build_plan(policy, stage="merge", changed_paths=changed)
+                self.assertEqual(plan["test_commands"], ["full-regression"])
+                self.assertNotIn("documentation_only", plan["reasons"])
+                self.assertEqual(
+                    [(spec["role"], spec["strategy"], spec["required"]) for spec in plan["verification_specs"]],
+                    [("code-reviewer", "code-review-deep", True)],
+                )
+
     def test_write_directory_rules_normalize_posix_paths(self):
         policy = make_policy()
         policy["stages"]["pr"]["rules"][1]["when_paths"] = ["runner/foo.py"]

@@ -136,6 +136,28 @@ class PolicyEntryPointTests(IsolatedRunnerTestCase):
                     self.assertEqual(result["status"], "error")
                     self.assertEqual(result["error"], f"malformed_verification:{reason}")
 
+    def test_start_preview_rejects_invalid_write_paths(self):
+        plan = json.loads(self.plan.read_text())
+        cases = (
+            (None, "malformed_lease_inputs:write_paths:not_a_list"),
+            ("src/core.py", "malformed_lease_inputs:write_paths:not_a_list"),
+            ([""], "malformed_lease_inputs:write_paths:item[0]"),
+            (["   "], "malformed_lease_inputs:write_paths:item[0]"),
+            ([None], "malformed_lease_inputs:write_paths:item[0]"),
+            (["src\0core.py"], "malformed_lease_inputs:write_paths:item[0]"),
+            (["/etc/passwd"], "write_paths must contain repository-relative paths"),
+            (["../outside"], "write_paths must contain repository-relative paths"),
+            (["src/../outside"], "write_paths must contain repository-relative paths"),
+        )
+        for value, expected_error in cases:
+            with self.subTest(write_paths=value):
+                plan["tasks"][0]["write_paths"] = value
+                self.plan.write_text(json.dumps(plan))
+                rc, result = self.preview("start", "--plan", str(self.plan), "--task-id", "T1")
+                self.assertEqual(rc, 2, result)
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["error"], expected_error)
+
     def test_start_defers_directory_scope_verifier_conflicts_until_actual_diff(self):
         stages = self.profile["verification_policy"]["stages"]
         rules = [

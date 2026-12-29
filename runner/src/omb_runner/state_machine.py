@@ -194,23 +194,26 @@ def _git_ls_tree_entry(repo: str, revision: str, rel_path: str) -> bytes:
 def _expand_write_scope_paths(
     repo: str, base_sha: str, write_paths: list[str],
 ) -> tuple[list[str] | None, list[str]]:
-    """Use the base tree for tracked paths and keep scopes where new descendants can appear."""
+    """Use the base tree for tracked paths and keep every scope where descendants can appear."""
+    normalized: list[str] = []
+    for raw in write_paths:
+        if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+            raise ValueError("write_paths must contain repository-relative paths")
+        path = PurePosixPath(raw)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("write_paths must contain repository-relative paths")
+        normalized.append(path.as_posix())
     expanded: dict[str, None] = {}
     directories: dict[str, None] = {}
-    for raw in write_paths:
-        wp = PurePosixPath(raw).as_posix()
+    for wp in normalized:
         try:
             info = b"" if wp == "." else _git_ls_tree_entry(repo, base_sha, wp)
             is_tree = wp == "." or info.startswith(b"040000 tree ")
+            directories[wp] = None
             if not is_tree:
-                if not info:
-                    path = Path(repo) / wp
-                    if not path.is_symlink():
-                        if path.is_dir():
-                            directories[wp] = None
-                            continue
-                        if not path.exists():
-                            directories[wp] = None
+                path = Path(repo) / wp
+                if not info and not path.is_symlink() and path.is_dir():
+                    continue
                 expanded[wp] = None
                 continue
             args = ["ls-tree", "-r", "--name-only", "-z", base_sha]
@@ -219,7 +222,6 @@ def _expand_write_scope_paths(
             out = _candidate_git(repo, *args)
         except (OSError, subprocess.SubprocessError):
             return None, []
-        directories[wp] = None
         expanded.update(dict.fromkeys(os.fsdecode(entry) for entry in out.split(b"\0") if entry))
     return list(expanded), list(directories)
 
@@ -234,7 +236,7 @@ def _potential_policy_commands(run: dict, ctx: dict, task: dict) -> list[str]:
     actions = (policy.get("stages") or {}).get(stage)
     if not isinstance(actions, dict):
         return []
-    write_paths = [p for p in (task.get("write_paths") or []) if isinstance(p, str) and p.strip()]
+    write_paths, _ = lease_lists(task)
     if not write_paths:
         return []
     base_sha = _policy_base_sha(run, ctx)
@@ -653,7 +655,8 @@ def start_run(
             if not resolved_review_base_sha:
                 raise RunnerError(f"invalid_review_base:{clean_review_base}")
         policy_base_sha = resolved_review_base_sha or base_sha
-        paths, directories = _expand_write_scope_paths(target_repo, policy_base_sha, task.get("write_paths", []))
+        write_paths, _ = lease_lists(task)
+        paths, directories = _expand_write_scope_paths(target_repo, policy_base_sha, write_paths)
         if stage == "pr" and paths is not None:
             branch_paths = _policy_paths(target_repo, policy_base_sha)
             paths = [*paths, *branch_paths] if branch_paths is not None else None
@@ -1897,13 +1900,15 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
     except (ValueError, OSError):
         exec_profile = None
-    try:
-        spot_requires_commit = spot.requires_clean_candidate(run["repo_root"], ctx, [
-            *verification_commands(task), *(ctx.get("verification_plan") or {}).get("test_commands", []),
-            *_potential_policy_commands(run, ctx, task),
-        ])
-    except spot.Unavailable as exc:
-        return _spot_interrupted(conn, run, ctx, exc, now_fn)
+    spot_requires_commit = False
+    if ctx.get("spot_checks"):
+        try:
+            spot_requires_commit = spot.requires_clean_candidate(run["repo_root"], ctx, [
+                *verification_commands(task), *(ctx.get("verification_plan") or {}).get("test_commands", []),
+                *_potential_policy_commands(run, ctx, task),
+            ])
+        except spot.Unavailable as exc:
+            return _spot_interrupted(conn, run, ctx, exc, now_fn)
     effective_require_clean_commit = bool(ctx.get("require_clean_commit")) or bool(
         (exec_profile or {}).get("require_clean_commit")
     ) or spot_requires_commit

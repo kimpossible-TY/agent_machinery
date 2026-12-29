@@ -234,7 +234,7 @@ def _create_capacity_error(error, diagnostic, zone, resource_zone):
         re.search(rf"The zone '{zone_ref}' does not have enough resources available\b", diagnostic)
         or re.search(
             rf"\bAn? '?{re.escape(MACHINE_TYPE)}'? VM instance(?: with [^.!?;]+?)?"
-            rf" is currently unavailable in the '?{zone_ref}'? zone(?:\.|$)",
+            rf" is currently unavailable in the '?{zone_ref}'? zone(?:,? because of\b|\.|$)",
             diagnostic,
         )
     )
