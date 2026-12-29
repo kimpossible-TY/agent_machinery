@@ -19,14 +19,16 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.db = self.root / 'state/runner.sqlite3'
+        self.state = self.root / 'state'
+        self.db = self.state / 'runner.sqlite3'
         self.item = 'reader-studio'
         self.cli('register', '--id', self.item, '--project', 'Lagrangian', '--title', 'Reader Studio',
                  '--acceptance', 'Current candidate passes review and GUI', '--candidate-sha', A,
                  '--require-role', 'code', '--require-role', 'gui')
 
     def cli(self, *args):
-        raw = subprocess.check_output([RUNNER, '--db', self.db, 'work-item', *args, '--json'])
+        raw = subprocess.check_output([RUNNER, '--state-dir', str(self.state), '--db', str(self.db),
+                                       'work-item', *args, '--json'])
         return json.loads(raw)
 
     def run_for(self, run, sha):
@@ -91,6 +93,25 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         self.result('new', 'code', A)
         goal = self.cli('status', '--id', self.item)
         self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'new'})
+
+    def test_temp_admission_lock_gates_writes_but_not_reads(self):
+        lock = self.state / "locks" / "admission.lock"
+        self.assertTrue(lock.is_file())
+        self.assertFalse(lock.is_symlink())
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_bytes()
+        lock.write_bytes(boot_id)
+        self.assertEqual(self.cli("status", "--id", self.item)["work_item_id"], self.item)
+        self.assertEqual(lock.read_bytes(), boot_id)
+        rejected = subprocess.run(
+            [RUNNER, "--state-dir", str(self.state), "--db", str(self.db),
+             "work-item", "register", "--id", "blocked", "--project", "Lagrangian",
+             "--title", "Blocked", "--acceptance", "Rejected", "--candidate-sha", A,
+             "--require-role", "code", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertEqual(json.loads(rejected.stdout)["error"], "vm_shutdown_pending")
+        self.assertEqual(lock.read_bytes(), boot_id)
 
     def test_attach_old_writer_replays_exact_candidate_once(self):
         with closing(store.connect(self.db)) as conn:
