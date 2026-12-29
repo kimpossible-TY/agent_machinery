@@ -170,6 +170,99 @@ def _prepare_bound_acceptance_plan(
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
+def _path_signature(path: Path) -> tuple | None:
+    try:
+        if not path.is_file():
+            return None
+        st = path.stat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, digest)
+
+
+def _snapshot_files(root: Path) -> dict[str, tuple]:
+    snapshot: dict[str, tuple] = {}
+    if not root.is_dir():
+        return snapshot
+    try:
+        candidates = sorted(root.rglob("*"))
+    except OSError:
+        return snapshot
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            resolved = str(path.resolve())
+        except OSError:
+            continue
+        signature = _path_signature(path)
+        if signature is not None:
+            snapshot[resolved] = signature
+    return snapshot
+
+
+def _snapshot_gui_artifacts(reports_dir: Path) -> dict[str, tuple]:
+    return _snapshot_files(reports_dir / "gui-artifacts")
+
+
+def _is_fresh_artifact(before: dict[str, tuple], path: Path) -> bool:
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        return False
+    signature = _path_signature(path)
+    return signature is not None and before.get(resolved) != signature
+
+
+def _set_aside_previous_output(path: Path, attempt: int) -> Path | None:
+    """Move an older attempt's canonical output aside without deleting it."""
+    if not path.is_file():
+        return None
+    target = path.with_name(f"{path.stem}.attempt-{attempt}.previous{path.suffix}")
+    serial = 1
+    while target.exists():
+        target = path.with_name(f"{path.stem}.attempt-{attempt}.previous-{serial}{path.suffix}")
+        serial += 1
+    path.rename(target)
+    return target
+
+
+def _verify_fresh_gui_evidence_files(
+    cases: list[dict],
+    artifacts_dir: Path,
+    before: dict[str, tuple],
+) -> list[str]:
+    """Reject screenshot/log references that predate this verifier attempt."""
+    errors: list[str] = []
+    artifacts_root = artifacts_dir.parent.resolve()
+    for row in cases:
+        if not isinstance(row, dict) or row.get("status") != "passed":
+            continue
+        cid = str(row.get("id") or "unknown")
+        for ref in row.get("evidence") or []:
+            if not isinstance(ref, str) or not ref.strip():
+                continue
+            ref_s = ref.strip()
+            low = ref_s.lower()
+            is_abs = ref_s.startswith("/")
+            is_img = low.endswith(_IMAGE_EXTS)
+            if not (is_abs or is_img):
+                continue
+            candidate = Path(ref_s) if is_abs else (artifacts_dir / ref_s)
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(artifacts_root):
+                    continue
+                if not candidate.is_file():
+                    continue
+            except OSError:
+                continue
+            if not _is_fresh_artifact(before, candidate):
+                errors.append(f"stale_gui_evidence_file:{cid}:{ref_s}")
+    return errors
+
+
 def capture_digest(rows, artifacts_dir):
     """Bind GUI screenshots and non-GUI evidence files to the verified results."""
     digest = hashlib.sha256()
@@ -658,29 +751,37 @@ def _run_gui_verify(
 
     before_snap = _pkg()._snapshot_worktree_files(repo_root)
     frontmost_before = _pkg().gui_backends.probe_frontmost_app()
+    artifacts_before = _snapshot_gui_artifacts(reports_dir)
+    previous_tier_results = _set_aside_previous_output(tier_results_path, attempt)
+    tier_written = False
 
     started_at = int(now_fn())
-    res = _pkg().run_cli(
-        CliRequest(
-            run_id=run_id,
-            step_name=step_name,
-            repo_root=str(repo_root),
-            executor=cand["executor"],
-            model=cand["model"],
-            effort=cand.get("effort"),
-            prompt=prompt,
-            resume_session_id=None,
-            output_schema_path=str(config.verifier_schema_path),
-            timeout_sec=config.default_gui_timeout_sec,
-            read_only=False,
-            log_dir=str(logs_dir),
-            attempt=attempt,
-            result_kind="verifier",
-            quota_group=cand.get("quota_group"),
-            env_overrides=tuple(env_pairs),
-        ),
-        config,
-    )
+    try:
+        res = _pkg().run_cli(
+            CliRequest(
+                run_id=run_id,
+                step_name=step_name,
+                repo_root=str(repo_root),
+                executor=cand["executor"],
+                model=cand["model"],
+                effort=cand.get("effort"),
+                prompt=prompt,
+                resume_session_id=None,
+                output_schema_path=str(config.verifier_schema_path),
+                timeout_sec=config.default_gui_timeout_sec,
+                read_only=False,
+                log_dir=str(logs_dir),
+                attempt=attempt,
+                result_kind="verifier",
+                quota_group=cand.get("quota_group"),
+                env_overrides=tuple(env_pairs),
+            ),
+            config,
+        )
+        tier_written = tier_results_path.is_file()
+    finally:
+        if not tier_results_path.exists() and previous_tier_results is not None:
+            previous_tier_results.replace(tier_results_path)
     finished_at = int(now_fn())
     frontmost_after = _pkg().gui_backends.probe_frontmost_app()
     after_snap = _pkg()._snapshot_worktree_files(repo_root)
@@ -762,8 +863,15 @@ def _run_gui_verify(
         )
     )
 
+    unified_written = False
     if bound_plan_path and bound_plan:
-        if tier_results_path.is_file():
+        if not tier_written or not tier_results_path.is_file():
+            if previous_tier_results is not None:
+                findings.append(f"gui_acceptance_results_missing_or_stale:{tier_results_path}")
+            else:
+                findings.append(f"gui_acceptance_results_missing:{tier_results_path}")
+            hard_unverified = True
+        else:
             try:
                 loaded_tier = json.loads(tier_results_path.read_text(encoding="utf-8"))
                 if isinstance(loaded_tier, dict):
@@ -771,9 +879,6 @@ def _run_gui_verify(
             except (OSError, ValueError) as exc:
                 findings.append(f"gui_acceptance_results_invalid_json:{exc}")
                 hard_unverified = True
-        else:
-            findings.append(f"gui_acceptance_results_missing:{tier_results_path}")
-            hard_unverified = True
 
         if tier_data is not None:
             tier_cases = [c for c in (tier_data.get("cases") or []) if isinstance(c, dict)]
@@ -782,6 +887,11 @@ def _run_gui_verify(
                 hard_unverified = True
                 findings.extend(ev_errors)
                 unverified_items.append(f"{role}:missing_evidence")
+            stale_errors = _verify_fresh_gui_evidence_files(tier_cases, artifacts_dir, artifacts_before)
+            if stale_errors:
+                hard_unverified = True
+                findings.extend(stale_errors)
+                unverified_items.append(f"{role}:stale_evidence")
 
             if mode == "background":
                 passed_map: dict[str, dict] = {}
@@ -815,6 +925,7 @@ def _run_gui_verify(
                         json.dumps(tier_data, indent=2, ensure_ascii=False) + "\n",
                         encoding="utf-8",
                     )
+                    unified_written = True
                     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
                         config,
                         str(bound_plan_path),
@@ -857,6 +968,7 @@ def _run_gui_verify(
                     json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
+                unified_written = True
                 for row in merged.get("cases") or []:
                     if isinstance(row, dict) and row.get("status") == "failed":
                         failed_case_ids.append(str(row.get("id")))
@@ -885,8 +997,8 @@ def _run_gui_verify(
     for ev_path in (
         report_path,
         session.audit_log_path,
-        tier_results_path if tier_results_path.is_file() else None,
-        unified_results_path if unified_results_path.is_file() else None,
+        tier_results_path if tier_written and tier_results_path.is_file() else None,
+        unified_results_path if unified_written and unified_results_path.is_file() else None,
         build_log_path,
     ):
         if ev_path is not None and str(ev_path) not in evidence:

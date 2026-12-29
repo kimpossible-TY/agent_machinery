@@ -11,6 +11,7 @@ from ..design_skills import (
     MAX_DESIGN_SKILLS_TOTAL_CHARS,
     resolve_design_skill_docs,
 )
+from .gui import _IMAGE_EXTS, _is_fresh_artifact, _snapshot_gui_artifacts
 
 def _pkg():
     return sys.modules[__package__]
@@ -39,6 +40,108 @@ def _discover_existing_gui_screenshots(reports_dir: Path) -> list[str]:
             except OSError:
                 continue
     return found
+
+
+def _current_attempt_reused_screenshots(reports_dir: Path, ctx: dict) -> list[str]:
+    """Collect screenshots explicitly shared by the current verification attempt."""
+    base = (reports_dir / "gui-artifacts").resolve()
+    found: list[str] = []
+
+    def add_ref(ref) -> None:
+        if not isinstance(ref, str) or not ref.strip() or "://" in ref:
+            return
+        ref_s = ref.strip()
+        if Path(ref_s).is_absolute():
+            candidates = [Path(ref_s)]
+        else:
+            candidates = [reports_dir / ref_s, base / ref_s]
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(base):
+                    continue
+                if (not resolved.is_file() or resolved.suffix.lower() not in _IMAGE_EXTS
+                        or resolved.stat().st_size <= 0):
+                    continue
+            except OSError:
+                continue
+            value = str(resolved)
+            if value not in found:
+                found.append(value)
+            return
+
+    def add_rows(rows) -> None:
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if isinstance(row, dict):
+                evidence = row.get("evidence")
+                if isinstance(evidence, list):
+                    for ref in evidence:
+                        add_ref(ref)
+
+    def add_results_payload(payload) -> None:
+        if isinstance(payload, dict):
+            add_rows(payload.get("cases"))
+
+    verification_results = ctx.get("verification_results")
+    background_result = (
+        verification_results.get("gui-background")
+        if isinstance(verification_results, dict) else None
+    )
+    background_trusted = (
+        not isinstance(background_result, dict)
+        or background_result.get("verdict") == "pass"
+    )
+
+    if background_trusted:
+        passed = ctx.get("gui_passed_cases")
+        if isinstance(passed, dict):
+            add_rows(list(passed.values()))
+
+        background_results = ctx.get("gui_background_results_path")
+        if isinstance(background_results, str) and background_results.strip():
+            try:
+                add_results_payload(json.loads(Path(background_results).read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+
+    if isinstance(verification_results, dict):
+        for result in verification_results.values():
+            if not isinstance(result, dict) or result.get("verdict") != "pass":
+                continue
+            for ref in result.get("evidence") or []:
+                if not isinstance(ref, str) or not ref.strip().lower().endswith(".json"):
+                    continue
+                try:
+                    path = Path(ref.strip()).resolve()
+                    if not path.is_relative_to(reports_dir.resolve()) or not path.is_file():
+                        continue
+                    add_results_payload(json.loads(path.read_text(encoding="utf-8")))
+                except (OSError, ValueError):
+                    continue
+
+    return sorted(found)
+
+
+def _fresh_gui_screenshots(reports_dir: Path, before: dict[str, tuple]) -> list[str]:
+    base = reports_dir / "gui-artifacts"
+    if not base.is_dir():
+        return []
+    found: list[str] = []
+    for p in sorted(base.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in _IMAGE_EXTS:
+            continue
+        try:
+            if p.stat().st_size <= 0:
+                continue
+            resolved = p.resolve()
+        except OSError:
+            continue
+        if _is_fresh_artifact(before, p):
+            found.append(str(resolved))
+    return found
+
 
 def _run_gui_design(
     conn,
@@ -99,7 +202,7 @@ def _run_gui_design(
         ctx["verification_results"] = results
         return [], "done", None
 
-    reused_screenshots = _pkg()._discover_existing_gui_screenshots(reports_dir)
+    reused_screenshots = _current_attempt_reused_screenshots(reports_dir, ctx)
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or "auto"
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
@@ -216,6 +319,7 @@ def _run_gui_design(
     prompt = "\n".join(prompt_lines)
 
     before_snap = _pkg()._snapshot_worktree_files(repo_root)
+    artifacts_before = _snapshot_gui_artifacts(reports_dir)
     started_at = int(now_fn())
     res = _pkg().run_cli(
         CliRequest(
@@ -296,7 +400,7 @@ def _run_gui_design(
             findings.append(f"gui_policy_violation:{viol}")
         unverified_items.append(f"{role}:policy_violation")
 
-    new_screenshots = _pkg()._discover_existing_gui_screenshots(reports_dir)
+    new_screenshots = _fresh_gui_screenshots(reports_dir, artifacts_before)
     if (
         not reused_screenshots
         and not new_screenshots
@@ -328,7 +432,7 @@ def _run_gui_design(
         f"revision={run['current_sha']}",
         f"repo_immutability={'verified' if not modified_repo_paths else 'violated'}",
         f"reused_screenshots_count={len(reused_screenshots)}",
-        f"total_screenshots_count={len(new_screenshots)}",
+        f"total_screenshots_count={len(set(reused_screenshots) | set(new_screenshots))}",
         f"trace_total_calls={trace_audit.total_calls if trace_audit else 0}",
         f"verdict={final_verdict}",
         "",
