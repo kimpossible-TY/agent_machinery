@@ -19,15 +19,17 @@ class Adapters(unittest.TestCase):
         cls.reg = Registry.load()
         cls.finder = cls.reg.resolve("agent_machinery", "finder-ranking")
 
-    def report(self, *rows, **extra):
-        result = {
+    def payload(self, *rows, **extra):
+        return {
             "schema_version": 1,
             "rounds": list(rows),
             "projection_failures": 0,
             "unlinked_deep_attempts": 0,
             **extra,
         }
-        return observe(self.finder, self.reg.policy, result)
+
+    def report(self, *rows, **extra):
+        return observe(self.finder, self.reg.policy, self.payload(*rows, **extra))
 
     def row(self, i=1, **extra):
         result = {
@@ -334,6 +336,80 @@ class Adapters(unittest.TestCase):
                 )
                 self.assertEqual(evaluated["reasons"], ["review_due"])
                 self.assertEqual(evaluated["priority"], "review_due")
+
+    def test_repeat_count_can_be_a_subset_of_another_versions_omissions(self):
+        current = self.row(2)
+        old = [self.row(i, version="old") for i in (3, 4)]
+        for row in (current, *old):
+            del row["comparison"]
+        result = self.report(self.row(), current, *old, selection_notes={"repeated_heads": 1})
+        self.assertEqual(result["counts"]["not_scored"], 1)
+        self.assertEqual(result["issues"], ["measurement_gap"])
+
+    def test_only_complete_ranked_rounds_with_valid_comparisons_identify_exporter(self):
+        target = self.row(2)
+        old = self.row(3, version="old")
+        del target["comparison"], old["comparison"]
+        for extra in (
+            self.row(4, status="incomplete"),
+            self.row(4, status="synth_skipped"),
+            self.row(4, plan_status="baseline", previous_id=None),
+            self.row(4, pr=None, comparison=None),
+            self.row(4, project_key="other", comparison={}),
+            self.row(4, pr=None, measurement_error="tokenizer_unavailable"),
+        ):
+            with self.subTest(extra=extra):
+                result = self.report(self.row(), target, old, extra, selection_notes={"repeated_heads": 1})
+                self.assertEqual(result["counts"]["not_scored"], 1)
+                self.assertIn("measurement_gap", result["issues"])
+
+    def test_null_comparison_is_included_in_report_wide_omissions(self):
+        scored = self.row(2)
+        omitted = self.row(3)
+        del omitted["comparison"]
+        unbound = self.row(4, pr=None, comparison=None)
+        for target in (omitted, {**omitted, "comparison": None}):
+            for repeated, issues in ((1, ["measurement_gap"]), (2, [])):
+                with self.subTest(comparison_present="comparison" in target, repeated=repeated):
+                    result = self.report(
+                        self.row(), scored, target, unbound, selection_notes={"repeated_heads": repeated}
+                    )
+                    self.assertEqual(result["counts"]["transitions"], 1)
+                    self.assertEqual(result["counts"]["not_scored"], 1)
+                    self.assertEqual(result["issues"], issues)
+
+    def test_errors_in_rounds_without_current_measurement_do_not_block_review(self):
+        for prior in (
+            self.row(1, version=None, plan_status=None),
+            self.row(1, version="old"),
+            self.row(3, status="incomplete", plan_status="baseline", previous_id=None),
+        ):
+            prior.pop("comparison", None)
+            prior["measurement_error"] = "tokenizer_unavailable"
+            with self.subTest(prior=prior):
+                rows = [prior, self.row(2)] if prior["id"] == 1 else [self.row(), self.row(2), prior]
+                report = assess(
+                    self.finder, self.reg.policy, self.payload(*rows),
+                    as_of="2026-12-26T00:00:00Z", started_at="2026-12-25T00:00:00Z",
+                )
+                observation = report["observation"]
+                self.assertEqual(observation["counts"]["tokenizer_unavailable"], 1)
+                self.assertEqual(observation["counts"]["transitions"], 1)
+                self.assertEqual(observation["metrics"]["residual_auc"], dict.fromkeys(ORDERS, 0.5))
+                self.assertEqual(report["reasons"], ["review_due"])
+                self.assertEqual(report["priority"], "review_due")
+
+    def test_absent_plan_fields_are_not_explicitly_disabled(self):
+        for plan_fields in ({"version": None}, {"plan_status": None}, {"plan_status": "baseline"}, {}):
+            with self.subTest(plan_fields=plan_fields):
+                prior = self.row()
+                del prior["plan_status"], prior["version"]
+                prior.update(plan_fields)
+                result = self.report(prior, self.row(2))
+                self.assertEqual(result["counts"]["transitions"], 1)
+                self.assertEqual(result["counts"].get("disabled", 0), 0)
+                self.assertEqual(result["counts"]["no_plan"], 1)
+                self.assertEqual(result["issues"], ["missing_plans"])
 
     def test_integral_report_numbers_are_normalized_consistently(self):
         row = self.row(1.0, id=1.0, pr=14.0)

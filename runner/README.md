@@ -163,8 +163,8 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 `experiment-manager assess --id ID --report FILE`은 지정한 JSON 보고서로 관측값을 계산합니다.
 
-- Finder 비교는 전임자가 확인된 현재 Shadow 버전의 `complete` 회차만 집계합니다. Shadow를 끈 회차나 이전 Shadow 버전의 `complete` 및 `synth_skipped` 회차도 전임자가 될 수 있습니다. Shadow를 끈 회차는 `disabled`로 집계하고 계획 누락(`missing_plans`)과 구분합니다. 미완료 기준 회차는 관측 건수에 포함하며 측정 가용성 판단에서는 제외합니다.
-- Finder 내보내기의 반복 head 개수는 보고서 생성기의 Shadow 버전 회차에 적용됩니다. 비교가 붙은 회차나 누락 분포로 생성기 버전이 평가 버전과 일치한다는 근거가 있고, 대상 회차의 전임자를 확인할 수 있으며, 반복 개수가 보고서 내 해당 버전의 모든 완료된 `ranked` 회차 비교 누락을 설명할 때만 반복으로 처리합니다. 그 외에는 `measurement_gap`을 기록합니다.
+- Finder 비교는 전임자가 확인된 현재 Shadow 버전의 `complete` 회차만 집계합니다. Shadow를 끈 회차나 이전 Shadow 버전의 `complete` 및 `synth_skipped` 회차도 전임자가 될 수 있습니다. `plan_status`와 `version`이 모두 명시적으로 `null`이면 `disabled`로 집계하고, 키가 빠졌거나 한 값만 `null`이면 `missing_plans`를 기록합니다. 관측된 측정 오류는 건수에 포함하며, 평가 버전의 `complete` 및 `synth_skipped` 회차에서 발생한 오류를 측정 가용성 판단에 반영합니다.
+- Finder 내보내기의 반복 head 개수는 생성기의 Shadow 버전에 적용됩니다. 정상 비교가 있는 완료된 `ranked` 회차에서 버전을 확인할 수 있습니다. 정상 비교가 없으면 반복 개수 이상으로 비교가 누락된 모든 버전이 후보입니다. 보고서 전체에서 비교 키가 없거나 값이 `null`인 완료된 `ranked` 회차를 누락으로 셉니다. 생성기 버전이 평가 버전으로 확인되고, 반복 개수가 해당 버전의 모든 누락을 설명하며, 대상 회차의 전임자가 확인될 때만 반복으로 처리합니다. 그 외에는 `measurement_gap`을 기록합니다.
 - Decision Ops 아카이브의 `observation.metrics.cases_per_report`는 선택된 보고서 순서대로 사례 수를 제공합니다. 보고서가 미완료이거나 분모가 유효하지 않으면 해당 위치의 값은 `null`입니다. 보고서 간 사례가 겹칠 수 있어 합계는 제공하지 않습니다.
 - Review Control은 서로 다른 관측이 같은 PR에 기록된 경우 해당 PR을 유효 표본, 적용 범위, 지연 시간 집계에서 제외합니다. PR 번호가 없거나 유효하지 않은 실관측도 집계에서 제외합니다. 이러한 실관측에서 확인된 안전 신호는 유지합니다.
 - 정수 필드와 AUC 범위 검사, 보고서 지문 계산에는 입력 JSON의 정확한 십진값을 사용합니다.

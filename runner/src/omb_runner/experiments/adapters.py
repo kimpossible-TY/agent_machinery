@@ -122,20 +122,21 @@ def _finder(entry, obj):
     # exporter's Shadow version and counts repeated heads for that same version.
     comparison_versions = set()
     omissions = Counter()
-    for row in index.values():
-        version = row.get("version") if isinstance(row.get("version"), str) else None
-        if "comparison" in row:
-            comparison_versions.add(version)
-        if row.get("status") == "complete" and row.get("plan_status") == "ranked" and "comparison" not in row:
-            omissions[version] += 1
-    export_omissions = omissions[entry["version"]]
     for key, row in sorted(index.items()):
         status = row.get("status")
         plan = row.get("plan_status")
-        current_version = row.get("version") == entry["version"]
-        missing_comparison = (
-            current_version and status == "complete" and plan == "ranked" and "comparison" not in row
-        )
+        version = row.get("version")
+        has_error = "measurement_error" not in row or row["measurement_error"] is not None
+        comparison = row.get("comparison")
+        area = None
+        # The export count includes rounds outside the evaluated PR scope.
+        if status == "complete" and plan == "ranked":
+            if comparison is None:
+                omissions[version if isinstance(version, str) else None] += 1
+            else:
+                area = _area(comparison)
+                if area is not None and isinstance(version, str) and version and not has_error:
+                    comparison_versions.add(version)
         if row.get("project_key") != PROJECT_KEY or not positive(row.get("pr")):
             counts["unbound_rounds"] += 1
             continue
@@ -146,33 +147,32 @@ def _finder(entry, obj):
             counts["synth_skipped"] += 1
         else:
             counts["incomplete"] += 1
-        error = "measurement_error" not in row or row["measurement_error"] is not None
-        if error:
-            kind = (
+        error_kind = None
+        if has_error:
+            error_kind = (
                 "tokenizer_unavailable"
                 if row.get("measurement_error") == "tokenizer_unavailable"
                 else "measurement_error"
             )
-            counts[kind] += 1
-            issues.add(kind)
-        if plan is None:
-            # Shadow disabled rounds have no plan row, hence no version either.
-            # They remain observed predecessors, distinct from a missing plan.
-            if row.get("version") is None:
-                counts["disabled"] += 1
-            else:
-                counts["no_plan"] += 1
-                issues.add("missing_plans")
+            counts[error_kind] += 1
+        if "plan_status" not in row or "version" not in row or (plan is None) != (version is None):
+            counts["no_plan"] += 1
+            issues.add("missing_plans")
             continue
-        if not current_version:
+        if plan is None:
+            counts["disabled"] += 1
+            continue
+        if version != entry["version"]:
             counts["other_version"] += 1
             continue
         if status not in ("complete", "synth_skipped"):
             continue
+        if error_kind:
+            issues.add(error_kind)
         if plan == "baseline" and "previous_id" in row and row["previous_id"] is None:
             counts["baselines"] += 1
             continue
-        if error:
+        if error_kind:
             continue
         if plan != "ranked":
             issues.add("unmeasured")
@@ -193,7 +193,7 @@ def _finder(entry, obj):
         )
         # The producer omits comparison on repeated heads. Never manufacture one
         # from the top-level summary, a different export, or a neighboring PR.
-        if missing_comparison:
+        if comparison is None:
             counts["not_scored"] += 1
             if not verified_prior:
                 issues.update(("measurement_gap", "unverified_predecessor"))
@@ -201,7 +201,6 @@ def _finder(entry, obj):
         if not verified_prior:
             issues.add("unverified_predecessor")
             continue
-        area = _area(row["comparison"])
         if area is None:
             issues.add("invalid_comparison")
             continue
@@ -217,16 +216,12 @@ def _finder(entry, obj):
     if isinstance(notes, dict) and _count(notes.get("repeated_heads")):
         counts["export_repeated_heads"] = notes["repeated_heads"]
     repeated = counts.get("export_repeated_heads", 0)
-    # Attribute the repeated-head count to the evaluated version only when the
-    # export identifies the exporter's Shadow version as that same version.
-    if comparison_versions:
-        version_confirmed = comparison_versions == {entry["version"]}
-    else:
-        version_confirmed = {v for v, n in omissions.items() if n == repeated} == {entry["version"]}
+    # Without a comparison any version with enough omissions could be the source.
+    possible_versions = comparison_versions or {v for v, n in omissions.items() if n >= repeated}
     # A global count explains a target omission only when it belongs to the
     # evaluated version and accounts for every omission of that version.
     if counts["not_scored"] and (
-        not version_confirmed or repeated != export_omissions
+        possible_versions != {entry["version"]} or repeated != omissions[entry["version"]]
     ):
         issues.add("measurement_gap")
     size = counts["residual_anchors"]
