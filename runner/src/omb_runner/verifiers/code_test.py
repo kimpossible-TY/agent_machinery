@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from ..adapters import CliRequest
+from ..capacity import workload
 from ..config import RunnerConfig
 from .. import store
 from .common import (
@@ -75,6 +76,7 @@ def _run_isolated_tester_cli(
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run["run_id"],
             step_name=step_name,
             repo_root=str(worktree_dir),
@@ -371,6 +373,7 @@ def _run_code_test_isolated(
         det_failures: list[str] = []
         det_unverified: list[str] = []
         cmd_env = dict(os.environ)
+        cmd_env.pop("OMB_VM_CAPACITY", None)
         cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         for idx, cmd in enumerate(commands_to_run):
