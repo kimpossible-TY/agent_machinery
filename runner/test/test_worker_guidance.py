@@ -7,6 +7,7 @@ from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import state_machine, store, verifiers
 from omb_runner.config import RunnerConfig
+from omb_runner.review_scope import MalformedCheckpointError
 
 TASK = {
     "goal": "Fix add",
@@ -81,6 +82,113 @@ class WorkerPromptTests(IsolatedRunnerTestCase):
         )
         self.assertEqual(state_machine._review_gate_summary({}), {"code_review": False, "code_test": False})
 
+    def test_prompts_resolve_optional_write_paths_to_validated_list(self):
+        spec = {"role": "code-reviewer", "resources": [], "read_only": True}
+        omitted = {key: value for key, value in TASK.items() if key != "write_paths"}
+        for label, task, expected in (
+            ("omitted", omitted, []),
+            ("explicit_empty", {**TASK, "write_paths": []}, []),
+            ("nonempty", TASK, list(TASK["write_paths"])),
+        ):
+            with self.subTest(case=label):
+                before = json.loads(json.dumps(task))
+                worker_prompt = state_machine._build_worker_prompt(task)
+                self.assertIn(
+                    f"수정 허용 파일(write_paths): {json.dumps(expected, ensure_ascii=False)}",
+                    worker_prompt,
+                )
+                verifier_prompt = state_machine._build_verifier_prompt(
+                    task, spec, worker_result=None, current_sha=None,
+                )
+                self.assertIn(
+                    f"수정 허용 범위(write_paths): {json.dumps(expected, ensure_ascii=False)}",
+                    verifier_prompt,
+                )
+                self.assertEqual(task, before)
+                if label != "nonempty":
+                    self.assertNotIn("write_paths): [\"", worker_prompt)
+                    self.assertNotIn("write_paths): [\"", verifier_prompt)
+
+    def test_omitted_verification_builds_worker_prompt_as_empty_list(self):
+        omitted = {key: value for key, value in TASK.items() if key != "verification"}
+        before = json.loads(json.dumps(omitted))
+        prompt = state_machine._build_worker_prompt(omitted)
+        self.assertIn("검증 명령(verification): []", prompt)
+        self.assertEqual(omitted, before)
+        self.assertNotIn("verification", omitted)
+
+    def test_explicit_empty_and_nonempty_verification_render_as_given(self):
+        for label, verification, expected in (
+            ("explicit_empty", [], []),
+            ("nonempty", ["echo ok", "true"], ["echo ok", "true"]),
+        ):
+            with self.subTest(case=label):
+                task = {**TASK, "verification": verification}
+                prompt = state_machine._build_worker_prompt(task)
+                self.assertIn(
+                    f"검증 명령(verification): {json.dumps(expected, ensure_ascii=False)}",
+                    prompt,
+                )
+                self.assertEqual(task["verification"], expected)
+
+    def test_prompts_reject_malformed_present_verification(self):
+        malformed = (
+            ("null", None),
+            ("false", False),
+            ("zero", 0),
+            ("empty_string", ""),
+            ("empty_dict", {}),
+            ("non_list_string", "echo ok"),
+            ("int", 7),
+            ("truthy_dict", {"echo ok": True}),
+            ("tuple", ("echo ok",)),
+            ("null_item", ["echo ok", None]),
+            ("blank_item", ["echo ok", "  "]),
+            ("empty_item", [""]),
+            ("int_item", [1]),
+            ("bool_item", [True]),
+            ("dict_item", [{"command": "echo ok"}]),
+            ("nested_item", [["echo ok"]]),
+            ("nul_item", ["echo\0ok"]),
+        )
+        for label, bad in malformed:
+            with self.subTest(case=label):
+                task = {**TASK, "verification": bad}
+                with self.assertRaises(MalformedCheckpointError):
+                    state_machine._build_worker_prompt(task)
+
+    def test_prompts_reject_malformed_present_write_paths(self):
+        spec = {"role": "code-reviewer", "resources": [], "read_only": True}
+        malformed = (
+            ("truthy_dict", {"src/app.py": True}),
+            ("non_list_string", "src/app.py"),
+            ("int", 7),
+            ("true", True),
+            ("null", None),
+            ("false", False),
+            ("zero", 0),
+            ("empty_string", ""),
+            ("empty_dict", {}),
+            ("tuple", ("src/app.py",)),
+            ("null_item", ["src/app.py", None]),
+            ("blank_item", ["src/app.py", "  "]),
+            ("empty_item", [""]),
+            ("int_item", [1]),
+            ("bool_item", [True]),
+            ("dict_item", [{"src/app.py": True}]),
+            ("nested_item", [["src/app.py"]]),
+            ("nul_item", ["src/app\0.py"]),
+        )
+        for label, bad in malformed:
+            with self.subTest(case=label):
+                task = {**TASK, "write_paths": bad}
+                with self.assertRaises(MalformedCheckpointError):
+                    state_machine._build_worker_prompt(task)
+                with self.assertRaises(MalformedCheckpointError):
+                    state_machine._build_verifier_prompt(
+                        task, spec, worker_result=None, current_sha=None,
+                    )
+
 
 class EscalationTests(IsolatedRunnerTestCase):
     def setUp(self):
@@ -117,6 +225,7 @@ class EscalationTests(IsolatedRunnerTestCase):
             conn, run_id=f"esc-{retry_count}", plan_id="p", task_id="t", repo_root=str(self.root),
             base_sha="a" * 40, max_retries=3,
             context={
+                "task_snapshot": {**TASK, "task_id": "t"},
                 "catalog_path": str(self.catalog),
                 "last_exec_profile_id": "terra",
                 "candidates": [_cand("terra"), _cand("sol"), _cand("sol-deep")],
@@ -229,6 +338,7 @@ class EscalationTests(IsolatedRunnerTestCase):
             base_sha="a" * 40,
             max_retries=3,
             context={
+                "task_snapshot": {**TASK, "task_id": "t"},
                 "resolved_catalog_path": str(review_cat),
                 "last_exec_profile_id": "opencode-ergo",
                 "candidates": cands,
@@ -356,6 +466,7 @@ class TieredFixLoopRoutingTests(IsolatedRunnerTestCase):
             base_sha="a" * 40,
             max_retries=3,
             context={
+                "task_snapshot": {**TASK, "task_id": "t"},
                 "catalog_path": str(self.catalog_path),
                 "resolved_catalog_path": str(self.catalog_path),
                 "last_exec_profile_id": last_exec,
