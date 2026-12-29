@@ -15,6 +15,7 @@ import time
 
 USD = 1_000_000
 IDLE_SECONDS = 45 * 60
+WARM_SECONDS = 10 * 60
 ZONES = ("asia-northeast3-c", "asia-northeast3-a", "asia-northeast3-b")
 
 
@@ -57,14 +58,20 @@ class Policy:
     spot_rate: int
     standard_rate: int
     local_commands: list[str] = field(default_factory=list)
+    reuse: bool = True
 
     @classmethod
-    def read(cls, repo: str) -> Policy:
+    def read(cls, repo: str | None = None) -> Policy:
         directory = Path.home() / ".config/omb-runner"
-        if directory.resolve().is_relative_to(Path(repo).resolve()):
-            raise ValueError("spot configuration must be outside the checkout")
         cfg = _private_json(directory / "spot.json")
+        if repo is None:
+            repo = cfg.get("repo")
+        if not isinstance(repo, str) or directory.resolve().is_relative_to(Path(repo).resolve()):
+            raise ValueError("spot configuration must be outside the checkout")
         cfg.setdefault("local_commands", [])
+        cfg.setdefault("reuse", True)
+        if type(cfg["reuse"]) is not bool:
+            raise ValueError("reuse must be boolean")
         if cfg.keys() != cls.__annotations__.keys():
             raise ValueError("invalid spot configuration keys")
         policy = cls(**cfg)
@@ -119,6 +126,7 @@ class Reservation:
     needs_approval: bool
     used: int = 0
     receipt: int | None = None
+    idle: dict | None = None
 
     def summary(self) -> dict:
         return {
@@ -149,7 +157,8 @@ def _booked(db, month):
 
 
 def quote(policy, duration, *, urgent, estimate, approved=False, standard_only=False):
-    spot = 0 if standard_only else 2 * charge(policy.spot_rate, duration)
+    lifetime = duration + (WARM_SECONDS if policy.reuse else 0)
+    spot = 0 if standard_only else 2 * charge(policy.spot_rate, lifetime)
     # b is shared. Its operator's idle timer, not this client, owns shutdown.
     standard = charge(policy.standard_rate, duration + IDLE_SECONDS)
     allow_standard = approved or urgent or estimate + spot + standard <= 50 * USD
@@ -181,6 +190,9 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
         db.execute("""CREATE TABLE IF NOT EXISTS charges (
             month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
             settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS idle (
+            receipt INTEGER PRIMARY KEY, policy TEXT NOT NULL, parked INTEGER NOT NULL,
+            deadline INTEGER NOT NULL, data TEXT NOT NULL, draining INTEGER NOT NULL DEFAULT 0)""")
         db.execute("BEGIN IMMEDIATE")
         ticket = quote(policy, duration, urgent=urgent, estimate=other + _booked(db, month),
                        approved=bool(approval), standard_only=standard_only)
@@ -196,5 +208,10 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
         db.commit()
         yield ticket
         # Leave the full reservation in place on crash, interruption or uncertain cleanup.
+        db.execute("BEGIN IMMEDIATE")
+        if ticket.idle:
+            item = ticket.idle
+            db.execute("INSERT INTO idle(receipt,policy,parked,deadline,data) VALUES(?,?,?,?,?)",
+                       (ticket.receipt, policy.fingerprint(), item["parked"], item["deadline"], json.dumps(item)))
         db.execute("UPDATE charges SET amount=?, settled=1 WHERE rowid=?", (ticket.used, ticket.receipt))
         db.commit()

@@ -56,7 +56,8 @@
     "git diff --check \"$OMB_DIFF_BASE\""
   ],
   "spot_rate": 180000,
-  "standard_rate": 350000
+  "standard_rate": 350000,
+  "reuse": true
 }
 ```
 
@@ -106,7 +107,10 @@ omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
 1. 깨끗한 HEAD에서 Git이 추적하는 일반 파일만 읽고 객체 ID와 실행 비트를 확인합니다.
    수정·미추적 파일, 링크, 서브모듈, 10만 파일 초과, 합계 128 MiB 초과는 차단합니다.
    Git 이력과 무시된 파일은 제외합니다. **커밋된 비밀도 전송 대상**이므로 저장소 자체를 먼저 확인하세요.
-2. 서울 c존 Spot을 요청하고, 용량 부족이나 인스턴스 중단·소실이 확인되면 a존 Spot을 요청합니다.
+2. 같은 설정으로 만든 Spot이 10분 이내에 대기 중이고 이번 묶음을 처리할 시간이 충분하면 우선 재사용합니다.
+   맥의 SQLite 트랜잭션으로 한 실행만 VM을 가져갑니다. 이름·숫자 ID·시도 라벨과 이전 SSH 호스트 키를 확인합니다.
+   사용 가능한 VM이 없으면 서울 c존 Spot을 요청하고, 용량 부족이나 인스턴스 중단·소실이 확인되면 a존 Spot을 요청합니다.
+   대기 중인 a존을 먼저 사용하다 회수되면 c존을 시도합니다.
    두 경로가 모두 소진되면 예산에 따라 b존 일반 VM으로 넘어갑니다. 각 존은 한 번만 시도합니다.
    정상 종료한 명령의 로그를 맥에 남기고 결과를 받지 못한 명령부터 이어갑니다.
 3. 원격 검증은 별도 임시 홈과 작업 폴더에서 실행합니다. 호스트에서 전달할 수 있는 환경 변수는
@@ -116,7 +120,11 @@ omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
 4. 테스트 실패와 테스트 시간 초과는 기존 검증 실패로 기록합니다.
    인증 오류, 잘못된 호스트, 불확실한 SSH 단절, 불완전한 결과, 정리 실패는 `BLOCKED`로 끝납니다.
    인프라 오류만으로 코드 수정 루프를 시작하지 않습니다.
-5. 같은 묶음 안에서는 VM을 재사용하고 끝나면 해당 시도에서 생성한 Spot만 삭제합니다.
+5. `reuse`의 기본값은 `true`입니다. 각 명령이 정상 종료한 Spot은 마지막 사용 후 10분 동안 재사용할 수 있습니다.
+   이후 첫 `omb-runner resume --due`에서 정리합니다. [기존 LaunchAgent](README.md#launchagent-resume---due-자동-복구-macos)가
+   5분마다 정상 실행되면 통상 10~15분 안에 삭제됩니다. 이 기능이 별도 스케줄러를 설치하지는 않습니다.
+   같은 맥 계정에서 Runner DB가 존재하는 상태로 `resume --due`를 실행해야 합니다. `spot_cleanup.failed`는 다음 회차에 다시 확인합니다.
+   `reuse`를 `false`로 설정하면 묶음 종료 시 바로 삭제합니다. 검증 실패나 통신 오류가 난 Spot은 재사용하지 않습니다.
    [실행 시간 제한](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)과
    [종료 시 삭제](https://docs.cloud.google.com/compute/docs/instances/create-use-spot)를 함께 설정합니다.
    컨트롤러가 사라져도 Spot에 종료 기한이 적용됩니다. 시간 제한을 합쳐 24시간이 넘는 묶음은 거부합니다.
@@ -141,6 +149,8 @@ omb-runner approve --run-id RUN_ID --run-now
 경로는 `~/.local/state/omb-runner/spot/PROJECT/charges.sqlite3`입니다.
 계산에는 명령별 제한 시간과 전송·부팅 여유, 일반 VM의 유휴 시간 45분을 포함합니다.
 완료 후에는 시도별 경과 시간을 최소 60초로 계산하고 이 실행이 일반 VM을 켰다면 유휴 시간을 더합니다.
+대기 중인 Spot은 GCP 종료 기한까지의 잔여 시간을 보수적으로 반영합니다.
+다시 배정하거나 삭제를 확인하면 남은 대기 예약액을 돌려줍니다.
 월 경계는 예약을 시작한 UTC 월을 따릅니다. 실제 유휴 시간이 다르거나 외부 지출이 늘면 예상액도 달라집니다.
 
 컨트롤러 중단이나 정리 여부가 불확실한 경우 예약액을 유지합니다. 원장 `charges`에서

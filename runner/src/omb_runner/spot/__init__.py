@@ -16,7 +16,7 @@ import time
 from typing import Callable
 import uuid
 
-from . import gce, snapshot
+from . import gce, pool, snapshot
 from .policy import ApprovalRequired, IDLE_SECONDS, Policy, USD, Unavailable, charge, preview_cost, quote, reserve
 
 
@@ -108,10 +108,17 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
     local_prefix()  # A Git preflight does not need a running VM.
     if len(completed) == len(commands):
         return
-    for zone in ticket.zones:
+    plan.check_owner()
+    warm = pool.claim(policy, duration) if len(ticket.zones) > 1 else None
+    routes = list(ticket.zones)
+    if warm:
+        routes.remove(warm.zone)
+        routes.insert(0, warm.zone)
+    for zone in routes:
         plan.check_owner()
-        worker = gce.Worker(policy, zone)
-        attempt = {"zone": zone, "worker": worker.name, "from_index": len(completed), "state": "starting"}
+        worker = warm if warm and warm.zone == zone else gce.Worker(policy, zone)
+        attempt = {"zone": zone, "worker": worker.name, "from_index": len(completed),
+                   "reused": worker.reused, "state": "starting"}
         report["attempts"].append(attempt)
         start = time.monotonic()
         try:
@@ -134,6 +141,9 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
                         "log_sha256": hashlib.sha256(result.log).hexdigest(),
                     })
                     local_prefix()
+                if worker.spot and all(not (r["code"] or r["timed_out"]) for r in completed):
+                    pool.park(ticket, worker)
+                attempt["retained"] = worker.retained
             attempt["state"] = "finished"
         except gce.Capacity:
             attempt["state"] = "capacity"

@@ -121,7 +121,7 @@ class SpotTests(IsolatedRunnerTestCase):
             project="test-01", repo=str(self.repo), image="projects/test-01/global/images/linux-1",
             user="runner", key=str(self.home / "id"), standard="fallback", standard_id="103",
             standard_key="ssh-ed25519 YWJj", commands=[CHECK, OTHER, "exit 255", "sleep 5"],
-            spot_rate=180_000, standard_rate=350_000,
+            spot_rate=180_000, standard_rate=350_000, reuse=False,
         )
         self.write("spot.json", self.settings)
         self.budget(15)
@@ -468,3 +468,83 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(rc, 1, blocked)
         self.assertEqual(blocked["gate_summary"]["failures"][0]["reason"], "unittest_log_unverified")
         self.assertEqual(self.cloud.checks, [(C, command)])
+
+    def enable_reuse(self):
+        self.write("spot.json", {**self.settings, "reuse": True})
+        spot.bind(self.ctx, str(self.repo), "normal", "pr")
+        return policy.Policy.read(str(self.repo))
+
+    def test_idle_reuse_then_due_cleanup_of_exact_instance(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+            self.assertNotIn((C, "delete"), self.cloud.actions)
+            original = self.ctx["spot_report"]["attempts"][0]
+        with patch("time.time", return_value=1010):
+            self.batch(OTHER)
+            reused = self.ctx["spot_report"]["attempts"][0]
+            self.assertTrue(reused["reused"])
+            self.assertEqual(original["worker"], reused["worker"])
+            self.assertEqual(self.cloud.actions.count((C, "create")), 1)
+            self.assertEqual(self.cloud.actions.count((C, "get-guest-attributes")), 1)
+        with patch("time.time", return_value=1609):
+            self.assertEqual(spot.pool.release_due(), {})
+        with patch("time.time", return_value=1610):
+            self.assertEqual(spot.pool.release_due()["spot_cleanup"], {"released": [2], "failed": []})
+            self.assertEqual(spot.pool.release_due(), {})
+        self.assertEqual(self.cloud.actions.count((C, "delete")), 1)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+            self.assertLess(db.execute("SELECT SUM(amount) FROM charges").fetchone()[0], 100_000)
+
+    def test_warm_a_is_preferred_and_never_claimed_twice(self):
+        cfg = self.enable_reuse()
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.batch(CHECK)
+        self.batch(OTHER)
+        self.assertEqual(self.cloud.actions.count((C, "create")), 1)
+        self.assertTrue(self.ctx["spot_report"]["attempts"][0]["reused"])
+        self.assertEqual(spot.pool.claim(cfg, 60).zone, A)
+        self.assertIsNone(spot.pool.claim(cfg, 60))
+        self.assertEqual(spot.pool.release_due(), {})
+
+    def test_warm_worker_cannot_accept_work_beyond_its_deadline(self):
+        cfg = self.enable_reuse()
+        self.batch(CHECK)
+        self.assertIsNone(spot.pool.claim(cfg, 10000))
+        self.assertIsNotNone(spot.pool.claim(cfg, 60))
+
+    def test_failed_cleanup_is_retried_and_never_claimed(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        self.cloud.fail[C, "delete"] = "unexpected provider failure"
+        with patch("time.time", return_value=1601):
+            self.assertEqual(spot.pool.release_due()["spot_cleanup"]["failed"], [1])
+        self.assertIsNone(spot.pool.claim(cfg, 60))
+        self.cloud.fail.clear()
+        self.assertEqual(spot.pool.release_due()["spot_cleanup"]["released"], [1])
+
+    def test_cleanup_rejects_mismatched_identity_and_standard_zone(self):
+        cfg = self.enable_reuse()
+        self.batch(CHECK)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            item = json.loads(db.execute("SELECT data FROM idle").fetchone()[0])
+            for changes in ({"id": "888"}, {"zone": B}):
+                db.execute("UPDATE idle SET parked=0,data=?", (json.dumps({**item, **changes}),))
+                db.commit()
+                self.assertEqual(spot.pool.release_due()["spot_cleanup"]["failed"], [1])
+        self.assertNotIn((C, "delete"), self.cloud.actions)
+        self.assertNotIn((B, "delete"), self.cloud.actions)
+
+    def test_resume_due_sweeps_without_a_quota_run(self):
+        cfg = self.enable_reuse()
+        rc, done = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 0, done)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            db.execute("UPDATE idle SET parked=0")
+            db.commit()
+        rc, tick = self.command("resume", "--due")
+        self.assertEqual(rc, 0, tick)
+        self.assertEqual(tick["resumed_count"], 0)
+        self.assertEqual(tick["spot_cleanup"]["released"], [1])

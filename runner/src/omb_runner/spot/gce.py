@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 
-from .policy import Policy, Unavailable, ZONES
+from .policy import Policy, Unavailable, WARM_SECONDS, ZONES
 
 BOOT_SECONDS = 180
 TRANSFER_SECONDS = 120
@@ -68,6 +68,24 @@ class Worker:
         self.name = "omb-spot-" + self.token if self.spot else policy.standard
         self.instance_id = None if self.spot else policy.standard_id
         self.started = False
+        self.reused = self.retained = False
+        self.host_key = None
+        self.deadline = 0
+
+    @classmethod
+    def restore(cls, policy, item):
+        if (item["zone"] not in ZONES[:2] or not re.fullmatch("[0-9a-f]{32}", item["token"])
+                or not re.fullmatch("[0-9]{1,20}", item["id"])
+                or not re.fullmatch("ssh-ed25519 [a-zA-Z0-9+/]+=*", item["key"])):
+            raise Unavailable("invalid idle Spot identity")
+        worker = cls(policy, item["zone"])
+        worker.token = item["token"]
+        worker.name = "omb-spot-" + worker.token
+        worker.instance_id = item["id"]
+        worker.host_key = item["key"]
+        worker.deadline = item["deadline"]
+        worker.reused = True
+        return worker
 
     def _gcloud(self, action, *options, timeout=30):
         result = _call([
@@ -85,7 +103,7 @@ class Worker:
                 raise Capacity("Spot capacity unavailable")
             if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
                 return []
-            if (action in ("describe", "delete") and self.spot
+            if (action in ("describe", "delete", "get-guest-attributes") and self.spot
                     and f"'{zone}/instances/{self.name}' was not found" in error):
                 raise Lost("Spot instance no longer exists")
             # Never persist SDK diagnostics that could contain operator data.
@@ -129,6 +147,8 @@ class Worker:
     def _host_key(self):
         if not self.spot:
             return self.policy.standard_key
+        if self.host_key:
+            return self.host_key
         attributes = self._gcloud("get-guest-attributes", "--query-path=hostkeys/")
         for item in attributes:
             if item.get("namespace") == "hostkeys" and item.get("key") == "ssh-ed25519":
@@ -161,6 +181,7 @@ class Worker:
                 ]
                 probe = _call([*self.ssh, "true"], timeout=15)
                 if not probe.returncode:
+                    self.host_key = key
                     return
                 if b"Host key verification failed" in probe.stderr:
                     raise Unavailable("SSH host identity mismatch")
@@ -171,9 +192,11 @@ class Worker:
     def open(self, duration: int):
         with tempfile.TemporaryDirectory(prefix="omb-gce-") as scratch:
             directory = Path(scratch)
-            if self.spot:
-                self._create(directory, duration)
-            else:
+            if self.spot and not self.reused:
+                lifetime = duration + (WARM_SECONDS if self.policy.reuse else 0)
+                self.deadline = int(time.time()) + lifetime
+                self._create(directory, lifetime)
+            elif not self.spot:
                 status = self._describe()["status"]
                 if status == "TERMINATED":
                     self._gcloud("start", timeout=120)
@@ -184,15 +207,20 @@ class Worker:
                 self._ready(directory)
                 yield self
             finally:
-                if self.spot:
-                    try:
-                        vm = self._describe()
-                        deleting = (vm["status"] == "STOPPING" and
-                                    vm["scheduling"].get("instanceTerminationAction") == "DELETE")
-                        if not deleting:
-                            self._gcloud("delete", timeout=120)
-                    except Lost:
-                        pass  # GCE already removed our Spot VM during preemption.
+                if self.spot and not self.retained:
+                    self.delete_spot()
+
+    def delete_spot(self):
+        if not self.spot or self.zone not in ZONES[:2] or self.name != "omb-spot-" + self.token:
+            raise Unavailable("refusing to delete a non-Spot worker")
+        try:
+            vm = self._describe()
+            deleting = (vm["status"] == "STOPPING" and
+                        vm["scheduling"].get("instanceTerminationAction") == "DELETE")
+            if not deleting:
+                self._gcloud("delete", timeout=120)
+        except Lost:
+            pass  # GCE already removed our Spot VM during preemption.
 
     def check(self, command, snapshot, env, timeout, attempt_id):
         request = {"id": attempt_id, "command": command, "timeout": timeout, "env": env,

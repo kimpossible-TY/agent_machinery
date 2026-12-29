@@ -18,6 +18,7 @@ from .egm_search import RevisionSearch, prefetch_candidates
 from .egm_semantic import prioritize
 from . import acceptance_coverage, semantic
 from . import lifecycle
+from .spot import pool as spot_pool
 from . import state_machine as sm
 from . import store, work_items
 
@@ -343,9 +344,10 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
                     return 0
                 with closing(store.connect(config.db_path)) as conn:
+                    cleanup = spot_pool.release_due()
                     due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
                     results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
-                    _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results})
+                    _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results, **cleanup})
                     return 0
             finally:
                 try:
