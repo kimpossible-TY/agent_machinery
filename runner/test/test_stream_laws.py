@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -81,6 +82,26 @@ class StreamLaws(IsolatedRunnerTestCase):
                 with self.subTest(path=path), limit:
                     progress = read_review_progress(self.log, final=True)
                     self.assertEqual(progress.report if progress.report_is_current else None, expected)
+
+    def test_verifier_log_paths_distinguish_lone_surrogates(self):
+        binary = self.root / "mock-verifier"
+        binary.write_text(
+            f"#!{sys.executable} -B\nimport json\nprint(json.dumps({VERIFIER!r}))\n"
+        )
+        binary.chmod(0o755)
+        config = RunnerConfig(state_dir=self.root / "state", opencode_bin=str(binary),
+                              block_on_critical_memory_pressure=False)
+        names = ["verify:role:\ud800", "verify:role:\ud801", "verify:role:?",
+                 "verify:role:caf\u00e9"]
+        paths = []
+        for index, step_name in enumerate(names):
+            req = replace(self.request("verifier"), run_id=f"surrogate-{index}", step_name=step_name)
+            result = run_cli(req, config)
+            self.assertEqual(result.status, "ok", result)
+            paths.append(result.stdout_log_path)
+        self.assertEqual(len(set(paths)), len(names))
+        self.assertIn(hashlib.sha256(b"verify:role:?").hexdigest(), Path(paths[2]).name)
+        self.assertIn(hashlib.sha256(b"verify:role:caf\xc3\xa9").hexdigest(), Path(paths[3]).name)
 
     def test_stream_uses_shared_record_and_state_modules(self):
         from omb_runner import opencode_records, opencode_state

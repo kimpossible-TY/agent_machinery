@@ -28,7 +28,7 @@ from .opencode_stream import (
     read_tail as _read_tail,
     worker_output,
 )
-from .utf8_safe import sanitize_utf8_value, utf8_bytes
+from .utf8_safe import sanitize_utf8_value
 from .config import RunnerConfig
 from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS
 from .process_groups import terminate_process_group as _terminate_process_group
@@ -479,7 +479,10 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_step = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.step_name)
     if req.result_kind == "verifier":
-        safe_step = f"{safe_step[:110]}-{hashlib.sha256(utf8_bytes(req.step_name)).hexdigest()}"
+        # Keep ordinary UTF-8 digests unchanged while preserving distinct
+        # encodings for lone surrogates that lossy UTF-8 replacement collapses.
+        digest = hashlib.sha256(req.step_name.encode("utf-8", errors="surrogatepass")).hexdigest()
+        safe_step = f"{safe_step[:110]}-{digest}"
     prefix = f"{safe_step}-attempt-{req.attempt}"
     stdout_path = log_dir / f"{prefix}.stdout.log"
     stderr_path = log_dir / f"{prefix}.stderr.log"
