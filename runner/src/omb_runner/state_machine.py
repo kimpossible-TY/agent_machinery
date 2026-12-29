@@ -28,8 +28,11 @@ from .review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
     BRANCH_REVIEW_TASK_ID,
     MALFORMED_ACCEPTANCE_PREFIX,
+    MALFORMED_LEASE_PREFIX,
     MALFORMED_VERIFICATION_PREFIX,
     checkpoint_acceptance_errors,
+    lease_errors,
+    lease_lists,
     verification_errors,
 )
 from .prompts import (
@@ -1213,9 +1216,10 @@ def _malformed_checkpoint_reason(ctx) -> str | None:
     A missing/non-dict ``task_snapshot`` is always malformed; for merge
     checkpoints acceptance is additionally validated via
     ``checkpoint_acceptance_errors``.  Explicitly malformed optional
-    ``verification`` values (non-list values or invalid command entries) are
-    rejected for every dict snapshot, while omission and an empty list remain
-    valid.  Non-merge dict snapshots keep their existing acceptance contract.
+    ``verification`` and task lease inputs (``write_paths``/``resources``:
+    non-list values or invalid entries) are rejected for every dict snapshot,
+    while omission and an empty list remain valid.  Non-merge dict snapshots
+    keep their existing acceptance contract.
     """
     if not isinstance(ctx, dict):
         return "malformed_task_snapshot"
@@ -1234,7 +1238,15 @@ def _malformed_checkpoint_reason(ctx) -> str | None:
             return MALFORMED_VERIFICATION_PREFIX
     if verification_errors(task):
         return MALFORMED_VERIFICATION_PREFIX
+    if lease_errors(task):
+        return MALFORMED_LEASE_PREFIX
     return None
+
+
+def _task_lease_keys(run: dict, task: dict) -> list[str]:
+    """Single lease-key contract for task snapshots across every state path."""
+    write_paths, resources = lease_lists(task)
+    return store.build_resource_keys(run["repo_root"], write_paths, resources)
 
 
 def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
@@ -1250,6 +1262,8 @@ def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict
     if reason is None:
         return None
     run_id = run["run_id"]
+    if reason == MALFORMED_LEASE_PREFIX:
+        ctx["lease_input_errors"] = lease_errors(ctx.get("task_snapshot"))
     specs = ctx.get("verification_specs")
     preserve_exhausted_deep_reviews(
         config, run, ctx, list(specs) if isinstance(specs, list) else [], reason=reason,
@@ -1307,11 +1321,7 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             now=now,
         )
 
-    keys = store.build_resource_keys(
-        run["repo_root"],
-        task.get("write_paths") if isinstance(task.get("write_paths"), list) else [],
-        task.get("resources") if isinstance(task.get("resources"), list) else [],
-    )
+    keys = _task_lease_keys(run, task)
     ok, conflicts = store.acquire_leases(
         conn,
         run_id=run_id,
@@ -1683,7 +1693,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     def renew_leases(duration):
         if saved and saved != _coding_checkpoint(run["repo_root"]):
             return False
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        keys = _task_lease_keys(run, task)
         return store.renew_run_leases(
             conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
         )
@@ -2297,6 +2307,18 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             conn, run_id, next_state="BLOCKED", reason=MALFORMED_VERIFICATION_PREFIX,
             context=ctx, now=now,
         )
+    task_lease_errors = lease_errors(_task_snapshot)
+    if task_lease_errors:
+        ctx["lease_input_errors"] = task_lease_errors
+        ctx["verification_plan_error"] = ", ".join(task_lease_errors)
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []),
+            reason=MALFORMED_LEASE_PREFIX,
+        )
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason=MALFORMED_LEASE_PREFIX,
+            context=ctx, now=now,
+        )
     _verification = _task_snapshot.get("verification", [])
     commands = list(_verification)
     try:
@@ -2554,7 +2576,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     task_keys = []
     if not ctx.get("review_only") and os.environ.get("OMB_VM_CAPACITY") == "1":
         task = ctx["task_snapshot"]
-        task_keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        task_keys = _task_lease_keys(run, task)
         config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
 
     parallel_specs = [
@@ -3728,11 +3750,7 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         target_state = ctx.get("paused_from_state") or "EXECUTING"
         ctx["paused_from_state"] = None
 
-        keys = store.build_resource_keys(
-            run["repo_root"],
-            task.get("write_paths") if isinstance(task.get("write_paths"), list) else [],
-            task.get("resources") if isinstance(task.get("resources"), list) else [],
-        )
+        keys = _task_lease_keys(run, task)
         ok, conflicts = store.acquire_leases(
             conn,
             run_id=run_id,
@@ -3825,11 +3843,7 @@ def approve_run(
         next_state = "GATING"
     else:
         task = ctx.get("task_snapshot")
-        keys = store.build_resource_keys(
-            run["repo_root"],
-            task.get("write_paths") if isinstance(task.get("write_paths"), list) else [],
-            task.get("resources") if isinstance(task.get("resources"), list) else [],
-        )
+        keys = _task_lease_keys(run, task)
         target_step = "VERIFYING" if pending == "VERIFYING" else "EXECUTING"
         ok, conflicts = store.acquire_leases(
             conn,

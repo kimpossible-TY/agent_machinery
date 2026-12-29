@@ -20,15 +20,19 @@ from omb_runner.repo_profile import clean_git_env
 from omb_runner.review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
     BRANCH_REVIEW_TASK_ID,
+    MALFORMED_LEASE_PREFIX,
     MALFORMED_VERIFICATION_PREFIX,
     VERIFIER_SCOPE_ACCEPTANCE,
     MalformedCheckpointError,
     acceptance_errors,
     candidate_task,
     checkpoint_acceptance_errors,
+    checkpoint_lease_errors,
     checkpoint_verification_errors,
     current_pr_number,
     is_pure_downstream_outcome,
+    lease_errors,
+    lease_lists,
     verification_errors,
     verifier_task,
 )
@@ -1345,6 +1349,440 @@ class MalformedCheckpointIntegrationTests(IsolatedRunnerTestCase):
             entry = ctx["verification_results"]["code-reviewer"]
             self.assertEqual(entry["verdict"], "pass")
             self.assertEqual(entry["checked_sha"], candidate_sha)
+
+
+MALFORMED_LEASE_VALUES = (
+    ("truthy_dict", {"shared-db": True}),
+    ("non_list_string", "shared-db"),
+    ("int", 7),
+    ("true", True),
+    ("null", None),
+    ("false", False),
+    ("zero", 0),
+    ("empty_string", ""),
+    ("empty_dict", {}),
+    ("tuple", ("shared-db",)),
+    ("null_item", ["shared-db", None]),
+    ("blank_item", ["shared-db", "  "]),
+    ("empty_item", [""]),
+    ("int_item", [1]),
+    ("bool_item", [True]),
+    ("dict_item", [{"shared-db": True}]),
+    ("nested_item", [["shared-db"]]),
+    ("nul_item", ["shared\0db"]),
+)
+
+
+class LeaseValidationTests(IsolatedRunnerTestCase):
+    def test_valid_missing_and_empty_lease_inputs_stay_valid(self):
+        valid_tasks = (
+            {},
+            {"write_paths": [], "resources": []},
+            {"write_paths": ["src/x.py"]},
+            {"resources": ["shared-db"]},
+            {"write_paths": ["packages/pkg a/lib.py"], "resources": ["shared-db", "app:demo"]},
+        )
+        for task in valid_tasks:
+            with self.subTest(task=task):
+                self.assertEqual(lease_errors(task), [])
+                self.assertEqual(checkpoint_lease_errors({"task_snapshot": task}), [])
+                self.assertIsNone(state_machine._malformed_checkpoint_reason({"task_snapshot": task}))
+        self.assertEqual(lease_lists({}), ([], []))
+        self.assertEqual(
+            lease_lists({"write_paths": ["src/x.py"], "resources": ["shared-db"]}),
+            (["src/x.py"], ["shared-db"]),
+        )
+
+    def test_malformed_lease_fields_and_entries_are_structured_errors(self):
+        for field in ("write_paths", "resources"):
+            for label, bad in MALFORMED_LEASE_VALUES:
+                with self.subTest(field=field, case=label):
+                    task = {field: bad}
+                    errors = lease_errors(task)
+                    self.assertTrue(errors)
+                    self.assertTrue(all(
+                        error.startswith(f"{MALFORMED_LEASE_PREFIX}:{field}:")
+                        for error in errors
+                    ), errors)
+                    self.assertTrue(checkpoint_lease_errors({"task_snapshot": task}))
+                    ctx = {"task_snapshot": {"task_id": "T", **task}}
+                    self.assertEqual(
+                        state_machine._malformed_checkpoint_reason(ctx),
+                        MALFORMED_LEASE_PREFIX,
+                    )
+                    with self.assertRaises(MalformedCheckpointError) as raised:
+                        lease_lists(task)
+                    self.assertTrue(all(
+                        error.startswith(MALFORMED_LEASE_PREFIX)
+                        for error in raised.exception.errors
+                    ))
+
+    def test_lease_errors_do_not_require_exception_suppression(self):
+        for bad in ({"shared-db": True}, None, False, 0, "", {}, ["ok", None]):
+            with self.subTest(bad=bad):
+                task = {"acceptance": ["ok"], "write_paths": [], "resources": bad}
+                self.assertTrue(lease_errors(task))
+                self.assertTrue(checkpoint_lease_errors({"task_snapshot": task}))
+
+
+class LeaseCheckpointIntegrationTests(IsolatedRunnerTestCase):
+    def _holder_lease(self, conn, tmp, resource="shared-db"):
+        store.create_run(
+            conn, run_id="holder-run", plan_id="p1", task_id="holder",
+            repo_root=tmp, base_sha="a" * 40, authorized=True, context={}, now=100,
+        )
+        keys = store.build_resource_keys(tmp, [], [resource])
+        ok, conflicts = store.acquire_leases(
+            conn, run_id="holder-run", owner_step="EXECUTING",
+            resource_keys=keys, now=100, ttl_sec=1800,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(conflicts, [])
+        return keys
+
+    def _create_run(self, conn, tmp, run_id, ctx, states, **kwargs):
+        store.create_run(
+            conn, run_id=run_id, plan_id="p1", task_id="T",
+            repo_root=tmp, base_sha="b" * 40, authorized=True,
+            context=ctx, now=100,
+        )
+        last = None
+        for state in states:
+            last = store.commit_step(
+                conn, run_id, next_state=state, reason="setup",
+                context=dict(last["context"]) if last else ctx,
+                current_sha="c" * 40, now=101, **kwargs,
+            )
+        return last or store.load_run(conn, run_id)
+
+    def _base_task(self, **extra):
+        task = {
+            "task_id": "T", "goal": "g", "acceptance": ["ok"],
+            "write_paths": [], "resources": [],
+        }
+        task.update(extra)
+        return task
+
+    def test_model_selected_blocks_malformed_leases_and_preserves_competing_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+            conn = store.connect(config.db_path)
+            try:
+                holder_keys = self._holder_lease(conn, tmp)
+                ctx = {"task_snapshot": self._base_task(resources={"shared-db": True})}
+                self._create_run(conn, tmp, "run-bad", ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"))
+                run = store.load_run(conn, "run-bad")
+                with mock.patch.object(
+                    state_machine, "run_cli", side_effect=AssertionError("model must not run"),
+                ):
+                    out = state_machine._handle_model_selected(
+                        conn, config, run, now_fn=lambda: 200,
+                    )
+                self.assertEqual(out["state"], "BLOCKED", out)
+                self.assertEqual(
+                    store.list_transition_events(conn, "run-bad")[-1]["reason"],
+                    MALFORMED_LEASE_PREFIX,
+                )
+                self.assertTrue(out["context"]["lease_input_errors"])
+                self.assertIn("resources", str(out["context"]["lease_input_errors"]))
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM resource_leases WHERE run_id='run-bad'"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    [dict(r) for r in conn.execute(
+                        "SELECT resource_key, run_id FROM resource_leases WHERE resource_key=?",
+                        (holder_keys[0],),
+                    )],
+                    [{"resource_key": holder_keys[0], "run_id": "holder-run"}],
+                )
+
+                # Positive control: a valid task requesting the same resource
+                # must still respect the real competing SQLite lease.
+                ctx_ok = {"task_snapshot": self._base_task(resources=["shared-db"])}
+                self._create_run(
+                    conn, tmp, "run-conflict", ctx_ok, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                )
+                out_ok = state_machine._handle_model_selected(
+                    conn, config, store.load_run(conn, "run-conflict"), now_fn=lambda: 200,
+                )
+                self.assertEqual(out_ok["state"], "PAUSED_APPROVAL", out_ok)
+                self.assertEqual(
+                    store.list_transition_events(conn, "run-conflict")[-1]["reason"],
+                    "resource_lease_conflict",
+                )
+                self.assertEqual(out_ok["pause_reason"], "resource_conflict")
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM resource_leases WHERE run_id='run-conflict'"
+                    ).fetchone()[0],
+                    0,
+                )
+            finally:
+                conn.close()
+
+    def test_resume_run_blocks_malformed_leases_and_preserves_conflict_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+            conn = store.connect(config.db_path)
+            try:
+                holder_keys = self._holder_lease(conn, tmp)
+                ctx_bad = {
+                    "task_snapshot": self._base_task(resources={"shared-db": True}),
+                    "paused_from_state": "EXECUTING",
+                    "pending_approval_step": "MODEL_SELECTED",
+                }
+                self._create_run(
+                    conn, tmp, "run-bad", ctx_bad,
+                    ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "PAUSED_QUOTA"),
+                    pause_reason="quota_exhausted", resume_after=0,
+                )
+                with mock.patch.object(
+                    state_machine, "drive", side_effect=AssertionError("drive must not run"),
+                ):
+                    out = state_machine.resume_run(conn, config, "run-bad", now_fn=lambda: 200)
+                self.assertEqual(out["state"], "BLOCKED", out)
+                self.assertEqual(
+                    store.list_transition_events(conn, "run-bad")[-1]["reason"],
+                    MALFORMED_LEASE_PREFIX,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM resource_leases WHERE run_id='run-bad'"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT run_id FROM resource_leases WHERE resource_key=?",
+                        (holder_keys[0],),
+                    ).fetchone()[0],
+                    "holder-run",
+                )
+
+                # Positive control: valid task retains quota-resume conflict.
+                ctx_conflict = {
+                    "task_snapshot": self._base_task(resources=["shared-db"]),
+                    "paused_from_state": "EXECUTING",
+                }
+                self._create_run(
+                    conn, tmp, "run-conflict", ctx_conflict,
+                    ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "PAUSED_QUOTA"),
+                    pause_reason="quota_exhausted", resume_after=0,
+                )
+                with mock.patch.object(
+                    state_machine, "drive", side_effect=AssertionError("drive must not run"),
+                ):
+                    out_conflict = state_machine.resume_run(
+                        conn, config, "run-conflict", now_fn=lambda: 200,
+                    )
+                self.assertEqual(out_conflict["state"], "PAUSED_APPROVAL", out_conflict)
+                self.assertEqual(
+                    store.list_transition_events(conn, "run-conflict")[-1]["reason"],
+                    "resource_lease_conflict_on_quota_resume",
+                )
+                self.assertEqual(out_conflict["pause_reason"], "resource_conflict")
+
+                # Valid quota job with optional lease-field omission still resumes.
+                ctx_valid = {
+                    "task_snapshot": {"task_id": "T", "goal": "g", "acceptance": ["ok"], "write_paths": ["a.py"]},
+                    "paused_from_state": "EXECUTING",
+                }
+                self._create_run(
+                    conn, tmp, "run-valid", ctx_valid,
+                    ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "PAUSED_QUOTA"),
+                    pause_reason="quota_exhausted", resume_after=0,
+                )
+                with mock.patch.object(
+                    state_machine, "drive", return_value={"state": "EXECUTING"},
+                ) as drive:
+                    state_machine.resume_run(conn, config, "run-valid", now_fn=lambda: 200)
+                drive.assert_called_once()
+                self.assertEqual(store.load_run(conn, "run-valid")["state"], "EXECUTING")
+            finally:
+                conn.close()
+
+    def test_approve_run_blocks_malformed_leases_and_preserves_conflict_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+            conn = store.connect(config.db_path)
+            try:
+                holder_keys = self._holder_lease(conn, tmp)
+                ctx_bad = {
+                    "task_snapshot": self._base_task(write_paths={"src/x.py": True}),
+                    "pending_approval_step": "MODEL_SELECTED",
+                    "question": "approve?",
+                }
+                self._create_run(
+                    conn, tmp, "run-bad", ctx_bad,
+                    ("PLAN_VALIDATED", "MODEL_SELECTED", "PAUSED_APPROVAL"),
+                    pause_reason="needs_approval",
+                )
+                with mock.patch.object(
+                    state_machine, "drive", side_effect=AssertionError("drive must not run"),
+                ):
+                    out = state_machine.approve_run(
+                        conn, config, "run-bad", note="should not persist",
+                        run_now=True, now_fn=lambda: 200,
+                    )
+                self.assertEqual(out["state"], "BLOCKED", out)
+                loaded = store.load_run(conn, "run-bad")
+                self.assertNotIn("human_note", loaded["context"])
+                self.assertIsNone(loaded["context"].get("pending_approval_step"))
+                self.assertTrue(loaded["context"]["lease_input_errors"])
+                self.assertIn("write_paths", str(loaded["context"]["lease_input_errors"]))
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM resource_leases WHERE run_id='run-bad'"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT run_id FROM resource_leases WHERE resource_key=?",
+                        (holder_keys[0],),
+                    ).fetchone()[0],
+                    "holder-run",
+                )
+
+                # Positive control: valid task still observes competing lease on approve.
+                ctx_conflict = {
+                    "task_snapshot": self._base_task(resources=["shared-db"]),
+                    "pending_approval_step": "MODEL_SELECTED",
+                }
+                self._create_run(
+                    conn, tmp, "run-conflict", ctx_conflict,
+                    ("PLAN_VALIDATED", "MODEL_SELECTED", "PAUSED_APPROVAL"),
+                    pause_reason="needs_approval",
+                )
+                with self.assertRaisesRegex(
+                    state_machine.RunnerError, "resource_lease_conflict_on_approve",
+                ):
+                    state_machine.approve_run(
+                        conn, config, "run-conflict", now_fn=lambda: 200,
+                    )
+                self.assertEqual(store.load_run(conn, "run-conflict")["state"], "PAUSED_APPROVAL")
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT run_id FROM resource_leases WHERE resource_key=?",
+                        (holder_keys[0],),
+                    ).fetchone()[0],
+                    "holder-run",
+                )
+            finally:
+                conn.close()
+
+    def test_direct_checkpoint_handlers_block_malformed_leases_before_work(self):
+        cases = (
+            ("INIT", (), "resources", state_machine._handle_init),
+            ("PLAN_VALIDATED", ("PLAN_VALIDATED",), "write_paths", state_machine._handle_plan_validated),
+            ("MODEL_SELECTED", ("PLAN_VALIDATED", "MODEL_SELECTED"), "resources", state_machine._handle_model_selected),
+            ("EXECUTING", ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"), "resources", state_machine._handle_executing),
+            ("VERIFYING", ("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING"), "write_paths", state_machine._handle_verifying),
+            ("GATING", ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"), "resources", state_machine._handle_gating),
+            ("FIX_LOOP", ("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING", "GATING", "FIX_LOOP"), "resources", state_machine._handle_fix_loop),
+        )
+        for entry, steps, field, handler in cases:
+            with self.subTest(entry=entry, field=field), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+                conn = store.connect(config.db_path)
+                try:
+                    ctx0 = branch_ctx(["check the diff"])
+                    ctx0["task_snapshot"]["write_paths"] = []
+                    ctx0["task_snapshot"]["resources"] = []
+                    ctx0["task_snapshot"][field] = {"shared-db": True}
+                    ctx0["review_only"] = True
+                    run = self._create_run(conn, tmp, "run-direct", ctx0, steps)
+
+                    def forbidden(*a, **k):
+                        raise AssertionError("handler work must not run on malformed lease checkpoint")
+
+                    with mock.patch.object(state_machine.integrations, "repo_status", side_effect=forbidden), \
+                         mock.patch.object(state_machine.integrations, "recommend_model", side_effect=forbidden), \
+                         mock.patch.object(state_machine.integrations, "check_candidates", side_effect=forbidden), \
+                         mock.patch.object(state_machine, "_verification_preflight", side_effect=forbidden), \
+                         mock.patch.object(state_machine, "_pick_verifier_candidate", side_effect=forbidden), \
+                         mock.patch.object(state_machine, "_pick_next_candidate", side_effect=forbidden), \
+                         mock.patch.object(state_machine, "run_cli", side_effect=forbidden):
+                        out = handler(conn, config, run, now_fn=lambda: 200)
+                finally:
+                    conn.close()
+                self.assertEqual(out["state"], "BLOCKED", out)
+                self.assertEqual(out["context"]["lease_input_errors"][0].split(":")[0], MALFORMED_LEASE_PREFIX)
+
+    def test_direct_preflight_blocks_malformed_leases_before_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+            conn = store.connect(config.db_path)
+            try:
+                ctx = {"task_snapshot": {
+                    "task_id": "T", "write_paths": [], "resources": {"shared-db": True},
+                }}
+                self._create_run(
+                    conn, tmp, "run-preflight", ctx,
+                    ("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING"),
+                )
+                run = store.load_run(conn, "run-preflight")
+                with mock.patch.object(
+                    state_machine.integrations, "repo_status",
+                    side_effect=AssertionError("repo_status must not run"),
+                ), mock.patch.object(
+                    state_machine.integrations, "run_verification_command",
+                    side_effect=AssertionError("command must not run"),
+                ), mock.patch.object(
+                    state_machine, "run_cli",
+                    side_effect=AssertionError("model must not run"),
+                ):
+                    out = state_machine._verification_preflight(
+                        conn, config, run, dict(run["context"]), lambda: 200,
+                    )
+                self.assertEqual(out["state"], "BLOCKED", out)
+                self.assertEqual(
+                    store.list_transition_events(conn, "run-preflight")[-1]["reason"],
+                    MALFORMED_LEASE_PREFIX,
+                )
+                self.assertIn(MALFORMED_LEASE_PREFIX, out["context"]["verification_plan_error"])
+                self.assertTrue(out["context"]["lease_input_errors"])
+            finally:
+                conn.close()
+
+    def test_valid_review_only_quota_and_gui_jobs_preserve_locks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
+            conn = store.connect(config.db_path)
+            try:
+                review_ctx = {
+                    "review_only": True,
+                    "task_snapshot": {
+                        "task_id": "BRANCH-REVIEW", "goal": "review", "acceptance": ["ok"],
+                        "write_paths": [], "resources": [],
+                    },
+                }
+                self._create_run(
+                    conn, tmp, "run-review", review_ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                )
+                out = state_machine._handle_model_selected(
+                    conn, config, store.load_run(conn, "run-review"), now_fn=lambda: 200,
+                )
+                self.assertEqual(out["state"], "VERIFYING", out)
+
+                gui_ctx = {"task_snapshot": self._base_task(resources=["app:demo"])}
+                self._create_run(
+                    conn, tmp, "run-gui", gui_ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                )
+                out = state_machine._handle_model_selected(
+                    conn, config, store.load_run(conn, "run-gui"), now_fn=lambda: 200,
+                )
+                self.assertEqual(out["state"], "EXECUTING", out)
+                keys = store.build_resource_keys(tmp, [], ["app:demo"])
+                rows = [r["resource_key"] for r in conn.execute(
+                    "SELECT resource_key FROM resource_leases WHERE run_id='run-gui'",
+                )]
+                self.assertEqual(rows, keys)
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

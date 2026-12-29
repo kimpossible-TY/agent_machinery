@@ -36,6 +36,7 @@ VERIFIER_SCOPE_ACCEPTANCE = (
 
 MALFORMED_ACCEPTANCE_PREFIX = "malformed_merge_checkpoint_acceptance"
 MALFORMED_VERIFICATION_PREFIX = "malformed_verification"
+MALFORMED_LEASE_PREFIX = "malformed_lease_inputs"
 
 
 def _prefixed_error(error):
@@ -45,6 +46,8 @@ def _prefixed_error(error):
         or text.startswith(f"{MALFORMED_ACCEPTANCE_PREFIX}:")
         or text == MALFORMED_VERIFICATION_PREFIX
         or text.startswith(f"{MALFORMED_VERIFICATION_PREFIX}:")
+        or text == MALFORMED_LEASE_PREFIX
+        or text.startswith(f"{MALFORMED_LEASE_PREFIX}:")
     ):
         return text
     return f"{MALFORMED_ACCEPTANCE_PREFIX}:{text}"
@@ -128,6 +131,56 @@ def checkpoint_verification_errors(ctx) -> list[str]:
     if not isinstance(ctx, dict):
         return [f"{MALFORMED_VERIFICATION_PREFIX}:task_snapshot_not_object"]
     return verification_errors(ctx.get("task_snapshot"))
+
+
+def lease_errors(task_snapshot) -> list[str]:
+    """Return structured error codes for a task snapshot's lease inputs.
+
+    ``write_paths`` and ``resources`` are optional task fields: omission is a
+    valid empty lease input.  Any explicitly present non-list value (including
+    falsey values such as ``None``, ``False``, ``0``, ``""`` and ``{}``) is
+    malformed, as is a list containing non-string, blank, or NUL entries.
+    Malformed values must never be silently replaced with an empty list,
+    because that would drop write or shared-resource leases before execution.
+    """
+    if not isinstance(task_snapshot, dict):
+        return [f"{MALFORMED_LEASE_PREFIX}:task_snapshot_not_object"]
+    errors = []
+    for field in ("write_paths", "resources"):
+        if field not in task_snapshot:
+            continue
+        value = task_snapshot[field]
+        if not isinstance(value, list):
+            errors.append(f"{MALFORMED_LEASE_PREFIX}:{field}:not_a_list")
+            continue
+        errors.extend(
+            f"{MALFORMED_LEASE_PREFIX}:{field}:item[{index}]"
+            for index, item in enumerate(value)
+            if not isinstance(item, str) or not item.strip() or "\0" in item
+        )
+    return errors
+
+
+def checkpoint_lease_errors(ctx) -> list[str]:
+    """Validate task lease inputs stored in a run checkpoint."""
+    if not isinstance(ctx, dict):
+        return [f"{MALFORMED_LEASE_PREFIX}:task_snapshot_not_object"]
+    return lease_errors(ctx.get("task_snapshot"))
+
+
+def lease_lists(task_snapshot) -> tuple[list[str], list[str]]:
+    """Return validated ``(write_paths, resources)`` lease lists.
+
+    Raises :class:`MalformedCheckpointError` instead of substituting empty
+    lists for malformed values so every caller uses the same lease contract.
+    """
+    errors = lease_errors(task_snapshot)
+    if errors:
+        raise MalformedCheckpointError(errors)
+    return (
+        list(task_snapshot.get("write_paths", [])),
+        list(task_snapshot.get("resources", [])),
+    )
 
 
 # ---------------------------------------------------------------------------
