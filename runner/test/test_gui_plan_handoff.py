@@ -713,6 +713,260 @@ class GuiBoundPlanCacheRegressionTests(unittest.TestCase):
             self.assertEqual(ctx["verification_results"]["gui-live"]["verdict"], "pass")
 
 
+def _exercise_gui_verify_db(root, conn, cfg, run, ctx, spec, runner):
+    backend = _FakeGuiBackend(str(root / "audit.jsonl"))
+    with (
+        patch.object(repo_profile, "load_run_profile", return_value={}),
+        patch.object(
+            gui_backends, "resolve_gui_backend",
+            return_value=(backend, SimpleNamespace(
+                ready=True, reason="", next_step=None, details={}), None)),
+        patch.object(gui_backends, "probe_frontmost_app", return_value={}),
+        patch.object(gui_backends, "trace_supports_receipt", return_value=False),
+        patch.object(gui_mod._pkg(), "_capture_diff_bundle",
+                     return_value={"changed_files": []}),
+        patch.object(gui_mod._pkg(), "_snapshot_worktree_files", return_value={}),
+        patch.object(gui_mod._pkg(), "run_cli", side_effect=runner),
+    ):
+        return gui_mod._run_gui_verify(
+            conn, cfg, run, ctx, spec,
+            pick_candidate_fn=lambda _ctx, _spec: {
+                "id": "mock", "executor": "opencode", "model": "mock",
+                "effort": None, "quota_group": "mock-group"},
+            next_attempt_fn=lambda _conn, _rid, _step: 1,
+            now_fn=lambda: 1000,
+        )
+
+
+def _bound_approval_fixture(root, runner, *, run_id, mutate_pause_ctx=None):
+    repo = root / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "app.bin").write_bytes(b"mock-app-binary")
+    plan = _design_plan(root / "design.json", ["c1", "c2"])
+    source_digest = plan_source_digest(plan)
+    sha = "a" * 40
+    cfg = RunnerConfig(
+        state_dir=root / "state",
+        db_path=root / "runner.sqlite3",
+    )
+    live_spec = {
+        "role": "gui-live", "strategy": "gui-live", "only_unresolved": True,
+        "required": True, "read_only": False, "resources": [], "profile": None,
+    }
+    ctx = {
+        "schema_version": 1,
+        "task_snapshot": {
+            "task_id": "t1", "write_paths": [], "resources": [],
+            "verification": ["true"],
+        },
+        "verification_specs": [dict(live_spec)],
+        "verification_results": {},
+        "acceptance_plan_path": str(plan),
+    }
+    run = {
+        "run_id": run_id, "task_id": "t1", "current_sha": sha,
+        "repo_root": str(repo), "base_sha": sha,
+    }
+    conn = store.connect(root / "runner.sqlite3")
+    try:
+        store.create_run(
+            conn,
+            run_id=run_id,
+            plan_id="p",
+            task_id="t1",
+            repo_root=str(repo),
+            base_sha=sha,
+            context=ctx,
+            authorized=True,
+            max_retries=0,
+            now=1000,
+        )
+        runner.enqueue(lambda role, plan_data, contracts, shot: (
+            [_passed_row(plan_data, contracts, "c1", shot),
+             _blocked_row(plan_data, "c2")], "blocked"))
+        _, outcome, _ = _exercise_gui_verify_db(
+            root, conn, cfg, run, ctx,
+            {"role": "gui-background", "strategy": "gui-background",
+             "required": True},
+            runner,
+        )
+        assert outcome == "done"
+        assert ctx["verification_results"]["gui-background"]["verdict"] == "pass"
+        record = ctx["gui_background_handoffs"]["gui-background"]
+        assert record["deferred_cases"] == ["c2"]
+
+        _, outcome, _ = _exercise_gui_verify_db(
+            root, conn, cfg, run, ctx, dict(live_spec), runner)
+        assert outcome == "paused_approval"
+        handoff = json.loads(
+            (root / "state" / "runs" / run_id / "reports"
+             / "gui-live-handoff.json").read_text(encoding="utf-8"))
+        if mutate_pause_ctx is not None:
+            mutate_pause_ctx(ctx)
+        ctx["pending_approval_step"] = "VERIFYING"
+        store.commit_step(
+            conn, run_id, next_state="PLAN_VALIDATED", reason="fixture",
+            context=ctx, current_sha=sha, now=1000)
+        store.commit_step(
+            conn, run_id, next_state="PAUSED_APPROVAL",
+            reason="awaiting_live_gui_authorization",
+            context=ctx, pause_reason="awaiting_live_gui_authorization", now=1000)
+    except Exception:
+        conn.close()
+        raise
+    return {
+        "conn": conn, "cfg": cfg, "run": run, "run_id": run_id,
+        "ctx": ctx, "plan": plan, "source_digest": source_digest,
+        "sha": sha, "handoff": handoff, "record": record,
+        "runner": runner, "live_spec": dict(live_spec),
+    }
+
+
+class GuiBoundPlanApprovalRegressionTests(unittest.TestCase):
+    def _approve(self, fixture):
+        approved = state_machine.approve_run(
+            fixture["conn"], fixture["cfg"], fixture["run_id"],
+            acceptance_plan_path=fixture["handoff"]["acceptance_plan_path"],
+            authorize_live_gui=True, run_now=False, now_fn=lambda: 1000)
+        self.assertEqual(approved["state"], "VERIFYING")
+        return store.load_run(fixture["conn"], fixture["run_id"])
+
+    def test_design_plan_bound_handoff_approval_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = _FakeGuiRunner()
+            fixture = _bound_approval_fixture(
+                root, runner, run_id="r-bound-approval")
+            try:
+                handoff = fixture["handoff"]
+                bound_path = Path(runner.calls[0]["bound_path"])
+                handoff_path = handoff["acceptance_plan_path"]
+                self.assertEqual(handoff_path, str(bound_path))
+                self.assertNotEqual(handoff_path, str(fixture["plan"]))
+                # Provenance remains the original design source; the path
+                # handed off for approval is the revision-bound cache.
+                self.assertEqual(fixture["record"]["plan_source"], str(fixture["plan"]))
+                self.assertEqual(
+                    fixture["record"]["plan_digest"], fixture["source_digest"])
+                self.assertEqual(fixture["record"]["plan_bound_path"], handoff_path)
+                self.assertEqual(fixture["record"]["plan_bound_sha"], fixture["sha"])
+                self.assertEqual(fixture["ctx"]["acceptance_plan_path"], str(fixture["plan"]))
+                self.assertEqual(handoff["deferred_cases"], ["c2"])
+                self.assertEqual(handoff["passed_background_cases"], ["c1"])
+
+                run_after_approve = self._approve(fixture)
+                approved_ctx = run_after_approve["context"]
+                self.assertEqual(approved_ctx["acceptance_plan_path"], handoff_path)
+                self.assertTrue(approved_ctx["live_gui_authorized"])
+
+                runner.enqueue(lambda role, plan_data, contracts, shot: (
+                    [_passed_row(plan_data, contracts, "c2", shot)], "pass"))
+                _, outcome, _ = _exercise_gui_verify_db(
+                    root, fixture["conn"], fixture["cfg"], fixture["run"],
+                    approved_ctx, fixture["live_spec"], runner)
+                self.assertEqual(outcome, "done")
+                live_result = approved_ctx["verification_results"]["gui-live"]
+                self.assertEqual(live_result["verdict"], "pass")
+                self.assertFalse(any(
+                    "gui_deferred_cases_plan_mismatch" in f
+                    for f in live_result["findings"]))
+                # CLI receives the approved revision-bound plan, not the source.
+                self.assertEqual(Path(runner.calls[1]["bound_path"]), Path(handoff_path))
+                merged = json.loads(
+                    (root / "state" / "runs" / "r-bound-approval" / "reports"
+                     / "acceptance-results.json").read_text(encoding="utf-8"))
+                self.assertEqual([c["id"] for c in merged["cases"]], ["c1", "c2"])
+                self.assertTrue(all(c["status"] == "passed" for c in merged["cases"]))
+                # Provenance is still tracked separately after resume.
+                record = approved_ctx["gui_background_handoffs"]["gui-background"]
+                self.assertEqual(record["plan_source"], str(fixture["plan"]))
+                self.assertEqual(record["plan_digest"], fixture["source_digest"])
+                self.assertEqual(record["plan_bound_path"], handoff_path)
+            finally:
+                fixture["conn"].close()
+
+    def test_approval_rejects_changed_missing_or_tampered_plan_identity(self):
+        mutations = (
+            ("source_changed", lambda f: _design_plan(
+                f["plan"], ["c1", "c2", "c3"])),
+            ("source_missing", lambda f: f["plan"].unlink()),
+            ("bound_changed", lambda f: Path(
+                f["handoff"]["acceptance_plan_path"]).write_text(
+                    "tampered\n", encoding="utf-8")),
+            ("bound_missing", lambda f: Path(
+                f["handoff"]["acceptance_plan_path"]).unlink()),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                runner = _FakeGuiRunner()
+                fixture = _bound_approval_fixture(
+                    root, runner, run_id=f"r-reject-{name}")
+                try:
+                    mutate(fixture)
+                    run_after_approve = self._approve(fixture)
+                    _, outcome, _ = _exercise_gui_verify_db(
+                        root, fixture["conn"], fixture["cfg"], fixture["run"],
+                        run_after_approve["context"], fixture["live_spec"], runner)
+                    self.assertEqual(outcome, "done")
+                    result = run_after_approve["context"]["verification_results"]["gui-live"]
+                    self.assertEqual(result["verdict"], "blocked")
+                    self.assertTrue(any(
+                        "gui_deferred_cases_plan_mismatch:c2" in f
+                        for f in result["findings"]))
+                    self.assertEqual(len(runner.calls), 1)
+                finally:
+                    fixture["conn"].close()
+
+    def test_approval_rejects_changed_handoff_ownership(self):
+        def mutate_ownership(ctx):
+            ctx["gui_background_handoffs"]["gui-background"]["target_roles"] = [
+                "gui-live-other"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = _FakeGuiRunner()
+            fixture = _bound_approval_fixture(
+                root, runner, run_id="r-ownership", mutate_pause_ctx=mutate_ownership)
+            try:
+                run_after_approve = self._approve(fixture)
+                _, outcome, _ = _exercise_gui_verify_db(
+                    root, fixture["conn"], fixture["cfg"], fixture["run"],
+                    run_after_approve["context"], fixture["live_spec"], runner)
+                self.assertEqual(outcome, "done")
+                result = run_after_approve["context"]["verification_results"]["gui-live"]
+                self.assertEqual(result["verdict"], "blocked")
+                self.assertTrue(any(
+                    "gui_deferred_cases_plan_mismatch:c2" in f
+                    for f in result["findings"]))
+                self.assertEqual(len(runner.calls), 1)
+            finally:
+                fixture["conn"].close()
+
+    def test_bound_plan_path_without_live_authorization_still_pauses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = _FakeGuiRunner()
+            fixture = _bound_approval_fixture(
+                root, runner, run_id="r-unapproved-bound")
+            try:
+                unapproved_ctx = dict(fixture["ctx"])
+                unapproved_ctx.pop("live_gui_authorized", None)
+                unapproved_ctx["acceptance_plan_path"] = fixture["handoff"][
+                    "acceptance_plan_path"]
+                _, outcome, reason = _exercise_gui_verify_db(
+                    root, fixture["conn"], fixture["cfg"], fixture["run"],
+                    unapproved_ctx, fixture["live_spec"], runner)
+                self.assertEqual(
+                    (outcome, reason),
+                    ("paused_approval", "awaiting_live_gui_authorization"))
+                self.assertNotIn(
+                    "gui-live", unapproved_ctx.get("verification_results") or {})
+                self.assertEqual(len(runner.calls), 1)
+            finally:
+                fixture["conn"].close()
+
+
 class GuiMultiPlanDeferredRegressionTests(unittest.TestCase):
     def test_independent_live_role_not_blocked_by_other_plan_deferral(self):
         with tempfile.TemporaryDirectory() as tmp:

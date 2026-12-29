@@ -173,7 +173,160 @@ def _explicit_live_plan_source(ctx, spec, *, plan_src, repo_root, gui_cfg):
     return resolve_gui_plan_source(repo_root, ctx or {}, spec or {}, gui_cfg or {})
 
 
-def _record_matches_source(record, ctx, live_source, *, scoped):
+def _same_path(left, right):
+    if left is None or right is None:
+        return False
+    try:
+        return Path(left).resolve() == Path(right).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return str(left) == str(right)
+
+
+def _expected_bound_sha(ctx, current_sha=None):
+    """Return the revision that a bound plan must match, or None if unstated.
+
+    An explicit unknown/cleared revision stamp fails closed rather than
+    guessing, so stale bound path identities cannot be accepted.
+    """
+    ctx = ctx or {}
+    if _nonempty_str(current_sha):
+        return current_sha
+    if "gui_bound_plan_sha" in ctx:
+        ctx_sha = ctx.get("gui_bound_plan_sha")
+        return ctx_sha if _nonempty_str(ctx_sha) else False
+    return None
+
+
+def _registry_confirms_bound_identity(
+        ctx, *, source, digest, sha, path, bound_digest):
+    if not (
+        _nonempty_str(source)
+        and _nonempty_str(digest)
+        and _nonempty_str(sha)
+        and _nonempty_str(bound_digest)
+    ):
+        return False
+    registry = (ctx or {}).get("gui_bound_acceptance_plans")
+    if not isinstance(registry, dict):
+        return False
+    entry = registry.get(_bound_plan_cache_key(source, digest, sha))
+    if not isinstance(entry, dict):
+        return False
+    if (
+        entry.get("source") != source
+        or entry.get("digest") != digest
+        or entry.get("sha") != sha
+        or entry.get("bound_sha256") != bound_digest
+        or not _same_path(entry.get("path"), path)
+    ):
+        return False
+    for other in registry.values():
+        if not isinstance(other, dict):
+            continue
+        if not _nonempty_str(other.get("path")):
+            continue
+        if not _same_path(other.get("path"), path):
+            continue
+        if (
+            other.get("source") != source
+            or other.get("digest") != digest
+            or other.get("sha") != sha
+            or other.get("bound_sha256") != bound_digest
+        ):
+            return False
+    return True
+
+
+def _legacy_bound_identity(ctx, *, source, digest, path, expected_sha):
+    registry = (ctx or {}).get("gui_bound_acceptance_plans")
+    if not isinstance(registry, dict):
+        return None
+    entries = [
+        entry for entry in registry.values()
+        if isinstance(entry, dict)
+        and _nonempty_str(entry.get("path"))
+        and _same_path(entry.get("path"), path)
+    ]
+    matches = [
+        entry for entry in entries
+        if entry.get("source") == source and entry.get("digest") == digest
+    ]
+    if expected_sha:
+        matches = [entry for entry in matches if entry.get("sha") == expected_sha]
+    if len(matches) != 1:
+        return None
+    entry = matches[0]
+    if not (_nonempty_str(entry.get("sha"))
+            and _nonempty_str(entry.get("bound_sha256"))):
+        return None
+    for other in entries:
+        if other is entry:
+            continue
+        if (
+            other.get("source") != entry.get("source")
+            or other.get("digest") != entry.get("digest")
+            or other.get("sha") != entry.get("sha")
+            or other.get("bound_sha256") != entry.get("bound_sha256")
+        ):
+            return None
+    actual = plan_source_digest(Path(path))
+    if actual is None or actual != entry.get("bound_sha256"):
+        return None
+    return entry
+
+
+def _record_matches_bound_plan(record, ctx, live_source, *, current_sha=None):
+    bg_source = record.get("plan_source")
+    bg_digest = record.get("plan_digest")
+    if not (_nonempty_str(bg_source) and _nonempty_str(bg_digest)):
+        return False
+    # The original source is the provenance anchor: a changed or missing
+    # source must not be salvaged by pointing live at the old bound copy.
+    if plan_source_digest(Path(bg_source)) != bg_digest:
+        return False
+    expected_sha = _expected_bound_sha(ctx, current_sha)
+    if expected_sha is False:
+        return False
+    has_explicit_bound = any(
+        key in record
+        for key in ("plan_bound_path", "plan_bound_digest", "plan_bound_sha"))
+    if has_explicit_bound:
+        bound_path = record.get("plan_bound_path")
+        bound_digest = record.get("plan_bound_digest")
+        bound_sha = record.get("plan_bound_sha")
+        if not (
+            _nonempty_str(bound_path)
+            and _nonempty_str(bound_digest)
+            and _nonempty_str(bound_sha)
+        ):
+            return False
+        if not _same_path(live_source, bound_path):
+            return False
+        if expected_sha is not None and bound_sha != expected_sha:
+            return False
+        actual = plan_source_digest(Path(live_source))
+        if actual is None or actual != bound_digest:
+            return False
+        return _registry_confirms_bound_identity(
+            ctx,
+            source=bg_source,
+            digest=bg_digest,
+            sha=bound_sha,
+            path=live_source,
+            bound_digest=bound_digest,
+        )
+    entry = _legacy_bound_identity(
+        ctx,
+        source=bg_source,
+        digest=bg_digest,
+        path=live_source,
+        expected_sha=expected_sha,
+    )
+    return entry is not None
+
+
+def _record_matches_source(
+        record, ctx, live_source, *, scoped, current_sha=None):
     bg_source = record.get("plan_source")
     bg_digest = record.get("plan_digest")
     if live_source is _NO_LIVE_SOURCE:
@@ -186,11 +339,24 @@ def _record_matches_source(record, ctx, live_source, *, scoped):
         if _nonempty_str((ctx or {}).get("gui_bound_acceptance_plan_path")):
             return False
         return bg_digest is None
-    if not _nonempty_str(bg_source) or str(live_source) != bg_source:
+    if (
+        _nonempty_str(bg_source)
+        and str(live_source) == bg_source
+        and _nonempty_str(bg_digest)
+        and plan_source_digest(live_source) == bg_digest
+    ):
+        return True
+    return _record_matches_bound_plan(
+        record, ctx, live_source, current_sha=current_sha)
+
+
+def _record_owned_for_role(record, role, *, scoped):
+    if not scoped:
+        return True
+    targets = record.get("target_roles")
+    if isinstance(targets, list) and targets and role not in targets:
         return False
-    if not _nonempty_str(bg_digest):
-        return False
-    return plan_source_digest(live_source) == bg_digest
+    return True
 
 
 def _pending_live_specs(ctx):
@@ -216,7 +382,8 @@ def _matching_pending_gui_live_roles(ctx, repo_root, gui_cfg, *, source, digest)
     return roles
 
 
-def _spec_matches_record(record, ctx, spec, repo_root, gui_cfg):
+def _spec_matches_record(
+        record, ctx, spec, repo_root, gui_cfg, *, current_sha=None):
     try:
         explicit_source = _explicit_live_plan_source(
             ctx, spec, plan_src=None, repo_root=repo_root, gui_cfg=gui_cfg)
@@ -225,6 +392,8 @@ def _spec_matches_record(record, ctx, spec, repo_root, gui_cfg):
     scoped = not record.get("legacy")
     targets = record.get("target_roles")
     role = spec.get("role")
+    if not _record_owned_for_role(record, role, scoped=scoped):
+        return False
     owned = scoped and isinstance(targets, list) and role in targets
     if explicit_source is not None:
         live_source = explicit_source
@@ -235,7 +404,8 @@ def _spec_matches_record(record, ctx, spec, repo_root, gui_cfg):
             if _nonempty_str(record.get("plan_source")) else None)
     else:
         live_source = _NO_LIVE_SOURCE
-    if _record_matches_source(record, ctx, live_source, scoped=scoped):
+    if _record_matches_source(
+            record, ctx, live_source, scoped=scoped, current_sha=current_sha):
         return True
     background_source = record.get("plan_source")
     return (
@@ -247,7 +417,8 @@ def _spec_matches_record(record, ctx, spec, repo_root, gui_cfg):
     )
 
 
-def _record_has_pending_owner(record, ctx, *, exclude_role, repo_root, gui_cfg):
+def _record_has_pending_owner(
+        record, ctx, *, exclude_role, repo_root, gui_cfg, current_sha=None):
     pending = _pending_live_specs(ctx)
     targets = record.get("target_roles")
     if isinstance(targets, list):
@@ -257,7 +428,9 @@ def _record_has_pending_owner(record, ctx, *, exclude_role, repo_root, gui_cfg):
     for spec in pending:
         if spec.get("role") == exclude_role:
             continue
-        if _spec_matches_record(record, ctx, spec, repo_root, gui_cfg):
+        if _spec_matches_record(
+                record, ctx, spec, repo_root, gui_cfg,
+                current_sha=current_sha):
             return True
     return False
 
@@ -281,7 +454,9 @@ def _unique_case_ids(values):
     return ordered
 
 
-def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+def _live_handoff_view(
+        ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
+        current_sha=None):
     """Return one explicit live handoff decision plus its attributed evidence.
 
     Decisions are deliberately fail-closed and deterministic:
@@ -328,13 +503,16 @@ def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None
     for record in records:
         targets = record.get("target_roles")
         owned = scoped and isinstance(targets, list) and role in targets
+        applicable = _record_owned_for_role(record, role, scoped=scoped)
         inherit = (
             not scoped
             or owned
             or (scoped and len(records) == 1
                 and not (isinstance(targets, list) and targets))
         )
-        if explicit_source is not None:
+        if not applicable:
+            live_source = _NO_LIVE_SOURCE
+        elif explicit_source is not None:
             live_source = explicit_source
         elif inherit:
             live_source = (
@@ -342,7 +520,8 @@ def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None
                 if _nonempty_str(record.get("plan_source")) else None)
         else:
             live_source = _NO_LIVE_SOURCE
-        matches = _record_matches_source(record, ctx, live_source, scoped=scoped)
+        matches = _record_matches_source(
+            record, ctx, live_source, scoped=scoped, current_sha=current_sha)
         if owned:
             owned_records.append((record, matches))
         if matches:
@@ -402,7 +581,8 @@ def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None
         if _record_settled(record, ctx):
             continue
         if _record_has_pending_owner(
-                record, ctx, exclude_role=role, repo_root=repo_root, gui_cfg=gui_cfg):
+                record, ctx, exclude_role=role, repo_root=repo_root, gui_cfg=gui_cfg,
+                current_sha=current_sha):
             continue
         mismatch_deferred.extend(record_deferred)
     mismatch_deferred = _unique_case_ids(mismatch_deferred)
@@ -703,12 +883,15 @@ def _build_gui_verifier_prompt(
     ])
     return "\n".join(lines)
 
-def reuse_background_cases(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+def reuse_background_cases(
+        ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
+        current_sha=None):
     if not (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
             and not (ctx.get("merge_candidate") and spec.get("required", True))):
         return False
     view = _live_handoff_view(
-        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        current_sha=current_sha)
     return bool(view["decision"] == "unique" and view["matches_background"])
 
 
@@ -780,7 +963,8 @@ def _plan_binding_target(ctx, spec, run, *, mode, resolved_plan_src, repo_root, 
     sha = run["current_sha"]
     if _scoped_handoff_records(ctx):
         view = _live_handoff_view(
-            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+            current_sha=sha)
         matches_background = bool(view["decision"] == "unique" and view["matches_background"])
         source_record = (
             None if view["decision"] == "ambiguous"
@@ -792,7 +976,8 @@ def _plan_binding_target(ctx, spec, run, *, mode, resolved_plan_src, repo_root, 
         bg_digest = source_record.get("plan_digest") if source_record else None
     else:
         view = _live_handoff_view(
-            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+            current_sha=sha)
         matches_background = bool(view["decision"] == "unique" and view["matches_background"])
         bg_source_raw = ctx.get("gui_background_plan_source")
         bg_source = (
@@ -880,12 +1065,17 @@ def _guard_fallback_verifier_leases(conn, config, run, keys, now_fn):
     return guarded
 
 
-def skip_live_after_background(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+def skip_live_after_background(
+        ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
+        current_sha=None):
     view = _live_handoff_view(
-        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        current_sha=current_sha)
     if not (view["decision"] == "unique"
             and view["matches_background"]
-            and reuse_background_cases(ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            and reuse_background_cases(
+                ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+                current_sha=current_sha)
             and view["background_completed"]
             and not view["deferred_cases"]
             and not view["mismatch_deferred"]):
@@ -999,9 +1189,12 @@ def _run_gui_verify(
         ctx["gui_background_plan_digest"] = None
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
-    if skip_live_after_background(ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg):
+    if skip_live_after_background(
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+            current_sha=run["current_sha"]):
         skip_view = _live_handoff_view(
-            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+            current_sha=run["current_sha"])
         selected_record = skip_view["selected_record"]
         bg_res = selected_record.get("results_path") if selected_record else None
         report_path.write_text(
@@ -1040,6 +1233,7 @@ def _run_gui_verify(
         repo_root=repo_root, gui_cfg=gui_cfg)
     live_handoff = _live_handoff_view(
         ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        current_sha=run["current_sha"],
     ) if mode == "live" else None
 
     if mode == "live" and live_handoff["decision"] == "ambiguous":
@@ -1049,7 +1243,8 @@ def _run_gui_verify(
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
         reusable_bg = reuse_background_cases(
-            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+            current_sha=run["current_sha"])
         handoff_plan = effective_plan_src
         handoff_file = reports_dir / "gui-live-handoff.json"
         handoff_file.write_text(
@@ -1305,7 +1500,8 @@ def _run_gui_verify(
         already_passed_map: dict[str, dict] = (
             dict(live_handoff["passed_cases"])
             if mode == "live" and reuse_background_cases(
-                ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+                ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+                current_sha=run["current_sha"])
             else {})
         target_case_ids: list[str] | None = None
         if bound_plan:
@@ -1511,6 +1707,26 @@ def _run_gui_verify(
                             ctx, repo_root, gui_cfg,
                             source=record_source, digest=record_digest),
                     }
+                    record_bound_path = (
+                        str(bound_plan_path) if bound_plan_path is not None else None)
+                    record_bound_digest = (
+                        plan_source_digest(Path(bound_plan_path))
+                        if bound_plan_path is not None else None)
+                    if (
+                        record_bound_path
+                        and record_bound_digest
+                        and _registry_confirms_bound_identity(
+                            ctx,
+                            source=record_source,
+                            digest=record_digest,
+                            sha=run["current_sha"],
+                            path=record_bound_path,
+                            bound_digest=record_bound_digest,
+                        )
+                    ):
+                        record["plan_bound_path"] = record_bound_path
+                        record["plan_bound_digest"] = record_bound_digest
+                        record["plan_bound_sha"] = run["current_sha"]
                     handoffs[role] = record
                     ctx[_GUI_HANDOFFS_KEY] = handoffs
                     has_pending_gui_live = _record_uniquely_targets_pending_live(
