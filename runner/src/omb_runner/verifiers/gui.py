@@ -19,6 +19,7 @@ from .gui_plan import (
     plan_source_digest,
     read_plan_bytes,
     required_case_ids_from_plan,
+    required_case_ids_from_plan_data,
     resolve_gui_plan_source,
 )
 
@@ -641,6 +642,7 @@ def _prepare_bound_acceptance_plan(
     artifact_id: str | None,
     reports_dir: Path,
     plan_bytes: bytes | None = None,
+    source_identity: str | Path | None = None,
 ) -> tuple[Path | None, dict | None, dict[str, str], str | None]:
     """Load and bind an acceptance plan to `current_sha` + `artifact_id`, returning contract hashes."""
     if plan_bytes is None:
@@ -684,7 +686,17 @@ def _prepare_bound_acceptance_plan(
 
     if needs_rewrite:
         serialized = json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n"
-        name_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+        # Bind file identity to both the provenance source path and the bound
+        # bytes: identical source content from distinct paths must not alias
+        # in one report directory, while repeating the same request is stable.
+        identity = source_identity if source_identity is not None else plan_src
+        try:
+            identity_str = str(Path(identity).resolve())
+        except (OSError, RuntimeError, ValueError):
+            identity_str = str(identity)
+        name_digest = hashlib.sha256(
+            identity_str.encode("utf-8") + b"\0" + serialized.encode("utf-8")
+        ).hexdigest()[:16]
         effective_path = reports_dir / f"gui-bound-acceptance-plan-{name_digest}.json"
         effective_path.write_text(serialized, encoding="utf-8")
     else:
@@ -946,6 +958,237 @@ def _register_bound_plan(ctx, *, source, digest, sha, bound_path):
     ctx["gui_bound_acceptance_plans"] = registry
 
 
+_APPROVED_PLAN_ORIGIN_KEY = "gui_approved_plan_origin"
+_APPROVED_PLAN_ORIGIN_FAILED_KEY = "gui_approved_plan_origin_failed"
+
+
+def _explicit_bound_origin_error(ctx, record, approval_path, current_sha):
+    source = record.get("plan_source")
+    digest = record.get("plan_digest")
+    bound_path = record.get("plan_bound_path")
+    bound_digest = record.get("plan_bound_digest")
+    bound_sha = record.get("plan_bound_sha")
+    if not (
+        _nonempty_str(source)
+        and _nonempty_str(digest)
+        and _nonempty_str(bound_path)
+        and _nonempty_str(bound_digest)
+        and _nonempty_str(bound_sha)
+    ):
+        return "incomplete_bound_identity"
+    if not _nonempty_str(current_sha) or bound_sha != current_sha:
+        return "stale_bound_sha"
+    if plan_source_digest(Path(bound_path)) != bound_digest:
+        return "altered_or_missing_bound_plan"
+    if plan_source_digest(Path(source)) != digest:
+        return "altered_or_missing_source_plan"
+    if not _registry_confirms_bound_identity(
+            ctx, source=source, digest=digest, sha=bound_sha,
+            path=approval_path, bound_digest=bound_digest):
+        return "unconfirmed_bound_registry"
+    return None
+
+
+def _legacy_bound_origin_error(ctx, record, approval_path, current_sha):
+    source = record.get("plan_source") or ctx.get("gui_background_plan_source")
+    digest = record.get("plan_digest") or ctx.get("gui_background_plan_digest")
+    legacy_sha = ctx.get("gui_bound_plan_sha")
+    if not (
+        _nonempty_str(source)
+        and _nonempty_str(digest)
+        and _nonempty_str(legacy_sha)
+    ):
+        return "incomplete_legacy_bound_identity"
+    if not _nonempty_str(current_sha) or legacy_sha != current_sha:
+        return "stale_bound_sha"
+    if plan_source_digest(Path(source)) != digest:
+        return "altered_or_missing_source_plan"
+    entry = _legacy_bound_identity(
+        ctx, source=source, digest=digest, path=approval_path,
+        expected_sha=current_sha)
+    if entry is None:
+        return "unconfirmed_legacy_bound_identity"
+    return None
+
+
+def _approved_plan_origin(ctx, approval_path, *, current_sha):
+    """Classify an operator-approved plan path against handoff provenance.
+
+    Returns None for an explicit path that is not a handoff bound copy (so
+    distinct operator-supplied plans stay untouched), a valid bound-source
+    marker, or a fail-closed invalid marker for a stale/missing/altered/
+    ambiguous handoff binding.
+    """
+    if not _nonempty_str(approval_path):
+        return None
+    ctx = ctx or {}
+    scoped_records = _scoped_handoff_records(ctx)
+    if scoped_records:
+        records = scoped_records
+    else:
+        legacy_record = _legacy_handoff_record(ctx)
+        records = [legacy_record] if _legacy_record_is_actual(legacy_record) else []
+    matched = []
+    for record in records:
+        has_explicit_bound = any(
+            key in record
+            for key in ("plan_bound_path", "plan_bound_digest", "plan_bound_sha"))
+        if has_explicit_bound:
+            bound_path = record.get("plan_bound_path")
+            if not (_nonempty_str(bound_path) and _same_path(bound_path, approval_path)):
+                continue
+            matched.append((
+                record,
+                _explicit_bound_origin_error(
+                    ctx, record, approval_path, current_sha),
+            ))
+        else:
+            legacy_path = ctx.get("gui_bound_acceptance_plan_path")
+            if not (_nonempty_str(legacy_path) and _same_path(legacy_path, approval_path)):
+                continue
+            matched.append((
+                record,
+                _legacy_bound_origin_error(
+                    ctx, record, approval_path, current_sha),
+            ))
+    if not matched and not records:
+        legacy_path = ctx.get("gui_bound_acceptance_plan_path")
+        if _nonempty_str(legacy_path) and _same_path(legacy_path, approval_path):
+            legacy_record = _legacy_handoff_record(ctx)
+            matched.append((
+                legacy_record,
+                _legacy_bound_origin_error(
+                    ctx, legacy_record, approval_path, current_sha),
+            ))
+    if not matched:
+        known_sources = [
+            record.get("plan_source") for record in records
+            if _nonempty_str(record.get("plan_source"))
+        ]
+        if _nonempty_str(ctx.get("gui_background_plan_source")):
+            known_sources.append(ctx.get("gui_background_plan_source"))
+        if any(_same_path(source, approval_path) for source in known_sources):
+            return None
+        known_bound = False
+        legacy_path = ctx.get("gui_bound_acceptance_plan_path")
+        if _nonempty_str(legacy_path) and _same_path(legacy_path, approval_path):
+            known_bound = True
+        registry = ctx.get("gui_bound_acceptance_plans")
+        if isinstance(registry, dict):
+            for entry in registry.values():
+                if (
+                    isinstance(entry, dict)
+                    and _nonempty_str(entry.get("path"))
+                    and _same_path(entry.get("path"), approval_path)
+                ):
+                    known_bound = True
+                    break
+        if not known_bound:
+            for record in records:
+                bound_path = record.get("plan_bound_path")
+                if _nonempty_str(bound_path) and _same_path(bound_path, approval_path):
+                    known_bound = True
+                    break
+        if known_bound:
+            return {
+                "status": "invalid",
+                "reason": "unconfirmed_bound_plan_path",
+            }
+        return None
+    if len(matched) > 1:
+        return {"status": "invalid", "reason": "ambiguous_bound_plan_source"}
+    record, reason = matched[0]
+    if reason is not None:
+        return {"status": "invalid", "reason": reason}
+    source = record.get("plan_source") or ctx.get("gui_background_plan_source")
+    digest = record.get("plan_digest") or ctx.get("gui_background_plan_digest")
+    if not (_nonempty_str(source) and _nonempty_str(digest)):
+        return {"status": "invalid", "reason": "missing_source_plan"}
+    has_explicit_bound = any(
+        key in record
+        for key in ("plan_bound_path", "plan_bound_digest", "plan_bound_sha"))
+    if has_explicit_bound:
+        bound_path = record.get("plan_bound_path")
+        bound_digest = record.get("plan_bound_digest")
+        bound_sha = record.get("plan_bound_sha")
+    else:
+        bound_path = ctx.get("gui_bound_acceptance_plan_path")
+        bound_digest = plan_source_digest(Path(bound_path)) if bound_path else None
+        bound_sha = ctx.get("gui_bound_plan_sha")
+    if not (
+        _nonempty_str(bound_path)
+        and _nonempty_str(bound_digest)
+        and _nonempty_str(bound_sha)
+    ):
+        return {"status": "invalid", "reason": "incomplete_bound_identity"}
+    return {
+        "status": "bound",
+        "source": source,
+        "source_digest": digest,
+        "bound_path": bound_path,
+        "bound_digest": bound_digest,
+        "bound_sha": bound_sha,
+    }
+
+
+def record_approved_plan_path(ctx, approval_path, *, current_sha):
+    """Remember whether an approved path is a bound handoff copy of a source."""
+    ctx.pop(_APPROVED_PLAN_ORIGIN_FAILED_KEY, None)
+    origin = _approved_plan_origin(
+        ctx, approval_path, current_sha=current_sha)
+    if origin is None:
+        ctx.pop(_APPROVED_PLAN_ORIGIN_KEY, None)
+    else:
+        ctx[_APPROVED_PLAN_ORIGIN_KEY] = origin
+
+
+def restore_fix_loop_plan_source(ctx):
+    """Restore the original plan source for a bound handoff approved as-is.
+
+    Explicitly supplied plans are untouched. Invalid/altered handoff bindings
+    leave a fail-closed marker instead of silently reusing an approved copy.
+    """
+    origin = ctx.pop(_APPROVED_PLAN_ORIGIN_KEY, None)
+    if not isinstance(origin, dict):
+        return
+    if origin.get("status") == "bound":
+        source = origin.get("source")
+        bound_path = origin.get("bound_path")
+        bound_digest = origin.get("bound_digest")
+        source_digest = origin.get("source_digest")
+        bound_sha = origin.get("bound_sha")
+        approved_path = ctx.get("acceptance_plan_path")
+        if (
+            _nonempty_str(source)
+            and _nonempty_str(bound_path)
+            and _nonempty_str(bound_digest)
+            and _nonempty_str(source_digest)
+            and _nonempty_str(bound_sha)
+            and _same_path(approved_path, bound_path)
+            and (
+                _same_path(source, bound_path)
+                or (
+                    plan_source_digest(Path(bound_path)) == bound_digest
+                    and _registry_confirms_bound_identity(
+                        ctx,
+                        source=source,
+                        digest=source_digest,
+                        sha=bound_sha,
+                        path=bound_path,
+                        bound_digest=bound_digest,
+                    )
+                )
+            )
+        ):
+            ctx["acceptance_plan_path"] = source
+            return
+    reason = origin.get("reason")
+    if origin.get("status") == "bound" and not _nonempty_str(reason):
+        reason = "altered_or_missing_approved_binding"
+    ctx[_APPROVED_PLAN_ORIGIN_FAILED_KEY] = (
+        reason if _nonempty_str(reason) else "invalid_bound_plan_identity")
+
+
 def _plan_binding_target(ctx, spec, run, *, mode, resolved_plan_src, repo_root, gui_cfg):
     """Resolve (bind_src, source, source_digest) for the plan to bind.
 
@@ -1065,25 +1308,27 @@ def _guard_fallback_verifier_leases(conn, config, run, keys, now_fn):
     return guarded
 
 
-def skip_live_after_background(
-        ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
-        current_sha=None):
-    view = _live_handoff_view(
-        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
-        current_sha=current_sha)
-    if not (view["decision"] == "unique"
-            and view["matches_background"]
-            and reuse_background_cases(
-                ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
-                current_sha=current_sha)
-            and view["background_completed"]
-            and not view["deferred_cases"]
-            and not view["mismatch_deferred"]):
+def _confirmed_skip_live_view(
+        ctx, spec, view, *, plan_src=None, repo_root=None, gui_cfg=None):
+    if not (
+        spec.get("strategy") == "gui-live"
+        and spec.get("only_unresolved", True)
+        and not ((ctx or {}).get("merge_candidate") and spec.get("required", True))
+    ):
+        return False
+    if not (
+        view["decision"] == "unique"
+        and view["matches_background"]
+        and view["background_completed"]
+        and not view["deferred_cases"]
+        and not view["mismatch_deferred"]
+    ):
         return False
     # Verify required-case coverage against the resolved live plan (which
     # inherits the attributed background plan only when unspecified); fail
-    # closed when that plan is missing/unreadable. A merely empty deferred
-    # list does not prove coverage.
+    # closed when that plan is missing/unreadable or no longer matches the
+    # verified background identity. A merely empty deferred list does not
+    # prove coverage.
     selected = view["selected_record"]
     try:
         if selected is not None:
@@ -1097,12 +1342,41 @@ def skip_live_after_background(
         return False
     if coverage_path is None:
         # Legacy no-plan path: reuse already proved no plan/bound/digest.
-        return True
-    required_ids = _pkg().required_case_ids_from_plan(coverage_path)
+        return selected is None or not _nonempty_str(selected.get("plan_source"))
+    data = read_plan_bytes(Path(coverage_path))
+    if data is None:
+        return False
+    if selected is not None:
+        source = selected.get("plan_source")
+        bound_path = selected.get("plan_bound_path")
+        if _nonempty_str(source) and _same_path(coverage_path, source):
+            expected_digest = selected.get("plan_digest")
+        elif _nonempty_str(bound_path) and _same_path(coverage_path, bound_path):
+            expected_digest = selected.get("plan_bound_digest")
+        else:
+            return False
+        actual_digest = plan_digest_from_bytes(data)
+        if not _nonempty_str(expected_digest) or actual_digest != expected_digest:
+            return False
+    required_ids = required_case_ids_from_plan_data(data)
     if required_ids is None:
         return False
     passed = view["passed_cases"]
     return not any(cid not in passed for cid in required_ids)
+
+
+def skip_live_after_background(
+        ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
+        current_sha=None):
+    view = _live_handoff_view(
+        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        current_sha=current_sha)
+    if not reuse_background_cases(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+            current_sha=current_sha):
+        return False
+    return _confirmed_skip_live_view(
+        ctx, spec, view, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
 
 
 def _run_gui_verify(
@@ -1123,6 +1397,11 @@ def _run_gui_verify(
     safe_role = _pkg()._safe_gui_token(role)
     task = ctx["task_snapshot"]
     repo_root = Path(run["repo_root"])
+    failed_origin = ctx.get(_APPROVED_PLAN_ORIGIN_FAILED_KEY)
+    if failed_origin:
+        return _pkg()._blocked_plan_result(
+            ctx, role, run,
+            [f"gui_approved_plan_identity_invalid:{failed_origin}"])
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     logs_dir = run_dir / "logs"
@@ -1195,36 +1474,39 @@ def _run_gui_verify(
         skip_view = _live_handoff_view(
             ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
             current_sha=run["current_sha"])
-        selected_record = skip_view["selected_record"]
-        bg_res = selected_record.get("results_path") if selected_record else None
-        report_path.write_text(
-            "\n".join([
-                "# GUI Live Verification Report",
-                "",
-                "gui_status=skipped_all_passed_in_background",
-                f"task_id={run['task_id']}",
-                f"revision={run['current_sha']}",
-                "verdict=pass",
-                f"background_results={bg_res or 'none'}",
-            ])
-            + "\n",
-            encoding="utf-8",
-        )
-        results = dict(ctx.get("verification_results") or {})
-        ev = [str(report_path)]
-        if bg_res:
-            ev.append(str(bg_res))
-        results[role] = {
-            "role": role,
-            "verdict": "pass",
-            "findings": [],
-            "checked_sha": run["current_sha"],
-            "evidence": ev,
-            "unverified_items": [],
-            "next_action": None,
-        }
-        ctx["verification_results"] = results
-        return [], "done", None
+        if _confirmed_skip_live_view(
+                ctx, spec, skip_view, plan_src=resolved_plan_src,
+                repo_root=repo_root, gui_cfg=gui_cfg):
+            selected_record = skip_view["selected_record"]
+            bg_res = selected_record.get("results_path") if selected_record else None
+            report_path.write_text(
+                "\n".join([
+                    "# GUI Live Verification Report",
+                    "",
+                    "gui_status=skipped_all_passed_in_background",
+                    f"task_id={run['task_id']}",
+                    f"revision={run['current_sha']}",
+                    "verdict=pass",
+                    f"background_results={bg_res or 'none'}",
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            results = dict(ctx.get("verification_results") or {})
+            ev = [str(report_path)]
+            if bg_res:
+                ev.append(str(bg_res))
+            results[role] = {
+                "role": role,
+                "verdict": "pass",
+                "findings": [],
+                "checked_sha": run["current_sha"],
+                "evidence": ev,
+                "unverified_items": [],
+                "next_action": None,
+            }
+            ctx["verification_results"] = results
+            return [], "done", None
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = resolved_plan_src
@@ -1397,6 +1679,9 @@ def _run_gui_verify(
             {"plan_bytes": plan_bytes_for_bind}
             if prepare_fn is globals().get("_prepare_bound_acceptance_plan")
             and plan_bytes_for_bind is not None else {})
+        if prepare_fn is globals().get("_prepare_bound_acceptance_plan"):
+            bind_kwargs["source_identity"] = (
+                plan_binding_source if plan_binding_source is not None else bind_src)
         bound_plan_path, bound_plan, contracts, plan_err = prepare_fn(
             config,
             plan_src=bind_src,

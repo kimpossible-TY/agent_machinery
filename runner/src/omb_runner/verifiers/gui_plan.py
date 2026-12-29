@@ -162,9 +162,8 @@ def background_plan_matches_live(ctx, spec, *, plan_src=None, repo_root=None, gu
         plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
 
 
-def required_case_ids_from_plan(path):
-    """Required case ids from a plan JSON file, or None when unreadable."""
-    data = read_plan_bytes(Path(path)) if path else None
+def required_case_ids_from_plan_data(data):
+    """Required case ids from already-read plan bytes, or None when invalid."""
     if data is None:
         return None
     try:
@@ -178,3 +177,9 @@ def required_case_ids_from_plan(path):
         if isinstance(case, dict) and isinstance(case.get("id"), str)
         and case.get("required", True) is not False
     ]
+
+
+def required_case_ids_from_plan(path):
+    """Required case ids from a plan JSON file, or None when unreadable."""
+    data = read_plan_bytes(Path(path)) if path else None
+    return required_case_ids_from_plan_data(data)

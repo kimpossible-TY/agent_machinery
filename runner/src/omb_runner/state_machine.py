@@ -3363,6 +3363,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
+    verifiers.gui.restore_fix_loop_plan_source(ctx)
     ctx["active_candidate_idx"] = 0
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)
@@ -3682,7 +3683,10 @@ def approve_run(
     if note:
         ctx["human_note"] = note
     if acceptance_plan_path:
-        ctx["acceptance_plan_path"] = str(Path(acceptance_plan_path).resolve())
+        resolved_acceptance_plan = str(Path(acceptance_plan_path).resolve())
+        ctx["acceptance_plan_path"] = resolved_acceptance_plan
+        verifiers.gui.record_approved_plan_path(
+            ctx, resolved_acceptance_plan, current_sha=run.get("current_sha"))
     if acceptance_results_path:
         ctx["acceptance_results_path"] = str(Path(acceptance_results_path).resolve())
         ctx["gui_results_submitted"] = True
