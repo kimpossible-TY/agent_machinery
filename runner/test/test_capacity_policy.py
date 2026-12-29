@@ -524,7 +524,11 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
             path.write_text("worktree")
             extra = root / "new"
             extra.write_text("untracked")
-            ctx = {"task_snapshot": {"write_paths": ["a"], "resources": []}}
+            candidates = [{"id": "worker", "executor": "codex", "model": "fixture",
+                           "environment": "local", "quota_group": "fixture"}]
+            ctx = {"task_snapshot": {"write_paths": ["a"], "resources": [], "goal": "test",
+                                     "verification": [], "acceptance": ["ok"]},
+                   "selector_input": {}, "catalog_path": "fixture", "candidates": candidates}
             run = store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=str(root),
                                    base_sha=base, context=ctx, authorized=True)
             with patch.dict(os.environ, OMB_VM_CAPACITY="1"):
@@ -543,3 +547,20 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                 state_machine.resume_run(db, cfg, "r")
                 drive.assert_called_once()
             self.assertEqual(store.load_run(db, "r")["state"], "EXECUTING")
+
+            # A failed admission must not consume the saved checkpoint before a retry.
+            from contextlib import nullcontext
+            import time
+            with patch.dict(os.environ, OMB_VM_CAPACITY="1"), \
+                    patch.object(state_machine.integrations, "check_candidates",
+                                 return_value=(0, {"candidates": candidates}, "")), \
+                    patch.object(capacity, "admit", return_value=nullcontext(SimpleNamespace(expired=True))) as admit, \
+                    patch.object(cli_runner, "_run_admitted_cli") as launch:
+                retry = state_machine._handle_executing(db, cfg, store.load_run(db, "r"), time.time)
+                self.assertEqual(retry["state"], "EXECUTING")
+                self.assertEqual(retry["context"]["transient_retries"], {"worker": 1})
+                path.write_text("changed between attempts")
+                result = state_machine._handle_executing(db, cfg, store.load_run(db, "r"), time.time)
+                self.assertEqual(result["state"], "BLOCKED")
+                admit.assert_called_once()
+                launch.assert_not_called()

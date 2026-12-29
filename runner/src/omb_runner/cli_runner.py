@@ -581,6 +581,8 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 )
 
             try:
+                if req.on_spawn:
+                    req.on_spawn()
                 started = time.monotonic()
                 deadline = started + req.timeout_sec
                 kill_reason = None

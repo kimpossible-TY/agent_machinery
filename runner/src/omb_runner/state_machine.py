@@ -1512,6 +1512,9 @@ def _coding_checkpoint(repo):
 
 
 def _checkpoint_worker(run, ctx):
+    # Repeated admission delays must never adopt edits made while we waited.
+    if "coding_checkpoint" in ctx:
+        return
     if os.environ.get("OMB_VM_CAPACITY") == "1" and not ctx.get("review_only"):
         ctx["coding_checkpoint"] = _coding_checkpoint(run["repo_root"])
 
@@ -1525,7 +1528,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     saved = None
     if "coding_checkpoint" in ctx:
-        saved = ctx.pop("coding_checkpoint")
+        saved = ctx["coding_checkpoint"]
         if not saved or saved != _coding_checkpoint(run["repo_root"]):
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="coding_checkout_changed_during_quota_pause", context=ctx, now=now)
@@ -1604,10 +1607,15 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
         )
 
+    def worker_started():
+        # Only a launched worker may change the baseline for the next pause.
+        ctx.pop("coding_checkpoint", None)
+
     res = run_cli(
         CliRequest(
             run_id=run_id,
             workload=capacity.workload(run, coding=True),
+            on_spawn=worker_started if saved else None,
             step_name="exec",
             renew_leases=renew_leases if os.environ.get("OMB_VM_CAPACITY") == "1" else None,
             repo_root=run["repo_root"],

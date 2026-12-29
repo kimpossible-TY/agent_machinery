@@ -30,6 +30,7 @@ class CliRequest:
     egm_required_jobs: tuple[str, ...] = ()
     workload: str | None = None
     renew_leases: Callable[[int], bool] | None = None
+    on_spawn: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
