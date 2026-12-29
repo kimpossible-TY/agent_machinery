@@ -151,6 +151,17 @@ class Adapters(unittest.TestCase):
         )
         self.assertEqual(result["metrics"]["cases_per_report"], [None, 3])
 
+    def test_ops_requires_positive_denominators_in_report_order(self):
+        batch = {
+            "globally_deduplicated_by_report_json": [
+                {"mode": "shadow", "domain": "selector", "status": status, "n": n}
+                for status, n in (("complete", 3), ("complete", 0), ("incomplete", 4), ("complete", 24))
+            ]
+        }
+        result = observe(self.reg.resolve("agent_machinery", "ops-shadow-selector"), self.reg.policy, batch)
+        self.assertEqual(result["counts"]["reports"], 4)
+        self.assertEqual(result["metrics"]["cases_per_report"], [3, None, None, 24])
+
     def test_archive_conflict_detects_json_type_difference(self):
         data = read_json(DATA / "finder.json")
         data["rounds"].append({**data["rounds"][0], "snapshot_matched": True})
@@ -345,6 +356,37 @@ class Adapters(unittest.TestCase):
         result = self.report(self.row(), current, *old, selection_notes={"repeated_heads": 1})
         self.assertEqual(result["counts"]["not_scored"], 1)
         self.assertEqual(result["issues"], ["measurement_gap"])
+
+    def test_comparisons_from_multiple_exporter_versions_block_assessment(self):
+        for scope in ({}, {"project_key": "other"}):
+            with self.subTest(scope=scope):
+                export = self.payload(self.row(), self.row(2), self.row(3, version="older", **scope))
+                evaluated = assess(
+                    self.finder, self.reg.policy, export,
+                    as_of="2026-12-26T00:00:00Z", started_at="2026-12-25T00:00:00Z",
+                )
+                observation = evaluated["observation"]
+                self.assertEqual(observation["counts"].get("not_scored", 0), 0)
+                self.assertEqual(observation["counts"]["transitions"], 1)
+                self.assertEqual(observation["issues"], ["measurement_gap"])
+                self.assertEqual(evaluated["priority"], "measurement_blocked")
+
+    def test_export_repeat_count_is_checked_without_scoped_omissions(self):
+        baseline, scored = self.row(), self.row(2)
+        unbound_retry = self.row(3, project_key="other", comparison=None)
+        older_round = self.row(3, version="older", comparison=None)
+        for rows, repeats, issues in (
+            ([baseline], 1, ["measurement_gap"]),
+            ([baseline, scored], 1, ["measurement_gap"]),
+            ([baseline, scored, older_round], 0, []),
+            ([baseline, scored, older_round], 1, ["measurement_gap"]),
+            ([baseline, scored, unbound_retry], 0, ["measurement_gap"]),
+            ([baseline, scored, unbound_retry], 1, []),
+        ):
+            with self.subTest(rows=rows, repeats=repeats):
+                result = self.report(*rows, selection_notes={"repeated_heads": repeats})
+                self.assertEqual(result["counts"].get("not_scored", 0), 0)
+                self.assertEqual(result["issues"], issues)
 
     def test_only_complete_ranked_rounds_with_valid_comparisons_identify_exporter(self):
         target = self.row(2)

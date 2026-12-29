@@ -216,12 +216,21 @@ def _finder(entry, obj):
     if isinstance(notes, dict) and _count(notes.get("repeated_heads")):
         counts["export_repeated_heads"] = notes["repeated_heads"]
     repeated = counts.get("export_repeated_heads", 0)
-    # Without a comparison any version with enough omissions could be the source.
-    possible_versions = comparison_versions or {v for v, n in omissions.items() if n >= repeated}
+    # Validate the whole export even when every in-scope round was scored.
+    if comparison_versions:
+        possible_versions = comparison_versions
+        inconsistent_export = len(comparison_versions) > 1 or any(
+            omissions[version] != repeated for version in comparison_versions
+        )
+    else:
+        # Without a comparison any version with enough omissions could be the source.
+        possible_versions = {version for version, n in omissions.items() if version and n >= repeated}
+        inconsistent_export = repeated > 0 and not possible_versions
     # A global count explains a target omission only when it belongs to the
     # evaluated version and accounts for every omission of that version.
-    if counts["not_scored"] and (
-        possible_versions != {entry["version"]} or repeated != omissions[entry["version"]]
+    if inconsistent_export or (
+        counts["not_scored"]
+        and (possible_versions != {entry["version"]} or repeated != omissions[entry["version"]])
     ):
         issues.add("measurement_gap")
     size = counts["residual_anchors"]
@@ -242,7 +251,7 @@ def _ops(domain, obj):
             continue
         counts["reports"] += 1
         # Report populations can overlap. Keep one denominator per matching report.
-        denominators.append(row["n"] if row.get("status") == "complete" and _count(row.get("n")) else None)
+        denominators.append(row["n"] if row.get("status") == "complete" and positive(row.get("n")) else None)
         if row.get("independent") is not True:
             counts["not_independent"] += 1
         if row.get("simulation") is not False:
