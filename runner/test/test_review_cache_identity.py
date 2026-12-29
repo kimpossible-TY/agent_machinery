@@ -5,7 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1930,19 +1930,31 @@ class ReviewCacheIdentityIntegrationTest(IsolatedRunnerTestCase):
             before = list(calls)
             with closing(store.connect(self.state / "runner.sqlite3")) as conn:
                 old_ctx = store.load_run(conn, "run-approve-candidate")["context"]
+                old_events = store.list_transition_events(conn, "run-approve-candidate")
+                old_attempts = store.list_step_attempts(conn, "run-approve-candidate")
             self.commit("docs/new-candidate.md", "# Changed while waiting")
-            approve_code, blocked = self.runner(
-                "approve", "--run-id", "run-approve-candidate",
-                "--acceptance-plan", str(plan_b), "--acceptance-results", str(results_b),
-                "--run-now",
-            )
-        self.assertEqual(approve_code, 1, blocked)
-        self.assertEqual(blocked["state"], "BLOCKED")
+            with patch.object(state_machine, "drive",
+                              side_effect=AssertionError("drive must not run")), \
+                    patch.object(verifiers, "run_specialized_verifier",
+                                 side_effect=AssertionError("verifier must not run")), \
+                    patch.object(state_machine, "run_cli",
+                                 side_effect=AssertionError("model must not run")), \
+                    patch.object(state_machine.integrations, "run_verification_command",
+                                 side_effect=AssertionError("tool must not run")):
+                approve_code, rejected = self.runner(
+                    "approve", "--run-id", "run-approve-candidate",
+                    "--acceptance-plan", str(plan_b), "--acceptance-results", str(results_b),
+                    "--run-now",
+                )
+        self.assertEqual(approve_code, 2, rejected)
+        self.assertEqual(rejected.get("status"), "error")
+        self.assertEqual(rejected.get("error"), "approval_input_rejected")
         self.assertEqual(calls, before)
         with closing(store.connect(self.state / "runner.sqlite3")) as conn:
             stored = store.load_run(conn, "run-approve-candidate")
-            event = store.list_transition_events(conn, "run-approve-candidate")[-1]
-        self.assertEqual(event["reason"], "policy_candidate_changed")
+            self.assertEqual(stored["state"], "PAUSED_APPROVAL")
+            self.assertEqual(store.list_transition_events(conn, "run-approve-candidate"), old_events)
+            self.assertEqual(store.list_step_attempts(conn, "run-approve-candidate"), old_attempts)
         self.assertEqual(stored["context"], old_ctx)
         self.assertEqual(stored["context"].get("acceptance_plan_path"), str(plan_a.resolve()))
 
@@ -2672,44 +2684,59 @@ class ReviewCacheIdentityIntegrationTest(IsolatedRunnerTestCase):
                     old_event_counts[run_id],
                 )
 
-            # --run-now honors execution but fails closed before any model/verifier/tool.
-            with patch.object(verifiers, "run_specialized_verifier",
-                              side_effect=AssertionError("verifier must not run")), \
+            # --run-now must reject atomically before any approval transition or drive.
+            with patch.object(state_machine, "drive",
+                              side_effect=AssertionError("drive must not run")), \
+                    patch.object(verifiers, "run_specialized_verifier",
+                                 side_effect=AssertionError("verifier must not run")), \
                     patch.object(state_machine, "run_cli",
                                  side_effect=AssertionError("model must not run")), \
                     patch.object(state_machine.integrations, "run_verification_command",
                                  side_effect=AssertionError("tool must not run")):
-                api_blocked = state_machine.approve_run(
-                    conn, config, "run-approve-catalog-api",
-                    acceptance_plan_path=str(plan_b),
-                    acceptance_results_path=str(results_b),
-                    run_now=True, now_fn=lambda: 2300,
+                with self.assertRaises(state_machine.RunnerError) as run_now_caught:
+                    state_machine.approve_run(
+                        conn, config, "run-approve-catalog-api",
+                        acceptance_plan_path=str(plan_b),
+                        acceptance_results_path=str(results_b),
+                        run_now=True, now_fn=lambda: 2300,
+                    )
+            self.assertIn("approval_input_rejected", str(run_now_caught.exception))
+            for run_id in runs:
+                stored = store.load_run(conn, run_id)
+                self.assertEqual(stored["state"], "PAUSED_APPROVAL")
+                self.assertEqual(stored["context"], old_ctxs[run_id])
+                self.assertEqual(
+                    len(store.list_transition_events(conn, run_id)),
+                    old_event_counts[run_id],
                 )
-            self.assertEqual(api_blocked["state"], "BLOCKED")
-            self.assertEqual(
-                store.list_transition_events(conn, "run-approve-catalog-api")[-1]["reason"],
-                "policy_candidate_changed",
-            )
 
-        with patch.object(verifiers, "run_specialized_verifier",
-                          side_effect=AssertionError("verifier must not run")), \
+        with patch.object(state_machine, "drive",
+                          side_effect=AssertionError("drive must not run")), \
+                patch.object(verifiers, "run_specialized_verifier",
+                             side_effect=AssertionError("verifier must not run")), \
                 patch.object(state_machine, "run_cli",
                              side_effect=AssertionError("model must not run")), \
                 patch.object(state_machine.integrations, "run_verification_command",
                              side_effect=AssertionError("tool must not run")):
-            cli_blocked_code, cli_blocked = self.runner(
+            cli_rejected_code, cli_rejected = self.runner(
                 "approve", "--run-id", "run-approve-catalog-cli",
                 "--acceptance-plan", str(plan_b),
                 "--acceptance-results", str(results_b), "--run-now",
             )
-        self.assertEqual(cli_blocked_code, 1, cli_blocked)
-        self.assertEqual(cli_blocked["state"], "BLOCKED")
+        self.assertEqual(cli_rejected_code, 2, cli_rejected)
+        self.assertEqual(cli_rejected.get("status"), "error")
+        self.assertEqual(cli_rejected.get("error"), "approval_input_rejected")
         with closing(store.connect(self.state / "runner.sqlite3")) as conn:
             for run_id in runs:
                 stored = store.load_run(conn, run_id)
+                self.assertEqual(stored["state"], "PAUSED_APPROVAL")
                 self.assertEqual(stored["context"], old_ctxs[run_id])
                 self.assertEqual(
                     stored["context"].get("acceptance_plan_path"), str(plan_a.resolve()),
+                )
+                self.assertEqual(
+                    len(store.list_transition_events(conn, run_id)),
+                    old_event_counts[run_id],
                 )
 
     def test_rejected_plan_evidence_honors_run_now_through_api_and_cli(self):
@@ -2785,50 +2812,274 @@ class ReviewCacheIdentityIntegrationTest(IsolatedRunnerTestCase):
                 )
                 self.assertEqual(store.list_step_attempts(conn, run_id), old_attempts[run_id])
 
-            with patch.object(verifiers, "run_specialized_verifier",
-                              side_effect=AssertionError("verifier must not run")), \
+            with patch.object(state_machine, "drive",
+                              side_effect=AssertionError("drive must not run")), \
+                    patch.object(verifiers, "run_specialized_verifier",
+                                 side_effect=AssertionError("verifier must not run")), \
                     patch.object(state_machine, "run_cli",
                                  side_effect=AssertionError("model must not run")), \
                     patch.object(state_machine.integrations, "run_verification_command",
                                  side_effect=AssertionError("tool must not run")):
-                api_blocked = state_machine.approve_run(
-                    conn, config, "run-reject-api",
-                    acceptance_plan_path=str(plan_b),
-                    acceptance_results_path=str(results_b),
-                    run_now=True, now_fn=lambda: 3100,
-                )
-            self.assertEqual(api_blocked["state"], "BLOCKED")
-            with closing(store.connect(config.db_path)) as verify_conn:
+                with self.assertRaises(state_machine.RunnerError) as run_now_caught:
+                    state_machine.approve_run(
+                        conn, config, "run-reject-api",
+                        acceptance_plan_path=str(plan_b),
+                        acceptance_results_path=str(results_b),
+                        run_now=True, now_fn=lambda: 3100,
+                    )
+            self.assertIn("approval_input_rejected", str(run_now_caught.exception))
+            for run_id in run_ids:
+                stored = store.load_run(conn, run_id)
+                self.assertEqual(stored["state"], "PAUSED_APPROVAL")
+                self.assertEqual(stored["context"], old_ctxs[run_id])
                 self.assertEqual(
-                    store.list_transition_events(verify_conn, "run-reject-api")[-1]["reason"],
-                    "policy_candidate_changed",
+                    len(store.list_transition_events(conn, run_id)),
+                    old_counts[run_id],
                 )
+                self.assertEqual(store.list_step_attempts(conn, run_id), old_attempts[run_id])
 
-        with patch.object(verifiers, "run_specialized_verifier",
-                          side_effect=AssertionError("verifier must not run")), \
+        with patch.object(state_machine, "drive",
+                          side_effect=AssertionError("drive must not run")), \
+                patch.object(verifiers, "run_specialized_verifier",
+                             side_effect=AssertionError("verifier must not run")), \
                 patch.object(state_machine, "run_cli",
                              side_effect=AssertionError("model must not run")), \
                 patch.object(state_machine.integrations, "run_verification_command",
                              side_effect=AssertionError("tool must not run")):
-            cli_blocked_code, cli_blocked = self.runner(
+            cli_rejected_code, cli_rejected = self.runner(
                 "approve", "--run-id", "run-reject-cli",
                 "--acceptance-plan", str(plan_b),
                 "--acceptance-results", str(results_b), "--run-now",
             )
-        self.assertEqual(cli_blocked_code, 1, cli_blocked)
-        self.assertEqual(cli_blocked["state"], "BLOCKED")
+        self.assertEqual(cli_rejected_code, 2, cli_rejected)
+        self.assertEqual(cli_rejected.get("status"), "error")
+        self.assertEqual(cli_rejected.get("error"), "approval_input_rejected")
         self.assertEqual(calls, before_calls)
         with closing(store.connect(self.state / "runner.sqlite3")) as conn:
             for run_id in run_ids:
                 stored = store.load_run(conn, run_id)
+                self.assertEqual(stored["state"], "PAUSED_APPROVAL")
                 self.assertEqual(stored["context"], old_ctxs[run_id])
                 self.assertEqual(
                     stored["context"].get("acceptance_plan_path"), str(plan_a.resolve()),
                 )
                 self.assertEqual(
-                    store.list_transition_events(conn, run_id)[-1]["reason"],
-                    "policy_candidate_changed",
+                    len(store.list_transition_events(conn, run_id)),
+                    old_counts[run_id],
                 )
+                self.assertEqual(store.list_step_attempts(conn, run_id), old_attempts[run_id])
+
+    def _exercise_no_policy_profile_restore_approval_rejection(self, pending_state):
+        prefix = pending_state.lower()
+        self.git("rm", "-q", ".omb-runner.json")
+        self.git("commit", "-q", "-m", "drop policy")
+        self.commit("docs/context-a.md", "# Context A\n")
+        self.commit("docs/context-b.md", "# Context B\n")
+        if pending_state == "GATING":
+            self.commit("spec/contract.md", "# Spec original\n")
+            base_no_policy = self.git("rev-parse", "HEAD")
+            self.commit("docs/review.md", "# Candidate\n")
+            head = self.commit("spec/contract.md", "# Spec changed\n")
+        else:
+            base_no_policy = self.git("rev-parse", "HEAD")
+            head = self.commit("docs/review.md", "# Candidate\n")
+
+        profiles = self.state / "repo-profiles"
+        profiles.mkdir(parents=True, exist_ok=True)
+        profile_path = profiles / "repo.json"
+        profile_a = {"review_context_files": ["docs/context-a.md"]}
+        profile_b = {"review_context_files": ["docs/context-b.md"]}
+        if pending_state == "GATING":
+            profile_a["protected_spec_paths"] = ["spec/**"]
+            profile_b["protected_spec_paths"] = ["spec/**"]
+        profile_path.write_text(json.dumps(profile_a), encoding="utf-8")
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        plan_a, plan_b, results_b = self._approval_plan_files(head, f"profile-{prefix}")
+        spec_file = self.state.parent / f"profile-{prefix}-spec.json"
+        specs = [{
+            "role": "code-reviewer", "strategy": "code-review-deep",
+            "profile": "codex-sol", "required": True,
+        }]
+        if pending_state == "VERIFYING":
+            specs.append({
+                "role": "gui-live-checker", "strategy": "gui-live",
+                "profile": "codex-sol", "required": True,
+            })
+        spec_file.write_text(json.dumps(specs), encoding="utf-8")
+        original_specialized = verifiers.run_specialized_verifier
+
+        def fake_cli(request, config):
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": "finder", "verdict": "pass", "findings": [],
+                    "checked_sha": head, "evidence": ["docs/review.md"],
+                    "unverified_items": [], "next_action": None,
+                },
+            )
+
+        def start_run(run_id, *, swap_profile):
+            calls = []
+
+            def flow_specialized(conn, config, run, ctx, spec, **kwargs):
+                role = spec["role"]
+                calls.append(role)
+                if role == "gui-live-checker":
+                    if not ctx.get("live_gui_authorized"):
+                        return [], "paused_approval", "awaiting_live_gui_authorization"
+                    ctx.setdefault("verification_results", {})[role] = {
+                        "role": role, "verdict": "pass", "findings": [],
+                        "checked_sha": run["current_sha"], "evidence": ["fixture"],
+                        "unverified_items": [], "review_base_sha": base_no_policy,
+                    }
+                    return [], "done", None
+                if swap_profile:
+                    profile_path.write_text(json.dumps(profile_b), encoding="utf-8")
+                    try:
+                        return original_specialized(conn, config, run, ctx, spec, **kwargs)
+                    finally:
+                        profile_path.write_text(json.dumps(profile_a), encoding="utf-8")
+                return original_specialized(conn, config, run, ctx, spec, **kwargs)
+
+            with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                    patch.object(verifiers, "run_cli", side_effect=fake_cli), \
+                    patch.object(verifiers, "run_specialized_verifier", side_effect=flow_specialized):
+                code, started = self.runner(
+                    "review", "--repo", str(self.repo),
+                    "--base", base_no_policy, "--run-id", run_id,
+                    "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_a),
+                    "--catalog", str(catalog),
+                )
+            self.assertEqual(code, 11, started)
+            self.assertEqual(started["state"], "PAUSED_APPROVAL")
+            expected_calls = ["code-reviewer"]
+            if pending_state == "VERIFYING":
+                expected_calls.append("gui-live-checker")
+            self.assertEqual(calls, expected_calls)
+            return started
+
+        reject_id = f"run-profile-{prefix}-reject"
+        success_id = f"run-profile-{prefix}-success"
+        start_run(reject_id, swap_profile=True)
+        hash_a = review_cache.profile_sha256(profile_a)
+        hash_b = review_cache.profile_sha256(profile_b)
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            reject_row = store.load_run(conn, reject_id)
+            old_ctx = reject_row["context"]
+            old_events = store.list_transition_events(conn, reject_id)
+            old_attempts = store.list_step_attempts(conn, reject_id)
+        self.assertEqual(old_ctx.get("pending_approval_step"), pending_state)
+        self.assertEqual(old_ctx.get("review_repo_profile_sha256"), hash_a)
+        self.assertEqual(
+            set(old_ctx.get("review_consumed_repo_profile_sha256s") or []),
+            {hash_a, hash_b},
+        )
+        old_evidence = old_ctx.get("verification_preflight") or old_ctx.get("review_checked_snapshot")
+        self.assertIsInstance(old_evidence, dict)
+        self.assertEqual(old_evidence.get("review_repo_profile_sha256"), hash_a)
+        self.assertEqual(old_ctx.get("acceptance_plan_path"), str(plan_a.resolve()))
+        self.assertEqual(json.loads(profile_path.read_text(encoding="utf-8")), profile_a)
+        proof_bytes = {path: path.read_bytes() for path in (plan_a, plan_b, results_b)}
+
+        def approve_without_side_effects(extra_args):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(
+                    state_machine, "drive", side_effect=AssertionError("drive must not run"),
+                ))
+                stack.enter_context(patch.object(
+                    verifiers, "run_specialized_verifier",
+                    side_effect=AssertionError("verifier must not run"),
+                ))
+                stack.enter_context(patch.object(
+                    state_machine, "run_cli", side_effect=AssertionError("model must not run"),
+                ))
+                stack.enter_context(patch.object(
+                    state_machine.integrations, "run_verification_command",
+                    side_effect=AssertionError("tool must not run"),
+                ))
+                return self.runner(
+                    "approve", "--run-id", reject_id,
+                    "--acceptance-plan", str(plan_b),
+                    "--acceptance-results", str(results_b), *extra_args,
+                )
+
+        for extra_args in ((), ("--run-now",)):
+            with self.subTest(pending_state=pending_state, extra_args=extra_args):
+                code, result = approve_without_side_effects(extra_args)
+                self.assertEqual(code, 2, result)
+                self.assertEqual(result.get("status"), "error")
+                self.assertEqual(result.get("error"), "approval_input_rejected")
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    stored = store.load_run(conn, reject_id)
+                    self.assertEqual(stored["state"], "PAUSED_APPROVAL")
+                    self.assertEqual(stored["context"], old_ctx)
+                    self.assertEqual(stored["context"].get("pending_approval_step"), pending_state)
+                    self.assertEqual(
+                        stored["context"].get("acceptance_plan_path"), str(plan_a.resolve()),
+                    )
+                    self.assertEqual(store.list_transition_events(conn, reject_id), old_events)
+                    self.assertEqual(store.list_step_attempts(conn, reject_id), old_attempts)
+                self.assertEqual({path: path.read_bytes() for path in proof_bytes}, proof_bytes)
+
+        # Normal unchanged-profile replacement remains a supported success control.
+        start_run(success_id, swap_profile=False)
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            success_ctx = store.load_run(conn, success_id)["context"]
+            old_reviewer = success_ctx["verification_results"]["code-reviewer"]
+        approve_calls = []
+
+        def approve_specialized(conn, config, run, ctx, spec, **kwargs):
+            role = spec["role"]
+            approve_calls.append(role)
+            if role != "gui-live-checker":
+                raise AssertionError(f"unexpected verifier rerun: {role}")
+            if not ctx.get("live_gui_authorized"):
+                return [], "paused_approval", "awaiting_live_gui_authorization"
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "pass", "findings": [],
+                "checked_sha": run["current_sha"], "evidence": ["fixture"],
+                "unverified_items": [], "review_base_sha": base_no_policy,
+            }
+            return [], "done", None
+
+        approve_args = [
+            "approve", "--run-id", success_id,
+            "--acceptance-plan", str(plan_b),
+            "--acceptance-results", str(results_b), "--run-now",
+        ]
+        if pending_state == "VERIFYING":
+            approve_args.append("--authorize-live-gui")
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "run_specialized_verifier", side_effect=approve_specialized), \
+                patch.object(state_machine, "run_cli",
+                             side_effect=AssertionError("model must not run")), \
+                patch.object(state_machine.integrations, "run_verification_command",
+                             side_effect=AssertionError("tool must not run")):
+            approve_code, approved = self.runner(*approve_args)
+        self.assertEqual(approve_code, 0, approved)
+        self.assertEqual(approved["state"], "DONE")
+        self.assertEqual(
+            approve_calls, ["gui-live-checker"] if pending_state == "VERIFYING" else [],
+        )
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            stored = store.load_run(conn, success_id)
+        self.assertEqual(stored["state"], "DONE")
+        self.assertEqual(stored["context"].get("acceptance_plan_path"), str(plan_b.resolve()))
+        self.assertEqual(
+            stored["context"].get("acceptance_results_path"), str(results_b.resolve()),
+        )
+        self.assertIsNone(stored["context"].get("pending_approval_step"))
+        self.assertEqual(
+            stored["context"]["verification_results"]["code-reviewer"], old_reviewer,
+        )
+
+    def test_no_policy_profile_restore_rejects_approval_replacement_from_verifying(self):
+        self._exercise_no_policy_profile_restore_approval_rejection("VERIFYING")
+
+    def test_no_policy_profile_restore_rejects_approval_replacement_from_gating(self):
+        self._exercise_no_policy_profile_restore_approval_rejection("GATING")
 
     def test_preserved_plan_and_old_non_gui_proofs_replay_with_auth_identity(self):
         head = self.commit("docs/review.md", "# Candidate")

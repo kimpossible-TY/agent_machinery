@@ -4507,24 +4507,11 @@ def approve_run(
                 if retained_completed else "match"
             )
             if evidence_state == "fail":
-                # Never drop submitted inputs or silently resume on a rejected
-                # approval. Without --run-now keep the old checkpoint resumable.
-                if not run_now:
-                    raise RunnerError("approval_input_rejected")
-                # With --run-now let normal verification checks fail closed on
-                # the unchanged trusted checkpoint.
-                pending = run["context"].get("pending_approval_step") or "MODEL_SELECTED"
-                next_state = (
-                    pending
-                    if pending in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING")
-                    else "GATING"
-                )
-                store.commit_step(
-                    conn, run_id, next_state=next_state, reason="operator_approved",
-                    context=dict(run["context"]), authorized=True,
-                    pause_reason=None, resume_after=None, now=now,
-                )
-                return drive(conn, config, run_id, now_fn=now_fn)
+                # Reject the submitted approval atomically before any approval
+                # transition, drive, verifier, model, or tool side effect.
+                # Keep the original pending checkpoint and stored inputs intact
+                # so the operator can correct or resubmit them.
+                raise RunnerError("approval_input_rejected")
             if evidence_state == "revalidate":
                 _refresh_review_identity_after_revalidation(config, run, ctx)
                 for role in list(results):
