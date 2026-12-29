@@ -344,7 +344,8 @@ def main(argv=None, *, now_fn=None) -> int:
                     else:
                         with closing(store.connect(config.db_path)) as conn:
                             has_spot_runs = conn.execute(
-                                "SELECT 1 FROM runs WHERE json_extract(context_json, '$.spot_checks') IS NOT NULL LIMIT 1"
+                                "SELECT 1 FROM runs WHERE json_valid(context_json) "
+                                "AND json_extract(context_json, '$.spot_checks') IS NOT NULL LIMIT 1"
                             ).fetchone() is not None
                             is_default_db = (
                                 not args.db

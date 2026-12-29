@@ -508,7 +508,8 @@ def list_runs_for_canonical_repo(
 
 def list_due_quota_runs(conn: sqlite3.Connection, *, now: int) -> list[dict]:
     rows = conn.execute(
-        "SELECT * FROM runs WHERE state = 'PAUSED_QUOTA' AND (resume_after IS NULL OR resume_after <= ?) ORDER BY updated_at ASC",
+        "SELECT * FROM runs WHERE state = 'PAUSED_QUOTA' AND json_valid(context_json) "
+        "AND (resume_after IS NULL OR resume_after <= ?) ORDER BY updated_at ASC",
         (now,),
     ).fetchall()
     return [_row_to_run(r) for r in rows]

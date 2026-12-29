@@ -1,12 +1,14 @@
 """Route explicit Spot invocations and follow-ups for registered Spot runs."""
 import argparse
-from contextlib import closing
+from contextlib import closing, suppress
 import errno
 import os
 from pathlib import Path
 import sqlite3
 import stat
 import sys
+import tempfile
+import weakref
 
 FOLLOW_UPS = {"approve", "cancel", "recover", "resume", "revoke-spec-successors", "status", "watch"}
 
@@ -49,13 +51,51 @@ def _check_regular_file(path, label):
     return True
 
 
+def _sidecars(db):
+    """Validate every journal sidecar, even when an earlier one already exists."""
+    found = []
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(db) + suffix)
+        if _check_regular_file(sidecar, f"database {suffix.lstrip('-').upper()}"):
+            found.append(sidecar)
+    return found
+
+
+def _file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _unlink_quiet(path):
+    with suppress(OSError):
+        Path(path).unlink()
+
+
+class _SnapshotConnection:
+    """Own a private immutable snapshot and delete its temp file on close."""
+
+    def __init__(self, conn, path):
+        self._conn = conn
+        self._path = path
+        self._finalizer = weakref.finalize(self, _unlink_quiet, path)
+
+    def execute(self, sql, parameters=()):
+        return self._conn.execute(sql, parameters)
+
+    def close(self):
+        try:
+            self._conn.close()
+        finally:
+            self._finalizer()
+
+
+def _open_snapshot_connection(path):
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=5)
+    return _SnapshotConnection(conn, path)
+
+
 def _open_readonly_db(db):
     if not _check_regular_file(db, "database"):
         return None
-    has_journal = any(
-        _check_regular_file(Path(str(db) + suffix), f"database {suffix.lstrip('-').upper()}")
-        for suffix in ("-wal", "-shm", "-journal")
-    )
     try:
         fd = os.open(db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -70,20 +110,73 @@ def _open_readonly_db(db):
             raise OSError(f"regular file required for database: {db}")
     finally:
         os.close(fd)
-    # An active or crashed Runner may leave WAL/SHM/rollback journal files.
-    # Only use immutable=1 when no journal sidecar exists.
-    uri = db.as_uri() + ("?mode=ro" if has_journal else "?mode=ro&immutable=1")
-    conn = sqlite3.connect(uri, uri=True, timeout=5)
-    try:
-        current_info = db.lstat()
-        if stat.S_ISLNK(current_info.st_mode) or not stat.S_ISREG(current_info.st_mode):
-            raise OSError(f"database path changed during open: {db}")
-        if (current_info.st_dev, current_info.st_ino) != (opened_info.st_dev, opened_info.st_ino):
-            raise OSError(f"database changed during open: {db}")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+    sidecars = _sidecars(db)
+    if sidecars:
+        # SQLite owns concurrency and recovery for a live WAL/SHM/journal DB.
+        # Do not mark a mutable DB immutable; use normal read-only locking.
+        uri = db.as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            current_info = db.lstat()
+            if stat.S_ISLNK(current_info.st_mode) or not stat.S_ISREG(current_info.st_mode):
+                raise OSError(f"database path changed during open: {db}")
+            if (current_info.st_dev, current_info.st_ino) != (opened_info.st_dev, opened_info.st_ino):
+                raise OSError(f"database changed during open: {db}")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+    # With no sidecar present the DB may still be updated concurrently in WAL
+    # mode. Copy a validated, stable snapshot and open only that private copy as
+    # immutable=1 so the live Runner DB is never treated as immutable.
+    for _attempt in range(3):
+        if _sidecars(db):
+            return _open_readonly_db(db)
+        temp_fd, raw_path = tempfile.mkstemp(prefix="omb-spot-db-", suffix=".sqlite3")
+        temp_path = Path(raw_path)
+        keep_temp = False
+        try:
+            try:
+                fd = os.open(db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise OSError(f"refusing symlink database: {db}") from exc
+                raise
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode):
+                    raise OSError(f"regular file required for database: {db}")
+                while chunk := os.read(fd, 1024 * 1024):
+                    offset = 0
+                    while offset < len(chunk):
+                        offset += os.write(temp_fd, chunk[offset:])
+                after = os.fstat(fd)
+            finally:
+                os.close(fd)
+            if _file_identity(before) != _file_identity(after):
+                continue
+            try:
+                current_info = db.lstat()
+            except FileNotFoundError:
+                return None
+            if (stat.S_ISLNK(current_info.st_mode) or not stat.S_ISREG(current_info.st_mode)
+                    or _file_identity(current_info) != _file_identity(before)):
+                continue
+            if _sidecars(db):
+                continue
+            os.close(temp_fd)
+            temp_fd = None
+            conn = _open_snapshot_connection(temp_path)
+            keep_temp = True
+            return conn
+        finally:
+            if temp_fd is not None:
+                os.close(temp_fd)
+            if not keep_temp:
+                _unlink_quiet(temp_path)
+    raise OSError(f"database changed during snapshot: {db}")
 
 
 def _known_run(db, run_id):

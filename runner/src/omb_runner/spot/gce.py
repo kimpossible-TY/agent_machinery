@@ -164,7 +164,12 @@ def _ssh_identity_failure(stderr):
 _UNCERTAIN_CREATE_RE = re.compile(
     r"timeout|timed out|deadline|unavailable|internal error|service unavailable|"
     r"\b50[0-9]\b|connection|reset by peer|broken pipe|\beof\b|network|"
-    r"already exists|ALREADY_EXISTS|unknown error|rate limit|temporary",
+    r"already exists|ALREADY_EXISTS|unknown error|rate limit|temporary|"
+    # gcloud create/start can accept the request and then fail while polling
+    # the operation (for example on compute.zoneOperations.get). The VM may
+    # already exist and be billed, so never settle those attempts as zero.
+    r"zone[_ ]?operations?|global[_ ]?operations?|operations?\.get|/operations(?:/|\b)|"
+    r"\boperations?\b",
     re.IGNORECASE,
 )
 
@@ -459,30 +464,29 @@ class Worker:
         if not self.spot or self.zone not in ZONES[:2] or self.name != "omb-spot-" + self.token:
             raise Unavailable("refusing to delete a non-Spot worker")
         try:
-            vm = self._describe()
+            self._describe()
         except Lost:
             return  # GCE already removed our Spot VM during preemption.
         try:
             # gcloud delete waits for the operation. Only a completed delete or
-            # a confirmed "not found" proves the VM and boot disk are gone;
-            # STOPPING with a DELETE termination action can also be a manual stop.
+            # a confirmed "not found" proves the VM and boot disk are gone.
             self._gcloud("delete", timeout=120)
         except Lost:
             pass  # Disappeared between describe and delete; confirmed gone.
         except (Unavailable, subprocess.TimeoutExpired):
-            if (vm["status"] == "STOPPING"
-                    and vm["scheduling"].get("instanceTerminationAction") == "DELETE"):
-                # An automatic delete can already be in flight. A stopped VM
-                # is insufficient evidence to release its hold.
-                for attempt in range(CONFIRM_ATTEMPTS):
-                    if attempt:
-                        time.sleep(CONFIRM_INTERVAL)
-                    try:
-                        self._describe(timeout=CONFIRM_TIMEOUT)
-                    except Lost:
-                        return
-                    except (Unavailable, subprocess.TimeoutExpired):
-                        break
+            # An automatic delete can start after the pre-delete describe even
+            # if it reported RUNNING, making our delete race with it. Re-query
+            # this exact instance before deciding cleanup failed; a stopped VM
+            # is insufficient evidence to release its hold.
+            for attempt in range(CONFIRM_ATTEMPTS):
+                if attempt:
+                    time.sleep(CONFIRM_INTERVAL)
+                try:
+                    self._describe(timeout=CONFIRM_TIMEOUT)
+                except Lost:
+                    return
+                except (Unavailable, subprocess.TimeoutExpired):
+                    break
             raise
 
     def check(self, command, snapshot, env, timeout, attempt_id, *, deadline: float | None = None):

@@ -165,28 +165,31 @@ def _git_ls_tree_entry(repo: str, revision: str, rel_path: str) -> bytes:
     ).split(b"\0", 1)[0]
 
 
+def _write_scope_is_dir(repo: str, revision: str, rel_path: str) -> bool:
+    """Return True when rel_path is a directory at revision or in the checkout."""
+    if rel_path == ".":
+        return True
+    info = _git_ls_tree_entry(repo, revision, rel_path)
+    if info:
+        return info.startswith(b"040000 tree ")
+    root = Path(repo)
+    return (root / rel_path).is_dir() and not (root / rel_path).is_symlink()
+
+
 def _expand_write_scope_paths(repo: str, base_sha: str, write_paths: list[str]) -> list[str] | None:
     """Expand directory write_paths to tracked files at base_sha for policy preview and matching."""
     expanded: list[str] = []
     seen: set[str] = set()
-    root = Path(repo)
     for raw in write_paths:
         wp = PurePosixPath(raw).as_posix()
-        if wp not in seen:
-            seen.add(wp)
-            expanded.append(wp)
-        if wp == ".":
-            is_dir_in_git = True
-        else:
-            try:
-                info = _git_ls_tree_entry(repo, base_sha, wp)
-            except (OSError, subprocess.SubprocessError):
-                return None
-            if info:
-                is_dir_in_git = info.startswith(b"040000 tree ")
-            else:
-                is_dir_in_git = (root / wp).is_dir() and not (root / wp).is_symlink()
-        if not is_dir_in_git:
+        try:
+            is_dir = _write_scope_is_dir(repo, base_sha, wp)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not is_dir:
+            if wp not in seen:
+                seen.add(wp)
+                expanded.append(wp)
             continue
         try:
             args = ["git", "--no-optional-locks", "-C", repo, "ls-tree", "-r", "--name-only", "-z", base_sha]
@@ -203,6 +206,81 @@ def _expand_write_scope_paths(repo: str, base_sha: str, write_paths: list[str]) 
                 seen.add(entry)
                 expanded.append(entry)
     return expanded
+
+
+def _glob_may_match_under_dir(pattern: str, dir_path: str) -> bool:
+    """Conservatively decide whether a repository glob can match a new file under dir_path."""
+    pat = pattern.strip()
+    while pat.startswith("./"):
+        pat = pat[2:]
+    pat = pat.lstrip("/")
+    if not pat:
+        return False
+    if dir_path == ".":
+        return True
+    dir_parts = PurePosixPath(dir_path).parts
+    if pat.endswith("/"):
+        pat = pat.rstrip("/")
+        if not pat:
+            return True
+        prefix = PurePosixPath(pat).parts
+        if len(prefix) <= len(dir_parts):
+            return tuple(dir_parts[:len(prefix)]) == tuple(prefix)
+        return tuple(prefix[:len(dir_parts)]) == tuple(dir_parts)
+    if not any(ch in pat for ch in "*?["):
+        return pat.startswith(dir_path + "/")
+    leading: list[str] = []
+    for component in pat.split("/"):
+        if not component or any(ch in component for ch in "*?["):
+            break
+        leading.append(component)
+    if not leading:
+        return True
+    if len(leading) <= len(dir_parts):
+        return tuple(dir_parts[:len(leading)]) == tuple(leading)
+    return tuple(leading[:len(dir_parts)]) == tuple(dir_parts)
+
+
+def _write_scope_can_match_patterns(repo: str, revision: str, write_paths: list[str], patterns: list[str]) -> bool:
+    for raw in write_paths:
+        wp = PurePosixPath(raw).as_posix()
+        try:
+            is_dir = _write_scope_is_dir(repo, revision, wp)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if is_dir:
+            if wp == "." or any(
+                isinstance(pattern, str) and _glob_may_match_under_dir(pattern, wp) for pattern in patterns
+            ):
+                return True
+        elif repo_profile.match_posix_glob(wp, patterns):
+            return True
+    return False
+
+
+def _potential_policy_commands(run: dict, ctx: dict, task: dict) -> list[str]:
+    """Commands from rules that could match new files inside write_paths before a worker runs."""
+    policy = ctx.get("verification_policy")
+    plan = ctx.get("verification_plan") or {}
+    stage = plan.get("stage")
+    if not isinstance(policy, dict) or stage not in ("slice", "pr"):
+        return []
+    actions = (policy.get("stages") or {}).get(stage)
+    if not isinstance(actions, dict):
+        return []
+    write_paths = [p for p in (task.get("write_paths") or []) if isinstance(p, str) and p.strip()]
+    if not write_paths:
+        return []
+    base_sha = _policy_base_sha(run, ctx)
+    commands: list[str] = []
+    for rule in actions.get("rules", []):
+        if not isinstance(rule, dict):
+            continue
+        if _write_scope_can_match_patterns(
+            run["repo_root"], base_sha, write_paths, rule.get("when_paths") or [],
+        ):
+            commands.extend(rule.get("test_commands") or [])
+    return list(dict.fromkeys(cmd.strip() for cmd in commands if isinstance(cmd, str)))
 
 
 def _check_write_scope(
@@ -259,14 +337,11 @@ def _resolve_verify_files_paths(
     seen: set[str] = set()
     for raw in write_paths:
         wp = PurePosixPath(raw).as_posix()
-        if wp == ".":
-            dir_scopes.append(wp)
-            continue
         try:
-            info = _git_ls_tree_entry(repo_root, verify_rev, wp)
+            is_dir = _write_scope_is_dir(repo_root, verify_rev, wp)
         except (OSError, subprocess.SubprocessError) as exc:
             return [], str(exc)[:300]
-        if info.startswith(b"040000 tree ") or (not info and (root / wp).is_dir() and not (root / wp).is_symlink()):
+        if is_dir:
             dir_scopes.append(wp)
         elif wp not in seen:
             seen.add(wp)
@@ -1744,6 +1819,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     try:
         spot_requires_commit = spot.requires_clean_candidate(run["repo_root"], ctx, [
             *task["verification"], *ctx.get("verification_plan", {}).get("test_commands", []),
+            *_potential_policy_commands(run, ctx, task),
         ])
     except spot.Unavailable as exc:
         return _spot_interrupted(conn, run, ctx, exc, now_fn)
@@ -3297,6 +3373,16 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     elif require_clean_commit and ("repo_status" in gate_checks) and not dirty and cur_sha != run["base_sha"]:
         verify_rev = cur_sha
 
+    if verify_rev and require_clean_commit and "repo_status" in gate_checks and verify_rev != cur_sha:
+        failures.append({
+            "gate": "clean_commit",
+            "reason": "commit_sha_mismatch_head",
+            "commit_sha": verify_rev,
+            "head": cur_sha,
+        })
+        if "clean_commit" in gate_checks:
+            gate_checks["clean_commit"]["passed"] = False
+
     if verify_rev and task["write_paths"]:
         verify_paths, vf_resolve_err = _resolve_verify_files_paths(
             run["repo_root"], run["base_sha"], verify_rev, task["write_paths"], status_changes,
@@ -3313,7 +3399,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
             elif require_clean_commit:
                 resolved_rev = (vf_out or {}).get("result", {}).get("revision")
-                if resolved_rev and resolved_rev != cur_sha:
+                if resolved_rev and resolved_rev != cur_sha and verify_rev == cur_sha:
                     failures.append({
                         "gate": "clean_commit",
                         "reason": "commit_sha_mismatch_head",

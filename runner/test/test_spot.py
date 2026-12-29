@@ -304,6 +304,20 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertIn((C, "describe"), self.cloud.actions[delete + 1:next_create])
         self.assertIn(C, self.cloud.lost)
 
+    def test_delete_requeries_after_running_precheck_races_automatic_delete(self):
+        self.cloud.transitions[C, CHECK] = ["RUNNING", None]
+        self.cloud.delete_conflicts.add(C)
+        results = self.batch(CHECK)
+        self.assertEqual(results[0]["zone"], C)
+        delete = self.cloud.actions.index((C, "delete"))
+        self.assertIn((C, "describe"), self.cloud.actions[delete + 1:])
+        self.assertIn(C, self.cloud.lost)
+        cfg = policy.Policy.read(str(self.repo))
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 1)
+
     def test_unconfirmed_competing_delete_keeps_hold_and_prevents_failover(self):
         self.cloud.fail[C, OTHER] = "link-reset"
         self.cloud.transitions[C, OTHER] = ["RUNNING", "STOPPING", "STOPPING"]
@@ -869,6 +883,44 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(tick["resumed_count"], 0)
         self.assertEqual(tick["spot_cleanup"]["released"], [1])
 
+    def test_resume_due_skips_corrupt_json_rows_for_resume_and_spot_cleanup(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            rc, done = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 0, done)
+        ctx = {"task_snapshot": {"verification": ["true"]}}
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            for run_id in ("q-valid", "q-corrupt", "old-corrupt"):
+                store.create_run(
+                    conn, run_id=run_id, plan_id="p", task_id="t", repo_root=str(self.repo),
+                    base_sha=self.sha, authorized=True, context=ctx, max_retries=0, now=1000,
+                )
+                if run_id != "old-corrupt":
+                    store.commit_step(
+                        conn, run_id, next_state="PAUSED_QUOTA", reason="quota",
+                        pause_reason="quota_exhausted", resume_after=1200, context=ctx, now=1000,
+                    )
+            conn.execute(
+                "UPDATE runs SET context_json='{' WHERE run_id IN ('q-corrupt', 'old-corrupt')"
+            )
+            conn.commit()
+        resumed = []
+
+        def fake_resume(conn, config, run_id, now_fn=None):
+            resumed.append(run_id)
+            return {"run_id": run_id, "state": "DONE"}
+
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(state_machine, "resume_run", side_effect=fake_resume):
+            rc = cli.main(["--state-dir", str(self.state), "resume", "--due"], now_fn=lambda: 1601)
+        result = json.loads(out.getvalue())
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(resumed, ["q-valid"])
+        self.assertEqual(result["resumed_count"], 1)
+        self.assertEqual(result["spot_cleanup"]["released"], [1])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+
     def start_worker(self, coder, commands, *args):
         from test_state_machine import _seed_readiness
 
@@ -1074,6 +1126,207 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertIn("커밋 필수 규칙(require_clean_commit)", prompts[0])
         self.assertEqual(vf_calls, [["runner/src/omb_runner/store.py"]])
 
+    def test_root_write_path_expands_tracked_files_for_preview_and_verify_files(self):
+        from omb_runner.adapters import CliResult
+        from test_state_machine import _seed_readiness
+
+        (self.repo / "runner").mkdir()
+        seed_py = self.repo / "runner/seed.py"
+        seed_py.write_text("# initial\n")
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "agy-neon-high",
+                "stages": {
+                    "slice": {
+                        "test_commands": ["git diff --check"],
+                        "rules": [{
+                            "name": "seed rule",
+                            "when_paths": ["runner/seed.py"],
+                            "test_commands": [CHECK, OTHER],
+                        }],
+                    },
+                    "pr": {"test_commands": ["git diff --check"]},
+                    "merge": {"test_commands": ["git diff --check"]},
+                },
+            }
+        }))
+        self.settings["local_commands"] = ["git diff --check"]
+        self.write("spot.json", self.settings)
+        self.git("add", ".")
+        self.git("commit", "-qm", "Add root scope fixture")
+        self.sha = self.git("rev-parse", "HEAD")
+
+        task = dict(task_id="T1", title="Edit runner", goal="Update seed",
+                    acceptance=["Updated"], write_paths=["."], read_paths=[],
+                    resources=[], required_tools=["repository", "shell"], environment="local",
+                    role="worker", requested_profile="agy-neon-high",
+                    depends_on=[], verification=["git diff --check"])
+        plan = self.home / "plan-root.json"
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="root-test", project_root=str(self.repo),
+                                        goal="Test root scope", tasks=[task])))
+        readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+
+        out_preview = io.StringIO()
+        with redirect_stdout(out_preview):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--stage", "slice", "--preview-policy", "--spot-checks", "normal",
+            ], now_fn=lambda: 1000)
+        self.assertEqual(rc, 0)
+        preview = json.loads(out_preview.getvalue())
+        self.assertIn(CHECK, preview["verification_plan"]["test_commands"])
+        self.assertIn(OTHER, preview["verification_plan"]["test_commands"])
+        self.assertEqual(preview["spot_preview"]["status"], "preview")
+
+        prompts = []
+        vf_calls = []
+        real_vf = state_machine.integrations.verify_files
+
+        def spy_vf(config, repo_root, revision, paths):
+            vf_calls.append(list(paths))
+            return real_vf(config, repo_root, revision, paths)
+
+        def coder(request, config):
+            prompts.append(request.prompt)
+            seed_py.write_text("# updated\n")
+            self.git("add", "runner/seed.py")
+            self.git("commit", "-qm", "Update seed")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["runner/seed.py"],
+                                 "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        out_run = io.StringIO()
+        with (redirect_stdout(out_run),
+              patch.object(state_machine, "run_cli", side_effect=coder),
+              patch.object(state_machine.integrations, "verify_files", side_effect=spy_vf)):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--stage", "slice", "--authorize", "--run-id", "rootrun", "--spot-checks", "normal",
+            ], now_fn=lambda: 1000)
+        done = json.loads(out_run.getvalue())
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        self.assertIn("커밋 필수 규칙(require_clean_commit)", prompts[0])
+        self.assertEqual(vf_calls, [["runner/seed.py"]])
+
+    def test_clean_commit_rejects_reported_base_sha_when_verify_file_list_is_empty(self):
+        from omb_runner.adapters import CliResult
+        from test_state_machine import _seed_readiness
+
+        (self.repo / "runner").mkdir()
+        seed_py = self.repo / "runner/seed.py"
+        seed_py.write_text("# initial\n")
+        self.git("add", "runner/seed.py")
+        self.git("commit", "-qm", "Add runner seed")
+        base_sha = self.git("rev-parse", "HEAD")
+        task = dict(task_id="T1", title="Edit runner", goal="Update seed",
+                    acceptance=["Updated"], write_paths=["runner"], read_paths=[],
+                    resources=[], required_tools=["repository", "shell"], environment="local",
+                    role="worker", requested_profile="agy-neon-high",
+                    depends_on=[], verification=["true"])
+        plan = self.home / "plan-revision.json"
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="revision-test", project_root=str(self.repo),
+                                        goal="Test reported revision", tasks=[task])))
+        readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+
+        def coder(request, config):
+            seed_py.write_text("# changed\n")
+            self.git("add", "runner/seed.py")
+            self.git("commit", "-qm", "Change seed")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["runner/seed.py"],
+                                 "commit_sha": base_sha, "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(state_machine, "run_cli", side_effect=coder):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--require-clean-commit", "--authorize", "--max-retries", "0", "--run-id", "revision-mismatch",
+            ], now_fn=lambda: 1000)
+        result = json.loads(out.getvalue())
+        self.assertEqual(rc, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        reasons = {f.get("reason") for f in result["gate_summary"]["failures"] if f.get("gate") == "clean_commit"}
+        self.assertIn("commit_sha_mismatch_head", reasons)
+        self.assertFalse(result["gate_summary"]["checks"]["clean_commit"]["passed"])
+
+    def test_new_file_under_directory_write_path_gets_commit_instruction_before_spot_planning(self):
+        from omb_runner.adapters import CliResult
+        from test_state_machine import _seed_readiness
+
+        (self.repo / "notes").mkdir()
+        (self.repo / "notes/existing.txt").write_text("existing\n")
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "agy-neon-high",
+                "stages": {
+                    "slice": {
+                        "test_commands": ["git diff --check"],
+                        "rules": [{
+                            "name": "new notes rule",
+                            "when_paths": ["notes/new.py"],
+                            "test_commands": [CHECK],
+                        }],
+                    },
+                    "pr": {"test_commands": ["git diff --check"]},
+                    "merge": {"test_commands": ["git diff --check"]},
+                },
+            }
+        }))
+        self.settings["local_commands"] = ["git diff --check"]
+        self.write("spot.json", self.settings)
+        self.git("add", ".")
+        self.git("commit", "-qm", "Add new-file policy fixture")
+        self.sha = self.git("rev-parse", "HEAD")
+        task = dict(task_id="T1", title="Add note", goal="Add new file",
+                    acceptance=["Added"], write_paths=["notes"], read_paths=[],
+                    resources=[], required_tools=["repository", "shell"], environment="local",
+                    role="worker", requested_profile="agy-neon-high",
+                    depends_on=[], verification=["git diff --check"])
+        plan = self.home / "plan-newfile.json"
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="newfile-test", project_root=str(self.repo),
+                                        goal="Test new file rule", tasks=[task])))
+        readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+        prompts = []
+
+        def coder(request, config):
+            prompts.append(request.prompt)
+            (self.repo / "notes/new.py").write_text("# added\n")
+            self.git("add", "notes/new.py")
+            self.git("commit", "-qm", "Add new notes file")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["notes/new.py"],
+                                 "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(state_machine, "run_cli", side_effect=coder):
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--stage", "slice", "--authorize", "--run-id", "newfilerun", "--spot-checks", "normal",
+            ], now_fn=lambda: 1000)
+        done = json.loads(out.getvalue())
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        self.assertIn("커밋 필수 규칙(require_clean_commit)", prompts[0])
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
     def test_standard_batch_shares_one_deadline_across_start_ready_handshake_check_and_finish(self):
         cfg = policy.Policy.read(str(self.repo))
         duration = spot._duration(1, 10)  # 490s
@@ -1190,24 +1443,90 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertGreater(cost, 0)
         self.assertEqual(settled, 0)
 
-    def test_explicit_create_rejection_with_uncleaned_warm_keeps_hold(self):
+    def test_create_and_start_operation_permission_errors_keep_hold(self):
+        cfg = policy.Policy.read(str(self.repo))
+        operation_error = (
+            "ERROR: (gcloud.compute.instances.create) Could not fetch resource: "
+            f"- Required 'compute.zoneOperations.get' permission for "
+            f"'projects/test-01/zones/{C}/operations/operation-1'"
+        )
+        self.cloud.fail[C, "create"] = operation_error
+        with self.assertRaises(spot.Unavailable) as create_error:
+            self.batch(CHECK)
+        self.assertNotIsInstance(create_error.exception, gce.CreateRejected)
+        self.assertEqual(self.cloud.actions, [(C, "create")])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 0)
+
+        cfg.ledger.unlink()
+        self.cloud.actions.clear()
+        self.cloud.checks.clear()
+        self.cloud.fail = {
+            (C, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED",
+            (A, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED",
+            (B, "start"): (
+                "ERROR: (gcloud.compute.instances.start) Could not fetch resource: "
+                f"- Required 'compute.zoneOperations.get' permission for "
+                f"'projects/test-01/zones/{B}/operations/operation-2'"
+            ),
+        }
+        self.cloud.stopped = True
+        with self.assertRaises(spot.Unavailable) as start_error:
+            self.batch(CHECK)
+        self.assertNotIsInstance(start_error.exception, gce.CreateRejected)
+        self.assertEqual(self.cloud.actions[:3], [(C, "create"), (A, "create"), (B, "describe")])
+        self.assertIn((B, "start"), self.cloud.actions)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 0)
+
+        # An explicit start request rejection still settles as zero cost.
+        cfg.ledger.unlink()
+        self.cloud.actions.clear()
+        self.cloud.checks.clear()
+        self.cloud.fail[B, "start"] = f"Required 'compute.instances.start' permission in {B}"
+        with self.assertRaises(gce.CreateRejected):
+            self.batch(CHECK)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertEqual((cost, settled), (0, 1))
+
+    def test_explicit_create_rejection_records_order_and_zero_cost(self):
+        cfg = self.enable_reuse()
+        self.cloud.fail[C, "create"] = "permission denied"
+        with self.assertRaises(gce.CreateRejected):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.actions, [(C, "create")])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            rows = db.execute("SELECT amount, settled FROM charges").fetchall()
+        self.assertEqual(rows, [(0, 1)])
+
+    def test_preopen_warm_cleanup_failure_keeps_hold(self):
         cfg = self.enable_reuse()
         with patch("time.time", return_value=1000):
             self.batch(CHECK)
-        # Park warm A (not C) so zone C runs first, hits CreateRejected, and
-        # _execute's cleanup attempts warm.delete_spot() on unopened warm A.
+        self.cloud.actions.clear()
+        calls = 0
+
+        def lose_before_open(_duration):
+            nonlocal calls
+            calls += 1
+            return calls <= 2  # pass pre-claim checks, fail at the first route check after claim
+
+        self.cloud.fail[C, "delete"] = "delete timeout"
+        with patch("time.time", return_value=1010):
+            with self.assertRaisesRegex(spot.Unavailable, "delete"):
+                spot.run_checks(self.run_info, self.ctx, [OTHER], self.paths[:1], {}, 10, guard=lose_before_open)
+        self.assertEqual(self.cloud.actions[:2], [(C, "describe"), (C, "delete")])
+        self.assertNotIn((C, "create"), self.cloud.actions)
+        self.assertNotIn((A, "create"), self.cloud.actions)
         with closing(sqlite3.connect(cfg.ledger)) as db:
-            row = json.loads(db.execute("SELECT data FROM idle").fetchone()[0])
-            row["zone"] = A
-            db.execute("UPDATE idle SET data=?", (json.dumps(row),))
-            db.commit()
-        self.cloud.fail[C, "create"] = "permission denied"
-        with patch.object(gce.Worker, "delete_spot", side_effect=spot.Unavailable("delete timeout")):
-            with self.assertRaisesRegex(spot.Unavailable, "delete timeout"):
-                with patch("time.time", return_value=1010):
-                    spot.run_checks(self.run_info, self.ctx, [OTHER], self.paths[:1], {}, 10)
-        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
             rows = db.execute("SELECT amount, settled FROM charges ORDER BY rowid").fetchall()
+        self.assertEqual(len(rows), 2)
         self.assertEqual(rows[-1][1], 0)
         self.assertGreater(rows[-1][0], 0)
 
@@ -1738,12 +2057,12 @@ class SpotTests(IsolatedRunnerTestCase):
         def lose_after_claim(_duration):
             nonlocal calls
             calls += 1
-            return calls <= 2  # passes pre-claim checks, fails right after pool.claim()
+            return calls <= 2  # passes pre-claim checks, fails before opening the warm VM
 
         with patch("time.time", return_value=1010):
             with self.assertRaisesRegex(spot.Unavailable, "lost the run"):
                 spot.run_checks(self.run_info, self.ctx, [OTHER], self.paths[:1], {}, 10, guard=lose_after_claim)
-        self.assertIn((C, "delete"), self.cloud.actions)
+        self.assertEqual(self.cloud.actions, [(C, "describe"), (C, "delete")])
         with closing(sqlite3.connect(cfg.ledger)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
 
@@ -2218,6 +2537,41 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(res.returncode, 2, f"{sidecar.name}: {res.stderr}")
             self.assertIn("symlink", res.stderr)
             sidecar.unlink()
+
+    def test_dispatch_validates_every_sidecar_and_reads_from_a_private_snapshot(self):
+        from omb_runner.spot import dispatch
+
+        mutable = self.home / "mutable.sqlite3"
+        with closing(sqlite3.connect(mutable)) as db:
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, context_json TEXT NOT NULL)")
+            db.execute("INSERT INTO runs VALUES (?, ?)", ("mutable-spot", '{"spot_checks": {"mode": "normal"}}'))
+            db.commit()
+        mutable.chmod(0o600)
+        wal = Path(str(mutable) + "-wal")
+        wal.write_bytes(b"")
+        wal.chmod(0o600)
+        for suffix in ("-shm", "-journal"):
+            sidecar = Path(str(mutable) + suffix)
+            sidecar.symlink_to(self.home / "missing-sidecar")
+            with self.subTest(suffix=suffix):
+                with self.assertRaisesRegex(OSError, "symlink"):
+                    dispatch._open_readonly_db(mutable)
+            sidecar.unlink()
+        wal.unlink()
+
+        conn = dispatch._open_readonly_db(mutable)
+        try:
+            snapshot_path = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+            self.assertNotEqual(snapshot_path.resolve(), mutable.resolve())
+            self.assertTrue(snapshot_path.is_file())
+            self.assertEqual(
+                conn.execute("SELECT run_id FROM runs WHERE run_id='mutable-spot'").fetchone()[0],
+                "mutable-spot",
+            )
+            self.assertFalse(any(Path(str(mutable) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")))
+        finally:
+            conn.close()
+        self.assertFalse(snapshot_path.exists())
 
     def test_dispatch_handles_vm_flag_env_db_precedence_and_shared_db(self):
         # Explicit --vm (before or after subcommand, = or space) always routes to legacy.
