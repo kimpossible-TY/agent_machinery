@@ -1,12 +1,11 @@
 # Experiment Manager
 
-실험을 등록하고, 측정이 막힌 이유와 다음 검토 기한을 추적하는 로컬 명령이다. 이 문서의 명령은 저장소 루트에서 실행한다. Python 3.11 이상과 Git을 사용한다. 별도 서버나 모델 호출이 없다.
+실험을 등록하고, 측정이 막힌 이유와 다음 검토 기한을 추적하는 로컬 명령이다. 이 문서의 명령은 저장소 루트에서 실행한다. Python 3.11 이상을 사용한다. 별도 서버나 모델 호출이 없다.
 
 | 먼저 확인할 일 | 명령 |
 |---|---|
 | 명시적 Shadow 목록 | `runner/bin/experiment-manager list --category named` |
 | 대상별 측정 방법과 중단 기준 | `runner/bin/experiment-manager status --id finder-ranking` |
-| 현재 소스와 등록부 대조 | `runner/bin/experiment-manager inventory` |
 | 마지막으로 저장한 기한과 미결 항목 | `runner/bin/experiment-manager list --local` |
 | 특정 결정의 근거 확인 | `runner/bin/experiment-manager status --id finder-ranking --history` |
 
@@ -29,10 +28,8 @@
 ### 새 항목을 추가할 때
 
 1. [스키마](experiments/registry.schema.json)에 맞게 출처·기준 방식·유효 단위·지표·중단 조건·다음 조치·복귀 방법을 적는다. 측정 정의나 버전이 바뀌면 새 revision을 등록한다. 이전 결정은 기존 revision의 원장에 보존한다.
-2. 신뢰한 기준과 후보를 각각 `inventory --repo <checkout>`로 확인한다. 새 표식은 `unregistered`, 예상한 소스나 선언의 누락은 `missing`, 다른 브랜치·연구 자료의 부재는 `pending_source`로 분리한다. `unscanned`와 `version_changed`도 검토한다. 종료 코드 0은 조회 성공을 뜻한다.
-3. 프로필은 해당 운영자가 명시적으로 지정한다. 예를 들어 `inventory --profile <profile.json> --project lagrangian`은 현재 경고 이름과 과거 이름을 비교한다. 저장소의 예시 프로필과 실제 운영 프로필은 다를 수 있다.
-
-검사는 Git에서 추적하거나 무시하지 않은 Python 파일의 AST를 읽는다. 대상 코드를 가져와 실행하지 않는다. 지정한 문자열 표식, Shadow 클래스, 명령과 일부 상수 버전을 찾는다. 동적 문자열·간접 호출·외부 배포 상태·다른 언어의 신규 기능은 수동 확인이 필요하다. 정적 표식이 없는 연관 기능도 등록부에서 추적한다.
+2. `list --category named`에서 명시적 Shadow 목록을 확인하고 `status --project <project> --id <id> --revision <revision>`에서 새 정의와 측정 기준을 대조한다.
+3. 플래그와 구현 경로는 해당 프로젝트의 소스에서 별도로 확인한다. 등록된 항목의 수만으로 실제 동작이나 배포 여부를 판정할 수 없다.
 
 ## 2. 보고서를 읽어 진단하기
 
