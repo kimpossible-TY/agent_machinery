@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -36,10 +38,12 @@ class FakeRunner:
     def __init__(self, handler):
         self.handler = handler
         self.calls = []
+        self.timeouts = []
         self.env_overrides = []
 
     def __call__(self, argv, timeout=10.0, env_override=None):
         self.calls.append(list(argv))
+        self.timeouts.append(timeout)
         override = env_override
         if override is None:
             override = getattr(self, "env_override", None)
@@ -237,13 +241,125 @@ class VersionProbesTest(unittest.TestCase):
         checks, _ = run_profiles(["lean"], handler=h)
         self.assertEqual((checks[0]["status"], checks[0]["detail"]), ("failed", "timeout"))
 
-    def test_real_runner_caps_output_and_enforces_timeout(self):
+    def test_real_runner_rejects_output_over_cap(self):
         runner = M._Runner({"PATH": os.environ.get("PATH", "")})
-        rc, out, _err = runner([sys.executable, "-c", "print('x' * 200000)"], timeout=10)
+        rc, out, err = M._run(
+            runner, [sys.executable, "-c",
+                     "import sys; sys.stdout.write('{\"ok\": true}' + ' ' * 70000)"],
+            timeout=10)
+        self.assertEqual((rc, out, err), ("output_overflow", "", ""))
+        rc, out, err = M._run(
+            runner, [sys.executable, "-c", "import sys; sys.stderr.write('x' * 70000)"],
+            timeout=10)
+        self.assertEqual((rc, out, err), ("output_overflow", "", ""))
+        rc, out, err = M._run(
+            runner, [sys.executable, "-c", "import sys; sys.stdout.write('x' * 65536)"],
+            timeout=10)
         self.assertEqual(rc, 0)
-        self.assertLessEqual(len(out), 65536)
+        self.assertEqual(len(out), 65536)
+        with self.assertRaises(M._ProbeFailure) as ctx:
+            runner([sys.executable, "-c", "import sys; sys.stdout.write('x' * 65537)"],
+                   timeout=10)
+        self.assertEqual(ctx.exception.detail, "output_overflow")
+
+    def test_real_runner_enforces_timeout(self):
+        runner = M._Runner({"PATH": os.environ.get("PATH", "")})
         with self.assertRaises(subprocess.TimeoutExpired):
             runner([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.2)
+
+    def test_lean_rejects_prerelease_and_suffix_versions(self):
+        for token in ("4.24.0-rc1", "4.24.0-nightly-2025-09-30",
+                      "4.24.0+meta"):
+            with self.subTest(version=token):
+                def h(argv, token=token):
+                    if Path(argv[0]).name == "lean":
+                        return 0, f"Lean (version {token}, x86_64-unknown-linux-gnu)\n", ""
+                    return ok_handler()(argv)
+                checks, _ = run_profiles(["lean"], handler=h)
+                self.assertEqual(checks[0]["status"], "version_mismatch")
+                self.assertEqual(checks[0]["observed"], token)
+
+        def bad_delimiter(argv):
+            if Path(argv[0]).name == "lean":
+                return 0, "Lean (version 4.24.0/evil, x86_64-unknown-linux-gnu)\n", ""
+            return ok_handler()(argv)
+        checks, _ = run_profiles(["lean"], handler=bad_delimiter)
+        self.assertEqual((checks[0]["status"], checks[0]["detail"]),
+                         ("failed", "version_unparseable"))
+        self.assertNotIn("evil", json.dumps(checks))
+
+
+def _process_gone(pid, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.02)
+    return False
+
+
+class ProcessLifecycleTest(unittest.TestCase):
+    def _runner(self):
+        return M._Runner({"PATH": os.environ.get("PATH", "")})
+
+    def test_timeout_kills_descendant_group_not_unrelated(self):
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = Path(td) / "probe.pids"
+            unrelated = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                code = (
+                    "import os,pathlib,subprocess,sys,time;"
+                    "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']);"
+                    f"pathlib.Path({str(pidfile)!r}).write_text(f'{{os.getpgrp()}} {{p.pid}}');"
+                    "time.sleep(30)"
+                )
+                started = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    self._runner()([sys.executable, "-c", code], timeout=1.0)
+                elapsed = time.monotonic() - started
+                unrelated_alive = unrelated.poll() is None
+            finally:
+                if unrelated.poll() is None:
+                    unrelated.kill()
+                    unrelated.wait(timeout=5)
+            self.assertLess(elapsed, 8)
+            self.assertTrue(unrelated_alive)
+            pgid_s, child_s = pidfile.read_text().split()
+            pgid, child = int(pgid_s), int(child_s)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pgid, 0)
+            self.assertTrue(_process_gone(child))
+
+    def test_parent_exits_first_with_descendant_holding_pipe_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = Path(td) / "probe.pids"
+            code = (
+                "import os,pathlib,subprocess,sys;"
+                "print('{\"ok\": true}', flush=True);"
+                "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']);"
+                f"pathlib.Path({str(pidfile)!r}).write_text(f'{{os.getpgrp()}} {{p.pid}}');"
+                "raise SystemExit(0)"
+            )
+            before_threads = {t.ident for t in threading.enumerate()}
+            started = time.monotonic()
+            rc, out, err = M._run(self._runner(), [sys.executable, "-c", code],
+                                   timeout=0.8)
+            elapsed = time.monotonic() - started
+            self.assertEqual((rc, out, err), ("timeout", "", ""))
+            self.assertLess(elapsed, 8)
+            pgid_s, child_s = pidfile.read_text().split()
+            pgid, child = int(pgid_s), int(child_s)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pgid, 0)
+            self.assertTrue(_process_gone(child))
+            self.assertEqual({t.ident for t in threading.enumerate()}, before_threads)
 
 
 def _make_ruby_prefix(root):
@@ -534,6 +650,37 @@ class TypstLintTest(unittest.TestCase):
         self.assertEqual(c["status"], "version_mismatch")
         self.assertFalse(any("check-authoring" in a for a in runner.calls))
 
+    def test_output_overflow_fails_even_with_valid_json_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "typst-lint"
+            clean_doc = json.dumps(_authoring_doc("x", True))
+            dirty_doc = json.dumps(_authoring_doc("x", False))
+            script.write_text(
+                f"#!{sys.executable}\n"
+                "import json,sys\n"
+                "from pathlib import Path\n"
+                "argv=sys.argv[1:]\n"
+                "if '--version' in argv:\n"
+                "    print('typst-lint 0.4.0-rules')\n"
+                "    raise SystemExit(0)\n"
+                "if 'check-authoring' in argv:\n"
+                "    f=Path(argv[argv.index('check-authoring')+1])\n"
+                f"    clean=f.read_text(encoding='utf-8')=={CLEAN_TYP!r}\n"
+                f"    doc=json.loads({clean_doc!r} if clean else {dirty_doc!r})\n"
+                "    doc['checked_files']=[f.name]\n"
+                "    if not clean:\n"
+                "        doc['diagnostics'][0]['path']=f.name\n"
+                "    sys.stdout.write(json.dumps(doc)+' '*70000)\n"
+                "    raise SystemExit(0 if clean else 1)\n"
+                "raise SystemExit(2)\n",
+                encoding="utf-8")
+            script.chmod(0o755)
+            runner = M._Runner({"PATH": os.environ.get("PATH", "")})
+            which = lambda name: str(script) if name == "typst-lint" else None  # noqa: E731
+            c = M.check_typst_lint(runner, which, TC)
+        self.assertEqual((c["status"], c["detail"]), ("failed", "output_overflow"))
+
 
 class MathLinterTest(unittest.TestCase):
     def _check(self, handler, lock_kw=None):
@@ -694,6 +841,53 @@ class MathLinterTest(unittest.TestCase):
                 if mode == "old":
                     self.assertEqual(math["detail"], "math_excerpts_unsupported")
 
+    def _metadata_check(self, metadata_value, version_output="math-agent-linter 0.1.0\n"):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            interp = root / "fake-python"
+            interp.write_text("", encoding="utf-8")
+            exe = root / "math-agent-linter"
+            exe.write_text(f"#!{interp}\n", encoding="utf-8")
+            lock = root / "uv.lock"
+            lock.write_bytes(b"metadata-lock")
+            sha = hashlib.sha256(b"metadata-lock").hexdigest()
+
+            def h(argv):
+                if argv[0] == str(interp):
+                    return 0, json.dumps({"v": metadata_value}), ""
+                name = Path(argv[0]).name
+                if name == "math-agent-linter" and "--help" in argv:
+                    return 0, "section-check document-check\n", ""
+                if name == "math-agent-linter" and "--version" in argv:
+                    return 0, version_output, ""
+                return 1, "", "unexpected"
+            runner = FakeRunner(h)
+            which = lambda n: str(exe) if n == "math-agent-linter" else None  # noqa: E731
+            return M.check_math_linter(runner, which, TC, lock_path=lock,
+                                       expected_lock_sha256=sha), runner
+
+    def test_malformed_metadata_version_is_discarded_not_printed(self):
+        for bad in (SECRET, f"{SECRET}/0.1.0", "0.1.0-" + SECRET):
+            with self.subTest(value=bad):
+                c, _ = self._metadata_check(bad)
+                blob = json.dumps(c)
+                self.assertNotIn(SECRET, blob)
+                self.assertEqual(c["status"], "ok")
+                self.assertEqual(c["observed"], "0.1.0")
+
+    def test_malformed_metadata_and_unvalidated_version_output_hidden(self):
+        c, _ = self._metadata_check(
+            SECRET, version_output=f"math-agent-linter {SECRET} 0.1.0-{SECRET}\n")
+        self.assertEqual((c["status"], c["detail"]),
+                         ("failed", "package_version_unverified"))
+        self.assertIsNone(c["observed"])
+        self.assertNotIn(SECRET, json.dumps(c))
+
+    def test_valid_metadata_mismatch_reports_observed_version(self):
+        c, _ = self._metadata_check("0.2.0", version_output="")
+        self.assertEqual((c["status"], c["detail"], c["observed"]),
+                         ("version_mismatch", "package_version_mismatch", "0.2.0"))
+
     def test_lock_missing_and_mismatch_never_pass(self):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "nope.lock"
@@ -723,6 +917,52 @@ class DockerTest(unittest.TestCase):
         bind = run_argv[run_argv.index("-v") + 1]
         self.assertTrue(bind.endswith(":/input:ro"))
         self.assertNotIn("--privileged", run_argv)
+
+    def _assert_cleanup_for_run(self, runner):
+        run_calls = [a for a in runner.calls if len(a) > 1 and a[1] == "run"]
+        self.assertEqual(len(run_calls), 1)
+        run_argv = run_calls[0]
+        self.assertIn("--rm", run_argv)
+        name = run_argv[run_argv.index("--name") + 1]
+        self.assertTrue(name.startswith("omb-vm-env-"))
+        cleanups = [a for a in runner.calls
+                    if len(a) >= 4 and a[1:4] == ["rm", "-f", name]]
+        self.assertEqual(len(cleanups), 1)
+        idx = runner.calls.index(cleanups[0])
+        self.assertGreater(runner.timeouts[idx], 0)
+        self.assertLessEqual(runner.timeouts[idx], M.DOCKER_CLEANUP_TIMEOUT)
+        return name
+
+    def test_success_adds_rm_unique_name_and_bounded_cleanup(self):
+        c, runner = self._docker(ok_handler(), uid=1000, gid=1000)
+        self.assertEqual(c["status"], "ok")
+        self._assert_cleanup_for_run(runner)
+
+    def test_cleanup_runs_after_run_error_and_timeout(self):
+        def fail(argv):
+            if len(argv) > 1 and argv[1] == "run":
+                return 1, "", "probe failed"
+            return ok_handler()(argv)
+        c, runner = self._docker(fail, uid=1000, gid=1000)
+        self.assertEqual((c["status"], c["detail"]), ("failed", "exec_failed"))
+        self._assert_cleanup_for_run(runner)
+
+        def hang(argv):
+            if len(argv) > 1 and argv[1] == "run":
+                raise subprocess.TimeoutExpired(argv, 30)
+            return ok_handler()(argv)
+        c, runner = self._docker(hang, uid=1000, gid=1000)
+        self.assertEqual((c["status"], c["detail"]), ("failed", "timeout"))
+        self._assert_cleanup_for_run(runner)
+
+    def test_cleanup_timeout_is_bounded_and_does_not_mask_result(self):
+        def slow_cleanup(argv):
+            if len(argv) > 1 and argv[1] == "rm":
+                raise subprocess.TimeoutExpired(argv, 10)
+            return ok_handler()(argv)
+        c, runner = self._docker(slow_cleanup, uid=1000, gid=1000)
+        self.assertEqual(c["status"], "ok")
+        self._assert_cleanup_for_run(runner)
 
     def test_daemon_permission_and_image_missing_distinguished(self):
         def daemon(argv):

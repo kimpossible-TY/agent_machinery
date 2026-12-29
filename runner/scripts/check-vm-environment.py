@@ -12,11 +12,14 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 # Pinned values (VM_TOOLCHAIN.json must match these exactly; see validation).
@@ -90,10 +93,21 @@ _DIRTY_FIXTURE = "= 점검 제목\n본문 문장입니다.\n"
 DOCKER_MARKER = "omb-vm-environment-marker-v1\n"
 DEFAULT_TIMEOUT = 10.0
 DOCKER_TIMEOUT = 30.0
+DOCKER_CLEANUP_TIMEOUT = 10.0
+_OUTPUT_LIMIT = 65536
+_TERMINATE_GRACE = 1.0
 
 
 class ToolchainError(ValueError):
     """Raised when VM_TOOLCHAIN.json does not match the strict pinned format."""
+
+
+class _ProbeFailure(RuntimeError):
+    """Raised when a probe child exceeds its output or lifecycle contract."""
+
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
 
 
 def _is_int(v):
@@ -191,6 +205,53 @@ def _clean_env(environ):
     return out
 
 
+def _wait_process_group_gone(proc, deadline):
+    """Wait boundedly for every member of the probe's own process group."""
+    while True:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            proc.poll()
+            return True
+        except PermissionError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.02))
+
+
+def _terminate_process_group(proc, grace=_TERMINATE_GRACE):
+    """TERM then KILL only the probe's own process group, with bounded waits."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            proc.poll()
+            break
+        except PermissionError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            break
+        if _wait_process_group_gone(proc, time.monotonic() + grace):
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+            return
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 class _Runner:
     """Probe boundary. Tests inject a double with the same (argv, timeout) call."""
 
@@ -198,44 +259,105 @@ class _Runner:
         self.env = _clean_env(environ)
 
     def __call__(self, argv, timeout=DEFAULT_TIMEOUT, env_override=None):
-        # Enforce timeout and capture cap while reading (not only after the
-        # child has produced unbounded output), and always reap the child.
+        # Enforce timeout/output cap while reading, contain the whole probe
+        # process group, and finish all pipe readers before returning.
         argv = [str(a) for a in argv]
         env = dict(self.env)
         if env_override:
             env.update(env_override)
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                stdin=subprocess.DEVNULL, env=env)
+                                stdin=subprocess.DEVNULL, env=env,
+                                start_new_session=True)
         bufs = {0: bytearray(), 1: bytearray()}  # 0=stderr, 1=stdout
+        stop = threading.Event()
+        overflow = threading.Event()
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                os.set_blocking(stream.fileno(), False)
+            except (AttributeError, OSError, ValueError):
+                pass
+
         def drain(stream, buf):
             try:
-                while True:
-                    chunk = stream.read1(8192)
+                fd = stream.fileno()
+                while not stop.is_set():
+                    try:
+                        ready, _, _ = select.select([fd], [], [], 0.05)
+                    except (OSError, ValueError):
+                        break
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(fd, 8192)
+                    except BlockingIOError:
+                        continue
+                    except (OSError, ValueError):
+                        break
                     if not chunk:
                         break
-                    if len(buf) < 65536:
-                        buf.extend(chunk[:65536 - len(buf)])
+                    remaining_cap = _OUTPUT_LIMIT - len(buf)
+                    if len(chunk) > remaining_cap:
+                        if remaining_cap > 0:
+                            buf.extend(chunk[:remaining_cap])
+                        overflow.set()
+                        break
+                    buf.extend(chunk)
             except (OSError, ValueError):
                 pass
             finally:
                 try:
                     stream.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
+
         threads = [threading.Thread(target=drain, args=(proc.stdout, bufs[1]), daemon=True),
                    threading.Thread(target=drain, args=(proc.stderr, bufs[0]), daemon=True)]
         for t in threads:
             t.start()
-        try:
-            rc = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+
+        def finish_readers():
+            end = time.monotonic() + 0.5
             for t in threads:
-                t.join(timeout=1)
+                t.join(timeout=max(0.0, end - time.monotonic()))
+            if any(t.is_alive() for t in threads):
+                stop.set()
+                end = time.monotonic() + 1.0
+                for t in threads:
+                    t.join(timeout=max(0.0, end - time.monotonic()))
+
+        failure = None
+        rc = None
+        try:
+            deadline = time.monotonic() + max(float(timeout), 0.0)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                try:
+                    rc = proc.wait(timeout=min(remaining, 0.05))
+                    break
+                except subprocess.TimeoutExpired:
+                    if overflow.is_set():
+                        raise _ProbeFailure("output_overflow") from None
+            if not _wait_process_group_gone(proc, deadline):
+                raise subprocess.TimeoutExpired(argv, timeout)
+        except subprocess.TimeoutExpired as exc:
+            failure = exc
+        except _ProbeFailure as exc:
+            failure = exc
+        except BaseException:
+            _terminate_process_group(proc)
+            stop.set()
+            finish_readers()
             raise
-        for t in threads:
-            t.join(timeout=1)
+        if failure is not None:
+            _terminate_process_group(proc)
+            stop.set()
+            finish_readers()
+            raise failure
+        finish_readers()
+        if overflow.is_set():
+            raise _ProbeFailure("output_overflow")
         return rc, bytes(bufs[1]).decode("utf-8", "replace"), \
             bytes(bufs[0]).decode("utf-8", "replace")
 
@@ -274,14 +396,20 @@ class _EnvOverrideRunner:
 
 
 def _run(runner, argv, timeout=DEFAULT_TIMEOUT):
-    """Return (rc, out, err) or ('timeout'|'os_error', '', '')."""
+    """Return (rc, out, err) or ('timeout'|'output_overflow'|'os_error', '', '')."""
     try:
         rc, out, err = runner([str(a) for a in argv], timeout)
         return rc, out or "", err or ""
     except subprocess.TimeoutExpired:
         return "timeout", "", ""
+    except _ProbeFailure as exc:
+        return exc.detail, "", ""
     except (FileNotFoundError, PermissionError, OSError):
         return "os_error", "", ""
+
+
+def _probe_abort_detail(rc):
+    return rc if rc in ("timeout", "output_overflow") else None
 
 
 def _version_of(text, pattern):
@@ -295,8 +423,9 @@ def _simple_version_check(name, exe_name, pattern, expected, runner, which):
         return _check(name, "missing", "not_found", expected, None,
                       unverified=["version"])
     rc, out, err = _run(runner, [exe, "--version"])
-    if rc == "timeout":
-        return _check(name, "failed", "timeout", expected, None, unverified=["version"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check(name, "failed", abort, expected, None, unverified=["version"])
     if rc == "os_error" or rc != 0:
         return _check(name, "failed", "exec_failed", expected, None, unverified=["version"])
     got = _version_of(out + err, pattern)
@@ -316,8 +445,9 @@ def check_python(runner, which, tc):
         return _check("python", "missing", "not_found", exp, None,
                       unverified=["version", "user_site_isolation"])
     rc, out, err = _run(runner, [exe, "--version"])
-    if rc == "timeout":
-        return _check("python", "failed", "timeout", exp, None, unverified=["version"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("python", "failed", abort, exp, None, unverified=["version"])
     if rc != 0:
         return _check("python", "failed", "exec_failed", exp, None, unverified=["version"])
     got = _version_of(out + err, r"Python (\d+\.\d+\.\d+)")
@@ -329,8 +459,9 @@ def check_python(runner, which, tc):
     snippet = ("import json,sysconfig;"
                "print(json.dumps({'user_site': bool(sysconfig.get_config_var('ENABLE_USER_SITE'))}))")
     rc, out, err = _run(runner, [exe, "-I", "-B", "-c", snippet])
-    if rc == "timeout":
-        return _check("python", "failed", "timeout", exp, got, unverified=["user_site_isolation"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("python", "failed", abort, exp, got, unverified=["user_site_isolation"])
     try:
         info = json.loads(out)
     except (ValueError, TypeError):
@@ -415,8 +546,9 @@ def check_ruby(runner, which, tc, ruby_prefix=None):
             return _check("ruby", "missing", "not_found", exp, None,
                           unverified=["version", "json_yaml_load"])
     rc, out, err = _run(runner, [exe, "--version"])
-    if rc == "timeout":
-        return _check("ruby", "failed", "timeout", exp, None, unverified=["version"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("ruby", "failed", abort, exp, None, unverified=["version"])
     if rc != 0:
         return _check("ruby", "failed", "exec_failed", exp, None, unverified=["version"])
     got = _version_of(out + err, r"ruby (\d+\.\d+\.\d+)")
@@ -427,8 +559,9 @@ def check_ruby(runner, which, tc, ruby_prefix=None):
                       checked=["exists"])
     snippet = "require 'json'; require 'yaml'; print JSON.generate({'ok'=>true,'yaml'=>YAML.load('a: 1')})"
     rc, out, err = _run(runner, [exe, "-rjson", "-ryaml", "-e", snippet])
-    if rc == "timeout":
-        return _check("ruby", "failed", "timeout", exp, got, unverified=["json_yaml_load"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("ruby", "failed", abort, exp, got, unverified=["json_yaml_load"])
     try:
         info = json.loads(out)
     except (ValueError, TypeError):
@@ -501,8 +634,9 @@ def _probe_typst_lint_fixture(runner, exe, root, filename, content, exp, observe
     fixture.write_text(content, encoding="utf-8")
     rc, out, err = _run(runner, [exe, "check-authoring", str(fixture),
                                  "--root", str(root), "--format", "json"])
-    if rc == "timeout":
-        return _check("typst-lint", "failed", "timeout", exp, observed,
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("typst-lint", "failed", abort, exp, observed,
                       checked=["version"], unverified=["check_authoring", "json_contract"])
     if rc == "os_error":
         return _check("typst-lint", "failed", "exec_failed", exp, observed,
@@ -582,26 +716,41 @@ def check_math_linter(runner, which, tc, lock_path=None, expected_lock_sha256=No
         return _check(name, "missing", "not_found", exp, None,
                       unverified=["package_version", "commands", "uv_lock"])
     rc, out, err = _run(runner, [exe, "--help"])
-    if rc == "timeout":
-        return _check(name, "failed", "timeout", exp, None, unverified=["commands"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check(name, "failed", abort, exp, None, unverified=["commands"])
     if rc != 0 or "document-check" not in (out + err) or "section-check" not in (out + err):
         return _check(name, "failed", "command_unsupported", exp, None,
                       checked=["exists"], unverified=["package_version", "uv_lock"])
     # Package version without network/model: installed env metadata, or --version.
+    # Only a syntactically validated version token ever becomes observed output;
+    # malformed metadata values (which may contain paths/secrets) are discarded.
     got = None
     interp = _shebang_python(exe)
     if interp and Path(interp).is_absolute():
         snippet = ("import json,importlib.metadata;"
                    "print(json.dumps({'v': importlib.metadata.version('math-agent-linter')}))")
         rc2, out2, _ = _run(runner, [interp, "-I", "-B", "-c", snippet])
+        if rc2 == "output_overflow":
+            return _check(name, "failed", "output_overflow", exp, None,
+                          checked=["exists", "commands"],
+                          unverified=["package_version", "uv_lock"])
         if rc2 == 0:
             try:
-                got = json.loads(out2).get("v")
+                raw = json.loads(out2).get("v")
             except (ValueError, TypeError, AttributeError):
-                got = None
+                raw = None
+            if isinstance(raw, str) and re.fullmatch(r"\d+\.\d+\.\d+", raw):
+                got = raw
     if got is None:
         rc3, out3, err3 = _run(runner, [exe, "--version"])
-        got = _version_of(out3 + err3, r"(\d+\.\d+\.\d+)") if rc3 == 0 else None
+        if rc3 == "output_overflow":
+            return _check(name, "failed", "output_overflow", exp, None,
+                          checked=["exists", "commands"],
+                          unverified=["package_version", "uv_lock"])
+        if rc3 == 0:
+            got = _version_of(out3 + err3,
+                              r"(?:^|\s)(\d+\.\d+\.\d+)(?=\s|$)")
     if got is None:
         return _check(name, "failed", "package_version_unverified", exp, None,
                       checked=["exists", "commands"], unverified=["package_version", "uv_lock"])
@@ -645,8 +794,9 @@ def check_math_linter(runner, which, tc, lock_path=None, expected_lock_sha256=No
         fixture = root / "probe.typ"
         fixture.write_text("== 점검 제목\n\n본문 문장입니다.\n", encoding="utf-8")
         rc, _out, _err = _run(runner, [exe, "excerpt-heading", str(fixture)])
-        if rc == "timeout":
-            return _check(name, "failed", "timeout", exp, got,
+        abort = _probe_abort_detail(rc)
+        if abort is not None:
+            return _check(name, "failed", abort, exp, got,
                           checked=checked, unverified=["math_excerpts"])
         if rc != 0:
             return _check(name, "failed", "math_excerpts_unsupported", exp, got,
@@ -655,8 +805,9 @@ def check_math_linter(runner, which, tc, lock_path=None, expected_lock_sha256=No
         rc, out, err = _run(runner, [exe, "render-excerpt", str(missing),
                                      "--repo-root", str(root),
                                      "--output-pdf", str(root / "excerpt.pdf")])
-        if rc == "timeout":
-            return _check(name, "failed", "timeout", exp, got,
+        abort = _probe_abort_detail(rc)
+        if abort is not None:
+            return _check(name, "failed", abort, exp, got,
                           checked=checked, unverified=["math_excerpts"])
         if rc != 2 or "target file not found" not in (out + err).lower():
             return _check(name, "failed", "math_excerpts_unsupported", exp, got,
@@ -673,8 +824,9 @@ def check_docker(runner, which, tc, uid=None, gid=None):
     uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
     gid = os.getgid() if gid is None and hasattr(os, "getgid") else gid
     rc, out, err = _run(runner, [exe, "info", "--format", "{{.ServerVersion}}"])
-    if rc == "timeout":
-        return _check("docker", "failed", "timeout", image, None, unverified=["daemon"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("docker", "failed", abort, image, None, unverified=["daemon"])
     low = (out + err).lower()
     if rc != 0:
         if "permission denied" in low:
@@ -686,8 +838,9 @@ def check_docker(runner, which, tc, uid=None, gid=None):
         return _check("docker", "missing", detail, image, None,
                       checked=["exists"], unverified=["daemon", "image", "marker_read"])
     rc, out, err = _run(runner, [exe, "image", "inspect", image])
-    if rc == "timeout":
-        return _check("docker", "failed", "timeout", image, None, unverified=["image"])
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("docker", "failed", abort, image, None, unverified=["image"])
     if rc != 0:
         return _check("docker", "missing", "image_missing", image, None,
                       checked=["exists", "daemon"], unverified=["image", "marker_read"])
@@ -702,13 +855,20 @@ def check_docker(runner, which, tc, uid=None, gid=None):
         except OSError:
             pass
         (root / "marker.txt").write_text(DOCKER_MARKER, encoding="utf-8")
-        argv = [exe, "run", "--pull=never", "--network", "none", "--read-only",
+        container = f"omb-vm-env-{os.getpid()}-{os.urandom(8).hex()}"
+        argv = [exe, "run", "--rm", "--name", container,
+                "--pull=never", "--network", "none", "--read-only",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--user", f"{uid}:{gid}", "-v", f"{root}:/input:ro",
                 image, "python3", "-I", "-B", "-c", snippet]
-        rc, out, err = _run(runner, argv, timeout=DOCKER_TIMEOUT)
-    if rc == "timeout":
-        return _check("docker", "failed", "timeout", image, None,
+        try:
+            rc, out, err = _run(runner, argv, timeout=DOCKER_TIMEOUT)
+        finally:
+            _run(runner, [exe, "rm", "-f", container],
+                 timeout=DOCKER_CLEANUP_TIMEOUT)
+    abort = _probe_abort_detail(rc)
+    if abort is not None:
+        return _check("docker", "failed", abort, image, None,
                       checked=["exists", "daemon", "image"], unverified=["marker_read"])
     if rc != 0:
         return _check("docker", "failed", "exec_failed", image, None,
@@ -805,7 +965,9 @@ def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
             checks.append(check_ruby(runner, which, tc, ruby_prefix=ruby_prefix))
         elif name == "lean":
             checks.append(_simple_version_check(
-                "lean", "lean", r"Lean \(version (\d+\.\d+\.\d+)", PINNED["lean"], runner, which))
+                "lean", "lean",
+                r"Lean \(version (\d+\.\d+\.\d+[0-9A-Za-z.+_-]*)(?=[,\s)])",
+                PINNED["lean"], runner, which))
         elif name == "typst":
             checks.append(_simple_version_check(
                 "typst", "typst", r"typst (\d+\.\d+\.\d+)", PINNED["typst"], runner, which))

@@ -49,7 +49,8 @@ stdout에는 비민감 JSON 한 줄만 출력되고, `PATH`나 환경변수 값�
 ## 고정 버전 (`VM_TOOLCHAIN.json`)
 
 Python 3.12.3, Ruby 3.2.3(+json/yaml 로드 확인), Lean 4.24.0
-(`leanprover/lean4:v4.24.0`), Typst 0.15.1, typst-lint 0.4.0-rules,
+(`leanprover/lean4:v4.24.0`, 접미사 없는 전체 버전 토큰만 일치로 인정),
+Typst 0.15.1, typst-lint 0.4.0-rules,
 Math Agent Linter 0.1.0과 `linters/math-agent-linter/uv.lock`의 SHA-256
 `6153aaebe082df5323e50864d5067bb7b9c6b9f5214564619abd290fe2705c7f`,
 Docker 이미지
@@ -103,7 +104,9 @@ Docker 이미지
   운영자가 승인한 압축 해제본에 대한 명시적 호출만 지원합니다.
 - **Math Agent Linter**: 네트워크·모델을 호출하지 않고 실행 파일의 실제
   명령 지원, 설치 환경의 패키지 버전, `uv.lock` 해시를 진단합니다.
-  잠금 파일이 있는 것만으로 설치가 일치한다고 단정하지 않습니다.
+  `importlib.metadata`의 Version 값은 `X.Y.Z` 형식으로 검증된 경우에만
+  `observed`로 내보내며, 손상된 원문(경로·민감 문자열 포함 가능)은
+  버전 불일치로도 출력하지 않습니다. 잠금 파일이 있는 것만으로 설치가 일치한다고 단정하지 않습니다.
   `--require-math-excerpts`를 명시한 경우에만(기본 기준 불변) 위 검사에 더해
   실제 CLI를 작고 무해한 로컬 명령으로 실행합니다. 임시 디렉터리의
   `== 점검 제목` fixture로 `excerpt-heading <file>`(성공 시 rc 0)을 실제로
@@ -120,7 +123,9 @@ Docker 이미지
   --read-only --cap-drop ALL --security-opt no-new-privileges`로,
   비공개 `0700` 임시 디렉터리의 마커를 read-only로 바인드해 host
   UID:GID로 읽고 일치 여부를 확인합니다. 임의 저장소·홈 마운트나 권한
-  상승은 하지 않습니다.
+  상승은 하지 않습니다. 프로브 컨테이너는 고유 이름과 `--rm`으로 만들고
+  성공·실패·시간초과 경로 모두에서 그 이름만 제한 시간 내
+  `docker rm -f`로 독립 정리합니다.
 - **child 환경**: 두 가지를 구분합니다. (1) 프로브가 도구 자식에 전달하는
   환경은 allowlist(`PATH`·`HOME`·로케일·`TMPDIR`·`TERM`과 정확한 메모리
   보호 키만, 그리고 강제 `PYTHONNOUSERSITE=1`/`PYTHONDONTWRITEBYTECODE=1`)로
@@ -139,9 +144,14 @@ Docker 이미지
   점검의 계기입니다.
 - **도구 경로·출력·시간**: 진단은 trusted checkout에서 실행하고, 도구는
   절대경로로 resolve된 것만 신뢰합니다(상대 PATH 항목/현재 디렉터리 해석은
-  거부). 각 프로브는 시간제한을 적용해 자식을 정리하고, 출력을 절단해
-  도구명·기대값 외의 출력·경로·비밀을 표시하지 않습니다. 시간제한, 잘못된
-  JSON/빈 응답, `check-authoring` 미지원은 서로 다른 상세 코드로 분리합니다.
+  거부). 각 프로브 자식은 별도 프로세스 그룹/세션에서 실행하며, 시간제한
+  안에 리더와 그 그룹 전체가 끝나야 정상 결과로 인정합니다. 시간초과나
+  부모 선종료 후 남은 자손은 그룹 단위로 정리하고, 읽기 스레드와 파이프도
+  제한된 시간 안에 종료·정리합니다(관련 없는 프로세스는 신호하지 않음).
+  출력은 stdout/stderr 각각 65,536바이트 상한을 지키되 상한 초과는 잘라서
+  통과시키지 않고 프로브 실패(`output_overflow`)로 처리해 도구명·기대값
+  외의 출력·경로·비밀을 표시하지 않습니다. 시간제한, 잘못된 JSON/빈 응답,
+  `check-authoring` 미지원은 서로 다른 상세 코드로 분리합니다.
 
 - **테스트 임시 저장소의 기준**: 운영용 `OMB_DIFF_BASE`는 상위 저장소의
   기준 커밋을 가리키므로 `test_reader_invariants`의 임시 Git 저장소에는
