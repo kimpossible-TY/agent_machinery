@@ -5,18 +5,21 @@ ambiguous PRs and real status-posting defects, original-task immutability,
 and structured blocking of malformed checkpoint acceptance.
 """
 
-import subprocess
-import tempfile
-import unittest
+from contextlib import contextmanager
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
 from unittest import mock
 
-import runner_test_case
 from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import state_machine, store, verifiers
 from omb_runner.adapters.base import CliResult
-from omb_runner.config import HOST_ENV_KEYS, RunnerConfig
+from omb_runner.config import RunnerConfig
 from omb_runner.repo_profile import clean_git_env
 from omb_runner.review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
@@ -41,14 +44,37 @@ from omb_runner.verifiers.code_review import _run_code_review_deep
 from omb_runner.verifiers.merge_findings import MERGE_FINDINGS_VERSION
 
 
-# Keep ambient selector-path overrides from another checkout from leaking
-# into isolated in-process runner tests loaded after this module.
-runner_test_case._ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {
+_SELECTOR_ENV_KEYS = (
     "OMB_DEFAULT_CATALOG",
     "OMB_MODEL_SELECTOR_ROOT",
     "OMB_DEFAULT_READINESS",
     "OMB_DEFAULT_SELECTOR_STATE",
-})
+)
+
+
+@contextmanager
+def _isolated_selector_paths():
+    """Hide ambient selector-path overrides only for this module's test run."""
+    saved = {key: os.environ[key] for key in _SELECTOR_ENV_KEYS if key in os.environ}
+    for key in saved:
+        os.environ.pop(key, None)
+    try:
+        yield
+    finally:
+        for key in _SELECTOR_ENV_KEYS:
+            os.environ.pop(key, None)
+        os.environ.update(saved)
+
+
+class CandidateScopeTestCase(IsolatedRunnerTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.enterClassContext(_isolated_selector_paths())
+
+    def run(self, result=None):
+        with _isolated_selector_paths():
+            return super().run(result)
 
 
 def branch_ctx(acceptance, goal="verify the diff", **extra):
@@ -74,7 +100,7 @@ def deliver_ctx(acceptance, goal="ship it", **extra):
     return ctx
 
 
-class AcceptanceValidationTests(IsolatedRunnerTestCase):
+class AcceptanceValidationTests(CandidateScopeTestCase):
     def test_valid_acceptance_is_unchanged(self):
         self.assertEqual(acceptance_errors({"acceptance": ["a", "b"]}), [])
 
@@ -119,7 +145,7 @@ MALFORMED_VERIFICATION_VALUES = (
 )
 
 
-class VerificationValidationTests(IsolatedRunnerTestCase):
+class VerificationValidationTests(CandidateScopeTestCase):
     def test_optional_omission_empty_list_and_valid_commands_stay_valid(self):
         self.assertEqual(verification_errors({}), [])
         self.assertEqual(verification_errors({"verification": []}), [])
@@ -413,7 +439,7 @@ class VerificationValidationTests(IsolatedRunnerTestCase):
                 conn.close()
 
 
-class CurrentPrIdentityTests(IsolatedRunnerTestCase):
+class CurrentPrIdentityTests(CandidateScopeTestCase):
     def test_structured_sources_only(self):
         self.assertEqual(current_pr_number(deliver_ctx([])), 38)
 
@@ -446,7 +472,7 @@ class CurrentPrIdentityTests(IsolatedRunnerTestCase):
         self.assertIsNone(current_pr_number(ctx))
 
 
-class ProjectionTests(IsolatedRunnerTestCase):
+class ProjectionTests(CandidateScopeTestCase):
     def test_current_pr_downstream_removed_other_pr_preserved(self):
         ctx = deliver_ctx([
             "All --stage merge tests and verifiers pass for PR #38 against main",
@@ -660,7 +686,7 @@ class ProjectionTests(IsolatedRunnerTestCase):
         self.assertIn("check the diff", scoped["acceptance"])
 
 
-class MalformedCheckpointIntegrationTests(IsolatedRunnerTestCase):
+class MalformedCheckpointIntegrationTests(CandidateScopeTestCase):
     def _run_deep(self, ctx):
         with tempfile.TemporaryDirectory() as tmp:
             config = RunnerConfig(state_dir=Path(tmp), db_path=Path(tmp) / "db.sqlite3")
@@ -1384,7 +1410,7 @@ MALFORMED_LEASE_VALUES = (
 )
 
 
-class LeaseValidationTests(IsolatedRunnerTestCase):
+class LeaseValidationTests(CandidateScopeTestCase):
     def test_valid_missing_and_empty_lease_inputs_stay_valid(self):
         valid_tasks = (
             {},
@@ -1436,7 +1462,7 @@ class LeaseValidationTests(IsolatedRunnerTestCase):
                 self.assertTrue(checkpoint_lease_errors({"task_snapshot": task}))
 
 
-class LeaseCheckpointIntegrationTests(IsolatedRunnerTestCase):
+class LeaseCheckpointIntegrationTests(CandidateScopeTestCase):
     def _holder_lease(self, conn, tmp, resource="shared-db"):
         store.create_run(
             conn, run_id="holder-run", plan_id="p1", task_id="holder",
@@ -2098,6 +2124,95 @@ class LeaseCheckpointIntegrationTests(IsolatedRunnerTestCase):
                 self.assertEqual(rows, keys)
             finally:
                 conn.close()
+
+
+class CandidateScopeIsolationTests(CandidateScopeTestCase):
+    def test_selector_path_overrides_are_isolated_from_ambient_environment(self):
+        for key in _SELECTOR_ENV_KEYS:
+            self.assertNotIn(key, os.environ)
+
+    def test_import_does_not_perturb_harness_isolation_in_either_order(self):
+        runner_root = Path(__file__).resolve().parents[1]
+        repo_root = Path(__file__).resolve().parents[2]
+        script = textwrap.dedent(
+            """
+            import os
+            import sys
+            import unittest
+            from unittest import mock
+
+            order, expected_root, alternate_root = sys.argv[1:4]
+            selector_env = {
+                "OMB_DEFAULT_CATALOG": alternate_root + "/catalog.json",
+                "OMB_MODEL_SELECTOR_ROOT": alternate_root + "/model-selector",
+                "OMB_DEFAULT_READINESS": alternate_root + "/readiness.json",
+                "OMB_DEFAULT_SELECTOR_STATE": alternate_root + "/production.sqlite3",
+            }
+            host_env = {
+                "OMB_VM_CAPACITY": "1",
+                "OMB_MAX_CONCURRENT_RUNS": "1",
+            }
+            ambient = {
+                "AGENT_MACHINERY_ROOT": alternate_root,
+                **host_env,
+                **selector_env,
+            }
+            with mock.patch.dict(os.environ, ambient, clear=False):
+                if order == "candidate_first":
+                    import test_candidate_scope
+                    import test_capacity_policy
+                else:
+                    import test_capacity_policy
+                    import test_candidate_scope
+                assert os.environ.get("AGENT_MACHINERY_ROOT") == expected_root
+                for key, value in {**host_env, **selector_env}.items():
+                    assert os.environ.get(key) == value, (key, os.environ.get(key))
+                loader = unittest.TestLoader()
+                suite = unittest.TestSuite([
+                    loader.loadTestsFromName(
+                        "test_capacity_policy.CapacityRecovery."
+                        "test_environment_isolated_and_restored"
+                    ),
+                    loader.loadTestsFromName(
+                        "test_candidate_scope.CandidateScopeIsolationTests."
+                        "test_selector_path_overrides_are_isolated_from_ambient_environment"
+                    ),
+                ])
+                result = unittest.TextTestRunner(verbosity=0).run(suite)
+                if not result.wasSuccessful():
+                    raise SystemExit(1)
+                assert os.environ.get("AGENT_MACHINERY_ROOT") == expected_root
+                for key, value in {**host_env, **selector_env}.items():
+                    assert os.environ.get(key) == value, (key, os.environ.get(key))
+            """
+        )
+        pythonpath = os.pathsep.join(
+            [str(runner_root / "src"), str(runner_root / "test")]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            alternate_root = str(Path(tmp) / "alternate-hub")
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": pythonpath,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "HOME": tmp,
+            }
+            for order in ("candidate_first", "capacity_first"):
+                with self.subTest(order=order):
+                    proc = subprocess.run(
+                        [
+                            sys.executable, "-B", "-c", script, order,
+                            str(repo_root), alternate_root,
+                        ],
+                        cwd=runner_root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(
+                        proc.returncode, 0, proc.stderr or proc.stdout
+                    )
 
 
 if __name__ == "__main__":
