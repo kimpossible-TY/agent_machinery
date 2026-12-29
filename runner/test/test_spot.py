@@ -1273,7 +1273,7 @@ class SpotTests(IsolatedRunnerTestCase):
         real_vf = state_machine.integrations.verify_files
 
         def spy_vf(config, repo_root, revision, paths):
-            vf_calls.append(list(paths))
+            vf_calls.append((list(paths), self.cloud.actions.count((C, "create"))))
             return real_vf(config, repo_root, revision, paths)
 
         def coder(request, config):
@@ -1303,7 +1303,9 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(rc, 0, done)
         self.assertEqual(done["state"], "DONE")
         self.assertIn("커밋 필수 규칙(require_clean_commit)", prompts[0])
-        self.assertEqual(vf_calls, [["runner/src/omb_runner/store.py"]])
+        self.assertEqual(vf_calls, [
+            (["runner/src/omb_runner/store.py"], 0), (["runner/src/omb_runner/store.py"], 1),
+        ])
 
     def test_root_write_path_expands_tracked_files_for_preview_and_verify_files(self):
         from omb_runner.adapters import CliResult
@@ -1363,7 +1365,7 @@ class SpotTests(IsolatedRunnerTestCase):
         real_vf = state_machine.integrations.verify_files
 
         def spy_vf(config, repo_root, revision, paths):
-            vf_calls.append(list(paths))
+            vf_calls.append((list(paths), self.cloud.actions.count((C, "create"))))
             return real_vf(config, repo_root, revision, paths)
 
         def coder(request, config):
@@ -1392,7 +1394,7 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(rc, 0, done)
         self.assertEqual(done["state"], "DONE")
         self.assertIn("커밋 필수 규칙(require_clean_commit)", prompts[0])
-        self.assertEqual(vf_calls, [["runner/seed.py"]])
+        self.assertEqual(vf_calls, [(["runner/seed.py"], 0), (["runner/seed.py"], 1)])
 
     def test_clean_commit_rejects_reported_base_sha_when_verify_file_list_is_empty(self):
         from omb_runner.adapters import CliResult
