@@ -2524,6 +2524,33 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec) -> bool:
     return False
 
 
+def _ignored_input_provenance_mismatch(
+    ctx: dict,
+    evidence: object,
+    *,
+    ignored_paths: list[str],
+    current_ignored_sha256: str | None,
+) -> bool:
+    """Whether the request and evidence fail to prove the current ignored bytes."""
+    if not ignored_paths:
+        return False
+    if not isinstance(current_ignored_sha256, str) or not current_ignored_sha256:
+        return True
+    if "review_ignored_inputs_sha256" not in ctx:
+        return True
+    requested = ctx.get("review_ignored_inputs_sha256")
+    if not isinstance(requested, str) or not requested:
+        return True
+    if not isinstance(evidence, dict):
+        return True
+    if "ignored_inputs_sha256" not in evidence:
+        return True
+    recorded = evidence.get("ignored_inputs_sha256")
+    if not isinstance(recorded, str) or not recorded or recorded != current_ignored_sha256:
+        return True
+    return False
+
+
 def _is_legacy_preflight_mismatch(
     ctx: dict,
     preflight: object,
@@ -2549,8 +2576,9 @@ def _is_legacy_preflight_mismatch(
         return False
     if not ignored_paths or not isinstance(ignored_inputs_sha256, str) or not ignored_inputs_sha256:
         return False
-    if preflight.get("snapshot_version", 2) != 2:
-        return False
+    if "snapshot_version" in preflight:
+        if type(preflight.get("snapshot_version")) is not int or preflight.get("snapshot_version") != 2:
+            return False
     required = ("base_sha", "candidate_sha", "dirty", "fingerprint", "results", "failures")
     if any(key not in preflight for key in required):
         return False
@@ -2569,18 +2597,44 @@ def _is_legacy_preflight_mismatch(
     if any(not isinstance(item, dict) for item in preflight["failures"]):
         return False
     reviewed_ignored = ctx.get("review_ignored_inputs_sha256")
-    if reviewed_ignored is not None and reviewed_ignored != ignored_inputs_sha256:
+    if "review_ignored_inputs_sha256" not in ctx:
         return False
-    if ctx.get("review_only"):
+    if (
+        not isinstance(reviewed_ignored, str)
+        or not reviewed_ignored
+        or reviewed_ignored != ignored_inputs_sha256
+    ):
+        return False
+    if review_only:
         saved_settings = ctx.get("review_settings_id")
-        if isinstance(saved_settings, str) and saved_settings:
-            if saved_settings != review_cache.review_settings_id(ctx):
-                return False
+        if not isinstance(saved_settings, str) or not saved_settings:
+            return False
+        if saved_settings != review_cache.review_settings_id(ctx):
+            return False
     if ctx.get("merge_candidate") is not None:
         saved_merge = ctx.get("merge_settings_id")
-        if isinstance(saved_merge, str) and saved_merge:
-            if saved_merge != review_cache.merge_settings_id(ctx):
-                return False
+        if not isinstance(saved_merge, str) or not saved_merge:
+            return False
+        if saved_merge != review_cache.merge_settings_id(ctx):
+            return False
+    checked_snap = ctx.get("review_checked_snapshot")
+    if checked_snap is not None:
+        if not isinstance(checked_snap, dict) or not checked_snap:
+            return False
+        if checked_snap.get("head") != candidate_sha:
+            return False
+        if type(checked_snap.get("dirty")) is not bool:
+            return False
+        if checked_snap.get("fingerprint") != fingerprint:
+            return False
+        if "ignored_inputs_sha256" not in checked_snap:
+            return False
+        if (
+            not isinstance(checked_snap.get("ignored_inputs_sha256"), str)
+            or not checked_snap.get("ignored_inputs_sha256")
+            or checked_snap.get("ignored_inputs_sha256") != ignored_inputs_sha256
+        ):
+            return False
     if review_cache.verification_evidence_mismatch(
         ctx,
         candidate_sha=candidate_sha,
@@ -2597,12 +2651,6 @@ def _is_legacy_preflight_mismatch(
         check_recorded_plan=True,
     ):
         return False
-    checked_snap = ctx.get("review_checked_snapshot")
-    if isinstance(checked_snap, dict) and checked_snap:
-        if "ignored_inputs_sha256" not in checked_snap:
-            return False
-        if checked_snap.get("ignored_inputs_sha256") != ignored_inputs_sha256:
-            return False
     return True
 
 
@@ -2665,6 +2713,17 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         current_catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
         current_base_sha = _policy_base_sha(run, ctx)
         current_fingerprint = _policy_snapshot(run["repo_root"], run["current_sha"])
+        if not isinstance(preflight, dict) or (ignored_paths and (
+            not isinstance(preflight.get("results"), list)
+            or not isinstance(preflight.get("failures"), list)
+        )):
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+                context=ctx, now=now,
+            )
         if _is_legacy_preflight_mismatch(
             ctx,
             preflight,
@@ -2693,7 +2752,13 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 context=ctx, now=now,
             )
         if preflight and (
-            (ignored_paths and current_ignored_fp is None)
+            _ignored_input_provenance_mismatch(
+                ctx,
+                preflight,
+                ignored_paths=ignored_paths,
+                current_ignored_sha256=current_ignored_fp,
+            )
+            or (ignored_paths and current_ignored_fp is None)
             or review_cache.verification_evidence_mismatch(
                 ctx,
                 candidate_sha=run["current_sha"],
@@ -3451,6 +3516,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
+    preflight_valid = (
+        isinstance(preflight, dict)
+        and isinstance(preflight.get("results"), list)
+        and isinstance(preflight.get("failures"), list)
+    )
     ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
     current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
     current_plan_fp = _acceptance_plan_fingerprint(config, run, ctx, profile)
@@ -3460,23 +3530,32 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if review_only and recorded_catalog is not None and recorded_catalog != current_catalog_fp:
         failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     if preflight:
-        verify_results = preflight["results"]
-        failures.extend(preflight["failures"])
-        if review_cache.verification_evidence_mismatch(
-            ctx,
-            candidate_sha=cur_sha,
-            base_sha=_policy_base_sha(run, ctx),
-            fingerprint=current_fingerprint,
-            ignored_inputs_sha256=current_ignored_fp,
-            acceptance_plan_sha256=current_plan_fp,
-            catalog_sha256=current_catalog_fp,
-            require_source=True,
-            require_preflight_candidate=True,
-            check_catalog=review_only,
-            check_recorded_catalog=review_only,
-            check_recorded_plan=True,
-        ):
+        if not preflight_valid:
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+            verify_results = []
+        else:
+            verify_results = preflight["results"]
+            failures.extend(preflight["failures"])
+            if _ignored_input_provenance_mismatch(
+                ctx,
+                preflight,
+                ignored_paths=ignored_paths,
+                current_ignored_sha256=current_ignored_fp,
+            ) or review_cache.verification_evidence_mismatch(
+                ctx,
+                candidate_sha=cur_sha,
+                base_sha=_policy_base_sha(run, ctx),
+                fingerprint=current_fingerprint,
+                ignored_inputs_sha256=current_ignored_fp,
+                acceptance_plan_sha256=current_plan_fp,
+                catalog_sha256=current_catalog_fp,
+                require_source=True,
+                require_preflight_candidate=True,
+                check_catalog=review_only,
+                check_recorded_catalog=review_only,
+                check_recorded_plan=True,
+            ):
+                failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     else:
         checked_snap = ctx.get("review_checked_snapshot")
         checked_ok = True
@@ -3494,7 +3573,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     ctx["review_verified_acceptance_plan_sha256"] = checked.get("acceptance_plan_sha256")
                 checked_snap = checked
         if checked_snap and checked_ok:
-            if review_cache.verification_evidence_mismatch(
+            if _ignored_input_provenance_mismatch(
+                ctx,
+                checked_snap,
+                ignored_paths=ignored_paths,
+                current_ignored_sha256=current_ignored_fp,
+            ) or review_cache.verification_evidence_mismatch(
                 ctx,
                 candidate_sha=cur_sha,
                 fingerprint=current_fingerprint,
@@ -3613,11 +3697,16 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             ]
         else:
             matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
-        if preflight and (
-            "verification_policy" in ctx or (
-                preflight["base_sha"] == touched_base_sha
-                and preflight.get("invariant_rules") == matched_invariants
-                and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
+        if (
+            preflight_valid
+            and isinstance(preflight.get("invariant_results"), list)
+            and isinstance(preflight.get("warnings"), list)
+            and (
+                "verification_policy" in ctx or (
+                    preflight.get("base_sha") == touched_base_sha
+                    and preflight.get("invariant_rules") == matched_invariants
+                    and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
+                )
             )
         ):
             invariant_results = preflight["invariant_results"]

@@ -143,6 +143,21 @@ class LegacyPreflightSnapshotCompatibilityTests(IsolatedRunnerTestCase):
                 )
             return run
 
+    def _seed_gating(self, run_id, ctx):
+        with closing(store.connect(self.db)) as conn:
+            store.create_run(
+                conn, run_id=run_id, plan_id="plan", task_id="TASK",
+                repo_root=str(self.repo), base_sha=self.base,
+                context=ctx, authorized=True, max_retries=0, now=1,
+            )
+            run = None
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING", "GATING"):
+                run = store.commit_step(
+                    conn, run_id, next_state=state, reason="fixture",
+                    context=ctx, current_sha=self.head, now=1,
+                )
+            return run
+
     def _resume(self, run_id):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
@@ -247,6 +262,167 @@ class LegacyPreflightSnapshotCompatibilityTests(IsolatedRunnerTestCase):
                     event = store.list_transition_events(conn, run_id)[-1]
                 self.assertEqual(event["reason"], "policy_candidate_changed")
                 self.assertEqual(command.call_count, 0)
+
+    def test_missing_request_ignored_digest_blocks_without_refresh(self):
+        mutations = {
+            "missing": lambda ctx: ctx.pop("review_ignored_inputs_sha256", None),
+            "none": lambda ctx: ctx.__setitem__("review_ignored_inputs_sha256", None),
+            "malformed": lambda ctx: ctx.__setitem__("review_ignored_inputs_sha256", ["not-a-digest"]),
+        }
+        for name, mutate in mutations.items():
+            for changed in (False, True):
+                with self.subTest(name=name, changed=changed):
+                    run_id = f"missing-request-{name}-{changed}"
+                    ctx = self._context(self._legacy_preflight())
+                    mutate(ctx)
+                    ctx["review_settings_id"] = review_cache.review_settings_id(ctx)
+                    self._seed_verifying(run_id, ctx)
+                    if changed:
+                        self.env_file.write_text("TOKEN=changed\n", encoding="utf-8")
+                    with patch.object(
+                        state_machine.integrations, "run_verification_command",
+                        wraps=state_machine.integrations.run_verification_command,
+                    ) as command:
+                        code, result = self._resume(run_id)
+                    self.env_file.write_text("TOKEN=original\n", encoding="utf-8")
+                    self.assertEqual(code, 1, result)
+                    self.assertEqual(result["state"], "BLOCKED")
+                    self.assertEqual(command.call_count, 0)
+                    with closing(store.connect(self.db)) as conn:
+                        event = store.list_transition_events(conn, run_id)[-1]
+                        stored = store.load_run(conn, run_id)
+                    self.assertEqual(event["reason"], "policy_candidate_changed")
+                    self.assertEqual(
+                        stored["context"].get("verification_preflight"),
+                        self._legacy_preflight(),
+                    )
+
+    def test_legacy_v2_refresh_requires_proven_settings_source_and_digest(self):
+        cases = (
+            ("missing_settings", {}, lambda ctx: ctx.pop("review_settings_id", None)),
+            ("malformed_settings", {}, lambda ctx: ctx.__setitem__("review_settings_id", ["bad"])),
+            ("mismatched_settings", {}, lambda ctx: ctx.__setitem__("review_settings_id", "0" * 64)),
+            ("malformed_snapshot_version", {"snapshot_version": 2.0}, None),
+            ("malformed_checked_snapshot", {}, lambda ctx: ctx.__setitem__("review_checked_snapshot", "corrupt")),
+            (
+                "checked_snapshot_missing_head",
+                {},
+                lambda ctx: ctx.__setitem__("review_checked_snapshot", {
+                    "dirty": False,
+                    "fingerprint": self.fingerprint,
+                    "ignored_inputs_sha256": self.ignored_fp,
+                }),
+            ),
+        )
+        for name, overrides, mutate in cases:
+            with self.subTest(name=name):
+                run_id = f"legacy-binding-{name}"
+                ctx = self._context(self._legacy_preflight(**overrides))
+                if mutate is not None:
+                    mutate(ctx)
+                self._seed_verifying(run_id, ctx)
+                with patch.object(
+                    state_machine.integrations, "run_verification_command",
+                    wraps=state_machine.integrations.run_verification_command,
+                ) as command:
+                    code, result = self._resume(run_id)
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result["state"], "BLOCKED")
+                self.assertEqual(command.call_count, 0)
+                with closing(store.connect(self.db)) as conn:
+                    event = store.list_transition_events(conn, run_id)[-1]
+                self.assertEqual(event["reason"], "policy_candidate_changed")
+
+    def test_gating_rejects_preflight_without_request_ignored_provenance(self):
+        self.env_file.write_text("TOKEN=changed\n", encoding="utf-8")
+        changed_fp = state_machine.snapshot_ignored_paths(self.repo, [".env"])
+        self.assertIsNotNone(changed_fp)
+        self.assertNotEqual(changed_fp, self.ignored_fp)
+        for preflight_name, preflight in {
+            "bound_preflight": self._legacy_preflight(ignored_inputs_sha256=changed_fp),
+            "legacy_preflight": self._legacy_preflight(),
+        }.items():
+            for request_name, mutate in {
+                "missing": lambda ctx: ctx.pop("review_ignored_inputs_sha256", None),
+                "none": lambda ctx: ctx.__setitem__("review_ignored_inputs_sha256", None),
+                "malformed": lambda ctx: ctx.__setitem__("review_ignored_inputs_sha256", {"bad": "digest"}),
+            }.items():
+                with self.subTest(preflight=preflight_name, request=request_name):
+                    run_id = f"gate-{preflight_name}-{request_name}"
+                    ctx = self._context(preflight)
+                    mutate(ctx)
+                    ctx["review_settings_id"] = review_cache.review_settings_id(ctx)
+                    self._seed_gating(run_id, ctx)
+                    with patch.object(
+                        state_machine.integrations, "run_verification_command",
+                        wraps=state_machine.integrations.run_verification_command,
+                    ) as command:
+                        code, result = self._resume(run_id)
+                    self.assertEqual(code, 1, result)
+                    self.assertEqual(result["state"], "BLOCKED")
+                    self.assertEqual(command.call_count, 0)
+                    self.assertIn(
+                        {"gate": "verification", "reason": "policy_candidate_changed"},
+                        result["gate_summary"]["failures"],
+                    )
+
+    def test_malformed_preflight_blocks_at_verifying_and_gating(self):
+        malformed = {
+            "corrupt": "corrupt",
+            "results": {"results": "not-a-list", "failures": []},
+            "failures": {"results": [], "failures": "not-a-list"},
+        }
+        for stage in ("verifying", "gating"):
+            for name, preflight in malformed.items():
+                with self.subTest(stage=stage, name=name):
+                    run_id = f"malformed-{stage}-{name}"
+                    ctx = self._context(preflight)
+                    seed = self._seed_verifying if stage == "verifying" else self._seed_gating
+                    seed(run_id, ctx)
+                    with patch.object(
+                        state_machine.integrations, "run_verification_command",
+                        wraps=state_machine.integrations.run_verification_command,
+                    ) as command:
+                        code, result = self._resume(run_id)
+                    self.assertEqual(code, 1, result)
+                    self.assertEqual(result["state"], "BLOCKED")
+                    self.assertEqual(command.call_count, 0)
+                    if stage == "verifying":
+                        with closing(store.connect(self.db)) as conn:
+                            event = store.list_transition_events(conn, run_id)[-1]
+                        self.assertEqual(event["reason"], "policy_candidate_changed")
+                    else:
+                        self.assertIn(
+                            {"gate": "verification", "reason": "policy_candidate_changed"},
+                            result["gate_summary"]["failures"],
+                        )
+
+    def test_gating_rejects_checked_snapshot_without_request_ignored_provenance(self):
+        self.env_file.write_text("TOKEN=changed\n", encoding="utf-8")
+        changed_fp = state_machine.snapshot_ignored_paths(self.repo, [".env"])
+        self.assertIsNotNone(changed_fp)
+        ctx = self._context(None)
+        ctx["review_checked_snapshot"] = {
+            "head": self.head, "dirty": False,
+            "fingerprint": self.fingerprint,
+            "ignored_inputs_sha256": changed_fp,
+            "acceptance_plan_sha256": None,
+            "catalog_sha256": review_cache.file_sha256(self.catalog),
+        }
+        ctx.pop("review_ignored_inputs_sha256", None)
+        ctx["review_settings_id"] = review_cache.review_settings_id(ctx)
+        self._seed_gating("gate-checked-missing-request", ctx)
+        with patch.object(
+            state_machine.integrations, "run_verification_command",
+            wraps=state_machine.integrations.run_verification_command,
+        ):
+            code, result = self._resume("gate-checked-missing-request")
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertIn(
+            {"gate": "verification", "reason": "policy_candidate_changed"},
+            result["gate_summary"]["failures"],
+        )
 
     def test_current_preflight_without_ignored_paths_is_not_refreshed(self):
         preflight = {
