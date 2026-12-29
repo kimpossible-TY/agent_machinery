@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import store
 
@@ -13,7 +14,7 @@ A = 'a' * 40
 B = 'b' * 40
 
 
-class ReaderStudioTest(unittest.TestCase):
+class ReaderStudioTest(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

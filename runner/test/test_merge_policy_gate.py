@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli, cli_runner, state_machine, store, verifiers
@@ -18,7 +19,7 @@ from omb_runner.verifiers.common import collect_changed_paths
 from omb_runner.verifiers.merge_findings import enforce_merge_findings
 
 
-class MergePolicyGateTest(unittest.TestCase):
+class MergePolicyGateTest(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check-test-deletions.py"
@@ -41,7 +42,7 @@ def _make_lines(prefix, count):
     return "".join(f"{prefix}_{i} = {i}\n" for i in range(count))
 
 
-class CheckTestDeletionsTest(unittest.TestCase):
+class CheckTestDeletionsTest(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
