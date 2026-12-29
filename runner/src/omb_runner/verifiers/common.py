@@ -10,6 +10,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..atomic_write import write_bytes_atomic
+from ..capacity import workload
 from ..config import RunnerConfig
 from .. import integrations, store
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
@@ -699,6 +700,7 @@ def _run_fresh_verifier_cli(
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run["run_id"],
             step_name=step_name,
             repo_root=run["repo_root"],

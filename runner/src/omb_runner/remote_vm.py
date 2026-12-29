@@ -1917,6 +1917,26 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     verified = _remote_checked(cfg, ip, f"PYTHONPATH={cfg.remote_machinery_root}/runner/src python3 -B -P -c {shlex.quote(check)}")
     if verified != snapshot or integrations.policy_snapshot(str(local_dir), head) != snapshot:
         raise RuntimeError("VM checkout does not match local inputs")
+    # Sparse omissions are intentionally absent from policy_snapshot, so a
+    # checkout can become sparse during the transfer while the fingerprint
+    # still matches. Re-check both sides after all writes and before success
+    # so the model never starts on divergent local/remote trees.
+    try:
+        local_sparse_omitted = integrations.sparse_checkout_omitted_paths(str(local_dir))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot inspect sparse checkout after VM transfer; use --local") from exc
+    if local_sparse_omitted:
+        raise ValueError("sparse checkout omits tracked files that cannot be reproduced on the VM after transfer; use --local")
+    sparse_check = (
+        "from omb_runner.integrations import sparse_checkout_omitted_paths; "
+        f"print(len(sparse_checkout_omitted_paths({target!r})))"
+    )
+    remote_sparse = _remote_checked(
+        cfg, ip,
+        f"PYTHONPATH={cfg.remote_machinery_root}/runner/src python3 -B -P -c {shlex.quote(sparse_check)}",
+    ).strip()
+    if remote_sparse != "0":
+        raise ValueError("sparse checkout on the VM omits tracked files that cannot be reproduced after transfer; use --local")
     return target
 
 

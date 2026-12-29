@@ -2950,6 +2950,50 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             (repo / "omitted.txt").write_text("tracked\n")
             self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
 
+    def test_sparse_omission_created_during_vm_sync_is_blocked_before_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            head = git("rev-parse", "HEAD").decode().strip()
+            before = vm.integrations.policy_snapshot(str(repo), head)
+            self.assertIsNotNone(before)
+            cfg = RemoteVmConfig(enabled=True, project="test",
+                                 remote_worktrees_root=str(root / "remote"),
+                                 remote_machinery_root=str(root / "tools"))
+            _install_offline_runner_source(root / "tools")
+
+            # Simulate a sparse omission appearing in the local checkout while
+            # SSH transfer commands run after the start-time precheck.
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                           GIT_CONFIG_COUNT="1",
+                           GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+                           GIT_CONFIG_VALUE_0="https://example.invalid/team/project.git")
+                command = command.replace("remote get-url origin", "config remote.origin.url")
+                result = subprocess.run(["/bin/sh", "-ec", command],
+                                        input=kwargs.get("stdin_data"),
+                                        env=env, capture_output=True)
+                if result.returncode == 0 and not triggered:
+                    triggered.append(True)
+                    git("config", "core.sparseCheckout", "true")
+                    (repo / ".git" / "info" / "sparse-checkout").write_text("/a.txt\n")
+                    git("update-index", "--skip-worktree", "a.txt")
+                    (repo / "a.txt").unlink()
+                return result
+
+            triggered = []
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                with self.assertRaisesRegex(ValueError, "sparse.*use --local"):
+                    vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo))
+            self.assertTrue(triggered)
+            self.assertIn("a.txt", vm.integrations.sparse_checkout_omitted_paths(str(repo)))
+            self.assertEqual(vm.integrations.policy_snapshot(str(repo), head), before)
+            # The remote worktree was created with the file while local omitted
+            # it; the transfer must fail before returning that divergent path.
+            targets = list((root / "remote").glob("task-*"))
+            self.assertTrue(targets)
+            self.assertEqual((targets[0] / "a.txt").read_text(), "base\n")
+
     def test_macos_host_executable_paths_are_screened(self):
         for cmd in (
             "/opt/homebrew/bin/python3 -m unittest",

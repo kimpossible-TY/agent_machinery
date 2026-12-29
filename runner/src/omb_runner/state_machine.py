@@ -1,6 +1,7 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import replace
 import copy
 import fcntl
 import pwd
@@ -23,7 +24,7 @@ from .selection_policy import next_candidate as _pick_next_candidate
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
-from . import integrations
+from . import capacity, integrations
 from .machinery_root import (
     InvalidMachineryRootError,
     VM_MACHINERY_ROOT_FILE,
@@ -1632,6 +1633,42 @@ def _is_zero_output_timeout(res) -> bool:
     )
 
 
+def _coding_checkpoint(repo):
+    """Bind a quota pause to the actual commit, index and working tree."""
+    root = Path(repo)
+    if root.is_symlink():
+        return None
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", repo, *args],
+            env=repo_profile.clean_git_env(), timeout=30,
+        )
+
+    try:
+        head = git("rev-parse", "HEAD").strip().decode("ascii")
+        index = hashlib.sha256(git("ls-files", "--stage", "-z")).hexdigest()
+        modes = hashlib.sha256()
+        for raw in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+            if raw:
+                mode = (root / os.fsdecode(raw)).lstat().st_mode
+                modes.update(raw + b"\0" + str(mode).encode("ascii") + b"\0")
+        tree = _policy_snapshot(repo, head)
+        if tree is None or git("rev-parse", "HEAD").strip().decode("ascii") != head:
+            return None
+        return {"head": head, "index": index, "worktree": tree, "modes": modes.hexdigest()}
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _checkpoint_worker(run, ctx):
+    # Repeated admission delays must never adopt edits made while we waited.
+    if "coding_checkpoint" in ctx:
+        return
+    if os.environ.get("OMB_VM_CAPACITY") == "1" and not ctx.get("review_only"):
+        ctx["coding_checkpoint"] = _coding_checkpoint(run["repo_root"])
+
+
 def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -1639,6 +1676,12 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     task = ctx["task_snapshot"]
     rdir = _run_dir(config, run_id)
 
+    saved = None
+    if "coding_checkpoint" in ctx:
+        saved = ctx["coding_checkpoint"]
+        if not saved or saved != _coding_checkpoint(run["repo_root"]):
+            return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                     reason="coding_checkout_changed_during_quota_pause", context=ctx, now=now)
     packet_path = rdir / "dispatch-candidates.json"
     dispatch_task = {**ctx["selector_input"], "verification": task["verification"]}
     dispatch_assessment = dict(ctx.get("assessment", {}))
@@ -1663,6 +1706,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if cand is None:
         resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > now]
         if resets:
+            _checkpoint_worker(run, ctx)
             return store.commit_step(
                 conn,
                 run_id,
@@ -1706,10 +1750,26 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         fresh_session_retry=resume_sid is None,
     )
     started_at = now
+
+    def renew_leases(duration):
+        if saved and saved != _coding_checkpoint(run["repo_root"]):
+            return False
+        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        return store.renew_run_leases(
+            conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
+        )
+
+    def worker_started():
+        # Only a launched worker may change the baseline for the next pause.
+        ctx.pop("coding_checkpoint", None)
+
     res = run_cli(
         CliRequest(
             run_id=run_id,
+            workload=capacity.workload(run, coding=True),
+            on_spawn=worker_started if saved else None,
             step_name="exec",
+            renew_leases=renew_leases if os.environ.get("OMB_VM_CAPACITY") == "1" else None,
             repo_root=run["repo_root"],
             executor=cand["executor"],
             model=cand["model"],
@@ -1805,6 +1865,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 attempt_record=attempt_rec,
                 now=finished_at,
             )
+        _checkpoint_worker(run, ctx)
         return store.commit_step(
             conn,
             run_id,
@@ -2077,6 +2138,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
     rdir = _run_dir(config, run["run_id"])
     res = run_cli(
         CliRequest(
+            workload=capacity.workload(run),
             run_id=run["run_id"],
             step_name=f"verify:{role}",
             repo_root=run["repo_root"],
@@ -2448,6 +2510,32 @@ def _is_legacy_preflight_mismatch(preflight: object, repo_root: str, current_sha
     )
 
 
+def _guard_verifier_leases(conn, config, run, keys, now_fn):
+    if not keys or os.environ.get("OMB_VM_CAPACITY") != "1":
+        return config
+    owner_thread = threading.get_ident()
+    database = conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def renew(duration):
+        def check(db):
+            return store.renew_run_leases(
+                db, run["run_id"], keys, now=int(now_fn()), state="VERIFYING",
+                ttl_sec=max(config.default_lease_ttl_sec, duration),
+            )
+
+        if threading.get_ident() == owner_thread:
+            return check(conn)
+        # Nested Finders cannot borrow the dispatch thread's SQLite connection.
+        if not database:
+            return False
+        with closing(sqlite3.connect(Path(database).as_uri() + "?mode=rw",
+                                     uri=True, timeout=5, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            return check(db)
+
+    return replace(config, verifier_lease_guard=renew)
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -2539,6 +2627,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
+
+    task_keys = []
+    if not ctx.get("review_only") and os.environ.get("OMB_VM_CAPACITY") == "1":
+        task = ctx["task_snapshot"]
+        task_keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
 
     parallel_specs = [
         s for s in pending
@@ -2814,6 +2908,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 )
 
         try:
+            if res_keys:
+                config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
             attempt_records, outcome_kind, pause_reason = verifiers.run_specialized_verifier(
                 conn,
                 config,
@@ -2826,7 +2922,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             )
         finally:
             if res_keys:
-                store.release_resource_keys(conn, run_id, res_keys)
+                store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
 
         _invalidate_preflight_after_writable_verifier(ctx, spec)
         bind_work_item_evidence()
@@ -2951,10 +3047,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     attempt_num = store.next_attempt_number(conn, run_id, f"verify:{spec['role']}")
     try:
+        if res_keys:
+            config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
         outcome = _run_verifier_once(config, run, ctx, spec, cand, attempt_num, now_fn)
     finally:
         if res_keys:
-            store.release_resource_keys(conn, run_id, res_keys)
+            store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
 
     _invalidate_preflight_after_writable_verifier(ctx, spec)
 
@@ -3644,14 +3742,21 @@ def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
 
 
 @contextmanager
-def _acquire_run_slot_lock(config: RunnerConfig):
+def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
     """Acquire a global OS flock slot under <state_dir>/locks/run-slot-{idx}.lock."""
     slots = config.max_concurrent_runs
     if slots < 1:
         raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
-    locks_dir = _ensure_locks_dir(config.state_dir)
+    lock_state_dir = config.state_dir
+    if os.environ.get("OMB_VM_CAPACITY") == "1":
+        # The dedicated VM's idle timer and local runners observe this flock
+        # directory. Keep job databases and evidence in their own state dirs.
+        host = Path.home() / "Developer/agent_machinery/runner/state"
+        if host.is_dir() and not host.is_symlink():
+            lock_state_dir = host
+    locks_dir = _ensure_locks_dir(lock_state_dir)
 
-    if slots == 1:
+    if slots == 1 and (ticket is None or ticket.deadline is None):
         lock_fd = _open_run_slot_lock(locks_dir, 0)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -3679,7 +3784,12 @@ def _acquire_run_slot_lock(config: RunnerConfig):
                 os.close(fd)
                 raise
         if acquired_fd is None:
-            time.sleep(backoff)
+            if ticket is None:
+                time.sleep(backoff)
+            elif not ticket.wait(backoff):
+                # The caller handles both admission failures identically.
+                yield
+                return
             backoff = min(backoff * 1.5, max_backoff)
 
     try:
@@ -3698,12 +3808,57 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
-    with _run_admission(config), _acquire_run_slot_lock(config):
-        store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
+    vm = os.environ.get("OMB_VM_CAPACITY") == "1"
+    with _run_admission(config):
+        if vm and not store.claim_waiting_run(
+            conn, run, pid=pid, now=int(now_fn()),
+            lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec,
+        ):
+            return build_summary(conn, run_id)
+        try:
+            return _drive_admitted(conn, config, run, pid, vm, now_fn)
+        finally:
+            if vm:
+                store.release_waiting_run(conn, run_id, pid)
+
+
+def _drive_admitted(conn, config, run, pid, vm, now_fn):
+    run_id = run["run_id"]
+    lane = capacity.workload(run, coding=not run["context"].get("review_only"))
+    with capacity.admit(config, run_id, group=lane) as slot, (
+        nullcontext() if slot.expired else _acquire_run_slot_lock(config, slot)
+    ):
+        if slot.expired:
+            current = store.load_run(conn, run_id)
+            if (current["state"] in store.TERMINAL_OR_PAUSED
+                    or current["owner_pid"] != (pid if vm else None)):
+                return build_summary(conn, run_id)
+            ctx = dict(current["context"])
+            now = int(now_fn())
+            state = current["state"]
+            candidate = (ctx.get("merge_candidate") or {}).get("candidate_sha")
+            resumable = state in ("INIT", "EXECUTING", "VERIFYING")
+            if candidate and not _check_merge_checkout(current["repo_root"], candidate):
+                resumable = False
+            if resumable:
+                ctx["paused_from_state"] = state
+            else:
+                preserve_exhausted_deep_reviews(
+                    config, current, ctx, list(ctx.get("verification_specs") or []),
+                    reason="vm_capacity_timeout",
+                )
+            store.commit_step(conn, run_id, context=ctx, expected_run=current,
+                              next_state="PAUSED_QUOTA" if resumable else "BLOCKED",
+                              reason="vm_capacity_timeout", pause_reason="vm_capacity_timeout",
+                              resume_after=now + 60 if resumable else None,
+                              current_sha=candidate or current["current_sha"], now=now)
+            return build_summary(conn, run_id)
+        if not vm:
+            store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:
                 run = store.load_run(conn, run_id)
-                if run["state"] in store.TERMINAL_OR_PAUSED:
+                if run["state"] in store.TERMINAL_OR_PAUSED or (vm and run["owner_pid"] != pid):
                     return build_summary(conn, run_id)
                 store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
                 try:
@@ -3714,12 +3869,14 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
                     return build_summary(conn, run_id)
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
-                store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+                if not vm:
+                    store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
         finally:
-            try:
-                store.clear_run_owner(conn, run_id)
-            except Exception:
-                pass
+            if not vm:
+                try:
+                    store.clear_run_owner(conn, run_id)
+                except Exception:
+                    pass
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
@@ -3740,6 +3897,15 @@ def _resume_run_impl(conn, config: RunnerConfig, run_id: str, *, now_fn=time.tim
                               context=run["context"], now=now, pause_reason=None, resume_after=None)
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
+        if "coding_checkpoint" in ctx:
+            saved = ctx["coding_checkpoint"]
+            if not saved or saved != _coding_checkpoint(run["repo_root"]):
+                raise RunnerError("coding_checkout_changed_during_quota_pause")
+        if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
+            ctx["paused_from_state"] = None
+            store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
+                              context=ctx, pause_reason=None, resume_after=None, now=now)
+            return drive(conn, config, run_id, now_fn=now_fn)
         task = ctx["task_snapshot"]
         ctx["blocked_quota_groups"] = list(task.get("blocked_quota_groups", []))
         ctx["quota_resets"] = []
@@ -3955,6 +4121,7 @@ def build_summary(conn, run_id: str) -> dict:
         } if last_attempt else None,
         "worker_result": worker_out,
         **({"verification_plan": ctx["verification_plan"]} if "verification_plan" in ctx else {}),
+        **({"coding_checkpoint": ctx["coding_checkpoint"]} if "coding_checkpoint" in ctx else {}),
         **({"merge_candidate": ctx["merge_candidate"]} if "merge_candidate" in ctx else {}),
         **({"verifier_selections": ctx["verifier_selections"]} if ctx.get("verifier_selections") else {}),
         "verification_results": ctx.get("verification_results") or {},

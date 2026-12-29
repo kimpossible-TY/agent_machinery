@@ -9,12 +9,14 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 import sys
 import time
 from typing import BinaryIO
 
+from . import capacity
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
 from .config import RunnerConfig
@@ -242,6 +244,38 @@ def _process_group_rss_mb(pid: int) -> float | None:
         return None
 
 
+def _feed_prompt(proc, text, deadline, max_rss_mb):
+    """Write to a bounded pipe without waiting past the CLI deadline."""
+    data = memoryview(text.encode("utf-8", errors="replace"))
+    next_sample = time.monotonic() + RSS_POLL_INTERVAL_SEC
+    streak = 0
+    with proc.stdin as stream, selectors.DefaultSelector() as poll:
+        os.set_blocking(stream.fileno(), False)
+        poll.register(stream, selectors.EVENT_WRITE)
+        while data:
+            now = time.monotonic()
+            if now >= deadline:
+                return "timeout", None
+            if max_rss_mb and now >= next_sample:
+                rss = _process_group_rss_mb(proc.pid)
+                capacity.sample(rss)
+                streak = streak + 1 if rss is not None and rss > max_rss_mb else 0
+                if streak >= RSS_BREACH_STREAK:
+                    return "rss_exceeded", rss
+                next_sample = now + RSS_POLL_INTERVAL_SEC
+                continue
+            if not poll.select(min(deadline - now, RSS_POLL_INTERVAL_SEC)):
+                continue
+            try:
+                written = os.write(stream.fileno(), data[:65536])
+            except BlockingIOError:
+                continue
+            except BrokenPipeError:
+                break
+            data = data[written:]
+    return None, None
+
+
 def _wait_with_memory_guard(
     proc: subprocess.Popen,
     timeout_sec: float,
@@ -276,6 +310,7 @@ def _wait_with_memory_guard(
             if report_ready is not None and report_ready():
                 return None, EGM_REPORT_READY, None
             rss_mb = _process_group_rss_mb(proc.pid) if max_rss_mb > 0 else None
+            capacity.sample(rss_mb)
             if rss_mb is not None and rss_mb > max_rss_mb:
                 breach_streak += 1
                 if breach_streak >= RSS_BREACH_STREAK:
@@ -391,7 +426,7 @@ def _review_deadline(
 
 
 @contextmanager
-def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
+def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None, ticket=None):
     """Serialize concurrent CLI invocations for rate-limited quota groups via an OS flock queue."""
     if not quota_group or quota_group not in config.serialized_quota_groups:
         yield
@@ -404,7 +439,17 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     lock_fd = os.open(lock_path, flags, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if ticket is None or ticket.deadline is None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not ticket.wait(0.25):
+                        yield
+                        return
         try:
             yield
         finally:
@@ -413,7 +458,27 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
         os.close(lock_fd)
 
 
+def _lease_lost():
+    return CliResult("invalid_output", None, None, None, "", "", "resource_lease_lost", None)
+
+
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
+    kind = getattr(req, "workload", None) or req.result_kind
+    if req.result_kind == "verifier" and config.verifier_lease_guard:
+        req = replace(req, renew_leases=config.verifier_lease_guard)
+    renew = getattr(req, "renew_leases", None)
+    if renew and not renew(capacity.WAIT_SECONDS + req.timeout_sec + 60):
+        return _lease_lost()
+    with capacity.admit(config, req.run_id, kind, req.quota_group) as slot:
+        if slot.expired:
+            return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
+        if slot.cooldown:
+            return CliResult("quota_429", None, None, None, "", "", "shared_quota_cooldown", slot.cooldown)
+        slot.result = _run_admitted_cli(req, config, slot)
+        return slot.result
+
+
+def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Ticket) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -459,7 +524,9 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             env[str(k)] = str(v)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["NO_COLOR"] = "1"
-    spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
+    # Child tests must never enqueue themselves behind the supervising runner.
+    env.pop("OMB_VM_CAPACITY", None)
+    spawn_argv = slot.command(_build_spawn_argv(cmd.argv, config.subprocess_nice))
 
     if config.block_on_critical_memory_pressure:
         pressure = _host_memory_pressure_level(config.linux_critical_mem_available_mb)
@@ -481,7 +548,12 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 retry_after_sec=60,
             )
 
-    with _quota_group_queue_lock(config, req.quota_group):
+    with _quota_group_queue_lock(config, req.quota_group, slot):
+        if slot.expired:
+            return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
+        # Both pool admission and a serialized provider may have queued us.
+        if req.renew_leases and not req.renew_leases(req.timeout_sec + 60):
+            return _lease_lost()
         with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
             try:
                 proc = subprocess.Popen(
@@ -507,12 +579,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 )
 
             try:
+                if req.on_spawn:
+                    req.on_spawn()
+                started = time.monotonic()
+                deadline = started + req.timeout_sec
+                kill_reason = None
                 if cmd.stdin_text is not None and proc.stdin is not None:
-                    try:
-                        proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
-                        proc.stdin.close()
-                    except BrokenPipeError:
-                        pass
+                    kill_reason, rss_exceeded_mb = _feed_prompt(
+                        proc, cmd.stdin_text, deadline, config.max_subprocess_rss_mb,
+                    )
                 watch_egm = (
                     req.egm_checked_sha and req.result_kind == "verifier"
                     and req.executor == "opencode" and req.read_only and not req.resume_session_id
@@ -523,8 +598,6 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
                     return review_deadline_report is not None
 
-                started = time.monotonic()
-                deadline = started + req.timeout_sec
                 midpoint_logged = False
 
                 def observe_review() -> bool:
@@ -546,12 +619,13 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     poll_review = observe_review
                 elif watch_egm and not req.egm_required_jobs:
                     poll_review = capture_egm_failure
-                exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
-                    proc,
-                    req.timeout_sec,
-                    config.max_subprocess_rss_mb,
-                    report_ready=poll_review,
-                )
+                if kill_reason is None:
+                    exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
+                        proc,
+                        max(0, deadline - time.monotonic()),
+                        config.max_subprocess_rss_mb,
+                        report_ready=poll_review,
+                    )
                 if kill_reason == EGM_REPORT_READY:
                     review_deadline_detail = EGM_REPORT_READY
                 elif kill_reason == "timeout" and watch_egm:

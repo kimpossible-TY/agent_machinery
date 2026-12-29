@@ -393,6 +393,7 @@ def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None
     merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
     if env:
         merged_env.update(env)
+    merged_env.pop("OMB_VM_CAPACITY", None)
     proc = subprocess.run(
         argv,
         cwd=str(cwd) if cwd else None,
@@ -650,6 +651,7 @@ def run_verification_command(
     env = {**repo_profile.clean_git_env(), "NO_COLOR": "1"}
     for k, v in (env_overrides or {}).items():
         env[str(k)] = str(v)
+    env.pop("OMB_VM_CAPACITY", None)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as out_f:
         proc = subprocess.Popen(

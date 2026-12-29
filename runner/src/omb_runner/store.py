@@ -33,14 +33,14 @@ ACTIVE_STATES = frozenset({
 })
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
-    "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED", "CANCELLED"},
+    "INIT":            {"PLAN_VALIDATED", "PAUSED_QUOTA", "BLOCKED", "FAILED", "CANCELLED"},
     "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "GATING":          {"VERIFYING", "DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
-    "PAUSED_QUOTA":    {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "CANCELLED"},
+    "PAUSED_QUOTA":    {"INIT", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "CANCELLED"},
     "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "CANCELLED"},
 }
 
@@ -567,6 +567,7 @@ def commit_step(
     bead_id=_UNSET,
     base_sha=_UNSET,
     current_sha=_UNSET,
+    expected_run: dict | None = None,
     resolved_catalog_sha=_UNSET,
     retry_count=_UNSET,
     pause_reason=_UNSET,
@@ -584,6 +585,10 @@ def commit_step(
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {safe_run_id}")
+        # Compare under the same BEGIN IMMEDIATE as the transition and release.
+        # Another drive may have claimed the run while this caller was queued.
+        if expected_run is not None and _row_to_run(row) != expected_run:
+            return _row_to_run(row)
         from_state = row["state"]
         allowed = ALLOWED_TRANSITIONS.get(from_state, set())
         if safe_next_state not in allowed:
@@ -705,6 +710,30 @@ def commit_step(
     return load_run(conn, safe_run_id)
 
 
+def claim_waiting_run(conn, snapshot, *, pid, now, lease_horizon=0):
+    """Register a live owner before any VM admission wait, without stealing a run."""
+    with transaction(conn):
+        current = load_run(conn, snapshot["run_id"])
+        if (current != snapshot or current["owner_pid"] is not None
+                or current["state"] not in ACTIVE_STATES):
+            return False
+        conn.execute("UPDATE runs SET owner_pid=?, heartbeat_at=? WHERE run_id=?",
+                     (pid, now, snapshot["run_id"]))
+        # resume/approve can own task resources before admission. Keep the
+        # normal post-admission lease window, without reviving expired grants.
+        if lease_horizon:
+            conn.execute("""UPDATE resource_leases SET expires_at=max(expires_at,?)
+                            WHERE run_id=? AND expires_at>?""",
+                         (now + lease_horizon, snapshot["run_id"], now))
+        return True
+
+
+def release_waiting_run(conn, run_id, pid):
+    with transaction(conn):
+        conn.execute("UPDATE runs SET owner_pid=NULL, heartbeat_at=NULL WHERE run_id=? AND owner_pid=?",
+                     (run_id, pid))
+
+
 def claim_run_owner(
     conn: sqlite3.Connection,
     run_id: str,
@@ -821,6 +850,23 @@ def acquire_leases(
                 (key, safe_run_id, safe_owner_step, ts, expires_at),
             )
     return True, []
+
+
+def renew_run_leases(conn, run_id, keys, *, now, ttl_sec, state="EXECUTING"):
+    """Extend only existing unexpired grants. Never reclaim a resource lost while queued."""
+    with transaction(conn):
+        run = conn.execute("SELECT state,authorized FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if not run or run["state"] != state or not run["authorized"]:
+            return False
+        held = {row[0] for row in conn.execute(
+            "SELECT resource_key FROM resource_leases WHERE run_id=? AND expires_at>?", (run_id, now)
+        )}
+        if not held.issuperset(keys):
+            return False
+        conn.executemany("""UPDATE resource_leases SET expires_at=max(expires_at,?)
+                            WHERE run_id=? AND resource_key=?""",
+                         [(now + ttl_sec, run_id, key) for key in keys])
+        return True
 
 
 def release_run_leases(conn: sqlite3.Connection, run_id: str) -> int:

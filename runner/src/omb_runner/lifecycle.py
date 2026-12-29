@@ -289,16 +289,20 @@ def recover_stalled_runs(
         if not dry_run:
             ctx = dict(run.get("context") or {})
             ctx["recovery_reason"] = reason
-            store.commit_step(
+            outcome = store.commit_step(
                 conn,
                 run["run_id"],
+                expected_run=run,
                 next_state=next_state,
                 reason=reason,
                 context=ctx,
                 now=ts,
             )
-            store.clear_run_owner(conn, run["run_id"])
-            store.release_run_leases(conn, run["run_id"])
+            # commit_step releases ownership and leases in the same transaction.
+            if outcome["state"] != next_state:
+                skipped.append({"run_id": run["run_id"], "state": outcome["state"],
+                                "reason": "run_changed"})
+                continue
         recovered.append(entry)
 
     return {

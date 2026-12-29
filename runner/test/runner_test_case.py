@@ -95,6 +95,7 @@ def _isolation_env_keys() -> frozenset[str]:
                 "OMB_IGNORE_HOST_ENV",
                 "OMB_REMOTE_MACHINERY_ROOT",
                 "AGENT_MACHINERY_ROOT",
+                "OMB_VM_CAPACITY",
             }
         )
     return _ISOLATION_ENV_KEYS

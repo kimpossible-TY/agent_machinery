@@ -47,10 +47,10 @@ class Candidate:
     merge: str
 
 
-def command(argv, *, cwd=None, env=None, timeout=30, check=True):
+def command(argv, *, cwd=None, env=None, timeout=30, check=True, umask=-1):
     return subprocess.run(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, timeout=timeout, check=check,
+        text=True, timeout=timeout, check=check, umask=umask,
     )
 
 
@@ -58,7 +58,7 @@ def github(endpoint, *args):
     return json.loads(command(["gh", "api", endpoint, *args]).stdout)
 
 
-def git(repo, *args):
+def git(repo, *args, umask=-1):
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -68,7 +68,7 @@ def git(repo, *args):
     }
     return command(
         ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
-        env=env, timeout=120,
+        env=env, timeout=120, umask=umask,
     ).stdout.strip()
 
 
@@ -121,7 +121,7 @@ def require_identical_head_tree(objects, candidate):
 
 
 @contextmanager
-def candidate_checkout(state_dir, number, candidate):
+def candidate_checkout(state_dir, number, candidate, *, persistent=None):
     # A stable, separate object store gives retries the same runner repository identity.
     objects = state_dir / "candidates.git"
     objects.mkdir(mode=0o700, exist_ok=True)
@@ -135,6 +135,23 @@ def candidate_checkout(state_dir, number, candidate):
     if lineage != [candidate.merge, candidate.base, candidate.head]:
         raise GateError("merge candidate has unexpected base or PR head")
     require_identical_head_tree(objects, candidate)
+    if persistent is not None:
+        # Quota resumption must use the original checkout and catalog paths.
+        if not persistent.exists():
+            # The worker uses umask 077. Container root with all capabilities
+            # dropped needs ordinary read/traverse bits on the public checkout.
+            # Keep its parent, runner state and logs private.
+            if persistent.parent.stat().st_mode & 0o077:
+                raise GateError("persistent checkout needs a private parent")
+            git(objects, "worktree", "add", "--quiet", "--detach", str(persistent), candidate.merge,
+                umask=0o022)
+        common = git(persistent, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (Path(common).resolve() != objects.resolve() or persistent.is_symlink()
+                or git(persistent, "rev-parse", "HEAD") != candidate.merge
+                or git(persistent, "status", "--porcelain=v1", "--untracked-files=all")):
+            raise GateError("saved checkout does not match merge candidate")
+        yield persistent
+        return
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=state_dir) as workspace:
         checkout = Path(workspace) / "checkout"
         git(objects, "worktree", "add", "--quiet", "--detach", str(checkout), candidate.merge)
@@ -144,7 +161,14 @@ def candidate_checkout(state_dir, number, candidate):
             git(objects, "worktree", "remove", "--force", str(checkout))
 
 
-def verify(runtime, state_dir, checkout, candidate, policy_digest):
+def run_review(runtime, state_dir, checkout, candidate, *, preview=False):
+    return run_runner(runtime, state_dir, [
+        "review", "--repo", str(checkout), "--stage", "merge", "--base", candidate.base,
+        "--candidate-sha", candidate.merge, *(["--preview-policy"] if preview else []),
+    ])
+
+
+def run_runner(runtime, state_dir, args):
     # Keep the publisher's GitHub token environment variables out of the runner.
     env = {
         key: value for key, value in os.environ.items()
@@ -152,15 +176,25 @@ def verify(runtime, state_dir, checkout, candidate, policy_digest):
     }
     env["AGENT_MACHINERY_ROOT"] = str(runtime)
     proc = command(
-        [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir),
-         "review", "--repo", str(checkout), "--stage", "merge", "--base", candidate.base,
-         "--candidate-sha", candidate.merge],
-        cwd=runtime, env=env, check=False, timeout=3600,
+        [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir), *args],
+        # VM admission and each actual model/test step have separate deadlines.
+        # Killing the state machine between them would lose durable evidence.
+        cwd=runtime, env=env, check=False,
+        timeout=None if env.get("OMB_VM_CAPACITY") == "1" else 3600,
     )
     try:
         result = json.loads(proc.stdout)
     except ValueError as exc:
         raise GateError("runner failed to return structured merge evidence") from exc
+    return proc.returncode, result
+
+
+def verify(runtime, state_dir, checkout, candidate, policy_digest):
+    code, result = run_review(runtime, state_dir, checkout, candidate)
+    return validate_evidence(code, result, candidate, policy_digest)
+
+
+def validate_evidence(code, result, candidate, policy_digest):
     identity = result.get("merge_candidate") or {}
     if (identity.get("candidate_sha"), identity.get("base_sha"), identity.get("policy_sha256")) != (
         candidate.merge, candidate.base, policy_digest,
@@ -170,7 +204,7 @@ def verify(runtime, state_dir, checkout, candidate, policy_digest):
         raise GateError("runner evidence did not use merge policy")
     state = result.get("state")
     gate = result.get("gate_summary") or {}
-    if state == "DONE" and proc.returncode == 0 and gate.get("passed") is True:
+    if state == "DONE" and code == 0 and gate.get("passed") is True:
         checks = (gate.get("checks") or {}).get("merge_gui") or {}
         for spec in result["verification_plan"].get("verification_specs", []):
             if spec.get("required", True) and spec.get("strategy") in ("gui-external", "gui-background", "gui-live"):
@@ -182,7 +216,7 @@ def verify(runtime, state_dir, checkout, candidate, policy_digest):
                         ).encode()).hexdigest()):
                     raise GateError("missing or inconsistent merge GUI evidence")
         return "success", result
-    if state in {"BLOCKED", "FAILED"} and proc.returncode == 1:
+    if state in {"BLOCKED", "FAILED"} and code == 1:
         return "failure", result
     raise GateError(f"runner did not reach a publishable terminal state: {state}")
 
