@@ -1,8 +1,9 @@
 """Codex CLI adapter (`codex exec` and `codex exec resume`)."""
-import json
 from pathlib import Path
 
 from ..config import RunnerConfig
+from ..envelope import iter_jsonl_objects, scan_envelope_channels
+from ..utf8_safe import sanitize_utf8_value
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -60,19 +61,13 @@ class CodexAdapter:
         fallback_struct: dict | None = None
         saw_turn_protocol = False
         turn_open = False
-        for raw_line in stdout_tail.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if not line.startswith("{"):
-                fallback_struct = None
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                fallback_struct = None
-                continue
-            if not isinstance(event, dict):
+        # Shared "\n" JSONL framing + safe decode (envelope owner):
+        # split("\n") never splits unescaped U+2028/U+2029 inside JSON
+        # strings, CRLF is stripped per line, and malformed /
+        # deeply-nested (RecursionError) lines yield None so they
+        # reset -- never resurrect -- any prior candidate.
+        for event in iter_jsonl_objects(stdout_tail):
+            if event is None:
                 fallback_struct = None
                 continue
             sid = extract_session_id_from_obj(event)
@@ -107,16 +102,28 @@ class CodexAdapter:
                     turn_open = True
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "agent_message":
-                        candidate = extract_last_expected_result(item.get("text"), req.result_kind)
-                        if candidate is None:
-                            candidate = extract_last_expected_result(item.get("message"), req.result_kind)
-                        fallback_struct = candidate
+                        # Common fail-closed channel policy: an error on the
+                        # item itself or in either text/message channel
+                        # (error object, stringified or truncated error)
+                        # rejects the whole item instead of falling back to
+                        # the other channel. The ``v is item`` guard keeps
+                        # the scanner's self-fallback from treating the
+                        # item dict itself as a payload channel.
+                        candidate, has_error = scan_envelope_channels(
+                            item,
+                            ("text", "message"),
+                            lambda v: None if v is item else extract_last_expected_result(v, req.result_kind),
+                        )
+                        fallback_struct = None if has_error else candidate
                     else:
                         fallback_struct = None
                 else:
                     fallback_struct = None
             else:
-                if saw_turn_protocol:
+                if event.get("type") is not None or saw_turn_protocol:
+                    # Malformed non-string type fails closed like the
+                    # other adapters; legacy typeless envelopes only
+                    # count before any turn protocol was seen.
                     fallback_struct = None
                 else:
                     fallback_struct = extract_expected_from_envelope(
@@ -126,7 +133,7 @@ class CodexAdapter:
                     )
 
         if has_last_message:
-            return session_id, last_message_struct
+            return sanitize_utf8_value(session_id), last_message_struct
         if saw_turn_protocol and turn_open:
-            return session_id, None
-        return session_id, fallback_struct
+            return sanitize_utf8_value(session_id), None
+        return sanitize_utf8_value(session_id), fallback_struct
