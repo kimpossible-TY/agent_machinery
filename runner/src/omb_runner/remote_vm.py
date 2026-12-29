@@ -113,6 +113,14 @@ _BOOLEAN_FLAGS = frozenset({
 })
 _KNOWN_FLAGS = _VALUE_TAKING_FLAGS | _BOOLEAN_FLAGS
 
+# Linux MAX_ARG_STRLEN (128 KiB) counts a single argv string including its
+# trailing NUL byte.  The whole remote command travels as one SSH argument.
+_MAX_SSH_COMMAND_BYTES = 128 * 1024
+# Linux PATH_MAX includes the trailing NUL.  A resolved VM staging directory
+# must fit in that path budget; preflight uses the same bound for its unknown
+# name and worst-case shell quoting.
+_MAX_REMOTE_STAGE_DIR_BYTES = 4095
+
 # Shared path/command remapping owners (used by verifiers and GUI/test paths too).
 _expand_local_path = path_remap.expand_local_path
 _repo_path_aliases = path_remap.repo_path_aliases
@@ -1461,6 +1469,13 @@ def _dispatch_blocker_reason(
                 staged[flag] = _read_staged_bytes(Path(value).expanduser())
         prepared.update(local_repo=repo_raw, staged=staged, plan=plan, specs=specs,
                         normalized_specs=normalized_specs)
+    if cfg is not None and prepared is not None and (
+            not prepared.get("local_repo") or prepared.get("data")):
+        prepared["entries"] = entries
+        try:
+            _validate_remote_command_budget(cfg, prepared)
+        except (OSError, ValueError) as exc:
+            return str(exc)
     return None
 
 
@@ -2054,6 +2069,124 @@ def _entry_with_value(flag: str, value: str, original: list[str]) -> list[str]:
     return [flag, value]
 
 
+def _preflight_remote_repo(cfg: RemoteVmConfig) -> str:
+    """Placeholder with the exact byte shape of a synced VM worktree path."""
+    return f"{cfg.remote_worktrees_root}/task-{'x' * 16}.{'x' * 8}"
+
+
+def _preflight_remote_stage_dir() -> str:
+    """Worst-case-quoting stand-in for any bounded VM staging directory.
+
+    Each quote expands 5x under shlex.quote, so a full PATH_MAX-length string
+    of quotes bounds both the unknown filename length and its shell escaping.
+    """
+    return "'" * _MAX_REMOTE_STAGE_DIR_BYTES
+
+
+def _remote_omb_staged_file(stage_dir: str, idx: int, local_value: str) -> str:
+    return f"{stage_dir}/{idx}-{Path(local_value).name}"
+
+
+def _rewrite_remote_omb_args(
+    cfg: RemoteVmConfig,
+    prepared: dict,
+    *,
+    remote_repo: str | None,
+    stage_dir: str | None,
+) -> tuple[list[str], dict[str, str], str]:
+    """Pure argument rewrite shared by preflight budgeting and VM transport."""
+    inputs = prepared["entries"]
+    if prepared.get("local_repo"):
+        data = _bind_vm_inputs(cfg, prepared["data"], remote_repo)
+        path_map = data["path_map"]
+        handoff = f"export {vm_context.ENV}={shlex.quote(vm_context.encode(data))}; "
+    else:
+        path_map = _workspace_path_map(cfg)
+        handoff = ""
+    base_sha_map = prepared.get("refs", {})
+    subcmd, _, _, _ = _subcmd_and_stage(inputs)
+    inject_base_flag = "--base" if subcmd == "review" else "--review-base"
+    rewritten: list[str] = []
+    for idx, (matched_flag, val, original) in enumerate(inputs):
+        if matched_flag == "--repo" and remote_repo:
+            rewritten.extend(["--repo", remote_repo])
+            continue
+        if matched_flag in _STAGED_FILE_FLAGS:
+            if stage_dir is None:
+                raise ValueError("missing VM staging directory")
+            rewritten.extend([
+                matched_flag,
+                _remote_omb_staged_file(stage_dir, idx, val),
+            ])
+            continue
+        if matched_flag in ("--test-cmd", "--gui-build-cmd", "--gui-launch-cmd"):
+            rewritten.extend(_entry_with_value(matched_flag, _remap_command(val, path_map), original))
+            continue
+        if matched_flag in ("--gui-artifact-path", "--gui-design-skill"):
+            rewritten.extend(_entry_with_value(matched_flag, _remap_path(val, path_map), original))
+            continue
+        if matched_flag == inject_base_flag and prepared.get("data") and val.strip() in base_sha_map:
+            rewritten.extend(_entry_with_value(matched_flag, base_sha_map[val.strip()], original))
+            continue
+        rewritten.extend(original)
+
+    extra: list[str] = []
+    if remote_repo and not any(flag == "--repo" for flag, _, _ in inputs):
+        extra.extend(["--repo", remote_repo])
+    injected_base_sha = prepared.get("injected")
+    if injected_base_sha:
+        extra.extend([inject_base_flag, injected_base_sha])
+    if extra:
+        try:
+            sep_idx = rewritten.index("--")
+        except ValueError:
+            sep_idx = len(rewritten)
+        rewritten[sep_idx:sep_idx] = extra
+    return rewritten, path_map, handoff
+
+
+def _build_remote_omb_command(
+    cfg: RemoteVmConfig,
+    prepared: dict,
+    *,
+    remote_repo: str | None,
+    stage_dir: str | None,
+) -> tuple[str, list[str], dict[str, str]]:
+    """Build the single SSH remote-command argument and return rewrite info."""
+    rewritten, path_map, handoff = _rewrite_remote_omb_args(
+        cfg, prepared, remote_repo=remote_repo, stage_dir=stage_dir,
+    )
+    remote_cmd = (
+        f'export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin"; '
+        f"export OMB_REMOTE_MACHINERY_ROOT={shlex.quote(cfg.remote_machinery_root)}; "
+        + handoff
+        + f"{shlex.quote(cfg.remote_runner_bin)} "
+        + " ".join(shlex.quote(a) for a in rewritten)
+    )
+    return remote_cmd, rewritten, path_map
+
+
+def _check_remote_command_bytes(remote_cmd: str) -> None:
+    """Reject a remote command exceeding Linux's NUL-inclusive argv budget."""
+    if len(remote_cmd.encode("utf-8")) + 1 > _MAX_SSH_COMMAND_BYTES:
+        raise ValueError("VM command is too large for the SSH transport")
+
+
+def _validate_remote_command_budget(cfg: RemoteVmConfig, prepared: dict) -> None:
+    """Preflight the complete final SSH command before any VM side effect."""
+    remote_repo = _preflight_remote_repo(cfg) if prepared.get("local_repo") else None
+    has_staged = any(
+        flag in _STAGED_FILE_FLAGS for flag, _, _ in prepared["entries"]
+    )
+    remote_cmd, _rewritten, _path_map = _build_remote_omb_command(
+        cfg,
+        prepared,
+        remote_repo=remote_repo,
+        stage_dir=_preflight_remote_stage_dir() if has_staged else None,
+    )
+    _check_remote_command_bytes(remote_cmd)
+
+
 def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
     cfg.require_target()
     if _has_cli_flag(args, "--selector-state"):
@@ -2069,11 +2202,8 @@ def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
     base_sha_map = prepared.get("refs", {})
     spec_base_map = prepared.get("spec_base_map", {})
     ip = ensure_vm_running(cfg)
-    rewritten: list[str] = []
-    path_map = _workspace_path_map(cfg)
 
     remote_repo = None
-    handoff = ""
     if local_repo:
         data_head = prepared["data"]["head"] if prepared.get("data") else None
         protected_base = prepared["data"]["protected_base"] if prepared.get("data") else None
@@ -2085,97 +2215,63 @@ def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
         remote_repo = sync_repo_to_vm(cfg, ip, str(prepared["repo"]),
                                       preserve_refs=preserve_refs,
                                       screened_repo=prepared["screened_repo"])
-        data = _bind_vm_inputs(cfg, prepared["data"], remote_repo)
-        path_map = data["path_map"]
-        handoff = f"export {vm_context.ENV}={shlex.quote(vm_context.encode(data))}; "
 
     staging_local = Path(tempfile.mkdtemp(prefix="omb-vm-stage-"))
     remote_stage_dir: str | None = None
-    injected_base_sha = prepared.get("injected")
-    subcmd, _, _, _ = _subcmd_and_stage(inputs)
-    inject_base_flag = "--base" if subcmd == "review" else "--review-base"
 
     try:
-        for idx, (matched_flag, val, original) in enumerate(inputs):
-            if matched_flag == "--repo" and remote_repo:
-                rewritten.extend(["--repo", remote_repo])
-                continue
-            if matched_flag in _STAGED_FILE_FLAGS:
-                if remote_stage_dir is None:
-                    stage_name = staging_local.name
-                    if not re.fullmatch(r"[A-Za-z0-9_.-]+", stage_name):
-                        raise ValueError("unexpected local staging directory name")
-                    resolved_stage = _remote_checked(
-                        cfg,
-                        ip,
-                        f'set -eu; umask 077; [ -n "${{HOME:-}}" ]; '
-                        f'd="${{HOME%/}}/.cache/omb-staged/{stage_name}"; '
-                        f'mkdir -p "$d"; printf "%s\\n" "$d"',
-                    )
-                    stage_path = Path(resolved_stage) if isinstance(resolved_stage, str) else Path("")
-                    if (
-                        not isinstance(resolved_stage, str)
-                        or not resolved_stage
-                        or not stage_path.is_absolute()
-                        or ".." in stage_path.parts
-                        or "\n" in resolved_stage
-                        or "\r" in resolved_stage
-                        or "\0" in resolved_stage
-                        or stage_path.name != stage_name
-                        or stage_path.parent.name != "omb-staged"
-                        or stage_path.parent.parent.name != ".cache"
-                    ):
-                        raise ValueError("unexpected VM staging directory path")
-                    remote_stage_dir = resolved_stage
-                if matched_flag == "--verify-spec":
-                    payload = _rewrite_staged_json(prepared["specs"], path_map, matched_flag, spec_base_map)
-                elif matched_flag == "--plan":
-                    payload = _rewrite_staged_json(prepared["plan"], path_map, matched_flag, base_sha_map)
-                else:
-                    payload = prepared["staged"][matched_flag]
-                remote_file = f"{remote_stage_dir}/{idx}-{Path(val).name}"
-                _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", payload)
-                rewritten.extend([matched_flag, remote_file])
-                continue
-            if matched_flag in ("--test-cmd", "--gui-build-cmd", "--gui-launch-cmd"):
-                rewritten.extend(_entry_with_value(matched_flag, _remap_command(val, path_map), original))
-                continue
-            if matched_flag in ("--gui-artifact-path", "--gui-design-skill"):
-                rewritten.extend(_entry_with_value(matched_flag, _remap_path(val, path_map), original))
-                continue
-            if matched_flag == inject_base_flag and prepared.get("data") and val.strip() in base_sha_map:
-                # Preserve the verification ref's pinned target commit. Runner
-                # re-derives the start-time merge-base for policy comparison;
-                # handing it the merge-base would pull already-merged base
-                # branch changes into later verification diffs.
-                rewritten.extend(_entry_with_value(matched_flag, base_sha_map[val.strip()], original))
-                continue
-            rewritten.extend(original)
+        if any(flag in _STAGED_FILE_FLAGS for flag, _, _ in inputs):
+            stage_name = staging_local.name
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", stage_name):
+                raise ValueError("unexpected local staging directory name")
+            resolved_stage = _remote_checked(
+                cfg,
+                ip,
+                f'set -eu; umask 077; [ -n "${{HOME:-}}" ]; '
+                f'd="${{HOME%/}}/.cache/omb-staged/{stage_name}"; '
+                f'mkdir -p "$d"; printf "%s\\n" "$d"',
+            )
+            stage_path = Path(resolved_stage) if isinstance(resolved_stage, str) else Path("")
+            if (
+                not isinstance(resolved_stage, str)
+                or not resolved_stage
+                or not stage_path.is_absolute()
+                or ".." in stage_path.parts
+                or "\n" in resolved_stage
+                or "\r" in resolved_stage
+                or "\0" in resolved_stage
+                or stage_path.name != stage_name
+                or stage_path.parent.name != "omb-staged"
+                or stage_path.parent.parent.name != ".cache"
+            ):
+                raise ValueError("unexpected VM staging directory path")
+            remote_stage_dir = resolved_stage
 
-        extra = []
-        if remote_repo and not any(flag == "--repo" for flag, _, _ in inputs):
-            extra.extend(["--repo", remote_repo])
-        if injected_base_sha:
-            extra.extend([inject_base_flag, injected_base_sha])
-        if extra:
-            try:
-                sep_idx = rewritten.index("--")
-            except ValueError:
-                sep_idx = len(rewritten)
-            rewritten[sep_idx:sep_idx] = extra
+        remote_cmd, rewritten, path_map = _build_remote_omb_command(
+            cfg, prepared, remote_repo=remote_repo, stage_dir=remote_stage_dir,
+        )
+        # Defense in depth: preflight already rejected oversized commands.
+        _check_remote_command_bytes(remote_cmd)
+
+        for idx, (matched_flag, val, _original) in enumerate(inputs):
+            if matched_flag not in _STAGED_FILE_FLAGS:
+                continue
+            if matched_flag == "--verify-spec":
+                payload = _rewrite_staged_json(prepared["specs"], path_map, matched_flag, spec_base_map)
+            elif matched_flag == "--plan":
+                payload = _rewrite_staged_json(prepared["plan"], path_map, matched_flag, base_sha_map)
+            else:
+                payload = prepared["staged"][matched_flag]
+            if remote_stage_dir is None:
+                raise ValueError("missing VM staging directory")
+            remote_file = _remote_omb_staged_file(remote_stage_dir, idx, val)
+            _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", payload)
 
         rewritten_entries = _tokenize_cli_args(rewritten)
         rewritten_positionals = [v for f, v, _t in rewritten_entries if f is None and v]
         rewritten_flags = {f for f, _v, _t in rewritten_entries if f}
         use_tty = bool(rewritten_positionals and rewritten_positionals[0] == "watch"
                        or (rewritten_flags & {"--watch", "-w"})) and sys.stdin.isatty() and sys.stdout.isatty()
-        remote_cmd = (
-            f'export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin"; '
-            f"export OMB_REMOTE_MACHINERY_ROOT={shlex.quote(cfg.remote_machinery_root)}; "
-            + handoff
-            + f"{shlex.quote(cfg.remote_runner_bin)} "
-            + " ".join(shlex.quote(a) for a in rewritten)
-        )
 
         stop_event = threading.Event()
 

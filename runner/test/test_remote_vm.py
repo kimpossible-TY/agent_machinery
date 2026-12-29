@@ -2063,6 +2063,366 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     vm.run_remote_omb(self.cfg, args)
                 start.assert_not_called()
 
+    def test_oversized_final_ssh_command_rejected_before_vm_side_effects(self):
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            repo, _git = self._make_git_repo(root)
+            long_remote_cfg = replace(
+                self.cfg, remote_workspaces_root="/srv/" + "w" * 200,
+            )
+            local_workspace_ref = " ".join([
+                str(Path.home() / "Developer" / "x") for _ in range(1000)
+            ])
+            cases = [
+                ("goal_and_test_cmd", self.cfg, [
+                    "review", "--repo", str(repo),
+                    "--goal", "g" * 90000,
+                    "--test-cmd", "t" * 50000,
+                ]),
+                ("large_multibyte", self.cfg, [
+                    "review", "--repo", str(repo),
+                    "--goal", "\uac00" * 40000,
+                    "--test-cmd", "t" * 20000,
+                ]),
+                ("quote_heavy", self.cfg, [
+                    "review", "--repo", str(repo),
+                    "--goal", "'" * 30000,
+                ]),
+                ("repeated_args", self.cfg, [
+                    "review", "--repo", str(repo),
+                    "--test-cmd", "a" * 50000,
+                    "--test-cmd", "b" * 50000,
+                    "--test-cmd", "c" * 50000,
+                ]),
+                ("rewritten_alias", long_remote_cfg, [
+                    "review", "--repo", str(repo),
+                    "--test-cmd", local_workspace_ref,
+                ]),
+            ]
+            for name, cfg, argv in cases:
+                with self.subTest(name=name):
+                    with (patch.object(vm, "ensure_vm_running",
+                                       side_effect=AssertionError("VM start")) as start,
+                          patch.object(vm, "sync_repo_to_vm",
+                                       side_effect=AssertionError("repo sync")) as sync,
+                          patch.object(vm, "_remote_checked",
+                                       side_effect=AssertionError("staging")) as staged,
+                          patch.object(vm.tempfile, "mkdtemp",
+                                       side_effect=AssertionError("staging")) as mkdtemp):
+                        target, _ = decide_dispatch(
+                            argv, remote_cfg=cfg, local_db=db, mirror_db=db,
+                            env={}, repo_has_remote_fn=lambda _: True,
+                        )
+                        self.assertEqual(target, "local")
+                        with self.assertRaisesRegex(ValueError, "too large"):
+                            vm.run_remote_omb(cfg, argv)
+                        start.assert_not_called()
+                        sync.assert_not_called()
+                        staged.assert_not_called()
+                        mkdtemp.assert_not_called()
+
+    def test_final_ssh_command_budget_boundary_normal_and_missing_repo(self):
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            repo, _git = self._make_git_repo(root)
+
+            def missing_command(n: int) -> str:
+                prepared = {
+                    "entries": vm._upload_arguments(
+                        ["resume", "--due", "--note", "x" * n]),
+                    "local_repo": None,
+                }
+                command, _rewritten, _path_map = vm._build_remote_omb_command(
+                    self.cfg, prepared, remote_repo=None, stage_dir=None,
+                )
+                return command
+
+            base_missing = len(missing_command(1).encode("utf-8"))
+            max_missing_n = 1 + (vm._MAX_SSH_COMMAND_BYTES - 1 - base_missing)
+            self.assertEqual(
+                len(missing_command(max_missing_n).encode("utf-8")) + 1,
+                vm._MAX_SSH_COMMAND_BYTES,
+            )
+            missing_args = ["resume", "--due", "--note", "x" * max_missing_n]
+            missing_over = ["resume", "--due", "--note", "x" * (max_missing_n + 1)]
+            with (patch.object(vm, "ensure_vm_running",
+                               side_effect=AssertionError("VM start")) as start,
+                  patch.object(vm, "sync_repo_to_vm",
+                               side_effect=AssertionError("repo sync")) as sync,
+                  patch.object(vm, "_remote_checked",
+                               side_effect=AssertionError("staging")) as staged,
+                  patch.object(vm.tempfile, "mkdtemp",
+                               side_effect=AssertionError("staging")) as mkdtemp):
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    vm.run_remote_omb(self.cfg, missing_over)
+                start.assert_not_called()
+                sync.assert_not_called()
+                staged.assert_not_called()
+                mkdtemp.assert_not_called()
+
+            captured = {}
+
+            def fake_run(argv, **kwargs):
+                if argv and argv[0] == "ssh":
+                    captured["argv"] = argv
+                    return CompletedProcess(argv, 0)
+                return _REAL_SUBPROCESS_RUN(argv, **kwargs)
+
+            missing_stage = root / "missing-stage"
+            missing_stage.mkdir()
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm.tempfile, "mkdtemp", return_value=str(missing_stage)),
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=fake_run)):
+                self.assertEqual(vm.run_remote_omb(self.cfg, missing_args), 0)
+            missing_cmd = captured["argv"][-1]
+            self.assertEqual(
+                len(missing_cmd.encode("utf-8")) + 1, vm._MAX_SSH_COMMAND_BYTES,
+            )
+            missing_tokens = shlex.split(missing_cmd)
+            self.assertEqual(
+                missing_tokens[missing_tokens.index(self.cfg.remote_runner_bin) + 1:],
+                missing_args,
+            )
+
+            small_repo_args = ["review", "--repo", str(repo), "--goal", "x"]
+            prepared = {}
+            vm._validate_local_inputs(
+                vm._upload_arguments(small_repo_args), prepared=prepared, cfg=self.cfg,
+            )
+
+            def repo_command(n: int) -> str:
+                entries = vm._upload_arguments(
+                    ["review", "--repo", str(repo), "--goal", "x" * n])
+                trial = dict(prepared, entries=entries)
+                command, _rewritten, _path_map = vm._build_remote_omb_command(
+                    self.cfg, trial,
+                    remote_repo=vm._preflight_remote_repo(self.cfg),
+                    stage_dir=None,
+                )
+                return command
+
+            base_repo = len(repo_command(1).encode("utf-8"))
+            max_repo_n = 1 + (vm._MAX_SSH_COMMAND_BYTES - 1 - base_repo)
+            self.assertEqual(
+                len(repo_command(max_repo_n).encode("utf-8")) + 1,
+                vm._MAX_SSH_COMMAND_BYTES,
+            )
+            repo_args = ["review", "--repo", str(repo), "--goal", "x" * max_repo_n]
+            repo_over = ["review", "--repo", str(repo), "--goal", "x" * (max_repo_n + 1)]
+            self.assertEqual(self._dispatch(repo_args, db), "vm")
+            self.assertEqual(self._dispatch(repo_over, db), "local")
+            with (patch.object(vm, "ensure_vm_running",
+                               side_effect=AssertionError("VM start")) as start,
+                  patch.object(vm, "sync_repo_to_vm",
+                               side_effect=AssertionError("repo sync")) as sync,
+                  patch.object(vm, "_remote_checked",
+                               side_effect=AssertionError("staging")) as staged,
+                  patch.object(vm.tempfile, "mkdtemp",
+                               side_effect=AssertionError("staging")) as mkdtemp):
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    vm.run_remote_omb(self.cfg, repo_over)
+                start.assert_not_called()
+                sync.assert_not_called()
+                staged.assert_not_called()
+                mkdtemp.assert_not_called()
+
+            real_remote_repo = (
+                f"{self.cfg.remote_worktrees_root}/task-{'a' * 16}.{'b' * 8}"
+            )
+            self.assertEqual(
+                len(real_remote_repo), len(vm._preflight_remote_repo(self.cfg)),
+            )
+            captured = {}
+            repo_stage = root / "repo-stage"
+            repo_stage.mkdir()
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm",
+                               return_value=real_remote_repo) as sync,
+                  patch.object(vm.tempfile, "mkdtemp", return_value=str(repo_stage)),
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=fake_run)):
+                self.assertEqual(vm.run_remote_omb(self.cfg, repo_args), 0)
+            sync.assert_called_once()
+            repo_cmd = captured["argv"][-1]
+            self.assertEqual(
+                len(repo_cmd.encode("utf-8")) + 1, vm._MAX_SSH_COMMAND_BYTES,
+            )
+            repo_tokens = shlex.split(repo_cmd)
+            arg_tokens = repo_tokens[repo_tokens.index(self.cfg.remote_runner_bin) + 1:]
+            self.assertEqual(vm._extract_all_opt_values(arg_tokens, "--goal"),
+                             ["x" * max_repo_n])
+            self.assertEqual(vm._extract_all_opt_values(arg_tokens, "--repo"),
+                             [real_remote_repo])
+
+    def test_command_budget_counts_staged_bound_and_preserves_normal_args(self):
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            repo, _git = self._make_git_repo(root)
+            staged_file = root / "catalog.json"
+            staged_file.write_text("{}", encoding="utf-8")
+            args_small = [
+                "review", "--repo", str(repo),
+                "--catalog", str(staged_file), "--goal", "x",
+            ]
+            prepared = {}
+            vm._validate_local_inputs(
+                vm._upload_arguments(args_small), prepared=prepared, cfg=self.cfg,
+            )
+
+            def staged_command(n: int, stage_dir: str | None = None) -> str:
+                entries = vm._upload_arguments([
+                    "review", "--repo", str(repo),
+                    "--catalog", str(staged_file), "--goal", "x" * n,
+                ])
+                trial = dict(prepared, entries=entries)
+                command, _rewritten, _path_map = vm._build_remote_omb_command(
+                    self.cfg, trial,
+                    remote_repo=vm._preflight_remote_repo(self.cfg),
+                    stage_dir=(stage_dir if stage_dir is not None
+                               else vm._preflight_remote_stage_dir()),
+                )
+                return command
+
+            base_staged = len(staged_command(1).encode("utf-8"))
+            max_staged_n = 1 + (vm._MAX_SSH_COMMAND_BYTES - 1 - base_staged)
+            self.assertEqual(
+                len(staged_command(max_staged_n).encode("utf-8")) + 1,
+                vm._MAX_SSH_COMMAND_BYTES,
+            )
+            short_stage = "/home/u/.cache/omb-staged/omb-vm-stage-00000000"
+            self.assertLess(
+                len(staged_command(max_staged_n + 1, short_stage).encode("utf-8")) + 1,
+                vm._MAX_SSH_COMMAND_BYTES,
+            )
+            over_args = [
+                "review", "--repo", str(repo),
+                "--catalog", str(staged_file), "--goal", "x" * (max_staged_n + 1),
+            ]
+            self.assertEqual(self._dispatch(over_args, db), "local")
+            with (patch.object(vm, "ensure_vm_running",
+                               side_effect=AssertionError("VM start")) as start,
+                  patch.object(vm, "sync_repo_to_vm",
+                               side_effect=AssertionError("repo sync")) as sync,
+                  patch.object(vm, "_remote_checked",
+                               side_effect=AssertionError("staging")) as staged,
+                  patch.object(vm.tempfile, "mkdtemp",
+                               side_effect=AssertionError("staging")) as mkdtemp):
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    vm.run_remote_omb(self.cfg, over_args)
+                start.assert_not_called()
+                sync.assert_not_called()
+                staged.assert_not_called()
+                mkdtemp.assert_not_called()
+
+            # Ordinary transport preserves quote-heavy, multibyte, and repeated args.
+            goal = "goal 'quoted' \uac00\nsecond line"
+            commands = ["one 'two'", 'three "four"', "five\\six"]
+            normal_args = [
+                "review", "--repo", str(repo), "--goal", goal,
+                "--test-cmd", commands[0],
+                "--test-cmd", commands[1],
+                "--test-cmd", commands[2],
+            ]
+            expected_args = [
+                "review", "--repo", str(repo), "--goal", goal,
+                "--test-cmd", commands[0],
+                "--test-cmd", commands[1],
+                "--test-cmd", commands[2],
+            ]
+            self.assertEqual(self._dispatch(normal_args, db), "vm")
+            captured = {}
+
+            def fake_run(argv, **kwargs):
+                if argv and argv[0] == "ssh":
+                    captured["argv"] = argv
+                    return CompletedProcess(argv, 0)
+                return _REAL_SUBPROCESS_RUN(argv, **kwargs)
+
+            normal_stage = root / "normal-stage"
+            normal_stage.mkdir()
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm", return_value=str(repo)),
+                  patch.object(vm.tempfile, "mkdtemp", return_value=str(normal_stage)),
+                  patch.object(vm, "_remote_checked",
+                               side_effect=AssertionError("unexpected staged upload")),
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=fake_run)):
+                self.assertEqual(vm.run_remote_omb(self.cfg, normal_args), 0)
+            command_tokens = shlex.split(captured["argv"][-1])
+            sent = command_tokens[command_tokens.index(self.cfg.remote_runner_bin) + 1:]
+            # --repo is rewritten to the synced VM checkout; all other args stay verbatim.
+            self.assertEqual(sent[sent.index("--repo") + 1], str(repo))
+            expected_with_repo = list(expected_args)
+            expected_with_repo[expected_with_repo.index("--repo") + 1] = str(repo)
+            self.assertEqual(sent, expected_with_repo)
+
+    def test_command_budget_counts_base_ref_sha_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            repo, git = self._make_git_repo(root)
+            base_sha = git("rev-parse", "HEAD").decode().strip()
+            small_args = ["review", "--repo", str(repo), "--base", "main", "--goal", "x"]
+            prepared = {}
+            vm._validate_local_inputs(
+                vm._upload_arguments(small_args), prepared=prepared, cfg=self.cfg,
+            )
+
+            def command(n: int) -> str:
+                entries = vm._upload_arguments([
+                    "review", "--repo", str(repo), "--base", "main",
+                    "--goal", "x" * n,
+                ])
+                trial = dict(prepared, entries=entries)
+                cmd, _rewritten, _path_map = vm._build_remote_omb_command(
+                    self.cfg, trial,
+                    remote_repo=vm._preflight_remote_repo(self.cfg),
+                    stage_dir=None,
+                )
+                return cmd
+
+            base_len = len(command(1).encode("utf-8"))
+            max_n = 1 + (vm._MAX_SSH_COMMAND_BYTES - 1 - base_len)
+            self.assertEqual(
+                len(command(max_n).encode("utf-8")) + 1, vm._MAX_SSH_COMMAND_BYTES,
+            )
+            self.assertIn(f"--base {base_sha}", command(max_n))
+            naive_len = len(command(max_n).encode("utf-8")) - (len(base_sha) - len("main"))
+            self.assertLess(naive_len + 1, vm._MAX_SSH_COMMAND_BYTES)
+            over_args = [
+                "review", "--repo", str(repo), "--base", "main",
+                "--goal", "x" * (max_n + 1),
+            ]
+            self.assertEqual(self._dispatch(over_args, db), "local")
+            with (patch.object(vm, "ensure_vm_running",
+                               side_effect=AssertionError("VM start")) as start,
+                  patch.object(vm, "sync_repo_to_vm",
+                               side_effect=AssertionError("repo sync")) as sync,
+                  patch.object(vm, "_remote_checked",
+                               side_effect=AssertionError("staging")) as staged,
+                  patch.object(vm.tempfile, "mkdtemp",
+                               side_effect=AssertionError("staging")) as mkdtemp):
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    vm.run_remote_omb(self.cfg, over_args)
+                start.assert_not_called()
+                sync.assert_not_called()
+                staged.assert_not_called()
+                mkdtemp.assert_not_called()
+
     def test_unresolved_trusted_protected_base_routes_local_before_vm_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
