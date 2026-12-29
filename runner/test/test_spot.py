@@ -1,4 +1,5 @@
 """Exercise the Runner and the actual guest process without a GCP account."""
+import fcntl
 import hashlib
 import io
 import json
@@ -8,12 +9,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing, redirect_stdout
+import time
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from omb_runner import cli, spot, state_machine, store
+from omb_runner import cli, integrations, spot, state_machine, store
 from omb_runner.config import RunnerConfig
 from omb_runner.spot import gce, guest, policy, snapshot
 from runner_test_case import IsolatedRunnerTestCase
@@ -37,6 +39,7 @@ class Cloud:
         self.scheduling = {}
         self.stopped = True
         self.edit = None
+        self.connect = gce._connect
 
     def __call__(self, argv, *, timeout, data=b""):
         def reply(obj=None, code=0, error=""):
@@ -94,6 +97,25 @@ class Cloud:
             self.edit()
         return proc
 
+    @contextmanager
+    def connect_batch(self, argv):
+        if argv[0] != "ssh":
+            with self.connect(argv) as transport:
+                yield transport
+            return
+        assert "StrictHostKeyChecking=yes" in argv
+        with self.connect([sys.executable, *shlex.split(argv[-1])[1:]]) as transport:
+            transfer = transport.transfer
+
+            def observe(data, deadline, *, count=None):
+                if data:
+                    header = json.loads(data.split(b"\n", 1)[0])
+                    self.checks.append((B, header["command"]))
+                return transfer(data, deadline, count=count)
+
+            with patch.object(transport, "transfer", side_effect=observe):
+                yield transport
+
 
 class SpotTests(IsolatedRunnerTestCase):
     def setUp(self):
@@ -137,6 +159,7 @@ class SpotTests(IsolatedRunnerTestCase):
         self.cloud = Cloud()
         self.real_call = gce._call
         self.enterContext(patch.object(gce, "_call", self.cloud))
+        self.enterContext(patch.object(gce, "_connect", self.cloud.connect_batch))
         self.run_info = {"repo_root": str(self.repo), "current_sha": self.sha,
                          "run_id": "r1", "state": "VERIFYING", "authorized": True}
         self.ctx = {}
@@ -362,6 +385,102 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(rc, 0, done)
         self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER), (B, OTHER)])
 
+    def test_cli_streams_local_log_hash_before_and_after_fallback_approval(self):
+        local = "head -c 1048576 /dev/zero"
+        self.write("spot.json", {**self.settings, "local_commands": [local]})
+        self.budget(51)
+        self.cloud.fail[C, OTHER] = "lost"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        read_bytes = Path.read_bytes
+
+        def reject_whole_log_read(path):
+            if path.name.endswith("-0.log") and path.parent.name == "logs":
+                raise AssertionError("local evidence must be hashed without reading the entire log")
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", reject_whole_log_read):
+            rc, paused = self.review([local, CHECK, OTHER], "--spot-checks", "normal")
+            self.assertEqual(rc, 11, paused)
+            rc, done = self.command("approve", "--run-id", paused["run_id"], "--run-now")
+        self.assertEqual(rc, 0, done)
+        first, *_ = done["gate_summary"]["checks"]["verification"]
+        self.assertEqual(Path(first["log_path"]).stat().st_size, 1048576)
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER), (B, OTHER)])
+
+    def test_standard_slot_remains_locked_during_interleaved_local_check(self):
+        lock = self.home / "Developer/agent_machinery/runner/state/locks/run-slot-0.lock"
+        probe = (
+            "import fcntl, sys\n"
+            "with open(sys.argv[1], 'rb') as lock:\n"
+            "    try:\n"
+            "        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    except BlockingIOError:\n"
+            "        sys.exit(0)\n"
+            "    sys.exit('standard Runner slot is idle')\n"
+        )
+        local = shlex.join([sys.executable, "-c", probe, str(lock)])
+        self.write("spot.json", {**self.settings, "local_commands": [local]})
+        self.cloud.fail = {(z, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED" for z in (C, A)}
+        self.cloud.stopped = False
+
+        rc, done = self.review([CHECK, local, OTHER], "--spot-checks", "normal")
+
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(self.cloud.checks, [(B, CHECK), (B, OTHER)])
+        with lock.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_standard_session_releases_slot_when_local_check_cannot_start(self):
+        local = "true"
+        self.write("spot.json", {**self.settings, "local_commands": [local]})
+        self.cloud.fail = {(z, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED" for z in (C, A)}
+        self.cloud.stopped = False
+        with patch.object(integrations, "run_verification_command", side_effect=OSError("spawn failed")):
+            rc, blocked = self.review([CHECK, local, OTHER], "--spot-checks", "normal")
+
+        self.assertEqual(rc, 1, blocked)
+        self.assertEqual(self.cloud.checks, [(B, CHECK)])
+        lock = self.home / "Developer/agent_machinery/runner/state/locks/run-slot-0.lock"
+        with lock.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_standard_guest_releases_slot_if_batch_input_stalls(self):
+        entry = "execute_batch(wait_group, terminate_process_group, open_lock_file, 0, 2)"
+        argv = [sys.executable, "-I", "-c", gce._guest_program(entry)]
+        with self.cloud.connect(argv) as transport:
+            deadline = gce.time.monotonic() + 10
+            self.assertEqual(transport.transfer(b"", deadline, count=len(guest.BATCH_READY)), guest.BATCH_READY)
+            with self.assertRaisesRegex(spot.Unavailable, "incomplete standard batch response"):
+                transport.transfer(b"", deadline, count=4)
+            self.assertIn(b"standard batch connection timed out", transport.finish(deadline).stderr)
+        lock = self.home / "Developer/agent_machinery/runner/state/locks/run-slot-0.lock"
+        with lock.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_standard_guest_terminates_active_check_on_controller_eof(self):
+        data = snapshot.package(str(self.repo), self.sha)
+        marker = self.home / "started"
+        command = f"echo started > {shlex.quote(str(marker))}; exec sleep 60"
+        header = {"id": "disconnect", "command": command, "timeout": 60, "env": {},
+                  "snapshot": hashlib.sha256(data).hexdigest()}
+        payload = json.dumps(header).encode() + b"\n" + data
+        entry = f"execute_batch(wait_group, terminate_process_group, open_lock_file, {len(data)}, 60)"
+        argv = [sys.executable, "-I", "-c", gce._guest_program(entry)]
+        with self.cloud.connect(argv) as transport:
+            deadline = time.monotonic() + 10
+            self.assertEqual(transport.transfer(b"", deadline, count=len(guest.BATCH_READY)), guest.BATCH_READY)
+            # Send the request, then disconnect once the real shell command starts.
+            transport.transfer(payload, deadline, count=0)
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(marker.exists())
+            result = transport.finish(time.monotonic() + 10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"standard batch connection closed during check", result.stderr)
+        lock = self.home / "Developer/agent_machinery/runner/state/locks/run-slot-0.lock"
+        with lock.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_cli_infrastructure_failure_cannot_enter_fix_loop(self):
         self.cloud.fail[C, CHECK] = "ssh"
         rc, blocked = self.review([CHECK], "--spot-checks", "normal")
@@ -477,6 +596,34 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(rc, 1, blocked)
         self.assertEqual(blocked["gate_summary"]["failures"][0]["reason"], "unittest_log_unverified")
         self.assertEqual(self.cloud.checks, [(C, command)])
+
+    def test_spot_is_reused_only_after_host_accepts_required_logs(self):
+        incomplete = "echo incomplete-unittest"
+        complete = "python3 -m unittest discover -s tests"
+        tests = self.repo / "tests"
+        tests.mkdir()
+        (tests / "test_smoke.py").write_text(
+            "import unittest\n"
+            "class Smoke(unittest.TestCase):\n"
+            "    def test_smoke(self):\n"
+            "        self.assertTrue(True)\n"
+        )
+        self.git("add", "tests")
+        self.git("commit", "-qm", "Add smoke test")
+        self.write("spot.json", {**self.settings, "commands": [incomplete, complete], "reuse": True})
+        cfg = policy.Policy.read(str(self.repo))
+
+        rc, blocked = self.review([incomplete], "--spot-checks", "normal")
+        self.assertEqual(rc, 1, blocked)
+        self.assertEqual(blocked["gate_summary"]["failures"][0]["reason"], "unittest_log_unverified")
+        self.assertIn((C, "delete"), self.cloud.actions)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+
+        rc, done = self.review([complete], "--spot-checks", "normal")
+        self.assertEqual(rc, 0, done)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 1)
 
     def enable_reuse(self):
         self.write("spot.json", {**self.settings, "reuse": True})
@@ -818,6 +965,45 @@ class SpotTests(IsolatedRunnerTestCase):
         with closing(sqlite3.connect(cfg.ledger)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 1)
 
+    def test_resume_due_accounts_for_time_spent_deleting_each_idle_worker(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            rc, done = self.review([CHECK], "--spot-checks", "normal")
+            self.assertEqual(rc, 0, done)
+            # A policy change prevents reusing the first VM but leaves it due for cleanup.
+            self.write("spot.json", {**self.settings, "reuse": True, "local_commands": ["true"]})
+            rc, done = self.review([CHECK], "--spot-checks", "normal")
+            self.assertEqual(rc, 0, done)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            before = dict(db.execute("SELECT rowid, amount FROM charges"))
+            parked = {receipt: json.loads(raw) for receipt, raw in db.execute("SELECT receipt, data FROM idle")}
+        self.assertEqual(len(parked), 2)
+        now = 1600
+
+        def call(argv, **kwargs):
+            nonlocal now
+            result = self.cloud(argv, **kwargs)
+            if argv[:4] == ["gcloud", "compute", "instances", "delete"]:
+                now += 40
+            return result
+
+        f = io.StringIO()
+        with redirect_stdout(f), patch.object(gce, "_call", side_effect=call):
+            rc = cli.main(["--state-dir", str(self.state), "resume", "--due"], now_fn=lambda: now)
+        out = json.loads(f.getvalue())
+        self.assertEqual(rc, 0, out)
+        receipts = out["spot_cleanup"]["released"]
+        self.assertEqual(set(receipts), set(before))
+        self.assertEqual(out["spot_cleanup"]["failed"], [])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            after = dict(db.execute("SELECT rowid, amount FROM charges"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+        for index, receipt in enumerate(receipts, 1):
+            item = parked[receipt]
+            expected_idle = policy.charge(item["rate"], 600 + 40 * index)
+            self.assertLess(expected_idle, item["hold"])
+            self.assertEqual(after[receipt], before[receipt] - item["hold"] + expected_idle)
+
     def test_resume_due_releases_lock_and_resumes_quota_before_spot_cleanup(self):
         cfg = self.enable_reuse()
         with patch("time.time", return_value=1000):
@@ -839,7 +1025,7 @@ class SpotTests(IsolatedRunnerTestCase):
             order.append(("resume", run_id))
             return {"run_id": run_id, "state": "DONE"}
 
-        def fake_release_due(*, now=None):
+        def fake_release_due(*, now_fn):
             lock_fd = os.open(self.state / "resume-due.lock", os.O_RDWR)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -848,7 +1034,7 @@ class SpotTests(IsolatedRunnerTestCase):
                 lock_free = False
             finally:
                 os.close(lock_fd)
-            order.append(("cleanup", lock_free, now))
+            order.append(("cleanup", lock_free, now_fn()))
             return {"spot_cleanup": {"released": [1], "failed": []}}
 
         f = io.StringIO()

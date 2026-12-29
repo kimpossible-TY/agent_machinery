@@ -70,8 +70,9 @@ def claim(policy, duration, ticket):
         return worker
 
 
-def release_due(*, now: int | None = None):
+def release_due(*, now_fn=None):
     """Called by the existing resume --due tick. Never start a VM or touch b."""
+    now_fn = time.time if now_fn is None else now_fn
     try:
         policy = Policy.read()
         db = open_ledger(policy)
@@ -82,7 +83,7 @@ def release_due(*, now: int | None = None):
                 return {"spot_cleanup": {"status": "skipped_locked"}}
             if not table_exists(db, "idle"):
                 return {}
-            current = int(time.time()) if now is None else int(now)
+            current = int(now_fn())
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE idle SET draining=1 WHERE parked<=?", (current - WARM_SECONDS,))
             rows = db.execute("SELECT receipt,data FROM idle WHERE draining=1").fetchall()
@@ -95,7 +96,7 @@ def release_due(*, now: int | None = None):
                     item = json.loads(raw)
                     worker = gce.Worker.restore(policy, item)
                     worker.delete_spot()
-                    refund_at = int(time.time()) if now is None else int(now)
+                    refund_at = int(now_fn())
                     with db:
                         # Concurrent ticks may both observe a draining row.
                         db.execute("BEGIN IMMEDIATE")

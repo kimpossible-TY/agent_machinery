@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..integrations import detect_test_log_format, sha256_file
 from ..private_lock import file_lock
 from . import gce, pool, snapshot
 from .policy import (
@@ -93,13 +94,14 @@ class _Plan:
     timeout: int
     local: Callable | None
     guard: Callable | None
+    validate_logs: Callable | None
 
     def check_owner(self):
         if self.guard and not self.guard(self.timeout + gce.TRANSFER_SECONDS + gce.BOOT_SECONDS + 240):
             raise Unavailable("Spot controller lost the run or its resource leases")
 
 
-def _execute(plan, policy, ticket, data, duration, report, completed):
+def _execute(plan, policy, ticket, data, duration, report, completed, finish):
     commands, paths = plan.commands, plan.paths
 
     def local_prefix():
@@ -108,10 +110,11 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
             plan.check_owner()
             code, timed_out = plan.local(index)
             completed.append({"code": code, "timed_out": timed_out, "zone": "local",
-                              "log_sha256": hashlib.sha256(paths[index].read_bytes()).hexdigest()})
+                              "log_sha256": sha256_file(paths[index], no_follow=True)})
 
     local_prefix()  # A Git preflight does not need a running VM.
     if len(completed) == len(commands):
+        finish()
         return
     plan.check_owner()
     warm = pool.claim(policy, duration, ticket) if len(ticket.zones) > 1 else None
@@ -131,7 +134,7 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
             try:
                 if worker is warm:
                     warm_opened = True
-                with worker.open(duration):
+                with worker.open(duration, len(data)):
                     attempt.update(instance_id=worker.instance_id, state="running")
                     while len(completed) < len(commands):
                         index = len(completed)
@@ -150,9 +153,11 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
                             "log_sha256": hashlib.sha256(result.log).hexdigest(),
                         })
                         local_prefix()
-                    if worker.spot and all(not (r["code"] or r["timed_out"]) for r in completed):
+                    if worker.spot and finish():
                         pool.park(ticket, worker)
                     attempt["retained"] = worker.retained
+                if not worker.spot:
+                    finish()
                 attempt["state"] = "finished"
             except gce.Capacity:
                 attempt["state"] = "capacity"
@@ -203,17 +208,33 @@ def _batch(run, ctx, plan):
     completed = list(grant.get("completed", []))
     for index, record in enumerate(completed):
         path = paths[index]
-        if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != record["log_sha256"]:
+        if path.is_symlink() or sha256_file(path, no_follow=True) != record["log_sha256"]:
             raise Unavailable("previous Spot evidence changed")
     duration = _duration(len(commands) - len(completed), timeout)
     report = ctx["spot_report"] = {
         "revision": run["current_sha"], "snapshot": digest, "attempts": list(grant.get("attempts", [])),
     }
+
+    def finish():
+        if plan.validate_logs is None:
+            passed = all(
+                not (record["code"] or record["timed_out"] or detect_test_log_format(
+                    command, strict_unittest_log=bool(ctx.get("strict_unittest_log")),
+                ))
+                for command, record in zip(commands, completed, strict=True)
+            )
+        else:
+            passed = plan.validate_logs(completed, plan.check_owner)
+        plan.check_owner()
+        if data != snapshot.package(repo, run["current_sha"]):
+            raise Unavailable("candidate changed during Spot checks")
+        return passed
+
     try:
         with reserve(policy, duration, urgent=options["mode"] == "urgent",
                      approval=grant or None, standard_only=grant.get("standard_only", False)) as ticket:
             report.update(ticket.summary())
-            _execute(plan, policy, ticket, data, duration, report, completed)
+            _execute(plan, policy, ticket, data, duration, report, completed, finish)
             report["batch_estimate_usd"] = ticket.used / USD
     except ApprovalRequired as exc:
         report.update(exc.quote.summary())
@@ -236,15 +257,12 @@ def _batch(run, ctx, plan):
             f"Spot routes exhausted. Approve up to ${fallback.hold/USD:.4f} "
             "for remaining checks on standard b?", fallback,
         )
-    plan.check_owner()
-    if data != snapshot.package(repo, run["current_sha"]):
-        raise Unavailable("candidate changed during Spot checks")
     return completed
 
 
-def run_checks(run, ctx, commands, paths: list[Path], env, timeout, *, local=None, guard=None):
+def run_checks(run, ctx, commands, paths: list[Path], env, timeout, *, local=None, guard=None, validate_logs=None):
     try:
-        return _batch(run, ctx, _Plan(commands, paths, env, timeout, local, guard))
+        return _batch(run, ctx, _Plan(commands, paths, env, timeout, local, guard, validate_logs))
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
             subprocess.SubprocessError, sqlite3.Error) as exc:
         raise Unavailable(f"Spot configuration, staging or transport error ({type(exc).__name__})") from exc

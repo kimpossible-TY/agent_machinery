@@ -1,10 +1,11 @@
-"""One-shot guest program shipped over SSH with its lock and process helpers."""
+"""Guest program shipped over SSH with its lock and process helpers."""
 import fcntl
 import hashlib
 import io
 import json
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 MAX_LOG_BYTES = 16 * 1024 * 1024
+MAX_RESULT_HEADER_BYTES = 1024
+MAX_RESULT_BYTES = MAX_LOG_BYTES + MAX_RESULT_HEADER_BYTES + 1
+BATCH_READY = b"ready\n"
 
 
 @contextmanager
@@ -48,11 +52,55 @@ def _slot(standard, open_lock_file):
 def execute(wait_group, terminate_group, open_lock_file):
     header = json.loads(sys.stdin.buffer.readline(65536))
     with _slot(header["standard"], open_lock_file):
-        _check(header, wait_group, terminate_group)
+        sys.stdout.buffer.write(_check(header, wait_group, terminate_group))
 
 
-def _check(header, wait_group, terminate_group):
-    data = sys.stdin.buffer.read()
+def execute_batch(wait_group, terminate_group, open_lock_file, snapshot_size, duration):
+    """Hold the standard Runner slot from readiness through clean SSH EOF."""
+    def io_timeout(*_args):
+        raise TimeoutError("standard batch connection timed out")
+
+    deadline = time.monotonic() + duration
+
+    @contextmanager
+    def bounded_io():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("standard batch connection timed out")
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+    signal.signal(signal.SIGALRM, io_timeout)
+    source, output = sys.stdin.buffer, sys.stdout.buffer
+    with _slot(True, open_lock_file):
+        with bounded_io():
+            output.write(BATCH_READY)
+            output.flush()
+        while True:
+            with bounded_io():
+                raw = source.readline(65536)
+                if not raw:
+                    return
+                if not raw.endswith(b"\n"):
+                    raise ValueError("incomplete standard batch request")
+                header = json.loads(raw)
+                data = source.read(snapshot_size)
+            result = _check(header, wait_group, terminate_group, data=data)
+            del data
+            with bounded_io():
+                output.write(len(result).to_bytes(4, "big"))
+                output.write(result)
+                output.flush()
+            del result
+
+
+def _check(header, wait_group, terminate_group, *, data=None):
+    standard_batch = data is not None
+    if data is None:
+        data = sys.stdin.buffer.read()
     if hashlib.sha256(data).hexdigest() != header["snapshot"]:
         raise ValueError("incomplete checkout")
     with tempfile.TemporaryDirectory(prefix="omb-check-") as scratch:
@@ -85,10 +133,15 @@ def _check(header, wait_group, terminate_group):
             try:
                 fd = proc.stdout.fileno()
                 selector.register(fd, selectors.EVENT_READ)
+                if standard_batch:
+                    # The host waits for our result before writing the next frame.
+                    selector.register(sys.stdin.buffer, selectors.EVENT_READ)
                 while True:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
+                    if remaining <= 0 or not (events := selector.select(remaining)):
                         raise subprocess.TimeoutExpired(proc.args, timeout)
+                    if any(key.fd != fd for key, _ in events):
+                        raise EOFError("standard batch connection closed during check")
                     chunk = os.read(fd, min(65536, MAX_LOG_BYTES + 1 - len(buf)))
                     if not chunk:
                         code = wait_group(proc, max(0.0, deadline - time.monotonic()))
@@ -105,4 +158,4 @@ def _check(header, wait_group, terminate_group):
         output = bytes(buf)
     result = {"id": header["id"], "snapshot": header["snapshot"], "code": code,
               "timeout": timed_out, "log_sha256": hashlib.sha256(output).hexdigest()}
-    sys.stdout.buffer.write(json.dumps(result).encode() + b"\n" + output)
+    return json.dumps(result).encode() + b"\n" + output

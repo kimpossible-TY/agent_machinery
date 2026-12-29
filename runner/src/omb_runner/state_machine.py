@@ -2151,29 +2151,12 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
             timeout_sec=config.default_gate_timeout_sec, **command_options,
         )
 
-    remote = None
-    if commands and ctx.get("spot_checks"):
-        task = ctx["task_snapshot"]
-        keys = store.build_resource_keys(run["repo_root"], task.get("write_paths", []), task.get("resources", []))
-
-        def guard(duration):
-            return store.renew_run_leases(
-                conn, run["run_id"], keys, now=int(now_fn()), state=run["state"],
-                ttl_sec=max(config.default_lease_ttl_sec, duration),
-            )
-
-        remote = spot.run_checks(
-            run, ctx, commands, paths, command_env, config.default_gate_timeout_sec, local=local, guard=guard,
-        )
-    for index, command in enumerate(commands):
+    def record_result(index, code, timed_out, evidence=None):
+        command = commands[index]
         log_path = paths[index]
-        if remote is not None:
-            code, timed_out = remote[index]["code"], remote[index]["timed_out"]
-        else:
-            code, timed_out = local(index)
         record = {"command": command, "exit_code": code, "timed_out": timed_out, "log_path": str(log_path)}
-        if remote is not None and remote[index]["zone"] != "local":
-            record["spot"] = {k: remote[index][k] for k in ("zone", "attempt_id", "log_sha256")}
+        if evidence is not None and evidence["zone"] != "local":
+            record["spot"] = {k: evidence[k] for k in ("zone", "attempt_id", "log_sha256")}
         if timed_out or code != 0:
             failures.append({"gate": "verification", "reason": "verification_command_failed", **record})
         else:
@@ -2186,6 +2169,31 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
                 if log_rc:
                     failures.append({"gate": "test_log", "reason": f"{log_format}_log_unverified", **record})
         records.append(record)
+
+    if commands and ctx.get("spot_checks"):
+        task = ctx["task_snapshot"]
+        keys = store.build_resource_keys(run["repo_root"], task.get("write_paths", []), task.get("resources", []))
+
+        def guard(duration):
+            return store.renew_run_leases(
+                conn, run["run_id"], keys, now=int(now_fn()), state=run["state"],
+                ttl_sec=max(config.default_lease_ttl_sec, duration),
+            )
+
+        def validate_logs(completed, check_owner):
+            for index, evidence in enumerate(completed):
+                check_owner()
+                record_result(index, evidence["code"], evidence["timed_out"], evidence)
+            return not failures
+
+        remote = spot.run_checks(
+            run, ctx, commands, paths, command_env, config.default_gate_timeout_sec,
+            local=local, guard=guard, validate_logs=validate_logs,
+        )
+        if remote is not None:
+            return records, failures
+    for index in range(len(commands)):
+        record_result(index, *local(index))
     return records, failures
 
 

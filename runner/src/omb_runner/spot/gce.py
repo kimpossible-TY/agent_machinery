@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..process_groups import terminate_process_group, wait_group
-from .guest import MAX_LOG_BYTES
+from .guest import BATCH_READY, MAX_LOG_BYTES, MAX_RESULT_BYTES, MAX_RESULT_HEADER_BYTES
 from .policy import (
     ZONES,
     Policy,
@@ -48,62 +48,102 @@ class Result:
     log: bytes
 
 
-def _call(argv, *, timeout, data=b""):
-    """Run a command with a shared deadline and bounded, streaming output."""
-    stdout, stderr = bytearray(), bytearray()
-    deadline = time.monotonic() + timeout
-    with selectors.DefaultSelector() as selector, subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        bufsize=0, start_new_session=True,
-    ) as proc:
-        try:
-            for pipe, buffer in ((proc.stdout, stdout), (proc.stderr, stderr)):
-                os.set_blocking(pipe.fileno(), False)
-                selector.register(pipe, selectors.EVENT_READ, buffer)
-            written = 0
-            if data:
-                os.set_blocking(proc.stdin.fileno(), False)
-                selector.register(proc.stdin, selectors.EVENT_WRITE)
-            else:
-                proc.stdin.close()
+class _Transport:
+    def __init__(self, proc, selector):
+        self.proc = proc
+        self.selector = selector
+        self.stderr = bytearray()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            os.set_blocking(pipe.fileno(), False)
 
+    def transfer(self, data, deadline, *, count=None):
+        """Write a request and collect an exact frame, or close stdin and drain to EOF."""
+        proc, selector = self.proc, self.selector
+        stdout = bytearray()
+        written = 0
+        try:
+            if data:
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
+            elif count is None:
+                proc.stdin.close()
+            if count != 0 and not proc.stdout.closed:
+                selector.register(proc.stdout, selectors.EVENT_READ, stdout)
+            if not proc.stderr.closed:
+                selector.register(proc.stderr, selectors.EVENT_READ, self.stderr)
             while selector.get_map():
+                if count is not None and len(stdout) == count and written == len(data):
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not (events := selector.select(remaining)):
-                    raise subprocess.TimeoutExpired(argv, timeout)
+                    raise subprocess.TimeoutExpired(proc.args, max(0, remaining))
                 for key, event in events:
+                    pipe = key.fileobj
                     try:
                         if event == selectors.EVENT_WRITE:
                             try:
                                 written += os.write(key.fd, data[written:written + 65536])
                             except (BrokenPipeError, ConnectionResetError):
-                                pass
+                                if count is not None:
+                                    raise Unavailable("standard batch connection closed") from None
                             else:
                                 if written < len(data):
                                     continue
-                        else:
-                            limit = MAX_TRANSPORT_BYTES - len(stdout) - len(stderr)
-                            # Read one extra byte to distinguish overflow from EOF at the cap.
-                            chunk = os.read(key.fd, min(65536, limit + 1))
-                            if chunk:
-                                if len(chunk) > limit:
-                                    raise Unavailable("oversized command output")
-                                key.data.extend(chunk)
-                                continue
+                            selector.unregister(pipe)
+                            if count is None:
+                                pipe.close()
+                            continue
+                        limit = MAX_TRANSPORT_BYTES - len(stdout) - len(self.stderr)
+                        size = min(65536, limit + 1)
+                        if key.data is stdout and count is not None:
+                            size = min(size, count - len(stdout))
+                        chunk = os.read(key.fd, size)
+                        if chunk:
+                            if len(chunk) > limit:
+                                raise Unavailable("oversized command output")
+                            key.data.extend(chunk)
+                            if key.data is stdout and len(stdout) == count:
+                                selector.unregister(pipe)
+                            continue
                     except BlockingIOError:
                         continue
-                    selector.unregister(key.fileobj)
-                    key.fileobj.close()
-            code = wait_group(proc, max(0.0, deadline - time.monotonic()))
+                    selector.unregister(pipe)
+                    pipe.close()
+                    if pipe is proc.stdout and count is not None:
+                        raise Unavailable("incomplete standard batch response")
+        finally:
+            for fd in list(selector.get_map()):
+                selector.unregister(fd)
+        return bytes(stdout)
+
+    def finish(self, deadline, data=b""):
+        output = self.transfer(data, deadline)
+        code = wait_group(self.proc, max(0.0, deadline - time.monotonic()))
+        return subprocess.CompletedProcess(self.proc.args, code, output, bytes(self.stderr))
+
+
+@contextmanager
+def _connect(argv):
+    with selectors.DefaultSelector() as selector, subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=0, start_new_session=True,
+    ) as proc:
+        try:
+            yield _Transport(proc, selector)
         except BaseException:
             terminate_process_group(proc)
             raise
-    return subprocess.CompletedProcess(argv, code, bytes(stdout), bytes(stderr))
+
+
+def _call(argv, *, timeout, data=b""):
+    """Run a command with a shared deadline and bounded, streaming output."""
+    deadline = time.monotonic() + timeout
+    with _connect(argv) as transport:
+        return transport.finish(deadline, data)
 
 
 def _decode(output: bytes, request: dict) -> Result:
     header, separator, log = output.partition(b"\n")
-    if not separator or len(header) > 1024 or len(log) > MAX_LOG_BYTES:
+    if not separator or len(header) > MAX_RESULT_HEADER_BYTES or len(log) > MAX_LOG_BYTES:
         raise Unavailable("incomplete or oversized guest result")
     result = json.loads(header)
     if (not isinstance(result, dict) or result.get("id") != request["id"]
@@ -114,12 +154,12 @@ def _decode(output: bytes, request: dict) -> Result:
     return Result(result["code"], result["timeout"], log)
 
 
-def _guest_program() -> str:
+def _guest_program(entrypoint="execute(wait_group, terminate_process_group, open_lock_file)") -> str:
     here = Path(__file__).parent
     return "\n".join(((here.parent / "process_groups.py").read_text(),
                       (here.parent / "private_lock.py").read_text(),
                       (here / "guest.py").read_text(),
-                      "execute(wait_group, terminate_process_group, open_lock_file)"))
+                      entrypoint))
 
 
 class Worker:
@@ -286,7 +326,7 @@ class Worker:
         raise Unavailable(f"worker unavailable during startup in {self.zone}")
 
     @contextmanager
-    def open(self, duration: int):
+    def open(self, duration: int, snapshot_size: int):
         created_or_reused = self.reused
         try:
             with tempfile.TemporaryDirectory(prefix="omb-gce-") as scratch:
@@ -303,7 +343,27 @@ class Worker:
                     elif status != "RUNNING":
                         raise Unavailable("standard worker unavailable")
                 self._ready(directory)
-                yield self
+                if self.spot:
+                    yield self
+                else:
+                    entrypoint = (
+                        "execute_batch(wait_group, terminate_process_group, open_lock_file, "
+                        f"{snapshot_size}, {duration})"
+                    )
+                    remote = "python3 -I -c " + shlex.quote(_guest_program(entrypoint))
+                    with _connect([*self.ssh, remote]) as transport:
+                        self.batch = transport
+                        try:
+                            ready = transport.transfer(b"", time.monotonic() + TRANSFER_SECONDS,
+                                                       count=len(BATCH_READY))
+                            if ready != BATCH_READY:
+                                raise Unavailable("invalid standard batch handshake")
+                            yield self
+                            result = transport.finish(time.monotonic() + TRANSFER_SECONDS)
+                            if result.returncode or result.stdout:
+                                raise Unavailable("standard batch did not close cleanly")
+                        finally:
+                            self.batch = None
         finally:
             if self.spot and created_or_reused and not self.retained:
                 self.delete_spot()
@@ -328,8 +388,14 @@ class Worker:
                    "standard": not self.spot,
                    "snapshot": hashlib.sha256(snapshot).hexdigest()}
         payload = json.dumps(request).encode() + b"\n" + snapshot
-        remote = "python3 -I -c " + shlex.quote(_guest_program())
         try:
+            if not self.spot:
+                deadline = time.monotonic() + timeout + TRANSFER_SECONDS
+                size = int.from_bytes(self.batch.transfer(payload, deadline, count=4), "big")
+                if not 0 < size <= MAX_RESULT_BYTES:
+                    raise Unavailable("invalid standard batch result size")
+                return _decode(self.batch.transfer(b"", deadline, count=size), request)
+            remote = "python3 -I -c " + shlex.quote(_guest_program())
             proc = _call([*self.ssh, remote], data=payload, timeout=timeout + TRANSFER_SECONDS)
         except subprocess.TimeoutExpired:
             if self.spot:

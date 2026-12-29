@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 
 from .config import RunnerConfig
@@ -22,15 +23,17 @@ def canonical_digest(value) -> str:
     ).hexdigest()
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+def sha256_file(path: Path, *, no_follow: bool = False) -> str:
+    if no_follow:
+        stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    else:
+        stream = path.open("rb")
+    with stream:
+        if no_follow:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular file")
+            os.set_blocking(stream.fileno(), True)
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def build_selector_input(plan: dict, task: dict) -> dict:

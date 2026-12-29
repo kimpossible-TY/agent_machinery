@@ -359,7 +359,7 @@ def main(argv=None, *, now_fn=None) -> int:
             if skipped_locked:
                 _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
                 return 0
-            cleanup = spot_pool.release_due(now=int(now_fn())) if should_sweep_spot else {}
+            cleanup = spot_pool.release_due(now_fn=now_fn) if should_sweep_spot else {}
             _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results, **cleanup})
             return 0
 

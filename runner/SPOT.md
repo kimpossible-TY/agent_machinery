@@ -33,6 +33,7 @@
 4. b존에는 동일 사양의 일반 Runner가 필요합니다. 미리 전용 공개 키를 등록하고, 별도로 확인한
    인스턴스 숫자 ID와 SSH 호스트 공개 키를 고정합니다. 해당 사용자의
    `~/Developer/agent_machinery/runner/state/locks/run-slot-0.lock` 잠금을 인식하는 기존 유휴 종료 정책이 필요합니다.
+   b존 SSH 세션은 첫 원격 검사부터 묶음이 끝날 때까지 이 잠금을 유지합니다. 원격 검사 사이에 맥에서 실행하는 검사도 포함합니다.
    이미 켜져 있으면 그대로 사용하고, 정지 상태면 시작합니다. 이 경로는 공유 VM을 중지하거나 삭제하지 않습니다.
    조회 응답에서 `provisioningModel`을 생략한 일반 VM은 허용하지만 `preemptible=true`이거나 Spot VM이면 거부합니다.
 5. 맥의 저장소 바깥에 아래 두 파일을 만듭니다. 각 파일은 본인 소유의 일반 파일이어야 하며
@@ -132,7 +133,9 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
    5분마다 정상 실행되면 통상 10~15분 안에 삭제됩니다. 이 기능이 별도 스케줄러를 설치하지는 않습니다.
    같은 맥 계정의 기본 Runner DB(또는 Spot 실행 기록이 있는 DB)에서 `resume --due`를 실행해야 합니다.
    만료된 Spot 정리는 쿼터 대기 작업 재개와 `resume-due.lock` 해제 뒤에 수행하며, `spot_cleanup.failed`는 다음 회차에 다시 확인합니다.
+   만료된 VM은 삭제가 완료되거나 이미 사라진 것을 확인한 시점의 비용을 반영해 남은 예약액을 환불합니다.
    `reuse`를 `false`로 설정하면 묶음 종료 시 바로 삭제합니다. 검증 실패나 통신 오류가 난 Spot은 재사용하지 않습니다.
+   명령 종료 상태와 필수 호스트 로그 검증을 모두 확인한 뒤 재사용 풀에 등록합니다.
    [실행 시간 제한](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)과
    [종료 시 삭제](https://docs.cloud.google.com/compute/docs/instances/create-use-spot)를 함께 설정합니다.
    컨트롤러가 사라져도 Spot에 종료 기한이 적용됩니다. 시간 제한을 합쳐 24시간이 넘는 묶음은 거부합니다.
