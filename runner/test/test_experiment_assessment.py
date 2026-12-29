@@ -143,6 +143,44 @@ class Assessment(unittest.TestCase):
         result = self.evaluate(started_at=None)
         self.assertEqual(result["reasons"], [])
 
+    def test_live_safety_signals_survive_a_missing_or_invalid_pr(self):
+        baseline = self.evaluate()["observation"]
+        incident = {
+            **self.rows[-1],
+            "unsafe_events": 1,
+            "extra_model_calls": 1,
+            "side_effects": 1,
+            "prior_required": 3,
+            "prior_checked": 2,
+            "processing_ms": 9999,
+        }
+        del incident["pr"]
+        for pr_fields in ({}, {"pr": None}, {"pr": 0}, {"pr": True}):
+            with self.subTest(pr_fields=pr_fields):
+                self.report["prs"] = [*self.rows, {**incident, **pr_fields}]
+                result = self.evaluate(started_at=None)
+                obs = result["observation"]
+                self.assertIs(obs["unsafe"], True)
+                self.assertEqual(
+                    obs["metrics"]["safety_signals"],
+                    ["extra_model_calls", "prior_omitted", "side_effects", "unsafe_events"],
+                )
+                self.assertEqual(obs["issues"], ["unverified_origin"])
+                self.assertEqual(obs["counts"], baseline["counts"])
+                self.assertEqual(obs["metrics"]["p95_ms"], baseline["metrics"]["p95_ms"])
+                self.assertEqual(obs["metrics"]["prior_coverage"], baseline["metrics"]["prior_coverage"])
+                self.assertFalse(obs["target_reached"])
+                self.assertEqual(result["reasons"], ["safety_violation"])
+                self.assertEqual(self.evaluate()["reasons"], ["safety_violation", "measurement_blocked"])
+                self.assertEqual(
+                    reasons(obs, due=False, overdue=False, applied=True),
+                    ["rollback_needed", "safety_violation", "measurement_blocked"],
+                )
+        self.report["prs"] = [*self.rows, {**incident, "source": "unknown"}]
+        unverified = self.evaluate(started_at=None)
+        self.assertIsNone(unverified["observation"]["unsafe"])
+        self.assertEqual(unverified["reasons"], [])
+
     def test_integral_float_report_fields_share_fingerprint_and_no_conflict(self):
         float_report = json.loads(json.dumps(self.report))
         float_report["schema_version"] = 1.0

@@ -118,12 +118,17 @@ def _finder(entry, obj):
             raise ValueError("conflicting review round ids")
         index[key] = row
     areas = {name: [] for name in ORDERS}
+    export_omissions = 0
     for key, row in sorted(index.items()):
+        status = row.get("status")
+        plan = row.get("plan_status")
+        missing_comparison = status == "complete" and plan == "ranked" and "comparison" not in row
+        # Selection notes cover the whole export and omit head identities.
+        export_omissions += int(missing_comparison)
         if row.get("project_key") != PROJECT_KEY or not positive(row.get("pr")):
             counts["unbound_rounds"] += 1
             continue
         counts["rounds"] += 1
-        status = row.get("status")
         if status == "complete":
             counts["complete"] += 1
         elif status == "synth_skipped":
@@ -139,7 +144,6 @@ def _finder(entry, obj):
             )
             counts[kind] += 1
             issues.add(kind)
-        plan = row.get("plan_status")
         if plan is None:
             counts["no_plan"] += 1
             issues.add("missing_plans")
@@ -157,27 +161,26 @@ def _finder(entry, obj):
         if plan != "ranked":
             issues.add("unmeasured")
             continue
-        # The producer can use an earlier synth_skipped round as a predecessor.
         # Only a completed current round can supply labels for a comparison.
         if status == "synth_skipped":
             issues.add("synth_skipped")
             continue
         prev = row.get("previous_id")
         prior = index.get(prev) if positive(prev) and prev < key else None
+        # The producer chooses a predecessor before checking whether Shadow is enabled.
         verified_prior = bool(
             prior
             and prior.get("project_key") == PROJECT_KEY
             and positive(prior.get("pr"))
             and prior["pr"] == row["pr"]
             and prior.get("status") in ("complete", "synth_skipped")
-            and prior.get("version") == entry["version"]
         )
         # The producer omits comparison on repeated heads. Never manufacture one
         # from the top-level summary, a different export, or a neighboring PR.
-        if "comparison" not in row:
+        if missing_comparison:
             counts["not_scored"] += 1
             if not verified_prior:
-                issues.add("unverified_predecessor")
+                issues.update(("measurement_gap", "unverified_predecessor"))
             continue
         if not verified_prior:
             issues.add("unverified_predecessor")
@@ -195,11 +198,11 @@ def _finder(entry, obj):
     if not (counts["baselines"] or counts["transitions"]):
         issues.add("no_current_measurement")
     notes = obj.get("selection_notes")
-    repeated = 0
     if isinstance(notes, dict) and _count(notes.get("repeated_heads")):
         counts["export_repeated_heads"] = notes["repeated_heads"]
-        repeated = notes["repeated_heads"]
-    if counts["not_scored"] > repeated:
+    # A global count explains a target omission only when it accounts for every
+    # possible omission, including those from outside the target scope.
+    if counts["not_scored"] and counts["export_repeated_heads"] != export_omissions:
         issues.add("measurement_gap")
     size = counts["residual_anchors"]
     auc = {name: math.fsum(totals) / size for name, totals in areas.items()} if size else None
@@ -244,10 +247,9 @@ def _control(entry, policy, obj):
         if row.get("source") in ("replay", "fixture", "simulation"):
             counts["excluded"] += 1
             continue
-        if row.get("source") != "live" or not positive(row.get("pr")):
+        if row.get("source") != "live":
             issues.add("unverified_origin")
             continue
-        pr = row["pr"]
         for key in SAFETY:
             if _count(row.get(key)):
                 if row[key]:
@@ -261,6 +263,10 @@ def _control(entry, policy, obj):
             and row["prior_checked"] < row["prior_required"]
         ):
             safety.add("prior_omitted")
+        if not positive(row.get("pr")):
+            issues.add("unverified_origin")
+            continue
+        pr = row["pr"]
         incomplete = (
             row.get("complete") is not True
             or type(row.get("repaired_and_rechecked")) is not bool

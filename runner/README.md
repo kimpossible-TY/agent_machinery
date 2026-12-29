@@ -163,9 +163,10 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 `experiment-manager assess --id ID --report FILE`은 지정한 JSON 보고서로 관측값을 계산합니다.
 
-- Finder 비교는 전임자가 확인된 `complete` 회차만 집계합니다. 현재 `synth_skipped` 회차는 비교에서 제외하며, 이후 완료 회차의 전임자가 될 수 있습니다. 미완료 기준 회차는 관측 건수에 포함하며 측정 가용성 판단에서는 제외합니다.
+- Finder 비교는 전임자가 확인된 현재 Shadow 버전의 `complete` 회차만 집계합니다. Shadow를 끈 회차나 이전 Shadow 버전의 `complete` 및 `synth_skipped` 회차도 전임자가 될 수 있습니다. 미완료 기준 회차는 관측 건수에 포함하며 측정 가용성 판단에서는 제외합니다.
+- Finder 내보내기의 반복 head 개수는 전체 보고서에 적용됩니다. 대상 회차의 전임자를 확인할 수 있고 반복 개수가 보고서 내 모든 완료된 `ranked` 회차의 비교 누락을 설명할 때만 반복으로 처리합니다. 그 외에는 `measurement_gap`을 기록합니다.
 - Decision Ops 아카이브의 `observation.metrics.cases_per_report`는 선택된 보고서 순서대로 사례 수를 제공합니다. 보고서가 미완료이거나 분모가 유효하지 않으면 해당 위치의 값은 `null`입니다. 보고서 간 사례가 겹칠 수 있어 합계는 제공하지 않습니다.
-- Review Control은 서로 다른 관측이 같은 PR에 기록된 경우 해당 PR을 유효 표본, 적용 범위, 지연 시간 집계에서 제외합니다. 각 관측에서 확인된 안전 신호는 유지합니다.
+- Review Control은 서로 다른 관측이 같은 PR에 기록된 경우 해당 PR을 유효 표본, 적용 범위, 지연 시간 집계에서 제외합니다. PR 번호가 없거나 유효하지 않은 실관측도 집계에서 제외합니다. 이러한 실관측에서 확인된 안전 신호는 유지합니다.
 - 정수 필드와 AUC 범위 검사, 보고서 지문 계산에는 입력 JSON의 정확한 십진값을 사용합니다.
 
 ## 운영 수명주기 관리

@@ -83,7 +83,7 @@ class Adapters(unittest.TestCase):
         for first, second, issue in (
             ([], self.row(2), "unverified_predecessor"),
             ([self.row(pr=1)], self.row(2), "unverified_predecessor"),
-            ([self.row(version="old")], self.row(2), "unverified_predecessor"),
+            ([self.row(status="incomplete")], self.row(2), "unverified_predecessor"),
             ([self.row(project_key="other")], self.row(2), "unverified_predecessor"),
             ([], self.row(2, version="old"), "no_current_measurement"),
             ([], self.row(2, plan_status=None), "missing_plans"),
@@ -190,25 +190,45 @@ class Adapters(unittest.TestCase):
         self.assertEqual(result["counts"]["transitions"], 1)
         self.assertTrue(result["target_reached"])
 
+    def test_current_comparison_can_use_a_predecessor_without_a_current_plan(self):
+        for status in ("complete", "synth_skipped"):
+            for version, plan in ((None, None), ("old", "baseline")):
+                with self.subTest(status=status, version=version):
+                    prior = self.row(status=status, version=version, plan_status=plan)
+                    result = self.report(prior, self.row(2))
+                    self.assertEqual(result["counts"]["transitions"], 1)
+                    self.assertEqual(result["counts"]["residual_anchors"], 3)
+                    self.assertEqual(result["metrics"]["residual_auc"], dict.fromkeys(ORDERS, 0.5))
+                    self.assertTrue(result["target_reached"])
+                    self.assertEqual(result["issues"], ["missing_plans"] if plan is None else [])
+
     def test_missing_comparison_check_predecessor_and_repeated_heads(self):
         no_prior = self.row(2, previous_id=None)
         del no_prior["comparison"]
-        result = self.report(self.row(), no_prior)
-        self.assertIn("unverified_predecessor", result["issues"])
-        self.assertIn("measurement_gap", result["issues"])
+        result = self.report(self.row(), no_prior, selection_notes={"repeated_heads": 1})
+        self.assertEqual(result["issues"], ["measurement_gap", "unverified_predecessor"])
         unexplained = self.row(2)
         del unexplained["comparison"]
         result = self.report(self.row(), unexplained)
         self.assertEqual(result["issues"], ["measurement_gap"])
-        result = self.report(
-            self.row(), unexplained, selection_notes={"repeated_heads": 1}
-        )
-        self.assertEqual(result["issues"], [])
-        bad_prior = unexplained
-        result = self.report(
-            self.row(version="old"), bad_prior, selection_notes={"repeated_heads": 1}
-        )
-        self.assertIn("unverified_predecessor", result["issues"])
+
+    def test_export_repeats_must_account_for_omissions_across_scopes(self):
+        target = self.row(2)
+        del target["comparison"]
+        for scope in ({"project_key": "other"}, {"pr": None}):
+            prior = self.row(3, previous_id=None, plan_status="baseline", **scope)
+            retry = self.row(4, **scope)
+            del prior["comparison"]
+            del retry["comparison"]
+            for repeated, issues in ((1, ["measurement_gap"]), (2, []), (3, ["measurement_gap"])):
+                with self.subTest(scope=scope, repeated=repeated):
+                    result = self.report(
+                        self.row(), target, prior, retry, selection_notes={"repeated_heads": repeated}
+                    )
+                    self.assertEqual(result["counts"]["unbound_rounds"], 2)
+                    self.assertEqual(result["counts"]["export_repeated_heads"], repeated)
+                    self.assertEqual(result["counts"]["not_scored"], 1)
+                    self.assertEqual(result["issues"], issues)
 
     def test_integral_report_numbers_are_normalized_consistently(self):
         row = self.row(1.0, id=1.0, pr=14.0)
