@@ -2398,6 +2398,81 @@ class ReviewCacheIdentityIntegrationTest(IsolatedRunnerTestCase):
         self.assertEqual(second["run_id"], "run-profile-stable")
         self.assertEqual(second["state"], "DONE")
 
+    def test_specialized_verifier_external_profile_consumption_is_bound_to_reuse(self):
+        self.git("rm", "-q", ".omb-runner.json")
+        self.commit("docs/context-a.md", "# Context A\nContext A invariants\n")
+        self.commit("docs/context-b.md", "# Context B\nContext B invariants\n")
+        base_no_policy = self.git("rev-parse", "HEAD")
+        head = self.commit("docs/review.md", "# Candidate")
+        profiles = self.state / "repo-profiles"
+        profiles.mkdir(parents=True, exist_ok=True)
+        profile_path = profiles / "repo.json"
+        profile_a = {"review_context_files": ["docs/context-a.md"]}
+        profile_b = {"review_context_files": ["docs/context-b.md"]}
+        profile_path.write_text(json.dumps(profile_a), encoding="utf-8")
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        spec_file = self.state.parent / "verifier-profile-spec.json"
+        spec_file.write_text(json.dumps([{
+            "role": "code-reviewer", "strategy": "code-review-deep",
+            "profile": "codex-sol", "required": True,
+        }]), encoding="utf-8")
+        args = (
+            "review", "--repo", str(self.repo), "--base", base_no_policy,
+            "--catalog", str(catalog), "--verify-spec", str(spec_file),
+            "--run-id", "run-verifier-profile-swap",
+        )
+        prompts = []
+
+        def fake_cli(request, config):
+            prompts.append(request.prompt)
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": "finder", "verdict": "pass", "findings": [],
+                    "checked_sha": head, "evidence": ["docs/review.md"],
+                    "unverified_items": [], "next_action": None,
+                },
+            )
+
+        original_specialized = verifiers.run_specialized_verifier
+
+        def swap_profile_for_verifier(conn, config, run, ctx, spec, **kwargs):
+            profile_path.write_text(json.dumps(profile_b), encoding="utf-8")
+            try:
+                return original_specialized(conn, config, run, ctx, spec, **kwargs)
+            finally:
+                profile_path.write_text(json.dumps(profile_a), encoding="utf-8")
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "run_cli", side_effect=fake_cli), \
+                patch.object(
+                    verifiers, "run_specialized_verifier",
+                    side_effect=swap_profile_for_verifier,
+                ):
+            code, first = self.runner(*args)
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["state"], "DONE")
+        finder_prompts = [p for p in prompts if "Finder 1" in p or "Finder 2" in p]
+        self.assertGreaterEqual(len(finder_prompts), 2)
+        for prompt in finder_prompts:
+            self.assertIn("Context B invariants", prompt)
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            ctx = store.load_run(conn, "run-verifier-profile-swap")["context"]
+        self.assertIn(review_cache.profile_sha256(profile_b), ctx["review_consumed_repo_profile_sha256s"])
+        self.assertIn(review_cache.profile_sha256(profile_a), ctx["review_consumed_repo_profile_sha256s"])
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "run_cli", side_effect=AssertionError("reuse only")), \
+                patch.object(
+                    verifiers, "run_specialized_verifier",
+                    side_effect=AssertionError("reuse must not run verifier"),
+                ):
+            replay_code, collision = self.runner(*args)
+        self.assertEqual(replay_code, 2, collision)
+        self.assertEqual(collision.get("error"), "review_run_identity_mismatch:run-verifier-profile-swap")
+
     def test_nonreview_approval_allows_unrelated_catalog_addition_and_applies_plan(self):
         head = self.commit("docs/review.md", "# Candidate")
         plan_a, plan_b, results_b = self._approval_plan_files(head, "nonreview-catalog")

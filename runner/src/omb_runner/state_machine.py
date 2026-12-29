@@ -2279,18 +2279,28 @@ def _policy_snapshot(repo: str, head: str) -> str | None:
         return None
 
 
+_VERIFIER_PROFILE_TRACK_KEY = "_track_verifier_profile_consumption"
+
+
+@contextmanager
+def _track_verifier_profile_consumption(ctx: dict):
+    """Record profiles consumed by verifiers through the shared loader wrapper."""
+    had_key = _VERIFIER_PROFILE_TRACK_KEY in ctx
+    previous = ctx.get(_VERIFIER_PROFILE_TRACK_KEY)
+    ctx[_VERIFIER_PROFILE_TRACK_KEY] = True
+    try:
+        yield
+    finally:
+        if had_key:
+            ctx[_VERIFIER_PROFILE_TRACK_KEY] = previous
+        else:
+            ctx.pop(_VERIFIER_PROFILE_TRACK_KEY, None)
+
+
 def _record_consumed_repo_profile(ctx: dict, profile: dict | None) -> str | None:
-    digest = review_cache.profile_sha256(profile)
-    consumed = ctx.get("review_consumed_repo_profile_sha256s")
-    if not isinstance(consumed, list):
-        consumed = []
-    else:
-        consumed = list(consumed)
-    if not any(item == digest and (item is digest or type(item) is type(digest)) for item in consumed):
-        consumed.append(digest)
-    ctx["review_consumed_repo_profile_sha256s"] = consumed
-    ctx["review_verified_repo_profile_sha256"] = digest
-    return digest
+    return review_cache.record_consumed_profile_sha256(
+        ctx, review_cache.profile_sha256(profile),
+    )
 
 
 def _acceptance_plan_fingerprint(config, run, ctx, profile=None):
@@ -3056,12 +3066,13 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             assignments.append((spec, cand, attempt_num))
 
         max_workers = max(1, min(config.max_parallel_verifiers, len(assignments)))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [
-                pool.submit(_run_verifier_once, config, run, ctx, spec, cand, attempt_num, now_fn)
-                for spec, cand, attempt_num in assignments
-            ]
-            outcomes = [fut.result() for fut in futures]
+        with _track_verifier_profile_consumption(ctx):
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    pool.submit(_run_verifier_once, config, run, ctx, spec, cand, attempt_num, now_fn)
+                    for spec, cand, attempt_num in assignments
+                ]
+                outcomes = [fut.result() for fut in futures]
 
         attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, outcomes)
         bind_work_item_evidence()
@@ -3156,9 +3167,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return spec_item, local_ctx, recs, okind, preason
 
             max_workers = max(1, min(3, config.max_parallel_verifiers, len(parallel_specialized)))
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = [pool.submit(_run_spec_isolated, s) for s in parallel_specialized]
-                par_results = [fut.result() for fut in futs]
+            with _track_verifier_profile_consumption(ctx):
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futs = [pool.submit(_run_spec_isolated, s) for s in parallel_specialized]
+                    par_results = [fut.result() for fut in futs]
 
             attempt_records: list[store.AttemptRecord] = []
             results_map = dict(ctx.get("verification_results") or {})
@@ -3172,6 +3184,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             for spec_item, local_ctx, recs, okind, _preason in par_results:
                 role = spec_item["role"]
                 attempt_records.extend(recs)
+                for digest in review_cache.consumed_profile_sha256s(local_ctx):
+                    review_cache.record_consumed_profile_sha256(ctx, digest)
                 if role in (local_ctx.get("verification_results") or {}):
                     results_map[role] = local_ctx["verification_results"][role]
                 if role in (local_ctx.get("verifier_substeps") or {}):
@@ -3288,16 +3302,17 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         try:
             if res_keys:
                 config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
-            attempt_records, outcome_kind, pause_reason = verifiers.run_specialized_verifier(
-                conn,
-                config,
-                run,
-                ctx,
-                spec,
-                pick_candidate_fn=_pick_verifier_candidate,
-                next_attempt_fn=store.next_attempt_number,
-                now_fn=now_fn,
-            )
+            with _track_verifier_profile_consumption(ctx):
+                attempt_records, outcome_kind, pause_reason = verifiers.run_specialized_verifier(
+                    conn,
+                    config,
+                    run,
+                    ctx,
+                    spec,
+                    pick_candidate_fn=_pick_verifier_candidate,
+                    next_attempt_fn=store.next_attempt_number,
+                    now_fn=now_fn,
+                )
         finally:
             if res_keys:
                 store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
@@ -3430,7 +3445,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     try:
         if res_keys:
             config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
-        outcome = _run_verifier_once(config, run, ctx, spec, cand, attempt_num, now_fn)
+        with _track_verifier_profile_consumption(ctx):
+            outcome = _run_verifier_once(config, run, ctx, spec, cand, attempt_num, now_fn)
     finally:
         if res_keys:
             store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])

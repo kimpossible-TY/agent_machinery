@@ -306,6 +306,17 @@ def _verified_catalog_sha256(ctx: dict) -> str | None:
     return None
 
 
+def record_consumed_profile_sha256(context: dict, digest: str | None) -> str | None:
+    """Bind one actually consumed repository-profile digest into run evidence."""
+    consumed = context.get("review_consumed_repo_profile_sha256s")
+    consumed = list(consumed) if isinstance(consumed, list) else []
+    if not any(item == digest and type(item) is type(digest) for item in consumed):
+        consumed.append(digest)
+    context["review_consumed_repo_profile_sha256s"] = consumed
+    context["review_verified_repo_profile_sha256"] = digest
+    return digest
+
+
 def consumed_profile_sha256s(ctx: dict) -> list:
     """Return the repository-profile digests actually consumed by a run."""
     hashes: list = []

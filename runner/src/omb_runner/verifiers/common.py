@@ -11,13 +11,42 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from ..adapters import CliRequest
 from ..capacity import workload
 from ..config import RunnerConfig
+from .. import repo_profile
+from .. import review_cache
 from .. import store
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
+
+_VERIFIER_PROFILE_TRACK_KEY = "_track_verifier_profile_consumption"
+_PROFILE_TRACKER_INSTALLED_ATTR = "_omb_profile_consumption_tracker"
+_PROFILE_TRACK_LOCK = threading.Lock()
+
+
+def _install_profile_consumption_tracker() -> None:
+    current = repo_profile.load_run_profile
+    if getattr(current, _PROFILE_TRACKER_INSTALLED_ATTR, False):
+        return
+    original = current
+
+    def tracked_load_run_profile(config, repo, context):
+        profile = original(config, repo, context)
+        if isinstance(context, dict) and context.get(_VERIFIER_PROFILE_TRACK_KEY):
+            digest = review_cache.profile_sha256(profile)
+            with _PROFILE_TRACK_LOCK:
+                review_cache.record_consumed_profile_sha256(context, digest)
+        return profile
+
+    setattr(tracked_load_run_profile, _PROFILE_TRACKER_INSTALLED_ATTR, True)
+    setattr(tracked_load_run_profile, "__wrapped__", original)
+    repo_profile.load_run_profile = tracked_load_run_profile
+
+
+_install_profile_consumption_tracker()
 
 def _pkg():
     return sys.modules[__package__]
