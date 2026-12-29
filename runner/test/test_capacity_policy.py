@@ -20,8 +20,8 @@ class SharedCapacity(IsolatedRunnerTestCase):
 
     def add(self, job, group="g", kind="verifier", active=0, generation=0):
         self.db.execute("INSERT OR IGNORE INTO quota(bucket,ceiling) VALUES (?,4)", (group,))
-        return self.db.execute("""INSERT INTO tickets(pid,owner,job,kind,bucket,active,generation,requested,reserved)
-            VALUES (?,?,?,?,?,?,?,100,?)""", (os.getpid(), "boot", job, kind, group, active,
+        return self.db.execute("""INSERT INTO tickets(pid,owner,job,kind,bucket,active,generation,requested,started,reserved)
+            VALUES (?,?,?,?,?,?,?,100,100,?)""", (os.getpid(), "boot", job, kind, group, active,
                                              generation, active * 1536)).lastrowid
 
     def pick(self, free=25000, now=101, runs=False):
@@ -46,6 +46,16 @@ class SharedCapacity(IsolatedRunnerTestCase):
         for job in ("c", "d", "e"):
             self.add(job, active=1)
         self.assertIsNone(self.pick())
+
+    def test_retry_lanes_share_worker_and_verifier_peaks(self):
+        for original, retry in [("implement", "fix"), ("review", "reverify"), ("verifier", "merge")]:
+            key = self.add("a", kind=original, active=1)
+            capacity.finish(self.db, key, None, self.config, 110, 4000)
+            self.add("b", kind=retry)
+            self.assertIsNone(self.pick(free=7000))
+            self.assertEqual(self.pick()[1], 4800)
+            self.db.execute("DELETE FROM tickets")
+            self.db.execute("DELETE FROM peaks")
 
     def test_run_limit_and_peak_budget(self):
         key = self.add("a", active=1)
@@ -94,6 +104,23 @@ class SharedCapacity(IsolatedRunnerTestCase):
             self.addCleanup(db.close)
             self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
 
+    def test_reviews_ahead_of_new_runs_until_age_limit(self):
+        new = self.add("a", "implement", "run")
+        review = self.add("b", "merge", "run")
+        self.assertEqual(self.pick(runs=True)[0], review)
+        self.assertEqual(self.pick(runs=True, now=160)[0], new)
+
+    def test_model_shares_decay_and_lend_idle_slots(self):
+        for kind in ("review", "implement"):
+            ticket = self.add("x", kind=kind, active=1)
+            capacity.finish(self.db, ticket, None, self.config, 110, 0)
+        self.assertEqual(capacity.usage(self.db, 410)["review"], 5)
+        coding = self.add("a", kind="implement")
+        self.assertEqual(self.pick(now=111)[0], coding)
+        review = self.add("b", kind="review")
+        self.assertEqual(self.pick(now=111)[0], review)
+        self.assertEqual(self.pick(now=161)[0], coding)
+
     def test_run_admission_leaves_model_headroom(self):
         key = self.add("job", kind="run")
         self.assertIsNone(self.pick(5119, runs=True))
@@ -131,6 +158,18 @@ with capacity.admit(RunnerConfig(), "child", "worker", "g"):
             with capacity.transaction(db):
                 capacity.select_ticket(db, RunnerConfig(), 20000, 1, False)
             self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
+
+
+class WorkloadPolicy(IsolatedRunnerTestCase):
+    def test_classification(self):
+        run = {"context": {}}
+        self.assertEqual(capacity.workload(run, coding=True), "implement")
+        self.assertEqual(capacity.workload(run), "review")
+        run["context"]["merge_candidate"] = {"sha": "x"}
+        self.assertEqual(capacity.workload(run), "merge")
+        run["retry_count"] = 1
+        self.assertEqual(capacity.workload(run, coding=True), "fix")
+        self.assertEqual(capacity.workload(run), "reverify")
 
 
 class CapacityRecovery(IsolatedRunnerTestCase):
@@ -461,3 +500,67 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                 result = state_machine.resume_run(db, cfg, "r", now_fn=lambda: clock[0])
             self.assertEqual(result["state"], "DONE")
             self.assertEqual(db.execute("SELECT count(*) FROM resource_leases").fetchone()[0], 0)
+
+    def test_quota_checkpoint_accepts_partial_work_but_rejects_later_edits(self):
+        from contextlib import closing
+        import subprocess
+        from omb_runner import state_machine, store
+        with tempfile.TemporaryDirectory() as home, closing(store.connect(Path(home) / "run.db")) as db:
+            root = Path(home) / "repo"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Fixture",
+                    "-c", "user.email=test@example.invalid", *args], cwd=root, text=True).strip()
+            git("init", "-q")
+            git("commit", "-qm", "base", "--allow-empty")
+            base = git("rev-parse", "HEAD")
+            cfg = RunnerConfig(state_dir=Path(home) / "state")
+            path = root / "a"
+            path.write_text("new commit")
+            git("add", "a")
+            git("commit", "-qm", "partial")
+            path.write_text("index")
+            git("add", "a")
+            path.write_text("worktree")
+            extra = root / "new"
+            extra.write_text("untracked")
+            candidates = [{"id": "worker", "executor": "codex", "model": "fixture",
+                           "environment": "local", "quota_group": "fixture"}]
+            ctx = {"task_snapshot": {"write_paths": ["a"], "resources": [], "goal": "test",
+                                     "verification": [], "acceptance": ["ok"]},
+                   "selector_input": {}, "catalog_path": "fixture", "candidates": candidates}
+            run = store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=str(root),
+                                   base_sha=base, context=ctx, authorized=True)
+            with patch.dict(os.environ, OMB_VM_CAPACITY="1"):
+                state_machine._checkpoint_worker(run, ctx)
+            self.assertNotEqual(ctx["coding_checkpoint"]["head"], base)
+            for state in ["PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "PAUSED_QUOTA"]:
+                store.commit_step(db, "r", next_state=state, reason="fixture", context=ctx)
+            with patch.object(state_machine, "drive") as drive:
+                for file in (path, extra):
+                    saved = file.read_text()
+                    file.write_text("later edits")
+                    with self.assertRaises(state_machine.RunnerError):
+                        state_machine.resume_run(db, cfg, "r")
+                    file.write_text(saved)
+                drive.assert_not_called()
+                state_machine.resume_run(db, cfg, "r")
+                drive.assert_called_once()
+            self.assertEqual(store.load_run(db, "r")["state"], "EXECUTING")
+
+            # A failed admission must not consume the saved checkpoint before a retry.
+            from contextlib import nullcontext
+            import time
+            with patch.dict(os.environ, OMB_VM_CAPACITY="1"), \
+                    patch.object(state_machine.integrations, "check_candidates",
+                                 return_value=(0, {"candidates": candidates}, "")), \
+                    patch.object(capacity, "admit", return_value=nullcontext(SimpleNamespace(expired=True))) as admit, \
+                    patch.object(cli_runner, "_run_admitted_cli") as launch:
+                retry = state_machine._handle_executing(db, cfg, store.load_run(db, "r"), time.time)
+                self.assertEqual(retry["state"], "EXECUTING")
+                self.assertEqual(retry["context"]["transient_retries"], {"worker": 1})
+                path.write_text("changed between attempts")
+                result = state_machine._handle_executing(db, cfg, store.load_run(db, "r"), time.time)
+                self.assertEqual(result["state"], "BLOCKED")
+                admit.assert_called_once()
+                launch.assert_not_called()

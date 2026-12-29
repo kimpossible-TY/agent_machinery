@@ -1483,6 +1483,42 @@ def _is_zero_output_timeout(res) -> bool:
     )
 
 
+def _coding_checkpoint(repo):
+    """Bind a quota pause to the actual commit, index and working tree."""
+    root = Path(repo)
+    if root.is_symlink():
+        return None
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", repo, *args],
+            env=repo_profile.clean_git_env(), timeout=30,
+        )
+
+    try:
+        head = git("rev-parse", "HEAD").strip().decode("ascii")
+        index = hashlib.sha256(git("ls-files", "--stage", "-z")).hexdigest()
+        modes = hashlib.sha256()
+        for raw in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+            if raw:
+                mode = (root / os.fsdecode(raw)).lstat().st_mode
+                modes.update(raw + b"\0" + str(mode).encode("ascii") + b"\0")
+        tree = _policy_snapshot(repo, head)
+        if tree is None or git("rev-parse", "HEAD").strip().decode("ascii") != head:
+            return None
+        return {"head": head, "index": index, "worktree": tree, "modes": modes.hexdigest()}
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _checkpoint_worker(run, ctx):
+    # Repeated admission delays must never adopt edits made while we waited.
+    if "coding_checkpoint" in ctx:
+        return
+    if os.environ.get("OMB_VM_CAPACITY") == "1" and not ctx.get("review_only"):
+        ctx["coding_checkpoint"] = _coding_checkpoint(run["repo_root"])
+
+
 def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -1490,6 +1526,12 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     task = ctx["task_snapshot"]
     rdir = _run_dir(config, run_id)
 
+    saved = None
+    if "coding_checkpoint" in ctx:
+        saved = ctx["coding_checkpoint"]
+        if not saved or saved != _coding_checkpoint(run["repo_root"]):
+            return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                     reason="coding_checkout_changed_during_quota_pause", context=ctx, now=now)
     packet_path = rdir / "dispatch-candidates.json"
     dispatch_task = {**ctx["selector_input"], "verification": task["verification"]}
     dispatch_assessment = dict(ctx.get("assessment", {}))
@@ -1514,6 +1556,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if cand is None:
         resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > now]
         if resets:
+            _checkpoint_worker(run, ctx)
             return store.commit_step(
                 conn,
                 run_id,
@@ -1555,15 +1598,24 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         fresh_session_retry=resume_sid is None,
     )
     started_at = now
+
     def renew_leases(duration):
+        if saved and saved != _coding_checkpoint(run["repo_root"]):
+            return False
         keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
         return store.renew_run_leases(
             conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
         )
 
+    def worker_started():
+        # Only a launched worker may change the baseline for the next pause.
+        ctx.pop("coding_checkpoint", None)
+
     res = run_cli(
         CliRequest(
             run_id=run_id,
+            workload=capacity.workload(run, coding=True),
+            on_spawn=worker_started if saved else None,
             step_name="exec",
             renew_leases=renew_leases if os.environ.get("OMB_VM_CAPACITY") == "1" else None,
             repo_root=run["repo_root"],
@@ -1661,6 +1713,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 attempt_record=attempt_rec,
                 now=finished_at,
             )
+        _checkpoint_worker(run, ctx)
         return store.commit_step(
             conn,
             run_id,
@@ -1933,6 +1986,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
     rdir = _run_dir(config, run["run_id"])
     res = run_cli(
         CliRequest(
+            workload=capacity.workload(run),
             run_id=run["run_id"],
             step_name=f"verify:{role}",
             repo_root=run["repo_root"],
@@ -3473,7 +3527,8 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
 
 def _drive_admitted(conn, config, run, pid, vm, now_fn):
     run_id = run["run_id"]
-    with capacity.admit(config, run_id) as slot, (
+    lane = capacity.workload(run, coding=not run["context"].get("review_only"))
+    with capacity.admit(config, run_id, group=lane) as slot, (
         nullcontext() if slot.expired else _acquire_run_slot_lock(config, slot)
     ):
         if slot.expired:
@@ -3528,6 +3583,10 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         if run["resume_after"] is not None and now < run["resume_after"]:
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
+        if "coding_checkpoint" in ctx:
+            saved = ctx["coding_checkpoint"]
+            if not saved or saved != _coding_checkpoint(run["repo_root"]):
+                raise RunnerError("coding_checkout_changed_during_quota_pause")
         if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
             ctx["paused_from_state"] = None
             store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
@@ -3718,6 +3777,7 @@ def build_summary(conn, run_id: str) -> dict:
         } if last_attempt else None,
         "worker_result": worker_out,
         **({"verification_plan": ctx["verification_plan"]} if "verification_plan" in ctx else {}),
+        **({"coding_checkpoint": ctx["coding_checkpoint"]} if "coding_checkpoint" in ctx else {}),
         **({"merge_candidate": ctx["merge_candidate"]} if "merge_candidate" in ctx else {}),
         **({"verifier_selections": ctx["verifier_selections"]} if ctx.get("verifier_selections") else {}),
         "verification_results": ctx.get("verification_results") or {},

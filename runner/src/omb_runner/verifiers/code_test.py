@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from ..adapters import CliRequest
+from ..capacity import workload
 from ..config import RunnerConfig
 from .. import store
 from .common import (
@@ -75,6 +76,7 @@ def _run_isolated_tester_cli(
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run["run_id"],
             step_name=step_name,
             repo_root=str(worktree_dir),

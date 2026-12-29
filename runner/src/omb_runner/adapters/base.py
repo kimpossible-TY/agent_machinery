@@ -28,7 +28,9 @@ class CliRequest:
     egm_checked_sha: str | None = None
     egm_observe_after_sec: int | None = None
     egm_required_jobs: tuple[str, ...] = ()
+    workload: str | None = None
     renew_leases: Callable[[int], bool] | None = None
+    on_spawn: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)

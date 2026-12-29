@@ -465,12 +465,13 @@ def _lease_lost():
 
 
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
+    kind = getattr(req, "workload", None) or req.result_kind
     if req.result_kind == "verifier" and config.verifier_lease_guard:
         req = replace(req, renew_leases=config.verifier_lease_guard)
     renew = getattr(req, "renew_leases", None)
     if renew and not renew(capacity.WAIT_SECONDS + req.timeout_sec + 60):
         return _lease_lost()
-    with capacity.admit(config, req.run_id, req.result_kind, req.quota_group) as slot:
+    with capacity.admit(config, req.run_id, kind, req.quota_group) as slot:
         if slot.expired:
             return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
         if slot.cooldown:
@@ -580,6 +581,8 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 )
 
             try:
+                if req.on_spawn:
+                    req.on_spawn()
                 started = time.monotonic()
                 deadline = started + req.timeout_sec
                 kill_reason = None
