@@ -1211,6 +1211,29 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertFalse((self.repo / "scope").exists())
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
 
+    def test_directory_write_scope_verifies_new_files_when_a_file_becomes_a_directory(self):
+        original = self.repo / "scope" / "entry"
+        original.parent.mkdir()
+        original.write_text("old file\n")
+        self.git("add", "scope")
+        self.git("commit", "-qm", "Seed file in scope")
+
+        def coder(request, config):
+            original.unlink()
+            original.mkdir()
+            (original / "new.py").write_text("# replacement\n")
+            self.git("add", "scope")
+            self.git("commit", "-qm", "Replace file with a package")
+            return self.worker_result(["scope/entry", "scope/entry/new.py"], self.git("rev-parse", "HEAD"))
+
+        rc, result = self.start_worker(
+            coder, [CHECK], "--spot-checks", "normal", "--max-retries", "0", write_paths=["scope"],
+        )
+        self.assertEqual(rc, 0, result)
+        files = result["gate_summary"]["checks"]["verify_files"]["result"]["files"]
+        self.assertEqual([file["path"] for file in files], ["scope/entry/new.py"])
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
     def test_directory_write_path_expands_preview_commit_instruction_and_verify_files(self):
         from omb_runner.adapters import CliResult
         from test_state_machine import _seed_readiness

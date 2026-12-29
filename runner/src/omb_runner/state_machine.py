@@ -342,11 +342,13 @@ def _resolve_verify_files_paths(
             info = _git_ls_tree_entry(repo_root, verify_rev, p)
         except (OSError, subprocess.SubprocessError) as exc:
             return [], str(exc)[:300]
-        if info.split(b" ", 1)[0] in (b"100644", b"100755"):
-            seen.add(p)
-            resolved.append(p)
-        elif (root / p).exists() or (root / p).is_symlink():
-            # Keep untracked, symlink, or non-regular entries so verify-files rejects them.
+        mode = info.split(b" ", 1)[0]
+        path = root / p
+        if mode == b"040000" and not path.is_symlink() and path.is_dir():
+            # A file replaced by a directory appears in the diff alongside its new files.
+            continue
+        if mode in (b"100644", b"100755") or path.exists() or path.is_symlink():
+            # Keep unexpected entries so verify-files rejects them.
             seen.add(p)
             resolved.append(p)
     return resolved, None
