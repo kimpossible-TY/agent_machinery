@@ -1971,6 +1971,154 @@ class GuiPlanSourceLifecycleRegressionTests(unittest.TestCase):
                 finally:
                     fixture["conn"].close()
 
+    def test_mutable_source_after_approved_skip_selection_blocks_before_foreground(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = _FakeGuiRunner()
+            fixture = _bound_approval_fixture(
+                root, runner, run_id="r-approved-skip-mutate")
+            try:
+                approved = self._approve_bound(fixture)
+                ctx = dict(approved["context"])
+                record = ctx["gui_background_handoffs"]["gui-background"]
+                record["deferred_cases"] = []
+                record["failed"] = False
+                record.setdefault("passed_cases", {})["c2"] = {
+                    "id": "c2", "status": "passed"}
+                ctx["gui_deferred_cases"] = []
+                store.commit_step(
+                    fixture["conn"], fixture["run_id"], next_state="VERIFYING",
+                    reason="fixture_clear_deferred", context=ctx,
+                    current_sha=approved["current_sha"], now=1000)
+                run = store.load_run(fixture["conn"], fixture["run_id"])
+                ctx = run["context"]
+                selections = []
+                original_skip = gui_mod.skip_live_after_background
+
+                def select_then_mutate(*args, **kwargs):
+                    value = original_skip(*args, **kwargs)
+                    selections.append(value)
+                    if value:
+                        _design_plan(fixture["plan"], ["c1", "c2", "c3"])
+                    return value
+
+                self._pass_all(runner)
+                calls_before = len(runner.calls)
+                with patch.object(
+                        gui_mod, "skip_live_after_background",
+                        side_effect=select_then_mutate):
+                    _, outcome, _ = _exercise_gui_verify_db(
+                        root, fixture["conn"], fixture["cfg"], run, ctx,
+                        fixture["live_spec"], runner)
+                self.assertEqual(outcome, "done")
+                self.assertEqual(selections, [True])
+                result = ctx["verification_results"]["gui-live"]
+                self.assertEqual(result["verdict"], "blocked")
+                self.assertEqual(len(runner.calls), calls_before)
+            finally:
+                fixture["conn"].close()
+
+    def test_mutable_source_during_approved_live_never_records_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = _FakeGuiRunner()
+            fixture = _bound_approval_fixture(
+                root, runner, run_id="r-approved-result-mutate")
+            try:
+                approved = self._approve_bound(fixture)
+                ctx = approved["context"]
+
+                def mutate_then_pass(role, plan_data, contracts, shot):
+                    _design_plan(fixture["plan"], ["c1", "c2", "c3"])
+                    return (
+                        [_passed_row(plan_data, contracts, case["id"], shot)
+                         for case in plan_data["cases"]
+                         if case["id"] in contracts],
+                        "pass",
+                    )
+
+                runner.enqueue(mutate_then_pass)
+                calls_before = len(runner.calls)
+                _, outcome, _ = _exercise_gui_verify_db(
+                    root, fixture["conn"], fixture["cfg"], fixture["run"],
+                    ctx, fixture["live_spec"], runner)
+                self.assertEqual(outcome, "done")
+                self.assertEqual(len(runner.calls), calls_before + 1)
+                result = ctx["verification_results"]["gui-live"]
+                self.assertEqual(result["verdict"], "blocked")
+            finally:
+                fixture["conn"].close()
+
+    def test_failed_fix_loop_binding_marker_blocks_gui_external_and_gating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = _FakeGuiRunner()
+            fixture = _bound_approval_fixture(
+                root, runner, run_id="r-fix-marker-callers")
+            try:
+                self._approve_bound(fixture)
+                bound = Path(fixture["handoff"]["acceptance_plan_path"])
+                data = json.loads(bound.read_text(encoding="utf-8"))
+                data["cases"] = data["cases"][:1]
+                bound.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                after_fix = self._to_fix_loop(fixture)
+                ctx = after_fix["context"]
+                self.assertTrue(ctx.get("gui_approved_plan_origin_failed"))
+                results_path = root / "external-results.json"
+                results_path.write_text(
+                    json.dumps({"revision": after_fix["current_sha"]}),
+                    encoding="utf-8")
+                ctx["acceptance_results_path"] = str(results_path)
+                ctx["gui_results_submitted"] = True
+                with patch.object(
+                        verifiers.integrations, "acceptance_check",
+                        return_value=(0, {"status": "ok", "result": {}}, "")) as ac:
+                    _, outcome, _ = verifiers.run_specialized_verifier(
+                        None, fixture["cfg"], after_fix, ctx,
+                        {"role": "gui-external", "strategy": "gui-external",
+                         "required": True},
+                        pick_candidate_fn=None, next_attempt_fn=None,
+                        now_fn=lambda: 1000)
+                    self.assertEqual(outcome, "done")
+                    self.assertEqual(
+                        ctx["verification_results"]["gui-external"]["verdict"],
+                        "blocked")
+                    ac.assert_not_called()
+
+                    gate_run = dict(
+                        after_fix, context=ctx,
+                        task_snapshot={"write_paths": [], "verification": []})
+                    gate_ctx = gate_run["context"]
+                    gate_ctx["task_snapshot"] = gate_run["task_snapshot"]
+                    with (
+                        patch.object(
+                            state_machine.integrations, "repo_status",
+                            return_value=(
+                                0, {"status": "ok", "result": {
+                                    "head": gate_run["current_sha"],
+                                    "dirty": False, "changes": []}}, "")),
+                        patch.object(
+                            state_machine, "_run_plan_commands",
+                            return_value=([], [])),
+                        patch.object(
+                            repo_profile, "load_run_profile", return_value={}),
+                        patch.object(
+                            state_machine, "_policy_paths", return_value=set()),
+                    ):
+                        gated = state_machine._handle_gating(
+                            fixture["conn"], fixture["cfg"], gate_run,
+                            lambda: 1000)
+                    gate_summary = gated["context"]["gate_summary"]
+                    failure = next(
+                        entry for entry in gate_summary["failures"]
+                        if entry.get("gate") == "acceptance_check")
+                    self.assertEqual(
+                        failure["reason"], "gui_approved_plan_identity_invalid")
+                    self.assertFalse(gate_summary["passed"])
+                    ac.assert_not_called()
+            finally:
+                fixture["conn"].close()
+
     def test_fix_loop_fails_closed_on_altered_or_missing_approved_binding(self):
         mutations = (
             ("bound_altered", lambda f: Path(

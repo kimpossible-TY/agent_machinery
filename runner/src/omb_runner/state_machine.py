@@ -2717,13 +2717,18 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 _gui_cfg = (_profile or {}).get("gui_test") \
                     if isinstance((_profile or {}).get("gui_test"), dict) else {}
                 skip_live = verifiers.skip_live_after_background(
-                    ctx, spec, repo_root=Path(run["repo_root"]), gui_cfg=_gui_cfg)
+                    ctx, spec, repo_root=Path(run["repo_root"]), gui_cfg=_gui_cfg,
+                    current_sha=run["current_sha"])
+        approved_plan_error = verifiers.gui._validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=run["current_sha"])
         needs_lease = not (
             spec.get("strategy") == "gui-live"
             and (
                 not ctx.get("live_gui_authorized")
                 or bool(ctx.get("gui_background_failed"))
                 or skip_live
+                or approved_plan_error
             )
         )
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
@@ -3116,7 +3121,24 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     gate_checks["verification"] = verify_results
 
     # 4. Run acceptance-check if acceptance plan is attached
-    if ctx.get("acceptance_plan_path"):
+    approved_plan_error = verifiers.gui._validate_approved_plan_origin(
+        ctx, approval_path=ctx.get("acceptance_plan_path"),
+        current_sha=cur_sha)
+    if approved_plan_error:
+        gate_checks["acceptance_check"] = {
+            "error": f"gui_approved_plan_identity_invalid:{approved_plan_error}",
+        }
+        failures.append({
+            "gate": "acceptance_check",
+            "reason": "gui_approved_plan_identity_invalid",
+            "detail": approved_plan_error,
+        })
+    elif ctx.get("acceptance_plan_path"):
+        rc_ac, ac_out, err_ac = integrations.acceptance_check(
+            config,
+            ctx["acceptance_plan_path"],
+            ctx.get("acceptance_results_path"),
+        )
         approved_plan_error = verifiers.gui._validate_approved_plan_origin(
             ctx, approval_path=ctx.get("acceptance_plan_path"),
             current_sha=cur_sha)
@@ -3130,11 +3152,6 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 "detail": approved_plan_error,
             })
         else:
-            rc_ac, ac_out, err_ac = integrations.acceptance_check(
-                config,
-                ctx["acceptance_plan_path"],
-                ctx.get("acceptance_results_path"),
-            )
             gate_checks["acceptance_check"] = ac_out or {"error": err_ac[:300]}
             if rc_ac != 0:
                 failures.append({"gate": "acceptance_check", "reason": "acceptance_check_failed"})
@@ -3376,7 +3393,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
-    verifiers.gui.restore_fix_loop_plan_source(ctx)
+    verifiers.gui.restore_fix_loop_plan_source(
+        ctx, current_sha=run.get("current_sha"))
     ctx["active_candidate_idx"] = 0
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)

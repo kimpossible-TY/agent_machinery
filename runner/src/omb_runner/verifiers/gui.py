@@ -57,7 +57,21 @@ def _run_gui_external(
             rev_ok = isinstance(ar_data, dict) and ar_data.get("revision") == run["current_sha"]
         except ValueError:
             rev_ok = False
+        approved_plan_error = _validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=run["current_sha"])
+        if approved_plan_error:
+            return _pkg()._blocked_plan_result(
+                ctx, role, run,
+                [f"gui_approved_plan_identity_invalid:{approved_plan_error}"])
         rc_ac, ac_out, _ = _pkg().integrations.acceptance_check(config, ap, ar)
+        approved_plan_error = _validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=run["current_sha"])
+        if approved_plan_error:
+            return _pkg()._blocked_plan_result(
+                ctx, role, run,
+                [f"gui_approved_plan_identity_invalid:{approved_plan_error}"])
         if rc_ac == 0 and rev_ok:
             results = dict(ctx.get("verification_results") or {})
             results[role] = {
@@ -908,6 +922,10 @@ def reuse_background_cases(
     if not (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
             and not (ctx.get("merge_candidate") and spec.get("required", True))):
         return False
+    if _validate_approved_plan_origin(
+            ctx, approval_path=(ctx or {}).get("acceptance_plan_path"),
+            current_sha=current_sha):
+        return False
     view = _live_handoff_view(
         ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
         current_sha=current_sha)
@@ -1150,10 +1168,21 @@ def record_approved_plan_path(ctx, approval_path, *, current_sha):
 
 
 def _validate_approved_plan_origin(ctx, *, approval_path, current_sha):
-    """Revalidate a recorded approval before any GUI plan use or live resume."""
-    origin = (ctx or {}).get(_APPROVED_PLAN_ORIGIN_KEY)
-    if not isinstance(origin, dict):
+    """Single fail-closed decision for approved GUI plan evidence.
+
+    Considers both an earlier FIX_LOOP failure marker and the current approved
+    bound-origin marker. Returns None only when no approved bound evidence is
+    recorded (explicit plans and supported legacy states).
+    """
+    ctx = ctx or {}
+    if _APPROVED_PLAN_ORIGIN_FAILED_KEY in ctx:
+        failed = ctx.get(_APPROVED_PLAN_ORIGIN_FAILED_KEY)
+        return failed if _nonempty_str(failed) else "invalid_bound_plan_identity"
+    if _APPROVED_PLAN_ORIGIN_KEY not in ctx:
         return None
+    origin = ctx.get(_APPROVED_PLAN_ORIGIN_KEY)
+    if not isinstance(origin, dict):
+        return "invalid_bound_plan_identity"
     if origin.get("status") != "bound":
         reason = origin.get("reason")
         return reason if _nonempty_str(reason) else "invalid_bound_plan_identity"
@@ -1190,51 +1219,39 @@ def _validate_approved_plan_origin(ctx, *, approval_path, current_sha):
     return None
 
 
-def restore_fix_loop_plan_source(ctx):
+def restore_fix_loop_plan_source(ctx, current_sha=None):
     """Restore the original plan source for a bound handoff approved as-is.
 
     Explicitly supplied plans are untouched. Invalid/altered handoff bindings
     leave a fail-closed marker instead of silently reusing an approved copy.
     """
-    origin = ctx.pop(_APPROVED_PLAN_ORIGIN_KEY, None)
-    if not isinstance(origin, dict):
+    if _APPROVED_PLAN_ORIGIN_KEY not in ctx:
         return
-    if origin.get("status") == "bound":
+    origin = ctx.get(_APPROVED_PLAN_ORIGIN_KEY)
+    check_sha = current_sha
+    if (
+        not _nonempty_str(check_sha)
+        and isinstance(origin, dict)
+        and origin.get("status") == "bound"
+    ):
+        check_sha = origin.get("bound_sha")
+    reason = _validate_approved_plan_origin(
+        ctx, approval_path=ctx.get("acceptance_plan_path"),
+        current_sha=check_sha)
+    origin = ctx.pop(_APPROVED_PLAN_ORIGIN_KEY, None)
+    if isinstance(origin, dict) and origin.get("status") == "bound":
         source = origin.get("source")
-        bound_path = origin.get("bound_path")
-        bound_digest = origin.get("bound_digest")
-        source_digest = origin.get("source_digest")
-        bound_sha = origin.get("bound_sha")
-        approved_path = ctx.get("acceptance_plan_path")
-        if (
-            _nonempty_str(source)
-            and _nonempty_str(bound_path)
-            and _nonempty_str(bound_digest)
-            and _nonempty_str(source_digest)
-            and _nonempty_str(bound_sha)
-            and _same_path(approved_path, bound_path)
-            and (
-                _same_path(source, bound_path)
-                or (
-                    plan_source_digest(Path(bound_path)) == bound_digest
-                    and _registry_confirms_bound_identity(
-                        ctx,
-                        source=source,
-                        digest=source_digest,
-                        sha=bound_sha,
-                        path=bound_path,
-                        bound_digest=bound_digest,
-                    )
-                )
-            )
-        ):
+        if reason is None and _nonempty_str(source):
             ctx["acceptance_plan_path"] = source
             return
-    reason = origin.get("reason")
-    if origin.get("status") == "bound" and not _nonempty_str(reason):
-        reason = "altered_or_missing_approved_binding"
-    ctx[_APPROVED_PLAN_ORIGIN_FAILED_KEY] = (
-        reason if _nonempty_str(reason) else "invalid_bound_plan_identity")
+        ctx[_APPROVED_PLAN_ORIGIN_FAILED_KEY] = (
+            "altered_or_missing_approved_binding")
+        return
+    origin_reason = origin.get("reason") if isinstance(origin, dict) else None
+    if not _nonempty_str(reason):
+        reason = (origin_reason if _nonempty_str(origin_reason)
+                  else "invalid_bound_plan_identity")
+    ctx[_APPROVED_PLAN_ORIGIN_FAILED_KEY] = reason
 
 
 def _plan_binding_target(ctx, spec, run, *, mode, resolved_plan_src, repo_root, gui_cfg):
@@ -1357,12 +1374,17 @@ def _guard_fallback_verifier_leases(conn, config, run, keys, now_fn):
 
 
 def _confirmed_skip_live_view(
-        ctx, spec, view, *, plan_src=None, repo_root=None, gui_cfg=None):
+        ctx, spec, view, *, plan_src=None, repo_root=None, gui_cfg=None,
+        current_sha=None):
     if not (
         spec.get("strategy") == "gui-live"
         and spec.get("only_unresolved", True)
         and not ((ctx or {}).get("merge_candidate") and spec.get("required", True))
     ):
+        return False
+    if _validate_approved_plan_origin(
+            ctx, approval_path=(ctx or {}).get("acceptance_plan_path"),
+            current_sha=current_sha):
         return False
     if not (
         view["decision"] == "unique"
@@ -1413,6 +1435,24 @@ def _confirmed_skip_live_view(
     return not any(cid not in passed for cid in required_ids)
 
 
+def _approved_plan_blocked_findings(ctx, spec, run, gui_cfg, error):
+    findings = [f"gui_approved_plan_identity_invalid:{error}"]
+    try:
+        resolved_for_findings = _pkg()._resolve_gui_plan_source(
+            Path(run["repo_root"]), ctx, spec, gui_cfg)
+    except ValueError:
+        resolved_for_findings = None
+    mismatch_view = _live_handoff_view(
+        ctx, spec, plan_src=resolved_for_findings,
+        repo_root=Path(run["repo_root"]), gui_cfg=gui_cfg,
+        current_sha=run["current_sha"])
+    mismatch_deferred = mismatch_view.get("mismatch_deferred") or []
+    if mismatch_deferred:
+        deferred = ",".join(str(cid) for cid in mismatch_deferred)
+        findings.append(f"gui_deferred_cases_plan_mismatch:{deferred}")
+    return findings
+
+
 def skip_live_after_background(
         ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
         current_sha=None):
@@ -1424,7 +1464,8 @@ def skip_live_after_background(
             current_sha=current_sha):
         return False
     return _confirmed_skip_live_view(
-        ctx, spec, view, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        ctx, spec, view, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        current_sha=current_sha)
 
 
 def _run_gui_verify(
@@ -1445,11 +1486,6 @@ def _run_gui_verify(
     safe_role = _pkg()._safe_gui_token(role)
     task = ctx["task_snapshot"]
     repo_root = Path(run["repo_root"])
-    failed_origin = ctx.get(_APPROVED_PLAN_ORIGIN_FAILED_KEY)
-    if failed_origin:
-        return _pkg()._blocked_plan_result(
-            ctx, role, run,
-            [f"gui_approved_plan_identity_invalid:{failed_origin}"])
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     logs_dir = run_dir / "logs"
@@ -1471,19 +1507,8 @@ def _run_gui_verify(
         ctx, approval_path=ctx.get("acceptance_plan_path"),
         current_sha=run["current_sha"])
     if approved_plan_error:
-        findings = [f"gui_approved_plan_identity_invalid:{approved_plan_error}"]
-        try:
-            resolved_for_findings = _pkg()._resolve_gui_plan_source(
-                repo_root, ctx, spec, gui_cfg)
-        except ValueError:
-            resolved_for_findings = None
-        mismatch_view = _live_handoff_view(
-            ctx, spec, plan_src=resolved_for_findings, repo_root=repo_root,
-            gui_cfg=gui_cfg, current_sha=run["current_sha"])
-        mismatch_deferred = mismatch_view.get("mismatch_deferred") or []
-        if mismatch_deferred:
-            deferred = ",".join(str(cid) for cid in mismatch_deferred)
-            findings.append(f"gui_deferred_cases_plan_mismatch:{deferred}")
+        findings = _approved_plan_blocked_findings(
+            ctx, spec, run, gui_cfg, approved_plan_error)
         return _pkg()._blocked_plan_result(ctx, role, run, findings)
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already found a product failure, skip live screen interruption so FIX_LOOP/GATING runs immediately.
@@ -1543,7 +1568,8 @@ def _run_gui_verify(
             current_sha=run["current_sha"])
         if _confirmed_skip_live_view(
                 ctx, spec, skip_view, plan_src=resolved_plan_src,
-                repo_root=repo_root, gui_cfg=gui_cfg):
+                repo_root=repo_root, gui_cfg=gui_cfg,
+                current_sha=run["current_sha"]):
             selected_record = skip_view["selected_record"]
             bg_res = selected_record.get("results_path") if selected_record else None
             report_path.write_text(
@@ -1574,6 +1600,14 @@ def _run_gui_verify(
             }
             ctx["verification_results"] = results
             return [], "done", None
+
+    approved_plan_error = _validate_approved_plan_origin(
+        ctx, approval_path=ctx.get("acceptance_plan_path"),
+        current_sha=run["current_sha"])
+    if approved_plan_error:
+        findings = _approved_plan_blocked_findings(
+            ctx, spec, run, gui_cfg, approved_plan_error)
+        return _pkg()._blocked_plan_result(ctx, role, run, findings)
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = resolved_plan_src
@@ -1919,6 +1953,15 @@ def _run_gui_verify(
         after_snap = _pkg()._snapshot_worktree_files(repo_root)
         attempt_records = [_pkg()._make_attempt_record(step_name, attempt, cand, started_at, finished_at, res)]
 
+        approved_plan_error = _validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=run["current_sha"])
+        if approved_plan_error:
+            findings = _approved_plan_blocked_findings(
+                ctx, spec, run, gui_cfg, approved_plan_error)
+            _pkg()._blocked_plan_result(ctx, role, run, findings)
+            return attempt_records, "done", None
+
         if res.status in ("quota_429", "auth_error"):
             _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
             return attempt_records, "retry", None
@@ -2156,6 +2199,15 @@ def _run_gui_verify(
 
         if hard_unverified:
             final_verdict = "fail" if failed_case_ids else "unverified"
+
+        approved_plan_error = _validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=run["current_sha"])
+        if approved_plan_error:
+            findings = _approved_plan_blocked_findings(
+                ctx, spec, run, gui_cfg, approved_plan_error)
+            _pkg()._blocked_plan_result(ctx, role, run, findings)
+            return attempt_records, "done", None
 
         for ev_path in (
             report_path,
