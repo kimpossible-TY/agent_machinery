@@ -7,6 +7,12 @@ import sys
 
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
+from ..review_scope import (
+    MALFORMED_ACCEPTANCE_PREFIX,
+    MALFORMED_VERIFICATION_PREFIX,
+    candidate_task,
+    split_malformed_checkpoint_errors,
+)
 from .. import store
 from ..utf8_safe import sanitize_utf8_value
 from .common import (
@@ -46,6 +52,11 @@ _SANDBOX_NOTE = (
 
 def _pkg():
     return sys.modules[__package__]
+
+
+def _as_dict(value) -> dict:
+    """Copy *value* when it is a dict; a non-dict checkpoint field is absent."""
+    return dict(value) if isinstance(value, dict) else {}
 
 
 def _format_inline_finder_output(
@@ -92,7 +103,7 @@ def _record_incomplete_deep_review(
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
     merge = ctx.get("merge_candidate")
-    expected_sha = (merge.get("candidate_sha") if isinstance(merge, dict) else None) or run["current_sha"]
+    expected_sha = _as_dict(merge).get("candidate_sha") or run["current_sha"]
     preserved = collect_blocking_findings(finders_done, expected_sha=expected_sha)
     combined_findings = list(failure_reasons)
     for item in preserved:
@@ -103,7 +114,7 @@ def _record_incomplete_deep_review(
         if item not in unverified_items:
             unverified_items.append(item)
     if merge:
-        changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
+        changed_paths = _as_dict(ctx.get("verification_plan")).get("changed_paths")
         defect_findings, defect_unverified = collect_merge_finder_defects(
             finders_done,
             expected_sha=expected_sha,
@@ -127,7 +138,7 @@ def _record_incomplete_deep_review(
         report_path,
         f"{header}\n\n## Findings\n{findings_md}\n\n## Unverified Items\n{unverified_md}\n",
     )
-    results = dict(ctx.get("verification_results") or {})
+    results = _as_dict(ctx.get("verification_results"))
     entry = {
         "role": role,
         "verdict": "unverified",
@@ -152,16 +163,18 @@ def preserve_exhausted_deep_reviews(
     reason: str | None = None,
 ) -> None:
     """Persist completed Finder blocking findings before terminal BLOCKED exits."""
-    substeps = ctx.get("verifier_substeps") or {}
-    results = ctx.get("verification_results") or {}
-    for spec in specs:
-        if spec.get("strategy") != "code-review-deep":
+    substeps = _as_dict(ctx.get("verifier_substeps"))
+    results = _as_dict(ctx.get("verification_results"))
+    for spec in specs or []:
+        if not isinstance(spec, dict) or spec.get("strategy") != "code-review-deep":
             continue
-        role = spec["role"]
-        if role in results:
+        role = spec.get("role")
+        if not isinstance(role, str) or role in results:
             continue
-        sub = substeps.get(role) or {}
-        finders_done = sub.get("finders") or {}
+        sub = _as_dict(substeps.get(role))
+        finders_done = {
+            k: v for k, v in _as_dict(sub.get("finders")).items() if isinstance(v, dict)
+        }
         if not finders_done:
             continue
         missing_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
@@ -222,15 +235,63 @@ def _run_code_review_deep(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
-    task = ctx["task_snapshot"]
+    # Merge reviews run on a candidate-only task copy: this run's downstream
+    # outcomes are separated in the prompt/snapshot, while the persisted task
+    # and non-merge reviews are untouched.  A malformed stored checkpoint
+    # (missing/string/non-list acceptance) is a structured block, never a
+    # KeyError and never a character-by-character acceptance scope.
+    task = ctx.get("task_snapshot")
+    malformed_errors: list[str] = []
+    if ctx.get("merge_candidate"):
+        task, malformed_errors = candidate_task(ctx)
+    if malformed_errors:
+        acceptance_errors, verification_errors = split_malformed_checkpoint_errors(
+            malformed_errors,
+        )
+        if acceptance_errors:
+            reason = MALFORMED_ACCEPTANCE_PREFIX
+            if verification_errors:
+                next_action = (
+                    "repair the stored merge checkpoint acceptance and "
+                    "task_snapshot.verification fields and re-run review"
+                )
+            else:
+                next_action = "repair the stored merge checkpoint acceptance and re-run review"
+        else:
+            reason = MALFORMED_VERIFICATION_PREFIX
+            next_action = "repair the stored task_snapshot.verification field and re-run review"
+        detail = ", ".join(malformed_errors)
+        # Preserve any Finder findings already recorded on a resumed
+        # checkpoint before this structural early exit, like every other
+        # incomplete-review path below.
+        resumed_substeps = _as_dict(ctx.get("verifier_substeps"))
+        resumed_role = _as_dict(resumed_substeps.get(role))
+        finders_done = {
+            k: v for k, v in _as_dict(resumed_role.get("finders")).items() if isinstance(v, dict)
+        }
+        _record_incomplete_deep_review(
+            config,
+            run,
+            ctx,
+            role,
+            finders_done,
+            failure_reasons=[f"BLOCKER: {detail}"],
+            failed_unverified=[detail],
+            status_lines=[detail, reason],
+            next_action=next_action,
+            incomplete_reason=reason,
+        )
+        return [], "done", None
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
 
-    substeps = dict(ctx.get("verifier_substeps") or {})
-    sub = dict(substeps.get(role) or {"finders": {}})
-    finders_done = dict(sub.get("finders") or {})
+    substeps = _as_dict(ctx.get("verifier_substeps"))
+    sub = _as_dict(substeps.get(role)) or {"finders": {}}
+    finders_done = {
+        k: v for k, v in _as_dict(sub.get("finders")).items() if isinstance(v, dict)
+    }
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
@@ -250,7 +311,11 @@ def _run_code_review_deep(
 
     effective_base_sha, review_base_ref, review_base_err = _pkg()._resolve_effective_review_base(run, ctx, spec, profile)
     merge = ctx.get("merge_candidate")
-    if merge and (effective_base_sha != merge["base_sha"] or run["current_sha"] != merge["candidate_sha"]):
+    merge_info = _as_dict(merge)
+    if merge and (
+        effective_base_sha != merge_info.get("base_sha")
+        or run["current_sha"] != merge_info.get("candidate_sha")
+    ):
         review_base_err = "merge_review_revision_mismatch"
     if review_base_err or not effective_base_sha:
         _record_incomplete_deep_review(
@@ -280,7 +345,7 @@ def _run_code_review_deep(
     else:
         if merge and diff_bundle.get("file_truncated"):
             reason = "merge_review_full_diff_truncated"
-        elif merge and diff_bundle["changed_files"] != ctx["verification_plan"].get("changed_paths"):
+        elif merge and diff_bundle["changed_files"] != _as_dict(ctx.get("verification_plan")).get("changed_paths"):
             reason = "merge_review_diff_incomplete"
     if reason:
         _record_incomplete_deep_review(
@@ -385,7 +450,7 @@ def _run_code_review_deep(
         )
 
     preflight_context = review_evidence_lines(
-        ctx.get("verification_preflight"), effective_base_sha, run["current_sha"],
+        _as_dict(ctx.get("verification_preflight")), effective_base_sha, run["current_sha"],
     )
     preflight_context_path = _artifact_path("preflight", "txt")
     preflight_context_raw = "\n".join(preflight_context)
@@ -573,7 +638,7 @@ def _run_code_review_deep(
             f"verdict=pass\n\n"
             f"## Findings\n- (none)\n",
         )
-        results = dict(ctx.get("verification_results") or {})
+        results = _as_dict(ctx.get("verification_results"))
         results[role] = sanitize_utf8_value({
             "role": role,
             "verdict": "pass",
@@ -681,7 +746,7 @@ def _run_code_review_deep(
         )
         return attempt_records, "done", None
 
-    results = dict(ctx.get("verification_results") or {})
+    results = _as_dict(ctx.get("verification_results"))
 
     synth_out = dict(sanitize_utf8_value(res.structured_output))
     synth_out.pop("incomplete_reason", None)
