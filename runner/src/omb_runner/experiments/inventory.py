@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..repo_profile import _validate_profile_dict
 from ..utf8_safe import sanitize_utf8_text
-from .registry import PROJECT, is_regular_repo_file, read_repo_regular_bytes, repo_path_is_absent
+from .registry import PROJECT, read_repo_regular_bytes, repo_path_is_absent, repo_path_state
 
 FLAG = re.compile(r"[A-Z][A-Z0-9_]*_SHADOW(?:_[A-Z0-9_]+)?|OMB_REVIEW_CAPTURE|OMB_DECISION_REPORT")
 COMMAND = re.compile(r"(?:--)?shadow(?:-[a-z0-9]+)*")
@@ -58,6 +58,103 @@ class _ShadowParser:
     command: str
 
 
+@dataclass(frozen=True)
+class _ShadowSubparsers:
+    command: str
+
+
+@dataclass(frozen=True)
+class _ShadowSubcommandParser:
+    command: str
+
+
+def _targets_name(target, name: str) -> bool:
+    if isinstance(target, ast.Name):
+        return target.id == name
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_targets_name(elt, name) for elt in target.elts)
+    if isinstance(target, ast.Starred):
+        return _targets_name(target.value, name)
+    return False
+
+
+def _mutates_module_name(node, name: str) -> bool:
+    if isinstance(
+        node,
+        (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.Lambda,
+            ast.ListComp,
+            ast.SetComp,
+            ast.DictComp,
+            ast.GeneratorExp,
+        ),
+    ):
+        return False
+    if isinstance(node, ast.Assign):
+        if any(_targets_name(target, name) for target in node.targets):
+            return True
+    elif isinstance(node, ast.AnnAssign):
+        if node.value is not None and _targets_name(node.target, name):
+            return True
+    elif isinstance(node, ast.AugAssign):
+        if _targets_name(node.target, name):
+            return True
+    elif isinstance(node, ast.Delete):
+        if any(_targets_name(target, name) for target in node.targets):
+            return True
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        if _targets_name(node.target, name):
+            return True
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        if any(item.optional_vars is not None and _targets_name(item.optional_vars, name) for item in node.items):
+            return True
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        if any((alias.asname or alias.name.split(".", 1)[0]) == name for alias in node.names):
+            return True
+    elif isinstance(node, ast.NamedExpr):
+        if node.target.id == name:
+            return True
+    elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        if node.name == name:
+            return True
+    elif isinstance(node, ast.MatchMapping):
+        if node.rest == name:
+            return True
+    return any(_mutates_module_name(child, name) for child in ast.iter_child_nodes(node))
+
+
+def _module_version(tree):
+    version = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            if any(_targets_name(target, "VERSION") for target in stmt.targets):
+                direct = (
+                    any(isinstance(target, ast.Name) and target.id == "VERSION" for target in stmt.targets)
+                    and not any(
+                        not isinstance(target, ast.Name) and _targets_name(target, "VERSION")
+                        for target in stmt.targets
+                    )
+                )
+                version = _string(stmt.value) if direct else None
+            elif _mutates_module_name(stmt.value, "VERSION"):
+                version = None
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                if _targets_name(stmt.target, "VERSION"):
+                    version = _string(stmt.value) if isinstance(stmt.target, ast.Name) else None
+                elif _mutates_module_name(stmt.value, "VERSION"):
+                    version = None
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == "VERSION":
+                version = None
+        elif _mutates_module_name(stmt, "VERSION"):
+            version = None
+    return version
+
+
 class _ShadowChoices(ast.NodeVisitor):
     """Resolve local argparse declarations and literal constants without running the source."""
 
@@ -65,7 +162,8 @@ class _ShadowChoices(ast.NodeVisitor):
         self.bindings = ChainMap()
         self.function_bindings = self.bindings
         self.functions = []
-        self.domains = defaultdict(set)
+        self.domains = {}
+        self.unresolved = set()
 
     def visit_Module(self, node):
         self.generic_visit(node)
@@ -78,18 +176,60 @@ class _ShadowChoices(ast.NodeVisitor):
         if isinstance(node, ast.Name):
             return self.bindings.get(node.id)
         if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-            values = [_string(element) for element in node.elts]
-            if None not in values:
-                return tuple(values)
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "add_parser"
-        ):
-            name = node.args[0] if node.args else _keyword(node, "name")
-            command = self._resolve(name)
-            if isinstance(command, str) and command.startswith("shadow-") and COMMAND.fullmatch(command):
-                return _ShadowParser(command)
+            values = []
+            for element in node.elts:
+                if isinstance(element, ast.Starred):
+                    items = self._resolve(element.value)
+                    if not isinstance(items, (tuple, list, frozenset)):
+                        return None
+                    values.extend(items)
+                else:
+                    item = self._resolve(element)
+                    if not isinstance(item, str):
+                        return None
+                    values.append(item)
+            if isinstance(node, ast.List):
+                return values
+            if isinstance(node, ast.Set):
+                return frozenset(values)
+            return tuple(values)
+        if isinstance(node, ast.BinOp):
+            left = self._resolve(node.left)
+            right = self._resolve(node.right)
+            if isinstance(node.op, ast.Add) and (
+                (isinstance(left, tuple) and isinstance(right, tuple))
+                or (isinstance(left, list) and isinstance(right, list))
+                or (isinstance(left, str) and isinstance(right, str))
+            ):
+                return left + right
+            if isinstance(node.op, ast.BitOr) and isinstance(left, frozenset) and isinstance(right, frozenset):
+                return left | right
+            return None
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                if node.func.attr == "add_parser":
+                    target = self._resolve(node.func.value)
+                    name = self._resolve(node.args[0] if node.args else _keyword(node, "name"))
+                    if isinstance(target, _ShadowSubparsers):
+                        if isinstance(name, str):
+                            return _ShadowSubcommandParser(f"{target.command} {name}")
+                        return None
+                    if isinstance(name, str) and name.startswith("shadow-") and COMMAND.fullmatch(name):
+                        return _ShadowParser(name)
+                    return None
+                if node.func.attr == "add_subparsers":
+                    target = self._resolve(node.func.value)
+                    if isinstance(target, _ShadowParser):
+                        return _ShadowSubparsers(target.command)
+                    return None
+            elif (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "command"
+                and self.bindings.get("command") is None
+            ):
+                name = self._resolve(node.args[0] if node.args else _keyword(node, "name"))
+                if isinstance(name, str) and name.startswith("shadow-") and COMMAND.fullmatch(name):
+                    return _ShadowParser(name)
         return _string(node)
 
     def _assign(self, targets, value):
@@ -117,7 +257,46 @@ class _ShadowChoices(ast.NodeVisitor):
     def visit_Delete(self, node):
         self._assign(node.targets, None)
 
+    def visit_For(self, node):
+        self.visit(node.iter)
+        self._assign([node.target], None)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    visit_AsyncFor = visit_For
+
+    def visit_With(self, node):
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self._assign([item.optional_vars], None)
+        for stmt in node.body:
+            self.visit(stmt)
+
+    visit_AsyncWith = visit_With
+
+    def visit_NamedExpr(self, node):
+        self.visit(node.value)
+        self._assign([node.target], self._resolve(node.value))
+
+    def visit_ExceptHandler(self, node):
+        if node.type is not None:
+            self.visit(node.type)
+        if node.name is not None:
+            self.bindings[node.name] = None
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.bindings[alias.asname or alias.name.split(".", 1)[0]] = None
+
+    visit_ImportFrom = visit_Import
+
     def visit_FunctionDef(self, node):
+        self.bindings[node.name] = None
         self.functions.append((node, self.function_bindings))
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -143,23 +322,62 @@ class _ShadowChoices(ast.NodeVisitor):
         for stmt in node.body:
             self.visit(stmt)
         self.bindings = outer
+        self.bindings[node.name] = None
+
+    def _record_values(self, command, values):
+        if isinstance(values, (tuple, list, frozenset)):
+            markers = (f"{command} {value}" for value in values)
+            self.domains[command].update(
+                marker for marker in markers if SUBCOMMAND.fullmatch(marker)
+            )
+        else:
+            self.unresolved.add(command)
+
+    def visit_Return(self, node):
+        if node.value is not None:
+            resolved = self._resolve(node.value)
+            if isinstance(resolved, _ShadowSubparsers):
+                self.unresolved.add(resolved.command)
+        self.generic_visit(node)
 
     def visit_Call(self, node):
-        # The positional domain extends the command identity. Other choices are options or data.
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr == "add_argument"
-            and node.args
-            and _string(node.args[0]) == "domain"
-        ):
-            parser = self._resolve(node.func.value)
-            if isinstance(parser, _ShadowParser):
-                values = self._resolve(_keyword(node, "choices"))
-                if isinstance(values, tuple):
-                    markers = (f"{parser.command} {value}" for value in values)
-                    self.domains[parser.command].update(
-                        marker for marker in markers if SUBCOMMAND.fullmatch(marker)
-                    )
+        # The positional domain or subparsers extend the command identity.
+        # Other choices are options or data.
+        if isinstance(node.func, ast.Attribute):
+            if (
+                node.func.attr == "add_argument"
+                and node.args
+                and self._resolve(node.args[0]) == "domain"
+            ):
+                parser = self._resolve(node.func.value)
+                if isinstance(parser, _ShadowParser):
+                    self.domains.setdefault(parser.command, set())
+                    choices_node = _keyword(node, "choices")
+                    values = self._resolve(choices_node) if choices_node is not None else None
+                    self._record_values(parser.command, values)
+            elif node.func.attr == "add_subparsers":
+                parser = self._resolve(node.func.value)
+                if isinstance(parser, _ShadowParser):
+                    self.domains.setdefault(parser.command, set())
+            elif node.func.attr == "add_parser":
+                subparsers = self._resolve(node.func.value)
+                if isinstance(subparsers, _ShadowSubparsers):
+                    self.domains.setdefault(subparsers.command, set())
+                    name_node = node.args[0] if node.args else _keyword(node, "name")
+                    name = self._resolve(name_node)
+                    if isinstance(name, str):
+                        marker = f"{subparsers.command} {name}"
+                        if SUBCOMMAND.fullmatch(marker):
+                            self.domains[subparsers.command].add(marker)
+                    else:
+                        self.unresolved.add(subparsers.command)
+                    aliases_node = _keyword(node, "aliases")
+                    if aliases_node is not None:
+                        self._record_values(subparsers.command, self._resolve(aliases_node))
+        for arg in (*node.args, *(kw.value for kw in node.keywords)):
+            resolved = self._resolve(arg)
+            if isinstance(resolved, _ShadowSubparsers):
+                self.unresolved.add(resolved.command)
         self.generic_visit(node)
 
 
@@ -179,6 +397,7 @@ def _scan_ast(tree):
     choices = _ShadowChoices()
     choices.visit(tree)
     docstrings = _docstring_nodes(tree)
+    declared_commands = choices.domains.keys() | choices.unresolved
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and CLASS.fullmatch(node.name):
             symbols.add(node.name)
@@ -187,12 +406,13 @@ def _scan_ast(tree):
             continue
         marker = _marker(value)
         if marker is not None and not (
-            SUBCOMMAND.fullmatch(marker) and marker.split(" ", 1)[0] in choices.domains
+            marker in choices.unresolved
+            or (SUBCOMMAND.fullmatch(marker) and marker.split(" ", 1)[0] in declared_commands)
         ):
             symbols.add(marker)
     for markers in choices.domains.values():
         symbols.update(markers)
-    return symbols
+    return symbols, choices.unresolved
 
 
 def _markers(row):
@@ -354,7 +574,7 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         try:
             raw = read_repo_regular_bytes(root, name, MAX_SOURCE_BYTES)
             tree = ast.parse(raw, filename=name)
-            symbols = _scan_ast(tree)
+            symbols, unresolved = _scan_ast(tree)
         except (OSError, SyntaxError, ValueError, RecursionError):
             if not repo_path_is_absent(root, name):
                 missed.append(name)
@@ -362,14 +582,11 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         scanned += 1
         scanned_files.add(name)
         observed_by_file[name].update(symbols)
-        for stmt in tree.body:
-            if (
-                isinstance(stmt, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == "VERSION" for t in stmt.targets)
-                and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.value.value, str)
-            ):
-                versions[name] = stmt.value.value
+        if unresolved:
+            missed.append(name)
+        version = _module_version(tree)
+        if version is not None:
+            versions[name] = version
 
     rows = [
         row
@@ -382,14 +599,15 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         for path in (row["source"], *row.get("marker_sources", []), *row.get("marker_references", []))
     }
     unscanned = set(missed)
-    availability = {path: is_regular_repo_file(root, path) for path in paths - unscanned}
+    states = {path: repo_path_state(root, path) for path in paths - unscanned}
+    availability = {path: state == "regular" for path, state in states.items()}
     unscanned.update(
-        path for path, available in availability.items()
-        if available and path.endswith(".py") and path not in scanned_files
+        path for path, state in states.items()
+        if state == "unverified" or (state == "regular" and path.endswith(".py") and path not in scanned_files)
     )
     absent_non_main_sources = {
         row["source"] for row in local_rows
-        if row["origin"] != "main" and availability.get(row["source"]) is False
+        if row["origin"] != "main" and states.get(row["source"]) == "absent"
     }
     integrated, unknown = _integrated_sources(root, absent_non_main_sources)
     missing, pending, changed = [], [], []
@@ -401,7 +619,7 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         markers = set(_markers(row))
         matched = set()
         for path in marker_paths:
-            if path in scanned_files and availability[path]:
+            if path in scanned_files and availability.get(path, True):
                 observed = markers & observed_by_file[path]
                 if path in marker_sources:
                     matched.update(observed)

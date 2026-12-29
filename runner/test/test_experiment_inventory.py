@@ -907,3 +907,206 @@ class ExperimentInventory(unittest.TestCase):
         self.assertEqual(len(report["profile"]["unregistered"]), 1)
         self.assertIn("reviewer_findings", report["profile"]["unregistered"][0])
         self.assertIn("invariant_rules.reviewer_findings@push", report["profile"]["no_longer_warn"])
+
+    def test_shadow_review_nested_subparsers_and_scoping(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+
+        source.write_text(
+            'def register(command):\n'
+            '    review = command("shadow-review")\n'
+            '    scopes = review.add_subparsers(required=True, dest="scope")\n'
+            '    coverage = scopes.add_parser("acceptance", allow_abbrev=False)\n'
+            '    search = scopes.add_parser("egm", allow_abbrev=False)\n'
+            '    manuscript = scopes.add_parser("math", allow_abbrev=False)\n'
+            '    return coverage, search, manuscript\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+            self.assertNotIn(_ident(experiment_id), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+        self.assertEqual(report["unscanned"], [])
+
+        source.write_text(
+            'def register(command):\n'
+            '    review = command("shadow-review")\n'
+            '    scopes = review.add_subparsers(required=True, dest="scope")\n'
+            '    coverage = scopes.add_parser("acceptance", allow_abbrev=False)\n'
+            '    preview = scopes.add_parser("preview", allow_abbrev=False)\n'
+            '    review.add_argument("--scope", choices=("math",))\n'
+            '    coverage.add_argument("domain", choices=UNKNOWN)\n'
+            '    other = command("export")\n'
+            '    other_scopes = other.add_subparsers(required=True, dest="scope")\n'
+            '    other_scopes.add_parser("egm", allow_abbrev=False)\n'
+            '    other_scopes.add_parser("math", allow_abbrev=False)\n'
+            '    return coverage, preview\n'
+            'def sibling(command):\n'
+            '    command = "shadow-review"\n'
+            '    return command\n'
+            'def another(other):\n'
+            '    scopes = other.add_subparsers(required=True, dest="scope")\n'
+            '    scopes.add_parser("math", allow_abbrev=False)\n'
+            'example = "shadow-review math"\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+        self.assertIn(_ident("shadow-review-egm"), report["missing"])
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertEqual(
+            {item["marker"]: item["files"] for item in report["unregistered"]},
+            {
+                "shadow-review preview": [
+                    "model-selector/src/model_selector/ops/domains/arguments.py"
+                ]
+            },
+        )
+        self.assertEqual(report["unscanned"], [])
+
+    def test_shadow_review_combined_constant_choices_and_unresolved_declarations(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+
+        for snippet in (
+            'BASE_DOMAINS = ("acceptance", "egm")\n'
+            'review = command("shadow-review")\n'
+            'review.add_argument("domain", choices=BASE_DOMAINS + ("extra",))\n',
+            'FIRST = "acceptance"\n'
+            'BASE_DOMAINS = (FIRST, "egm")\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=(*BASE_DOMAINS, "extra"))\n',
+            'BASE_DOMAINS = ["acceptance", "egm"]\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=[*BASE_DOMAINS, "extra"])\n',
+            'FIRST: str = "acceptance"\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=(FIRST, "egm", "extra"))\n',
+        ):
+            with self.subTest(snippet=snippet):
+                source.write_text(snippet + 'example = "shadow-review math"\n')
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(_ident("shadow-review-math"), report["missing"])
+                self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+                self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+                self.assertEqual(
+                    {item["marker"]: item["files"] for item in report["unregistered"]},
+                    {"shadow-review extra": [rel]},
+                )
+                self.assertEqual(report["unscanned"], [])
+
+        source.write_text(
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=())\n'
+            'example = "shadow-review math"\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+            self.assertIn(_ident(experiment_id), report["missing"])
+        self.assertEqual(report["unscanned"], [])
+
+        for unresolved_snippet in (
+            'from .base import BASE_DOMAINS\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=BASE_DOMAINS + ("extra",))\n',
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain")\n',
+            'review = command("shadow-review")\n'
+            'scopes = review.add_subparsers(required=True, dest="scope")\n'
+            'scopes.add_parser(DYNAMIC_SCOPE)\n',
+            'review = command("shadow-review")\n'
+            'scopes = review.add_subparsers(required=True, dest="scope")\n'
+            'for scope in ("acceptance", "egm"):\n'
+            '    scopes.add_parser(scope)\n',
+            'def register(command):\n'
+            '    review = command("shadow-review")\n'
+            '    scopes = review.add_subparsers(required=True, dest="scope")\n'
+            '    register_scopes(scopes)\n',
+            'def make_scopes(command):\n'
+            '    review = command("shadow-review")\n'
+            '    return review.add_subparsers(required=True, dest="scope")\n',
+        ):
+            with self.subTest(unresolved=unresolved_snippet):
+                source.write_text(unresolved_snippet + 'example = "shadow-review math"\n')
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+                    self.assertNotIn(_ident(experiment_id), report["missing"])
+                self.assertEqual(report["unregistered"], [])
+
+    def test_version_annotations_and_final_overwritten_values(self):
+        source = self.root / "runner/src/omb_runner/review_shadow.py"
+        source.parent.mkdir(parents=True)
+        config = source.with_name("config.py")
+        config.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        finder_id = _ident("finder-ranking")
+
+        for body, expected_changed in (
+            ('VERSION: str = "mix/ppr-cited-s-0.5@1"\n', False),
+            ('VERSION = "old"\nVERSION: str = "mix/ppr-cited-s-0.5@1"\n', False),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nVERSION: str\n', False),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\ndef f():\n    VERSION = "v2"\n', False),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nclass C:\n    VERSION = "v2"\n', False),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nVERSION = "v2"\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nVERSION: str = "v2"\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nVERSION = compute()\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nVERSION += "-rc1"\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\ndel VERSION\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nVERSION, _ = ("v2", 1)\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nif True:\n    VERSION = "v2"\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nfrom other import VERSION\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\ndef VERSION():\n    pass\n', True),
+            ('VERSION = "mix/ppr-cited-s-0.5@1"\nx = (VERSION := "v2")\n', True),
+        ):
+            with self.subTest(body=body):
+                source.write_text(body)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertEqual(finder_id in report["version_changed"], expected_changed)
+                self.assertNotIn(finder_id, report["missing"])
+
+    def test_non_regular_and_inaccessible_unlisted_registered_paths_are_unscanned(self):
+        replay = self.root / "runner/validation/2026-12-18-finder-scope/replay_shadow.py"
+        replay.parent.mkdir(parents=True)
+        replay.symlink_to(self.root / "does-not-exist.py")
+
+        finder = self.root / "runner/src/omb_runner/review_shadow.py"
+        finder.parent.mkdir(parents=True)
+        finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\n')
+        config = finder.with_name("config.py")
+        target = self.root / "real_config.py"
+        target.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        config.symlink_to(target)
+        (self.root / ".gitignore").write_text("runner/src/omb_runner/config.py\n")
+
+        replay_rel = "runner/validation/2026-12-18-finder-scope/replay_shadow.py"
+        config_rel = "runner/src/omb_runner/config.py"
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(replay_rel, report["unscanned"])
+        self.assertIn(config_rel, report["unscanned"])
+        self.assertNotIn(_ident("finder-replay"), report["pending_source"])
+        self.assertNotIn(_ident("finder-replay"), report["missing"])
+        self.assertNotIn(_ident("finder-ranking"), report["missing"])
+        self.assertNotIn(_ident("review-capture"), report["missing"])
+
+        config.unlink()
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertNotIn(config_rel, report["unscanned"])
+        self.assertIn(_ident("finder-ranking"), report["missing"])
+
+        os.mkfifo(config)
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(config_rel, report["unscanned"])
+        self.assertNotIn(_ident("finder-ranking"), report["missing"])
+
+        config.unlink()
+        real_dir = self.root / "real_omb_runner"
+        real_dir.mkdir()
+        (real_dir / "config.py").write_text('flag = "OMB_FINDER_SHADOW"\n')
+        finder.unlink()
+        finder.parent.rmdir()
+        finder.parent.symlink_to(real_dir)
+        (self.root / ".gitignore").write_text("runner/src/omb_runner\n")
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(config_rel, report["unscanned"])
+        self.assertIn("runner/src/omb_runner/review_shadow.py", report["unscanned"])
+        self.assertNotIn(_ident("finder-ranking"), report["missing"])
+        self.assertNotIn(_ident("finder-ranking"), report["pending_source"])

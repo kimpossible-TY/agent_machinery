@@ -111,26 +111,26 @@ def _repo_parent_dir(root: Path, rel: str):
         os.close(dir_fd)
 
 
-def is_regular_repo_file(root: Path, rel: str) -> bool:
-    """Return whether `rel` is a regular file beneath `root` without following symlinks."""
+def repo_path_state(root: Path, rel: str) -> str:
+    """Return 'regular', 'absent', or 'unverified' without following symlinks."""
     try:
         with _repo_parent_dir(root, rel) as (dir_fd, leaf):
             st = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return "absent"
     except (OSError, ValueError):
-        return False
-    return stat.S_ISREG(st.st_mode)
+        return "unverified"
+    return "regular" if stat.S_ISREG(st.st_mode) else "unverified"
+
+
+def is_regular_repo_file(root: Path, rel: str) -> bool:
+    """Return whether `rel` is a regular file beneath `root` without following symlinks."""
+    return repo_path_state(root, rel) == "regular"
 
 
 def repo_path_is_absent(root: Path, rel: str) -> bool:
     """Return whether the leaf is absent beneath valid parent directories, not an unreadable path."""
-    try:
-        with _repo_parent_dir(root, rel) as (dir_fd, leaf):
-            os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError):
-        return False
-    return False
+    return repo_path_state(root, rel) == "absent"
 
 
 def read_repo_regular_bytes(root: Path, rel: str, limit: int) -> bytes:
