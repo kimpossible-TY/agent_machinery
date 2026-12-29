@@ -28,7 +28,9 @@ from .review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
     BRANCH_REVIEW_TASK_ID,
     MALFORMED_ACCEPTANCE_PREFIX,
+    MALFORMED_VERIFICATION_PREFIX,
     checkpoint_acceptance_errors,
+    verification_errors,
 )
 from .prompts import (
     FIX_RETRY_GUIDANCE,
@@ -1209,17 +1211,29 @@ def _malformed_checkpoint_reason(ctx) -> str | None:
     """Single malformed-checkpoint policy shared by every entry path.
 
     A missing/non-dict ``task_snapshot`` is always malformed; for merge
-    checkpoints the acceptance shape is additionally validated via
-    ``checkpoint_acceptance_errors``.  Non-merge dict snapshots keep their
-    existing contract (no acceptance requirement here).
+    checkpoints acceptance is additionally validated via
+    ``checkpoint_acceptance_errors``.  Explicitly malformed optional
+    ``verification`` values (non-list values or invalid command entries) are
+    rejected for every dict snapshot, while omission and an empty list remain
+    valid.  Non-merge dict snapshots keep their existing acceptance contract.
     """
     if not isinstance(ctx, dict):
         return "malformed_task_snapshot"
     task = ctx.get("task_snapshot")
     if not isinstance(task, dict):
         return MALFORMED_ACCEPTANCE_PREFIX if ctx.get("merge_candidate") else "malformed_task_snapshot"
-    if ctx.get("merge_candidate") and checkpoint_acceptance_errors(ctx):
-        return MALFORMED_ACCEPTANCE_PREFIX
+    if ctx.get("merge_candidate"):
+        errors = checkpoint_acceptance_errors(ctx)
+        if errors:
+            if any(
+                error != MALFORMED_VERIFICATION_PREFIX
+                and not error.startswith(f"{MALFORMED_VERIFICATION_PREFIX}:")
+                for error in errors
+            ):
+                return MALFORMED_ACCEPTANCE_PREFIX
+            return MALFORMED_VERIFICATION_PREFIX
+    if verification_errors(task):
+        return MALFORMED_VERIFICATION_PREFIX
     return None
 
 
@@ -2272,8 +2286,19 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     policy = ctx.get("verification_policy")
     _task_snapshot = ctx.get("task_snapshot")
     _task_snapshot = _task_snapshot if isinstance(_task_snapshot, dict) else {}
+    task_verification_errors = verification_errors(_task_snapshot)
+    if task_verification_errors:
+        ctx["verification_plan_error"] = ", ".join(task_verification_errors)
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []),
+            reason=MALFORMED_VERIFICATION_PREFIX,
+        )
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason=MALFORMED_VERIFICATION_PREFIX,
+            context=ctx, now=now,
+        )
     _verification = _task_snapshot.get("verification", [])
-    commands = list(_verification) if isinstance(_verification, list) else []
+    commands = list(_verification)
     try:
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
@@ -3168,10 +3193,20 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     else:
-        verify_results, command_failures = _run_plan_commands(
-            config, run, ctx, task.get("verification", []) if isinstance(task.get("verification", []), list) else [], f"gate-attempt-{attempt}-verify",
-        )
-        failures.extend(command_failures)
+        task_verification_errors = verification_errors(task)
+        if task_verification_errors:
+            verify_results = []
+            gate_checks["verification_errors"] = task_verification_errors
+            failures.append({
+                "gate": "verification",
+                "reason": MALFORMED_VERIFICATION_PREFIX,
+                "errors": task_verification_errors,
+            })
+        else:
+            verify_results, command_failures = _run_plan_commands(
+                config, run, ctx, list(task.get("verification", [])), f"gate-attempt-{attempt}-verify",
+            )
+            failures.extend(command_failures)
     gate_checks["verification"] = verify_results
 
     # 4. Run acceptance-check if acceptance plan is attached

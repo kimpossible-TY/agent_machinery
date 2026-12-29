@@ -35,19 +35,23 @@ VERIFIER_SCOPE_ACCEPTANCE = (
 )
 
 MALFORMED_ACCEPTANCE_PREFIX = "malformed_merge_checkpoint_acceptance"
+MALFORMED_VERIFICATION_PREFIX = "malformed_verification"
 
 
 def _prefixed_error(error):
     text = str(error)
-    if text == MALFORMED_ACCEPTANCE_PREFIX or text.startswith(
-        f"{MALFORMED_ACCEPTANCE_PREFIX}:"
+    if (
+        text == MALFORMED_ACCEPTANCE_PREFIX
+        or text.startswith(f"{MALFORMED_ACCEPTANCE_PREFIX}:")
+        or text == MALFORMED_VERIFICATION_PREFIX
+        or text.startswith(f"{MALFORMED_VERIFICATION_PREFIX}:")
     ):
         return text
     return f"{MALFORMED_ACCEPTANCE_PREFIX}:{text}"
 
 
 class MalformedCheckpointError(ValueError):
-    """Structured rejection for a stored merge checkpoint with bad acceptance."""
+    """Structured rejection for a stored merge checkpoint with bad task data."""
 
     def __init__(self, errors):
         self.errors = [_prefixed_error(error) for error in errors]
@@ -55,39 +59,75 @@ class MalformedCheckpointError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# Checkpoint acceptance validation
+# Checkpoint task-data validation
 # ---------------------------------------------------------------------------
 
+def verification_errors(task_snapshot) -> list[str]:
+    """Return structured error codes for a task snapshot's optional verification.
+
+    Omitting ``verification`` is a valid optional omission and an empty list
+    is a valid explicit no-command list.  Any explicitly present non-list
+    value (including falsey values such as ``None``, ``False``, ``0``, ``""``
+    and ``{}``) is malformed, as is a list containing non-string or blank
+    command entries.  Malformed values must never be silently replaced with
+    an empty command list.
+    """
+    if not isinstance(task_snapshot, dict):
+        return [f"{MALFORMED_VERIFICATION_PREFIX}:task_snapshot_not_object"]
+    if "verification" not in task_snapshot:
+        return []
+    value = task_snapshot["verification"]
+    if not isinstance(value, list):
+        return [f"{MALFORMED_VERIFICATION_PREFIX}:not_a_list"]
+    return [
+        f"{MALFORMED_VERIFICATION_PREFIX}:item[{index}]"
+        for index, item in enumerate(value)
+        if not isinstance(item, str) or not item.strip() or "\0" in item
+    ]
+
+
 def acceptance_errors(task_snapshot) -> list[str]:
-    """Return structured error codes for a task snapshot's acceptance.
+    """Return structured error codes for a task snapshot's acceptance/task data.
 
     A valid acceptance is exactly what the existing constructors accept: a
     non-empty list of non-empty strings.  Missing keys, a bare string (which
     must never be iterated character-by-character), non-list containers,
-    empty lists, and non-string/blank items are all malformed.
+    empty lists, and non-string/blank items are all malformed.  The optional
+    ``verification`` field is validated with the shared verification rules.
     """
     if not isinstance(task_snapshot, dict):
         return [f"{MALFORMED_ACCEPTANCE_PREFIX}:task_snapshot_not_object"]
+    errors = []
     if "acceptance" not in task_snapshot:
-        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:missing"]
-    value = task_snapshot["acceptance"]
-    if not isinstance(value, list):
-        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:not_a_list"]
-    if not value:
-        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:empty"]
-    errors = [
-        f"{MALFORMED_ACCEPTANCE_PREFIX}:item[{index}]"
-        for index, item in enumerate(value)
-        if not isinstance(item, str) or not item.strip()
-    ]
+        errors.append(f"{MALFORMED_ACCEPTANCE_PREFIX}:missing")
+    else:
+        value = task_snapshot["acceptance"]
+        if not isinstance(value, list):
+            errors.append(f"{MALFORMED_ACCEPTANCE_PREFIX}:not_a_list")
+        elif not value:
+            errors.append(f"{MALFORMED_ACCEPTANCE_PREFIX}:empty")
+        else:
+            errors.extend(
+                f"{MALFORMED_ACCEPTANCE_PREFIX}:item[{index}]"
+                for index, item in enumerate(value)
+                if not isinstance(item, str) or not item.strip()
+            )
+    errors.extend(verification_errors(task_snapshot))
     return errors
 
 
 def checkpoint_acceptance_errors(ctx) -> list[str]:
-    """Validate the acceptance stored in a (merge) run context checkpoint."""
+    """Validate task acceptance and optional verification in a run checkpoint."""
     if not isinstance(ctx, dict):
         return [f"{MALFORMED_ACCEPTANCE_PREFIX}:task_snapshot_not_object"]
     return acceptance_errors(ctx.get("task_snapshot"))
+
+
+def checkpoint_verification_errors(ctx) -> list[str]:
+    """Validate only the optional verification stored in a run checkpoint."""
+    if not isinstance(ctx, dict):
+        return [f"{MALFORMED_VERIFICATION_PREFIX}:task_snapshot_not_object"]
+    return verification_errors(ctx.get("task_snapshot"))
 
 
 # ---------------------------------------------------------------------------
@@ -435,7 +475,8 @@ def verifier_task(ctx):
     its acceptance list) is never mutated.
 
     Raises :class:`MalformedCheckpointError` for a merge checkpoint whose
-    acceptance is missing/not a list of non-empty strings.
+    acceptance is missing/not a list of non-empty strings, or whose optional
+    verification is explicitly malformed (non-list or invalid command entries).
     """
     if not isinstance(ctx, dict):
         return ctx
