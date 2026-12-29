@@ -8,12 +8,45 @@ ADMISSION_LOCK_NAME = "admission.lock"
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 
+def _ensure_private_dir(directory: Path, label: str) -> None:
+    """Create missing directory components with mode 0o700; never chmod existing dirs."""
+    if directory.is_symlink():
+        raise OSError(f"refusing symlink {label}: {directory}")
+    if directory.exists():
+        if not directory.is_dir():
+            raise OSError(f"refusing non-directory {label}: {directory}")
+        return
+    missing: list[Path] = []
+    cursor = directory
+    while not cursor.exists() and not cursor.is_symlink():
+        missing.append(cursor)
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+    if cursor.is_symlink():
+        raise OSError(f"refusing symlink {label}: {cursor}")
+    for target in reversed(missing):
+        try:
+            os.mkdir(target, 0o700)
+        except FileExistsError:
+            pass
+        if target.is_symlink() or not target.is_dir():
+            raise OSError(f"refusing symlink or non-directory {label}: {target}")
+    if directory.is_symlink() or not directory.is_dir():
+        raise OSError(f"refusing symlink or non-directory {label}: {directory}")
+
+
 def ensure_locks_dir(state_dir) -> Path:
     """Create (if needed) and return the locks dir, refusing a symlink at any step."""
-    locks = Path(state_dir) / "locks"
+    state = Path(state_dir)
+    if state.is_symlink():
+        raise OSError(f"refusing symlink state directory: {state}")
+    _ensure_private_dir(state, "state directory")
+    locks = state / "locks"
     if locks.is_symlink():
         raise OSError(f"refusing symlink locks directory: {locks}")
-    locks.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_private_dir(locks, "locks directory")
     if locks.is_symlink():
         raise OSError(f"refusing symlink locks directory: {locks}")
     return locks

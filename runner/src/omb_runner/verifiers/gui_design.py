@@ -126,17 +126,20 @@ def _current_attempt_reused_screenshots(reports_dir: Path, ctx: dict) -> list[st
 
 
 def _fresh_gui_screenshots(reports_dir: Path, before: dict[str, tuple]) -> list[str]:
-    base = reports_dir / "gui-artifacts"
-    if not base.is_dir():
+    raw_base = reports_dir / "gui-artifacts"
+    if not raw_base.is_dir():
         return []
+    base = raw_base.resolve()
     found: list[str] = []
     for p in sorted(base.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in _IMAGE_EXTS:
             continue
         try:
-            if p.stat().st_size <= 0:
-                continue
             resolved = p.resolve()
+            if not resolved.is_relative_to(base):
+                continue
+            if resolved.stat().st_size <= 0:
+                continue
         except OSError:
             continue
         if _is_fresh_artifact(before, p):

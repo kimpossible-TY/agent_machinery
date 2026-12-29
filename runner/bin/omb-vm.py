@@ -16,9 +16,23 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-_cwd = str(Path.cwd())
+_cwd = Path.cwd().resolve()
+
+
+def _is_cwd_entry(entry: str) -> bool:
+    if not entry:
+        return True
+    try:
+        candidate = Path(entry)
+        if not candidate.is_absolute():
+            candidate = _cwd / candidate
+        return candidate.resolve() == _cwd
+    except (OSError, RuntimeError):
+        return entry in (".", str(_cwd))
+
+
 _parts = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-          if p and p not in (".", _cwd)]
+          if not _is_cwd_entry(p)]
 if _parts:
     os.environ["PYTHONPATH"] = os.pathsep.join(_parts)
 else:

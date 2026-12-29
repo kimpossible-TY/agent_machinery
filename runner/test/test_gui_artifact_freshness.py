@@ -15,7 +15,7 @@ from unittest.mock import patch
 from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import config as cfg_mod, gui_backends, repo_profile, verifiers
-from omb_runner.verifiers import gui as gui_verifier
+from omb_runner.verifiers import gui as gui_verifier, gui_design as gui_design_verifier
 
 
 def _write_exec(path: Path, body: str) -> str:
@@ -259,6 +259,25 @@ class GuiArtifactFreshnessUnitTest(IsolatedRunnerTestCase):
             self.assertTrue(any("unreadable_gui_evidence_file" in error for error in errors), errors)
         with patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
             self.assertIsNone(gui_verifier.capture_digest(unreadable, artifacts))
+
+    def test_gui_design_fresh_screenshots_only_credit_contained_current_images(self):
+        root, reports, artifacts = self._setup_artifacts()
+        old = artifacts / "old.png"
+        old.write_bytes(b"\x89PNG\r\n\x1a\nold")
+        before = gui_verifier._snapshot_gui_artifacts(reports)
+
+        fresh = artifacts / "fresh.png"
+        fresh.write_bytes(b"\x89PNG\r\n\x1a\ncurrent")
+        outside = root / "outside.png"
+        outside.write_bytes(b"\x89PNG\r\n\x1a\noutside-current")
+        (artifacts / "escape.png").symlink_to(outside)
+        (reports / "sibling").mkdir()
+        (reports / "sibling" / "other.png").write_bytes(b"\x89PNG\r\n\x1a\nsibling-current")
+
+        self.assertEqual(
+            gui_design_verifier._fresh_gui_screenshots(reports, before),
+            [str(fresh.resolve())],
+        )
 
     def test_unchanged_legitimate_metadata_does_not_affect_freshness_or_digest(self):
         _, reports, artifacts = self._setup_artifacts()

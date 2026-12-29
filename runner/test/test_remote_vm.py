@@ -286,6 +286,60 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(empty_res.returncode, 0, empty_res.stderr.decode())
             self.assertEqual(empty_res.stdout.decode(), "<unset>")
 
+    def test_omb_vm_python_entrypoint_normalizes_cwd_pythonpath_spellings(self):
+        runner_root = Path(__file__).resolve().parents[1]
+        script = runner_root / "bin" / "omb-vm.py"
+        self.assertTrue(script.is_file())
+        harness = "\n".join([
+            "import os, runpy, sys",
+            "script = sys.argv[1]",
+            "sys.argv = [script, '--help']",
+            "try:",
+            "    runpy.run_path(script, run_name='__main__')",
+            "except SystemExit as exc:",
+            "    code = exc.code if isinstance(exc.code, int) else 1",
+            "else:",
+            "    code = 0",
+            "print('OMB_PYTHONPATH_PROBE=' + os.environ.get('PYTHONPATH', '<unset>'))",
+            "raise SystemExit(code)",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            work.mkdir()
+            keep_abs = root / "keep"
+            keep_abs.mkdir()
+            (root / "relative-keep").mkdir()
+            alias = root / "work-alias"
+            alias.symlink_to(work, target_is_directory=True)
+            cwd_spellings = [
+                "", ".", "./", str(work), f"{work}/", f"{work}/.",
+                f"{work}/../{work.name}", str(alias),
+            ]
+            preserved = [str(keep_abs), "../relative-keep"]
+
+            def probe(pythonpath: str) -> str:
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ("PYTHONPATH", "OMB_PYTHON_BIN")}
+                env["PYTHONPATH"] = pythonpath
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", harness, str(script)],
+                    cwd=work, env=env, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = [line for line in result.stdout.splitlines()
+                         if line.startswith("OMB_PYTHONPATH_PROBE=")]
+                self.assertEqual(len(lines), 1, result.stdout)
+                return lines[0].split("=", 1)[1]
+
+            mixed = cwd_spellings[:1] + [cwd_spellings[1], preserved[0]] + cwd_spellings[2:]
+            mixed += [preserved[1]]
+            self.assertEqual(
+                probe(os.pathsep.join(mixed)),
+                os.pathsep.join(preserved),
+            )
+            self.assertEqual(probe(os.pathsep.join(cwd_spellings)), "<unset>")
+
     def test_validate_local_inputs_shared_owner_without_archive_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

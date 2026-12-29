@@ -328,6 +328,51 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
                 self.fail("entered quota lock on symlinked locks dir")
         self.assertEqual(list(target.iterdir()), [])
 
+    def test_ensure_locks_dir_creates_fresh_state_and_locks_privately_under_umask_022(self):
+        from omb_runner.state_locks import ensure_locks_dir
+        fresh = self.root / "fresh-mode"
+        fresh.mkdir()
+        state = fresh / "state"
+        old_umask = os.umask(0o022)
+        try:
+            locks = ensure_locks_dir(state)
+            observed_umask = os.umask(0o022)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(observed_umask, 0o022)
+        self.assertEqual(locks, state / "locks")
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(locks.stat().st_mode), 0o700)
+
+    def test_ensure_locks_dir_preserves_existing_modes_and_refuses_symlink_state(self):
+        from omb_runner.state_locks import ensure_locks_dir
+        state = self.root / "existing-mode-state"
+        state.mkdir()
+        os.chmod(state, 0o755)
+        old_umask = os.umask(0o022)
+        try:
+            locks = ensure_locks_dir(state)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(locks.stat().st_mode), 0o700)
+        os.chmod(locks, 0o755)
+        old_umask = os.umask(0o022)
+        try:
+            self.assertEqual(ensure_locks_dir(state), locks)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(locks.stat().st_mode), 0o755)
+
+        target = self.root / "symlink-state-target"
+        target.mkdir()
+        link_state = self.root / "symlink-state"
+        link_state.symlink_to(target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            ensure_locks_dir(link_state)
+        self.assertEqual(list(target.iterdir()), [])
+
     def test_ensure_locks_dir_refuses_symlink_without_creating_inside(self):
         target = self.root / "elsewhere"
         target.mkdir()
