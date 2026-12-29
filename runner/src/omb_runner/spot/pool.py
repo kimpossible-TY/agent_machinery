@@ -1,12 +1,26 @@
 """Hand off idle Spot VMs using the same local transaction as their cost receipt."""
+from contextlib import closing, contextmanager
+import fcntl
 import json
+import os
 import sqlite3
 import subprocess
 import time
-from contextlib import closing
 
 from . import gce
-from .policy import WARM_SECONDS, Policy, Unavailable, charge
+from .policy import WARM_SECONDS, Policy, Unavailable, charge, open_ledger
+
+
+@contextmanager
+def _cleanup_lock(directory):
+    fd = os.open(directory / "spot-cleanup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def park(ticket, worker):
@@ -30,16 +44,23 @@ def _refund(receipt, item, now):
 
 
 def claim(policy, duration, ticket):
-    """Take a single idle instance. No idle row exists while a check is running."""
+    """Take a single idle instance from the same UTC month. No idle row exists while a check is running."""
     if not policy.reuse:
         return None
-    with closing(sqlite3.connect(policy.ledger, timeout=10)) as db:
+    db = open_ledger(policy)
+    if db is None:
+        return None
+    with closing(db):
         db.execute("BEGIN IMMEDIATE")
         now = int(time.time())
         row = db.execute(
-            """SELECT receipt, data FROM idle WHERE policy=? AND draining=0 AND parked>?
-               AND deadline>? ORDER BY deadline LIMIT 1""",
-            (policy.fingerprint(), now - WARM_SECONDS, now + duration),
+            """SELECT idle.receipt, idle.data
+               FROM idle
+               JOIN charges ON charges.rowid = idle.receipt
+               WHERE idle.policy=? AND idle.draining=0 AND idle.parked>?
+                 AND idle.deadline>? AND charges.month=?
+               ORDER BY idle.deadline LIMIT 1""",
+            (policy.fingerprint(), now - WARM_SECONDS, now + duration, ticket.month),
         ).fetchone()
         if not row:
             return None
@@ -53,17 +74,21 @@ def claim(policy, duration, ticket):
         return worker
 
 
-def release_due():
+def release_due(*, now: int | None = None):
     """Called by the existing resume --due tick. Never start a VM or touch b."""
     try:
         policy = Policy.read()
-        if not policy.ledger.is_file():
+        db = open_ledger(policy)
+        if db is None:
             return {}
-        with closing(sqlite3.connect(policy.ledger, timeout=10)) as db:
+        with closing(db), _cleanup_lock(policy.ledger.parent) as acquired:
+            if not acquired:
+                return {"spot_cleanup": {"status": "skipped_locked"}}
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle'").fetchone():
                 return {}
+            current = int(time.time()) if now is None else int(now)
             db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE idle SET draining=1 WHERE parked<=?", (int(time.time()) - WARM_SECONDS,))
+            db.execute("UPDATE idle SET draining=1 WHERE parked<=?", (current - WARM_SECONDS,))
             rows = db.execute("SELECT receipt,data FROM idle WHERE draining=1").fetchall()
             db.commit()
             if not rows:
@@ -74,11 +99,12 @@ def release_due():
                     item = json.loads(raw)
                     worker = gce.Worker.restore(policy, item)
                     worker.delete_spot()
+                    refund_at = int(time.time()) if now is None else int(now)
                     with db:
                         # Concurrent ticks may both observe a draining row.
                         db.execute("BEGIN IMMEDIATE")
                         if db.execute("SELECT 1 FROM idle WHERE receipt=?", (receipt,)).fetchone():
-                            refund = _refund(receipt, item, int(time.time()))
+                            refund = _refund(receipt, item, refund_at)
                             db.execute("UPDATE charges SET amount=amount-? WHERE rowid=?", refund)
                             db.execute("DELETE FROM idle WHERE receipt=?", (receipt,))
                     released.append(receipt)
@@ -88,5 +114,5 @@ def release_due():
             return {"spot_cleanup": {"released": released, "failed": failed}}
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, sqlite3.Error):
+    except (Unavailable, OSError, ValueError, sqlite3.Error):
         return {"spot_cleanup": {"status": "unavailable"}}

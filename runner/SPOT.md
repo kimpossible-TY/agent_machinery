@@ -83,10 +83,15 @@ UTC 기준으로 매달 갱신합니다. `other_micro_usd`는 이 맥의 Runner�
 
 ## 미리보기와 실행
 
+원격 디스패치(`omb-vm dispatch`)가 활성화된 Mac 설치 환경에서는 `origin` 원격이 있는 체크아웃에서
+`omb-runner` 래퍼를 실행하면 CLI 인자(`--preview-policy`, `--spot-checks`)를 처리하기 전에 기존 VM을 켜고
+저장소를 동기화합니다. 미리보기와 Spot 실행은 반드시 `OMB_EXEC_TARGET=local`을 지정하거나
+(래퍼에서는 `--local` 플래그도 가능) 체크아웃의 `runner/bin/omb-runner`를 직접 호출해 맥에서 실행하세요.
+
 `verification_policy`가 있는 저장소에서 먼저 계획을 확인합니다. 이 단계에서는 VM을 조회하거나 시작하지 않으며 비용도 예약하지 않습니다.
 
 ```sh
-omb-runner review --repo "$PWD" --base origin/main --stage pr \
+OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage pr \
   --spot-checks normal --preview-policy
 ```
 
@@ -97,8 +102,8 @@ omb-runner review --repo "$PWD" --base origin/main --stage pr \
 다음 명령은 **실제 비용이 발생할 수 있습니다**. 검증 계획을 확인한 뒤 필요한 명령 하나를 선택하세요.
 
 ```sh
-omb-runner review --repo "$PWD" --base origin/main --stage pr --spot-checks normal
-omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
+OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage pr --spot-checks normal
+OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
   --spot-checks urgent --authorize
 ```
 
@@ -123,7 +128,8 @@ omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
 5. `reuse`의 기본값은 `true`입니다. 각 명령이 정상 종료한 Spot은 마지막 사용 후 10분 동안 재사용할 수 있습니다.
    이후 첫 `omb-runner resume --due`에서 정리합니다. [기존 LaunchAgent](README.md#launchagent-resume---due-자동-복구-macos)가
    5분마다 정상 실행되면 통상 10~15분 안에 삭제됩니다. 이 기능이 별도 스케줄러를 설치하지는 않습니다.
-   같은 맥 계정에서 Runner DB가 존재하는 상태로 `resume --due`를 실행해야 합니다. `spot_cleanup.failed`는 다음 회차에 다시 확인합니다.
+   같은 맥 계정의 기본 Runner DB(또는 Spot 실행 기록이 있는 DB)에서 `resume --due`를 실행해야 합니다.
+   만료된 Spot 정리는 쿼터 대기 작업 재개와 `resume-due.lock` 해제 뒤에 수행하며, `spot_cleanup.failed`는 다음 회차에 다시 확인합니다.
    `reuse`를 `false`로 설정하면 묶음 종료 시 바로 삭제합니다. 검증 실패나 통신 오류가 난 Spot은 재사용하지 않습니다.
    [실행 시간 제한](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)과
    [종료 시 삭제](https://docs.cloud.google.com/compute/docs/instances/create-use-spot)를 함께 설정합니다.
@@ -141,8 +147,8 @@ omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
 예약액·시도 내역을 확인하고 해당 묶음만 승인할 수 있습니다.
 
 ```sh
-omb-runner status --run-id RUN_ID --history
-omb-runner approve --run-id RUN_ID --run-now
+OMB_EXEC_TARGET=local omb-runner status --run-id RUN_ID --history
+OMB_EXEC_TARGET=local omb-runner approve --run-id RUN_ID --run-now
 ```
 
 비용은 같은 맥·사용자·프로젝트의 SQLite 원장에 먼저 예약합니다.

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,8 @@ import time
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
+
+MAX_LOG_BYTES = 16 * 1024 * 1024
 
 
 @contextmanager
@@ -47,7 +50,7 @@ def _check(header, wait_group, terminate_group):
     data = sys.stdin.buffer.read()
     if hashlib.sha256(data).hexdigest() != header["snapshot"]:
         raise ValueError("incomplete checkout")
-    with tempfile.TemporaryDirectory(prefix="omb-check-") as scratch, tempfile.TemporaryFile() as log:
+    with tempfile.TemporaryDirectory(prefix="omb-check-") as scratch:
         root = Path(scratch).resolve() / "repo"
         home = root.parent / "home"
         home.mkdir(mode=0o700)
@@ -65,24 +68,47 @@ def _check(header, wait_group, terminate_group):
         proc = subprocess.Popen(
             ["/bin/bash", "--noprofile", "--norc", "-c", header["command"]],
             cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
-            stdout=log, stderr=subprocess.STDOUT,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
                  "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
                  "NO_COLOR": "1", **header["env"]},
         )
         timed_out = False
+        buf = bytearray()
+        deadline = time.monotonic() + header["timeout"]
+        fd = proc.stdout.fileno()
+        selector = selectors.DefaultSelector()
         try:
-            code = wait_group(proc, header["timeout"])
-        except subprocess.TimeoutExpired:
-            terminate_group(proc)
-            code, timed_out = -1, True
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    terminate_group(proc)
+                    code, timed_out = -1, True
+                    break
+                events = selector.select(timeout=remaining)
+                if not events:
+                    terminate_group(proc)
+                    code, timed_out = -1, True
+                    break
+                chunk = os.read(fd, min(65536, MAX_LOG_BYTES + 1 - len(buf)))
+                if not chunk:
+                    try:
+                        code = wait_group(proc, max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        terminate_group(proc)
+                        code, timed_out = -1, True
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_LOG_BYTES:
+                    raise ValueError("oversized check log")
         except BaseException:
             terminate_group(proc)
             raise
-        log.seek(0)
-        output = log.read(16 * 1024 * 1024 + 1)
-        if len(output) > 16 * 1024 * 1024:
-            raise ValueError("oversized check log")
+        finally:
+            selector.close()
+            proc.stdout.close()
+        output = bytes(buf)
     result = {"id": header["id"], "snapshot": header["snapshot"], "code": code,
               "timeout": timed_out, "log_sha256": hashlib.sha256(output).hexdigest()}
     sys.stdout.buffer.write(json.dumps(result).encode() + b"\n" + output)

@@ -96,9 +96,15 @@ class Worker:
         if result.returncode:
             error = result.stderr.decode(errors="replace")
             zone = f"projects/{self.policy.project}/zones/{self.zone}"
+            normalized = " ".join(error.split())
+            zone_ref = rf"(?:{re.escape(self.zone)}|{re.escape(zone)})"
             if action == "create" and (
                 re.search(r"\b(?:ZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?|POOL_CAPACITY_INSUFFICIENT)\b", error)
-                or f"The zone '{zone}' does not have enough resources available" in " ".join(error.split())
+                or re.search(rf"The zone '{zone_ref}' does not have enough resources available", normalized)
+                or re.search(
+                    rf"\bAn? '?e2-standard-8'? VM instance is currently unavailable in the '?{zone_ref}'? zone\b",
+                    normalized,
+                )
             ):
                 raise Capacity("Spot capacity unavailable")
             if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
@@ -124,12 +130,9 @@ class Worker:
         return vm
 
     def _create(self, directory: Path, duration: int):
-        pubkey = Path(self.policy.key + ".pub").read_text().split()
-        if (len(pubkey) < 2 or pubkey[0] != "ssh-ed25519"
-                or not re.fullmatch(r"[a-zA-Z0-9+/]+=*", pubkey[1])):
-            raise Unavailable("dedicated ed25519 identity required")
+        pubkey = self.policy.read_public_key()
         metadata = directory / "keys"
-        metadata.write_text(f"{self.policy.user}:ssh-ed25519 {pubkey[1]} {self.policy.user}\n")
+        metadata.write_text(f"{self.policy.user}:ssh-ed25519 {pubkey} {self.policy.user}\n")
         _, project, _, _, image = self.policy.image.split("/")
         created = self._gcloud(
             "create", "--machine-type=e2-standard-8", "--image=" + image, "--image-project=" + project,
@@ -174,41 +177,53 @@ class Worker:
                 hosts.write_text(f"omb-{self.instance_id} {key}\n")
                 self.ssh = [
                     "ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                     "-o", "ForwardAgent=no", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
                     "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"UserKnownHostsFile={hosts}",
                     "-o", f"HostKeyAlias=omb-{self.instance_id}", "-i", self.policy.key,
                     f"{self.policy.user}@{address}",
                 ]
-                probe = _call([*self.ssh, "true"], timeout=15)
-                if not probe.returncode:
-                    self.host_key = key
-                    return
-                if b"Host key verification failed" in probe.stderr:
-                    raise Unavailable("SSH host identity mismatch")
-            time.sleep(3)
+                try:
+                    probe = _call([*self.ssh, "true"], timeout=15)
+                except subprocess.TimeoutExpired:
+                    if self.spot:
+                        self._running()  # raises Lost if VM disappeared/stopped during boot
+                else:
+                    if not probe.returncode:
+                        self.host_key = key
+                        return
+                    if b"Host key verification failed" in probe.stderr:
+                        raise Unavailable("SSH host identity mismatch")
+                    if self.spot and probe.returncode == 255:
+                        self._running()
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(3, remaining))
         raise Unavailable(f"worker unavailable during startup in {self.zone}")
 
     @contextmanager
     def open(self, duration: int):
-        with tempfile.TemporaryDirectory(prefix="omb-gce-") as scratch:
-            directory = Path(scratch)
-            if self.spot and not self.reused:
-                lifetime = duration + (WARM_SECONDS if self.policy.reuse else 0)
-                self.deadline = int(time.time()) + lifetime
-                self._create(directory, lifetime)
-            elif not self.spot:
-                status = self._describe()["status"]
-                if status == "TERMINATED":
-                    self._gcloud("start", timeout=120)
-                    self.started = True
-                elif status != "RUNNING":
-                    raise Unavailable("standard worker unavailable")
-            try:
+        created_or_reused = self.reused
+        try:
+            with tempfile.TemporaryDirectory(prefix="omb-gce-") as scratch:
+                directory = Path(scratch)
+                if self.spot and not self.reused:
+                    lifetime = duration + (WARM_SECONDS if self.policy.reuse else 0)
+                    self.deadline = int(time.time()) + lifetime
+                    self._create(directory, lifetime)
+                    created_or_reused = True
+                elif not self.spot:
+                    status = self._describe()["status"]
+                    if status == "TERMINATED":
+                        self._gcloud("start", timeout=120)
+                        self.started = True
+                    elif status != "RUNNING":
+                        raise Unavailable("standard worker unavailable")
                 self._ready(directory)
                 yield self
-            finally:
-                if self.spot and not self.retained:
-                    self.delete_spot()
+        finally:
+            if self.spot and created_or_reused and not self.retained:
+                self.delete_spot()
 
     def delete_spot(self):
         if not self.spot or self.zone not in ZONES[:2] or self.name != "omb-spot-" + self.token:

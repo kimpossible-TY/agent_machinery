@@ -163,6 +163,18 @@ class RunNotFoundError(StoreError):
     pass
 
 
+class StateConflictError(StoreError):
+    def __init__(self, actual_state: str):
+        super().__init__(f"run_state_changed:{actual_state}")
+        self.actual_state = actual_state
+
+
+class LeaseConflictError(StoreError):
+    def __init__(self, conflicts: list[dict]):
+        super().__init__("resource_lease_conflict")
+        self.conflicts = conflicts
+
+
 @dataclass(frozen=True)
 class AttemptRecord:
     step_name: str
@@ -559,6 +571,9 @@ def commit_step(
     base_sha=_UNSET,
     current_sha=_UNSET,
     expected_run: dict | None = None,
+    raise_on_mismatch: bool = False,
+    lease_keys: list[str] | None = None,
+    lease_ttl_sec: int = 1800,
     resolved_catalog_sha=_UNSET,
     retry_count=_UNSET,
     pause_reason=_UNSET,
@@ -579,11 +594,24 @@ def commit_step(
         # Compare under the same BEGIN IMMEDIATE as the transition and release.
         # Another drive may have claimed the run while this caller was queued.
         if expected_run is not None and _row_to_run(row) != expected_run:
+            if raise_on_mismatch:
+                raise StateConflictError(row["state"])
             return _row_to_run(row)
         from_state = row["state"]
         allowed = ALLOWED_TRANSITIONS.get(from_state, set())
         if safe_next_state not in allowed:
             raise InvalidTransitionError(f"transition {from_state} -> {safe_next_state} is not allowed")
+        if lease_keys and safe_next_state not in TERMINAL_OR_PAUSED:
+            ok, conflicts = _acquire_leases_in_tx(
+                conn,
+                run_id=safe_run_id,
+                owner_step=safe_next_state,
+                resource_keys=lease_keys,
+                now=ts,
+                ttl_sec=lease_ttl_sec,
+            )
+            if not ok:
+                raise LeaseConflictError(conflicts)
 
         records: list[AttemptRecord] = []
         if attempt_record is not None:
@@ -807,6 +835,40 @@ def build_resource_keys(repo_root: str, write_paths: list[str], resources: list[
     return sorted(keys)
 
 
+def _acquire_leases_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    owner_step: str,
+    resource_keys: list[str],
+    now: int,
+    ttl_sec: int,
+) -> tuple[bool, list[dict]]:
+    if not resource_keys:
+        return True, []
+    expires_at = now + ttl_sec
+    safe_run_id = sanitize_utf8_text(run_id)
+    safe_owner_step = sanitize_utf8_text(owner_step)
+    ordered_keys = sorted({sanitize_utf8_text(k) for k in resource_keys})
+    placeholders = ",".join("?" for _ in ordered_keys)
+    conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (now,))
+    conflicts = conn.execute(
+        f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
+        (*ordered_keys, safe_run_id),
+    ).fetchall()
+    if conflicts:
+        return False, [dict(c) for c in conflicts]
+    for key in ordered_keys:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (key, safe_run_id, safe_owner_step, now, expires_at),
+        )
+    return True, []
+
+
 def acquire_leases(
     conn: sqlite3.Connection,
     *,
@@ -819,28 +881,15 @@ def acquire_leases(
     if not resource_keys:
         return True, []
     ts = int(time.time()) if now is None else now
-    expires_at = ts + ttl_sec
-    safe_run_id = sanitize_utf8_text(run_id)
-    safe_owner_step = sanitize_utf8_text(owner_step)
-    ordered_keys = sorted({sanitize_utf8_text(k) for k in resource_keys})
-    placeholders = ",".join("?" for _ in ordered_keys)
     with transaction(conn):
-        conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
-        conflicts = conn.execute(
-            f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
-            (*ordered_keys, safe_run_id),
-        ).fetchall()
-        if conflicts:
-            return False, [dict(c) for c in conflicts]
-        for key in ordered_keys:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (key, safe_run_id, safe_owner_step, ts, expires_at),
-            )
-    return True, []
+        return _acquire_leases_in_tx(
+            conn,
+            run_id=run_id,
+            owner_step=owner_step,
+            resource_keys=resource_keys,
+            now=ts,
+            ttl_sec=ttl_sec,
+        )
 
 
 def renew_run_leases(conn, run_id, keys, *, now, ttl_sec, state="EXECUTING"):

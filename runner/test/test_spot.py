@@ -626,3 +626,333 @@ class SpotTests(IsolatedRunnerTestCase):
             after, = db.execute("SELECT amount FROM charges WHERE rowid=1").fetchone()
             self.assertEqual(before, after)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+
+    def test_gcp_vm_type_and_short_zone_capacity_messages_fail_over(self):
+        messages = [
+            f"An e2-standard-8 VM instance is currently unavailable in the {C} zone.",
+            f"A e2-standard-8 VM instance is currently\nunavailable in the 'projects/test-01/zones/{C}' zone.",
+            f"The zone '{C}' does not have enough resources available to fulfill the request.",
+        ]
+        for msg in messages:
+            with self.subTest(msg=msg):
+                self.cloud.actions.clear()
+                self.cloud.checks.clear()
+                self.cloud.fail[C, "create"] = msg
+                self.assertEqual(self.batch(CHECK)[0]["zone"], A)
+        # Wrong zone in the message must NOT trigger failover.
+        self.cloud.actions.clear()
+        self.cloud.checks.clear()
+        self.cloud.fail[C, "create"] = (
+            f"An e2-standard-8 VM instance is currently unavailable in the {A} zone."
+        )
+        with self.assertRaisesRegex(spot.Unavailable, "create"):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.actions, [(C, "create")])
+
+    def test_warm_vm_from_previous_utc_month_does_not_shift_budget(self):
+        cfg = self.enable_reuse()
+        now = int(datetime.now(UTC).timestamp())
+        prev_month = "2026-01"
+        current_month = datetime.now(UTC).strftime("%Y-%m")
+        self.assertNotEqual(prev_month, current_month)
+        big_hold = 36 * policy.USD
+        cfg.ledger.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with closing(policy.open_ledger(cfg, create=True)) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS charges (
+                month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
+                settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS idle (
+                receipt INTEGER PRIMARY KEY, policy TEXT NOT NULL, parked INTEGER NOT NULL,
+                deadline INTEGER NOT NULL, data TEXT NOT NULL, draining INTEGER NOT NULL DEFAULT 0)""")
+            item = {
+                "token": "a" * 32, "id": "101", "zone": C,
+                "key": "ssh-ed25519 YWJj", "parked": now - 10,
+                "deadline": now + 20 * 3600, "rate": cfg.spot_rate, "hold": big_hold,
+            }
+            rid = db.execute(
+                "INSERT INTO charges(month,started,amount,settled) VALUES(?,?,?,1)",
+                (prev_month, now - 60, big_hold),
+            ).lastrowid
+            db.execute(
+                "INSERT INTO idle(receipt,policy,parked,deadline,data) VALUES(?,?,?,?,?)",
+                (rid, cfg.fingerprint(), item["parked"], item["deadline"], json.dumps(item)),
+            )
+            db.commit()
+        self.budget(59.22)
+        results = self.batch(CHECK)
+        self.assertEqual(results[0]["zone"], C)
+        self.assertFalse(self.ctx["spot_report"]["attempts"][0]["reused"])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            prev_amt, = db.execute("SELECT amount FROM charges WHERE month=?", (prev_month,)).fetchone()
+            cur_amt, = db.execute(
+                "SELECT COALESCE(SUM(amount),0) FROM charges WHERE month=?", (current_month,)
+            ).fetchone()
+            idle_receipts = [r[0] for r in db.execute("SELECT receipt FROM idle").fetchall()]
+        self.assertEqual(prev_amt, big_hold)
+        self.assertLess(59.22 * policy.USD + cur_amt, 60 * policy.USD)
+        self.assertIn(rid, idle_receipts)
+
+    def test_concurrent_approve_run_issues_only_one_spot_token(self):
+        self.budget(60)
+        cfg = RunnerConfig(state_dir=self.state)
+        conn1 = self.enterContext(closing(store.connect(self.state / "runs.sqlite3")))
+        conn2 = self.enterContext(closing(store.connect(self.state / "runs.sqlite3")))
+        ctx = {**self.ctx, "task_snapshot": {"write_paths": [], "resources": ["compiler"],
+                                              "verification": [CHECK]}}
+        store.create_run(conn1, run_id="r-race", plan_id="p", task_id="t", repo_root=str(self.repo),
+                         base_sha=self.sha, authorized=True, context=ctx, max_retries=0, now=100)
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+            store.commit_step(conn1, "r-race", next_state=state, reason="fixture", context=ctx, now=101)
+        keys = store.build_resource_keys(str(self.repo), [], ["compiler"])
+        store.acquire_leases(conn1, run_id="r-race", owner_step="GATING", resource_keys=keys, now=101)
+        paused = state_machine.drive(conn1, cfg, "r-race", now_fn=lambda: 102)
+        self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+
+        real_load = store.load_run
+        stale_snapshot = real_load(conn1, "r-race")
+        fired = False
+
+        def interleave_load(conn, run_id):
+            nonlocal fired
+            if conn is conn1 and not fired:
+                fired = True
+                # Second caller approves the same PAUSED_APPROVAL snapshot first.
+                state_machine.approve_run(conn2, cfg, run_id, run_now=False, now_fn=lambda: 103)
+                return stale_snapshot
+            return real_load(conn, run_id)
+
+        with patch.object(store, "load_run", side_effect=interleave_load):
+            with self.assertRaisesRegex(state_machine.RunnerError, "run_not_paused_for_approval"):
+                state_machine.approve_run(conn1, cfg, "r-race", run_now=False, now_fn=lambda: 104)
+
+        events = [e for e in store.list_transition_events(conn1, "r-race") if e["reason"] == "operator_approved"]
+        self.assertEqual(len(events), 1)
+        final = store.load_run(conn1, "r-race")
+        self.assertEqual(final["state"], "GATING")
+        self.assertIn("token", final["context"]["spot_approval"])
+
+    def test_spec_approval_reacquires_gating_leases_for_spot_renew(self):
+        cfg = RunnerConfig(state_dir=self.state)
+        conn = self.enterContext(closing(store.connect(self.state / "runs.sqlite3")))
+        ctx = {
+            **self.ctx,
+            "task_snapshot": {"write_paths": ["check"], "resources": ["compiler"], "verification": [CHECK]},
+            "pending_approval_step": "GATING",
+            "pending_spec_approval": {"paths": ["spec.md"], "fingerprint": "fp", "sha": self.sha},
+            "question": "Approve spec change?",
+        }
+        store.create_run(conn, run_id="r-spec", plan_id="p", task_id="t", repo_root=str(self.repo),
+                         base_sha=self.sha, authorized=True, context=ctx, max_retries=0, now=100)
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+            store.commit_step(conn, "r-spec", next_state=state, reason="fixture", context=ctx, now=101)
+        store.commit_step(conn, "r-spec", next_state="PAUSED_APPROVAL",
+                          reason="spec_change_requires_approval",
+                          pause_reason="spec_change_requires_approval", context=ctx, now=102)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM resource_leases WHERE run_id='r-spec'").fetchone()[0], 0)
+
+        done = state_machine.approve_run(conn, cfg, "r-spec", run_now=False, now_fn=lambda: 103)
+        self.assertEqual(done["state"], "GATING")
+        keys = store.build_resource_keys(str(self.repo), ["check"], ["compiler"])
+        rows = conn.execute(
+            "SELECT resource_key, owner_step FROM resource_leases WHERE run_id='r-spec' ORDER BY resource_key"
+        ).fetchall()
+        self.assertEqual([(r["resource_key"], r["owner_step"]) for r in rows], [(k, "GATING") for k in keys])
+        self.assertTrue(store.renew_run_leases(conn, "r-spec", keys, now=104, ttl_sec=1800, state="GATING"))
+
+    def test_invalid_public_key_content_fails_before_reserving_money(self):
+        pub = self.home / "id.pub"
+        for content in (b"ssh-rsa YWJj test\n", b"not-a-key\n", b"\xff\xfe", b"ssh-ed25519 YWJj\nssh-ed25519 YWJj\n"):
+            with self.subTest(content=content):
+                pub.write_bytes(content)
+                pub.chmod(0o600)
+                with self.assertRaisesRegex(spot.Unavailable, "ed25519"):
+                    self.batch(CHECK)
+                self.assertFalse(self.cloud.actions)
+                self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_resume_due_on_isolated_non_spot_db_never_touches_host_spot(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        iso_dir = self.home / "iso"
+        iso_db = iso_dir / "runner.sqlite3"
+        iso_dir.mkdir()
+        with closing(store.connect(iso_db)) as conn:
+            store.create_run(
+                conn, run_id="plain", plan_id="p", task_id="t", repo_root=str(self.repo),
+                base_sha=self.sha, authorized=True, context={"task_snapshot": {"verification": ["true"]}},
+                max_retries=0, now=1000,
+            )
+            store.commit_step(conn, "plain", next_state="PAUSED_QUOTA", reason="quota",
+                              pause_reason="quota_exhausted", resume_after=2000,
+                              context={"task_snapshot": {"verification": ["true"]}}, now=1000)
+        self.cloud.actions.clear()
+        f = io.StringIO()
+        with redirect_stdout(f):
+            rc = cli.main(["--db", str(iso_db), "--state-dir", str(iso_dir), "resume", "--due"],
+                          now_fn=lambda: 1500)
+        out = json.loads(f.getvalue())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("spot_cleanup", out)
+        self.assertFalse(self.cloud.actions)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 1)
+
+    def test_resume_due_honors_now_fn_for_spot_expiration(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            rc, done = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 0, done)
+        self.cloud.actions.clear()
+        f = io.StringIO()
+        with redirect_stdout(f):
+            rc = cli.main(["--state-dir", str(self.state), "resume", "--due"], now_fn=lambda: 1599)
+        out = json.loads(f.getvalue())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("spot_cleanup", out)
+        self.assertFalse(self.cloud.actions)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 1)
+
+    def test_resume_due_releases_lock_and_resumes_quota_before_spot_cleanup(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            rc, done = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 0, done)
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            store.create_run(
+                conn, run_id="q1", plan_id="p", task_id="t", repo_root=str(self.repo),
+                base_sha=self.sha, authorized=True, context={"task_snapshot": {"verification": ["true"]}},
+                max_retries=0, now=1000,
+            )
+            store.commit_step(conn, "q1", next_state="PAUSED_QUOTA", reason="quota",
+                              pause_reason="quota_exhausted", resume_after=1200,
+                              context={"task_snapshot": {"verification": ["true"]}}, now=1000)
+        order = []
+        import fcntl
+
+        def fake_resume(conn, config, run_id, now_fn=None):
+            order.append(("resume", run_id))
+            return {"run_id": run_id, "state": "DONE"}
+
+        def fake_release_due(*, now=None):
+            lock_fd = os.open(self.state / "resume-due.lock", os.O_RDWR)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_free = True
+            except BlockingIOError:
+                lock_free = False
+            finally:
+                os.close(lock_fd)
+            order.append(("cleanup", lock_free, now))
+            return {"spot_cleanup": {"released": [1], "failed": []}}
+
+        f = io.StringIO()
+        with (
+            redirect_stdout(f),
+            patch.object(state_machine, "resume_run", side_effect=fake_resume),
+            patch.object(spot.pool, "release_due", side_effect=fake_release_due),
+        ):
+            rc = cli.main(["--state-dir", str(self.state), "resume", "--due"], now_fn=lambda: 2000)
+        out = json.loads(f.getvalue())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(order, [("resume", "q1"), ("cleanup", True, 2000)])
+        self.assertEqual(out["resumed_count"], 1)
+        self.assertEqual(out["spot_cleanup"]["released"], [1])
+
+    def test_ownership_loss_after_warm_claim_still_deletes_vm(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        self.cloud.actions.clear()
+        calls = 0
+
+        def lose_after_claim(_duration):
+            nonlocal calls
+            calls += 1
+            return calls <= 2  # passes pre-claim checks, fails right after pool.claim()
+
+        with patch("time.time", return_value=1010):
+            with self.assertRaisesRegex(spot.Unavailable, "lost the run"):
+                spot.run_checks(self.run_info, self.ctx, [OTHER], self.paths[:1], {}, 10, guard=lose_after_claim)
+        self.assertIn((C, "delete"), self.cloud.actions)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+
+    def test_ssh_keepalive_and_startup_probe_timeout_detects_preemption(self):
+        seen_ssh = []
+        base_call = self.cloud
+
+        def call_with_probe_timeout(argv, *, timeout, data=b""):
+            if argv[0] == "ssh" and argv[-1] == "true":
+                seen_ssh.append(argv)
+                if not self.cloud.lost:
+                    self.cloud.lost.add(C)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+            return base_call(argv, timeout=timeout, data=data)
+
+        with patch.object(gce, "_call", side_effect=call_with_probe_timeout):
+            results = self.batch(CHECK)
+        self.assertEqual(results[0]["zone"], A)
+        self.assertIn("ServerAliveInterval=15", seen_ssh[0])
+        self.assertIn("ServerAliveCountMax=3", seen_ssh[0])
+
+    def test_guest_enforces_log_bound_without_spooling_to_disk(self):
+        noisy = "python3 -c 'import sys; sys.stdout.buffer.write(b\"x\" * (17 * 1024 * 1024))'"
+        self.write("spot.json", {**self.settings, "commands": [noisy]})
+        spot.bind(self.ctx, str(self.repo), "normal", "pr")
+        # Call guest directly over pipe so we verify guest.py itself rejects >16 MiB
+        # without using a temp log file on disk.
+        payload = json.dumps({
+            "id": "log-bound-1", "command": noisy, "timeout": 10, "env": {},
+            "standard": False, "snapshot": __import__("hashlib").sha256(snapshot.package(str(self.repo), self.sha)).hexdigest(),
+        }).encode() + b"\n" + snapshot.package(str(self.repo), self.sha)
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", gce._guest_program()],
+            input=payload, capture_output=True, timeout=20,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"oversized check log", proc.stderr)
+        self.assertNotIn("tempfile.TemporaryFile()", (Path(gce.__file__).parent / "guest.py").read_text())
+
+    def test_ledger_open_rejects_symlinks_sidecars_and_world_readable_files(self):
+        cfg = self.enable_reuse()
+        outside = self.home / "outside.sqlite3"
+        outside.write_bytes(b"")
+        outside.chmod(0o600)
+        cfg.ledger.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        # 1. Symlinked ledger file
+        cfg.ledger.symlink_to(outside)
+        with self.assertRaisesRegex(spot.Unavailable, "symlink"):
+            policy.preview_cost(cfg, 60, False)
+        with self.assertRaisesRegex(spot.Unavailable, "symlink"):
+            with policy.reserve(cfg, 60, urgent=False):
+                pass
+        with self.assertRaisesRegex(spot.Unavailable, "symlink"):
+            spot.pool.claim(cfg, 60, policy.Reservation((C, A), 1, 0, False, month="2026-12"))
+        self.assertEqual(spot.pool.release_due()["spot_cleanup"]["status"], "unavailable")
+        cfg.ledger.unlink()
+
+        # 2. Group/world-readable ledger file
+        cfg.ledger.write_bytes(b"")
+        cfg.ledger.chmod(0o644)
+        with self.assertRaisesRegex(spot.Unavailable, "private regular file"):
+            policy.open_ledger(cfg, readonly=True)
+        cfg.ledger.chmod(0o600)
+
+        # 3. Symlinked -wal sidecar
+        wal = cfg.ledger.with_name(cfg.ledger.name + "-wal")
+        wal.symlink_to(outside)
+        with self.assertRaisesRegex(spot.Unavailable, "symlink"):
+            policy.open_ledger(cfg, create=True)
+        wal.unlink()
+
+        # 4. Symlinked project ledger directory
+        import shutil
+        shutil.rmtree(cfg.ledger.parent)
+        outside_dir = self.home / "outside-dir"
+        outside_dir.mkdir(mode=0o700)
+        cfg.ledger.parent.symlink_to(outside_dir)
+        with self.assertRaisesRegex(spot.Unavailable, "symlink"):
+            policy.open_ledger(cfg, create=True)

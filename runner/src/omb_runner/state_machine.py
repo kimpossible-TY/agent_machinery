@@ -3728,11 +3728,13 @@ def approve_run(
     if run["pause_reason"] == "spot_budget_approval":
         spot.approve(ctx)
 
+    task = ctx.get("task_snapshot") or {}
     spec_grant = None
     if allow_spec_successors and (pending != "GATING" or not ctx.get("pending_spec_approval")):
         raise RunnerError("not_a_pending_spec_approval")
     if pending == "PLAN_VALIDATED":
         next_state = "PLAN_VALIDATED"
+        lease_keys = None
     elif pending == "GATING" and run["pause_reason"] != "spot_budget_approval":
         pending_spec = ctx.get("pending_spec_approval")
         if isinstance(pending_spec, dict) and pending_spec.get("paths"):
@@ -3748,37 +3750,39 @@ def approve_run(
                 spec_grant = spec_successors.grant(conn, config, run, ctx["spec_change_approval"])
             ctx["pending_spec_approval"] = None
         next_state = "GATING"
-    else:
-        task = ctx["task_snapshot"]
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
-        target_step = pending if pending in ("VERIFYING", "GATING") else "EXECUTING"
-        ok, conflicts = store.acquire_leases(
-            conn,
-            run_id=run_id,
-            owner_step=target_step,
-            resource_keys=keys,
-            now=now,
-            ttl_sec=config.default_lease_ttl_sec,
+        lease_keys = store.build_resource_keys(
+            run["repo_root"], task.get("write_paths") or [], task.get("resources") or [],
         )
-        if not ok:
-            ctx["lease_conflicts"] = conflicts
-            raise RunnerError("resource_lease_conflict_on_approve")
-        next_state = target_step
+    else:
+        next_state = pending if pending in ("VERIFYING", "GATING") else "EXECUTING"
+        lease_keys = store.build_resource_keys(
+            run["repo_root"], task.get("write_paths") or [], task.get("resources") or [],
+        )
 
     ctx["pending_approval_step"] = None
     ctx["question"] = None
-    store.commit_step(
-        conn,
-        run_id,
-        next_state=next_state,
-        reason="operator_approved",
-        spec_grant=spec_grant,
-        context=ctx,
-        authorized=True,
-        pause_reason=None,
-        resume_after=None,
-        now=now,
-    )
+    try:
+        store.commit_step(
+            conn,
+            run_id,
+            next_state=next_state,
+            reason="operator_approved",
+            spec_grant=spec_grant,
+            context=ctx,
+            expected_run=run,
+            raise_on_mismatch=True,
+            lease_keys=lease_keys,
+            lease_ttl_sec=config.default_lease_ttl_sec,
+            authorized=True,
+            pause_reason=None,
+            resume_after=None,
+            now=now,
+        )
+    except store.StateConflictError as exc:
+        raise RunnerError(f"run_not_paused_for_approval:{exc.actual_state}") from exc
+    except store.LeaseConflictError as exc:
+        ctx["lease_conflicts"] = exc.conflicts
+        raise RunnerError("resource_lease_conflict_on_approve") from exc
     if run_now:
         return drive(conn, config, run_id, now_fn=now_fn)
     return build_summary(conn, run_id)

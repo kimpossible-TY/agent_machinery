@@ -45,7 +45,8 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def main(argv=None, *, now_fn=time.time) -> int:
+def main(argv=None, *, now_fn=None) -> int:
+    now_fn = time.time if now_fn is None else now_fn
     parser = argparse.ArgumentParser(description="Deterministic Python + SQLite state machine runner")
     parser.add_argument("--db", help="Override SQLite DB path")
     parser.add_argument("--state-dir", help="Override state directory")
@@ -337,24 +338,39 @@ def main(argv=None, *, now_fn=time.time) -> int:
             if lock_path.is_symlink():
                 raise store.StoreError("refusing symlink resume-due lock")
             lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            skipped_locked = False
+            should_sweep_spot = False
+            results = []
             try:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
-                    return 0
-                with closing(store.connect(config.db_path)) as conn:
-                    cleanup = spot_pool.release_due()
-                    due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                    results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
-                    _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results, **cleanup})
-                    return 0
+                    skipped_locked = True
+                else:
+                    with closing(store.connect(config.db_path)) as conn:
+                        has_spot_runs = conn.execute(
+                            "SELECT 1 FROM runs WHERE json_extract(context_json, '$.spot_checks') IS NOT NULL LIMIT 1"
+                        ).fetchone() is not None
+                        is_default_db = (
+                            not args.db
+                            and not args.state_dir
+                            and config.db_path.resolve() == RunnerConfig().db_path.resolve()
+                        )
+                        should_sweep_spot = is_default_db or has_spot_runs
+                        due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
+                        results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
             finally:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
                 os.close(lock_fd)
+            if skipped_locked:
+                _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
+                return 0
+            cleanup = spot_pool.release_due(now=int(now_fn())) if should_sweep_spot else {}
+            _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results, **cleanup})
+            return 0
 
         preview = getattr(args, "preview_policy", False)
         with closing(store.connect(config.db_path)) if not preview else nullcontext() as conn:

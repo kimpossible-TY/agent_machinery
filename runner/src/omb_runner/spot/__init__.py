@@ -120,52 +120,59 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
         return
     plan.check_owner()
     warm = pool.claim(policy, duration, ticket) if len(ticket.zones) > 1 else None
-    routes = list(ticket.zones)
-    if warm:
-        routes.remove(warm.zone)
-        routes.insert(0, warm.zone)
-    for zone in routes:
-        plan.check_owner()
-        worker = warm if warm and warm.zone == zone else gce.Worker(policy, zone)
-        attempt = {"zone": zone, "worker": worker.name, "from_index": len(completed),
-                   "reused": worker.reused, "state": "starting"}
-        report["attempts"].append(attempt)
-        start = time.monotonic()
-        try:
-            with worker.open(duration):
-                attempt.update(instance_id=worker.instance_id, state="running")
-                while len(completed) < len(commands):
-                    index = len(completed)
-                    attempt_id = uuid.uuid4().hex
-                    attempt.update(index=index, attempt_id=attempt_id)
-                    plan.check_owner()
-                    result = worker.check(commands[index], data, plan.env, plan.timeout, attempt_id)
-                    path = paths[index]
-                    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(result.log)
-                    completed.append({
-                        "code": result.code, "timed_out": result.timed_out,
-                        "zone": zone, "attempt_id": attempt_id,
-                        "log_sha256": hashlib.sha256(result.log).hexdigest(),
-                    })
-                    local_prefix()
-                if worker.spot and all(not (r["code"] or r["timed_out"]) for r in completed):
-                    pool.park(ticket, worker)
-                attempt["retained"] = worker.retained
-            attempt["state"] = "finished"
-        except gce.Capacity:
-            attempt["state"] = "capacity"
-            continue
-        except gce.Lost:
-            attempt["state"] = "lost"
-        elapsed = math.ceil(time.monotonic() - start)
-        if worker.started:
-            elapsed += IDLE_SECONDS
-        ticket.used += charge(policy.spot_rate if worker.spot else policy.standard_rate, elapsed)
-        if len(completed) == len(commands):
-            break
+    warm_opened = False
+    try:
+        routes = list(ticket.zones)
+        if warm:
+            routes.remove(warm.zone)
+            routes.insert(0, warm.zone)
+        for zone in routes:
+            plan.check_owner()
+            worker = warm if warm and warm.zone == zone else gce.Worker(policy, zone)
+            attempt = {"zone": zone, "worker": worker.name, "from_index": len(completed),
+                       "reused": worker.reused, "state": "starting"}
+            report["attempts"].append(attempt)
+            start = time.monotonic()
+            try:
+                if worker is warm:
+                    warm_opened = True
+                with worker.open(duration):
+                    attempt.update(instance_id=worker.instance_id, state="running")
+                    while len(completed) < len(commands):
+                        index = len(completed)
+                        attempt_id = uuid.uuid4().hex
+                        attempt.update(index=index, attempt_id=attempt_id)
+                        plan.check_owner()
+                        result = worker.check(commands[index], data, plan.env, plan.timeout, attempt_id)
+                        path = paths[index]
+                        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(result.log)
+                        completed.append({
+                            "code": result.code, "timed_out": result.timed_out,
+                            "zone": zone, "attempt_id": attempt_id,
+                            "log_sha256": hashlib.sha256(result.log).hexdigest(),
+                        })
+                        local_prefix()
+                    if worker.spot and all(not (r["code"] or r["timed_out"]) for r in completed):
+                        pool.park(ticket, worker)
+                    attempt["retained"] = worker.retained
+                attempt["state"] = "finished"
+            except gce.Capacity:
+                attempt["state"] = "capacity"
+                continue
+            except gce.Lost:
+                attempt["state"] = "lost"
+            elapsed = math.ceil(time.monotonic() - start)
+            if worker.started:
+                elapsed += IDLE_SECONDS
+            ticket.used += charge(policy.spot_rate if worker.spot else policy.standard_rate, elapsed)
+            if len(completed) == len(commands):
+                break
+    finally:
+        if warm is not None and not warm_opened and not warm.retained:
+            warm.delete_spot()
 
 
 def _batch(run, ctx, plan):

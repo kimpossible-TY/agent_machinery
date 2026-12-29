@@ -1,6 +1,7 @@
 """Host-owned admission for a batch of replayable checks. Money is integer micro-USD."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -106,14 +107,42 @@ class Policy:
                 raise ValueError("positive integer micro-USD hourly rate required")
         return policy
 
-    def validate_identity(self):
-        """Detect missing or non-private SSH files before buying compute. Never read the private key."""
-        key = Path(self.key).lstat()
-        public = Path(self.key + ".pub").lstat()
-        if (not stat.S_ISREG(key.st_mode) or key.st_uid != os.getuid() or key.st_mode & 0o077
-                or not stat.S_ISREG(public.st_mode) or public.st_uid != os.getuid()
-                or public.st_mode & 0o022 or public.st_size > 8192):
+    def read_public_key(self) -> str:
+        """Open and validate the SSH public key without following links."""
+        path = Path(self.key + ".pub")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as exc:
+            raise Unavailable("invalid SSH identity file or permissions") from exc
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022 or info.st_size > 8192):
+                raise Unavailable("invalid SSH identity file or permissions")
+            raw = f.read(8193)
+        if len(raw) > 8192:
             raise Unavailable("invalid SSH identity file or permissions")
+        try:
+            lines = [line.strip() for line in raw.decode("utf-8").splitlines() if line.strip()]
+        except UnicodeDecodeError as exc:
+            raise Unavailable("dedicated ed25519 identity required") from exc
+        if len(lines) != 1:
+            raise Unavailable("dedicated ed25519 identity required")
+        pubkey = lines[0].split()
+        if (len(pubkey) < 2 or pubkey[0] != "ssh-ed25519"
+                or not re.fullmatch(r"[a-zA-Z0-9+/]+=*", pubkey[1])):
+            raise Unavailable("dedicated ed25519 identity required")
+        return pubkey[1]
+
+    def validate_identity(self):
+        """Detect missing, invalid, or non-private SSH files before buying compute. Never read the private key."""
+        try:
+            key = Path(self.key).lstat()
+        except OSError as exc:
+            raise Unavailable("invalid SSH identity file or permissions") from exc
+        if not stat.S_ISREG(key.st_mode) or key.st_uid != os.getuid() or key.st_mode & 0o077:
+            raise Unavailable("invalid SSH identity file or permissions")
+        self.read_public_key()
 
     def fingerprint(self) -> str:
         return hashlib.sha256(json.dumps(vars(self), sort_keys=True).encode()).hexdigest()
@@ -127,6 +156,83 @@ def charge(rate: int, seconds: int) -> int:
     return (rate * max(60, seconds) + 3599) // 3600
 
 
+def _check_private_regular(info: os.stat_result, label: str) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Unavailable(f"private regular file required: {label}")
+
+
+def _check_ledger_ancestors(policy: Policy, *, create: bool) -> Path:
+    home = Path.home()
+    path = policy.ledger
+    ancestors = (
+        home / ".local",
+        home / ".local/state",
+        home / ".local/state/omb-runner",
+        home / ".local/state/omb-runner/spot",
+        path.parent,
+    )
+    for parent in ancestors:
+        if parent.is_symlink():
+            raise Unavailable("refusing symlink Spot ledger directory")
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for parent in ancestors:
+            if parent.is_symlink():
+                raise Unavailable("refusing symlink Spot ledger directory")
+    if path.parent.exists():
+        info = path.parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Unavailable("private Spot ledger directory required")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.is_symlink():
+            raise Unavailable("refusing symlink Spot ledger sidecar")
+        try:
+            side_info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        _check_private_regular(side_info, sidecar.name)
+    return path
+
+
+def open_ledger(policy: Policy, *, readonly: bool = False, create: bool = False) -> sqlite3.Connection | None:
+    """Single owner for opening the Spot cost/approval ledger safely."""
+    path = _check_ledger_ancestors(policy, create=create)
+    if path.is_symlink():
+        raise Unavailable("refusing symlink Spot ledger path")
+    flags = (os.O_RDONLY if readonly else os.O_RDWR) | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Unavailable("refusing symlink Spot ledger path") from exc
+        raise
+    try:
+        opened_info = os.fstat(fd)
+        _check_private_regular(opened_info, path.name)
+    finally:
+        os.close(fd)
+    if readonly:
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    else:
+        db = sqlite3.connect(path, timeout=10)
+    try:
+        current_info = path.lstat()
+        _check_private_regular(current_info, path.name)
+        if (current_info.st_dev, current_info.st_ino) != (opened_info.st_dev, opened_info.st_ino):
+            raise Unavailable("Spot ledger changed during open")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
 @dataclass
 class Reservation:
     zones: tuple[str, ...]
@@ -135,6 +241,7 @@ class Reservation:
     needs_approval: bool
     used: int = 0
     receipt: int | None = None
+    month: str = ""
     idle: dict | None = None
     refund: tuple[int, int] | None = None
 
@@ -183,8 +290,9 @@ def quote(policy, duration, *, urgent, estimate, approved=False, standard_only=F
 
 def preview_cost(policy, duration, urgent):
     month, estimate = _budget(policy)
-    if policy.ledger.exists():
-        with closing(sqlite3.connect(policy.ledger.as_uri() + "?mode=ro", uri=True)) as db:
+    db = open_ledger(policy, readonly=True)
+    if db is not None:
+        with closing(db):
             estimate += _booked(db, month)
     return quote(policy, duration, urgent=urgent, estimate=estimate)
 
@@ -194,9 +302,8 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
             standard_only: bool = False):
     """Commit a hold before any VM call. Interrupted controllers leave their hold intact."""
     month, other = _budget(policy)
-    path = policy.ledger
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with closing(sqlite3.connect(path, timeout=10)) as db:
+    db = open_ledger(policy, create=True)
+    with closing(db):
         db.execute("""CREATE TABLE IF NOT EXISTS charges (
             month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
             settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""")
@@ -206,6 +313,7 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
         db.execute("BEGIN IMMEDIATE")
         ticket = quote(policy, duration, urgent=urgent, estimate=other + _booked(db, month),
                        approved=bool(approval), standard_only=standard_only)
+        ticket.month = month
         if ticket.needs_approval:
             raise ApprovalRequired(
                 f"Estimated month ${ticket.estimate/USD:.2f}. Approve up to "
@@ -220,7 +328,12 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
         # Leave the full reservation in place on crash, interruption or uncertain cleanup.
         db.execute("BEGIN IMMEDIATE")
         if ticket.refund:
-            db.execute("UPDATE charges SET amount=amount-? WHERE rowid=?", ticket.refund)
+            cur = db.execute(
+                "UPDATE charges SET amount=amount-? WHERE rowid=? AND month=?",
+                (*ticket.refund, month),
+            )
+            if cur.rowcount != 1:
+                raise Unavailable("refusing cross-month or missing Spot refund")
         if ticket.idle:
             item = ticket.idle
             db.execute("INSERT INTO idle(receipt,policy,parked,deadline,data) VALUES(?,?,?,?,?)",
