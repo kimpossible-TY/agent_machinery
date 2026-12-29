@@ -622,40 +622,29 @@ def _match_single_posix_glob(norm: str, pat: str) -> bool:
     return False
 
 
+def _posix_globs(patterns: list[str]):
+    for raw in patterns:
+        if isinstance(raw, str):
+            pat = raw.strip()
+            while pat.startswith("./"):
+                pat = pat[2:]
+            if pat := pat.lstrip("/"):
+                yield pat
+
+
 def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     """Match a repo-relative POSIX path against glob patterns (`_is_allowed_test_path` semantics)."""
-    norm = PurePosixPath(rel_posix).as_posix()
-    while norm.startswith("./"):
-        norm = norm[2:]
-    norm = norm.lstrip("/")
-    if not norm:
-        return False
-
-    for raw in patterns:
-        if not isinstance(raw, str):
-            continue
-        pat = _normalize_posix_glob(raw)
-        if not pat:
-            continue
-        if _match_single_posix_glob(norm, pat):
-            return True
-    return False
-
-
-def _normalize_posix_glob(pattern: str) -> str:
-    pattern = pattern.strip()
-    while pattern.startswith("./"):
-        pattern = pattern[2:]
-    return pattern.lstrip("/")
+    norm = PurePosixPath(rel_posix).as_posix().lstrip("/")
+    return bool(norm) and any(_match_single_posix_glob(norm, pat) for pat in _posix_globs(patterns))
 
 
 def may_match_posix_glob_under(directory: str, patterns: list[str]) -> bool:
     """Conservatively match a rule against possible files in a write directory."""
+    directory = PurePosixPath(directory).as_posix().lstrip("/")
+    if not directory:
+        return False
     dir_parts = PurePosixPath(directory).parts
-    for raw in patterns:
-        pat = _normalize_posix_glob(raw)
-        if not pat:
-            continue
+    for pat in _posix_globs(patterns):
         if _match_single_posix_glob(directory, pat) or pat.startswith(directory + "/"):
             return True
         # An initial literal prefix bounds wildcard matches, including directory

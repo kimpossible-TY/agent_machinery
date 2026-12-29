@@ -789,18 +789,23 @@ class SpotTests(IsolatedRunnerTestCase):
             self.batch(CHECK)
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
 
+    def seed_spot_gate(self, conn, run_id):
+        task = {"write_paths": ["check"], "resources": ["compiler"], "verification": [CHECK]}
+        ctx = {**self.ctx, "task_snapshot": task, "last_worker_result": {"commit_sha": self.sha}}
+        store.create_run(conn, run_id=run_id, plan_id="p", task_id="t", repo_root=str(self.repo),
+                         base_sha=self.git("rev-parse", "HEAD^"), authorized=True, context=ctx, max_retries=0, now=100)
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+            store.commit_step(conn, run_id, next_state=state, reason="fixture",
+                              context=ctx, current_sha=self.sha, now=101)
+        keys = store.build_resource_keys(str(self.repo), task["write_paths"], task["resources"])
+        self.assertTrue(store.acquire_leases(conn, run_id=run_id, owner_step="GATING", resource_keys=keys, now=101)[0])
+        return keys
+
     def test_gate_pause_reacquires_resource_leases_before_paying(self):
         self.budget(60)
         cfg = RunnerConfig(state_dir=self.state)
         conn = self.enterContext(closing(store.connect(self.state / "runs.sqlite3")))
-        ctx = {**self.ctx, "task_snapshot": {"write_paths": [], "resources": ["compiler"],
-                                            "verification": [CHECK]}}
-        store.create_run(conn, run_id="r1", plan_id="p", task_id="t", repo_root=str(self.repo),
-                         base_sha=self.sha, authorized=True, context=ctx, max_retries=0, now=100)
-        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
-            store.commit_step(conn, "r1", next_state=state, reason="fixture", context=ctx, now=101)
-        keys = store.build_resource_keys(str(self.repo), [], ["compiler"])
-        store.acquire_leases(conn, run_id="r1", owner_step="GATING", resource_keys=keys, now=101)
+        self.seed_spot_gate(conn, "r1")
         paused = state_machine.drive(conn, cfg, "r1", now_fn=lambda: 102)
         self.assertEqual(paused["state"], "PAUSED_APPROVAL", paused)
         self.assertFalse(self.cloud.actions)
@@ -965,12 +970,12 @@ class SpotTests(IsolatedRunnerTestCase):
         with closing(sqlite3.connect(cfg.ledger)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
 
-    def start_worker(self, coder, commands, *args):
+    def start_worker(self, coder, commands, *args, write_paths=None, expected_calls=1):
         from test_state_machine import _seed_readiness
 
         # The normal planner and selector fixture run locally. Only the model call is stubbed.
         task = dict(task_id="T1", title="Add file", goal="Create the marker",
-                    acceptance=["Marker exists"], write_paths=["marker"], read_paths=[],
+                    acceptance=["Marker exists"], write_paths=write_paths or ["marker"], read_paths=[],
                     resources=[], required_tools=["repository", "shell"], environment="local",
                     role="worker", requested_profile="agy-neon-high",
                     depends_on=[], verification=commands)
@@ -985,7 +990,7 @@ class SpotTests(IsolatedRunnerTestCase):
                 "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
                 "--authorize", "--run-id", "codertest", *args,
             ], now_fn=lambda: 1000)
-        model.assert_called_once()
+        self.assertEqual(model.call_count, expected_calls, output.getvalue())
         return rc, json.loads(output.getvalue())
 
     def test_start_runs_coder_once_even_when_a_zone_is_reclaimed(self):
@@ -1174,6 +1179,37 @@ class SpotTests(IsolatedRunnerTestCase):
         rc, _, err = integrations.verify_files(config, str(self.repo), head, verify_paths)
         self.assertEqual(rc, 0, err)
         self.assertTrue(snapshot.package(str(self.repo), head))
+
+    def worker_result(self, changed_files, commit_sha):
+        from omb_runner.adapters import CliResult
+
+        return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path="", stderr_log_path="",
+                         error_detail=None, retry_after_sec=None, structured_output={
+                             "status": "completed", "changed_files": changed_files, "commit_sha": commit_sha,
+                             "test_summary": "", "remaining_issues": [], "question": None,
+                         })
+
+    def test_spot_start_can_delete_the_last_tracked_file_in_write_directory(self):
+        path = "scope/old.py"
+        (self.repo / path).parent.mkdir()
+        (self.repo / path).write_text("# removed by worker\n")
+        self.git("add", path)
+        self.git("commit", "-qm", "Seed scope")
+
+        def coder(request, config):
+            self.git("rm", path)
+            self.git("commit", "-qm", "Remove obsolete scope")
+            return self.worker_result([path], self.git("rev-parse", "HEAD"))
+
+        rc, result = self.start_worker(
+            coder, [CHECK], "--spot-checks", "normal", "--require-clean-commit", "--max-retries", "0",
+            write_paths=["scope"],
+        )
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual(result["gate_summary"]["checks"]["verify_files"]["skipped"], "no_modified_regular_files")
+        self.assertFalse((self.repo / "scope").exists())
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
 
     def test_directory_write_path_expands_preview_commit_instruction_and_verify_files(self):
         from omb_runner.adapters import CliResult
@@ -1856,7 +1892,91 @@ class SpotTests(IsolatedRunnerTestCase):
         rc, result, prompt = self.start_dirty_worker([CHECK], "--spot-checks", "normal")
         self.assertIn("커밋 필수 규칙(require_clean_commit)", prompt)
         self.assertEqual(rc, 1, result)
+        self.assertIn("working_tree_dirty", [f["reason"] for f in result["gate_summary"]["failures"]
+                                            if f["gate"] == "clean_commit"])
         self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def assert_no_spot_spend(self):
+        self.assertEqual(self.cloud.actions, [])
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_spot_preflight_blocks_clean_checkout_without_new_commit(self):
+        rc, result = self.start_worker(
+            lambda request, config: self.worker_result([], None), [CHECK], "--spot-checks", "normal",
+            "--require-clean-commit", "--verify-role", "code-reviewer", "--max-retries", "0",
+        )
+        self.assertEqual(rc, 1, result)
+        self.assertIn("no_new_commit_created", [f["reason"] for f in result["gate_summary"]["failures"]
+                                              if f["gate"] == "clean_commit"])
+        self.assert_no_spot_spend()
+
+    def test_implicit_spot_commit_gate_rejects_base_sha_with_empty_directory_diff(self):
+        (self.repo / "scope").mkdir()
+        (self.repo / "scope/seed").touch()
+        self.git("add", "scope/seed")
+        self.git("commit", "-qm", "Seed scope")
+        base = self.git("rev-parse", "HEAD")
+
+        def coder(request, config):
+            self.git("commit", "--allow-empty", "-qm", "Create a new candidate")
+            return self.worker_result([], base)
+
+        rc, result = self.start_worker(
+            coder, [CHECK], "--spot-checks", "normal", "--max-retries", "0", write_paths=["scope"],
+        )
+        self.assertEqual(rc, 1, result)
+        self.assertIn("commit_sha_mismatch_head", [f["reason"] for f in result["gate_summary"]["failures"]
+                                                 if f["gate"] == "clean_commit"])
+        self.assert_no_spot_spend()
+
+    def check_spot_verify_files_failure(self, *args):
+        def coder(request, config):
+            (self.repo / "marker").touch()
+            self.git("add", "marker")
+            self.git("commit", "-qm", "Add marker")
+            return self.worker_result(["marker"], self.git("rev-parse", "HEAD"))
+
+        rc, result = self.start_worker(
+            coder, [CHECK], "--spot-checks", "normal", "--require-clean-commit", "--max-retries", "0", *args,
+            write_paths=["marker", "missing"],
+        )
+        self.assertEqual(rc, 1, result)
+        self.assertIn("verify_files", [f["gate"] for f in result["gate_summary"]["failures"]])
+        self.assert_no_spot_spend()
+
+    def test_spot_gating_blocks_verify_files_failure_before_reserving(self):
+        self.check_spot_verify_files_failure()
+
+    def test_spot_preflight_blocks_verify_files_failure_before_reserving(self):
+        self.check_spot_verify_files_failure("--verify-role", "code-reviewer")
+
+    def test_dirty_spot_preflight_enters_fix_loop_before_reserving(self):
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {
+                "version": 1, "merge_review_profile": "codex-sol",
+                "stages": {"slice": {}, "pr": {}, "merge": {"test_commands": ["true"]}},
+            },
+        }))
+        self.git("add", ".omb-runner.json")
+        self.git("commit", "-qm", "Enable verification preflight")
+
+        def coder(request, config):
+            self.assert_no_spot_spend()
+            marker = self.repo / "marker"
+            if not marker.exists():
+                marker.write_text("work awaiting a commit")
+                return self.worker_result(["marker"], None)
+            self.assertIn("working_tree_dirty", request.prompt)
+            self.git("add", "marker")
+            self.git("commit", "-qm", "Commit marker on retry")
+            return self.worker_result(["marker"], self.git("rev-parse", "HEAD"))
+
+        rc, result = self.start_worker(
+            coder, [CHECK], "--spot-checks", "normal", "--max-retries", "1", expected_calls=2,
+        )
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["retry_count"], 1)
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
 
     def test_non_spot_start_preserves_commitless_worker_default(self):
         rc, result, prompt = self.start_dirty_worker(["true"])
@@ -1927,6 +2047,43 @@ class SpotTests(IsolatedRunnerTestCase):
                     self.batch(CHECK)
                 self.assertEqual(self.cloud.actions, [(C, "create")])
 
+    def test_gcloud_yaml_capacity_codes_fail_over_and_settle_reservation(self):
+        header = "ERROR: (gcloud.compute.instances.create) Some requests did not succeed:\n"
+        for code in ("ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS",
+                     "POOL_CAPACITY_INSUFFICIENT"):
+            with self.subTest(code=code):
+                self.cloud.actions.clear()
+                self.cloud.fail[C, "create"] = (
+                    f"{header}---\ncode: {code}\n"
+                    "errorDetails:\n- errorInfo:\n    reason: POOL_CAPACITY_INSUFFICIENT\n"
+                    "message: |\n  No suitable host.\n  Retry the request later.\n"
+                )
+                self.assertEqual(self.batch(CHECK)[0]["zone"], A)
+                self.assertEqual([action for action in self.cloud.actions if action[1] == "create"],
+                                 [(C, "create"), (A, "create")])
+                with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM charges WHERE settled=0").fetchone()[0], 0)
+
+    def test_gcloud_yaml_ignores_nested_or_conflicting_capacity_codes(self):
+        header = "ERROR: (gcloud.compute.instances.create) Some requests did not succeed:\n"
+        for response in (
+            "---\ncode: UNKNOWN\nmessage: |\n  code: ZONE_RESOURCE_POOL_EXHAUSTED\n",
+            "---\ncode: ZONE_RESOURCE_POOL_EXHAUSTED\n---\ncode: QUOTA_EXCEEDED\n",
+        ):
+            with self.subTest(response=response):
+                self.cloud.actions.clear()
+                self.cloud.fail[C, "create"] = header + response
+                with self.assertRaises(spot.Unavailable):
+                    self.batch(CHECK)
+                self.assertEqual(self.cloud.actions, [(C, "create")])
+
+    def test_gcloud_plain_error_list_can_report_a_capacity_code(self):
+        self.cloud.fail[C, "create"] = (
+            "ERROR: (gcloud.compute.instances.create) Some requests did not succeed:\n"
+            " - POOL_CAPACITY_INSUFFICIENT\n"
+        )
+        self.assertEqual(self.batch(CHECK)[0]["zone"], A)
+
     def test_warm_vm_from_previous_utc_month_does_not_shift_budget(self):
         cfg = self.enable_reuse()
         now = int(datetime.now(UTC).timestamp())
@@ -1970,14 +2127,7 @@ class SpotTests(IsolatedRunnerTestCase):
         cfg = RunnerConfig(state_dir=self.state)
         conn1 = self.enterContext(closing(store.connect(self.state / "runs.sqlite3")))
         conn2 = self.enterContext(closing(store.connect(self.state / "runs.sqlite3")))
-        ctx = {**self.ctx, "task_snapshot": {"write_paths": [], "resources": ["compiler"],
-                                              "verification": [CHECK]}}
-        store.create_run(conn1, run_id="r-race", plan_id="p", task_id="t", repo_root=str(self.repo),
-                         base_sha=self.sha, authorized=True, context=ctx, max_retries=0, now=100)
-        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
-            store.commit_step(conn1, "r-race", next_state=state, reason="fixture", context=ctx, now=101)
-        keys = store.build_resource_keys(str(self.repo), [], ["compiler"])
-        store.acquire_leases(conn1, run_id="r-race", owner_step="GATING", resource_keys=keys, now=101)
+        self.seed_spot_gate(conn1, "r-race")
         paused = state_machine.drive(conn1, cfg, "r-race", now_fn=lambda: 102)
         self.assertEqual(paused["state"], "PAUSED_APPROVAL")
 
@@ -2003,6 +2153,36 @@ class SpotTests(IsolatedRunnerTestCase):
         final = store.load_run(conn1, "r-race")
         self.assertEqual(final["state"], "GATING")
         self.assertIn("token", final["context"]["spot_approval"])
+
+    def test_spot_resume_uses_database_owner_across_state_directories(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("OMB_VM_CAPACITY", None)
+        database = self.home / "shared.sqlite3"
+        first = self.enterContext(closing(store.connect(database)))
+        second = self.enterContext(closing(store.connect(database)))
+        config = RunnerConfig(state_dir=self.state)
+        other_config = RunnerConfig(state_dir=self.home / "other-state")
+        keys = self.seed_spot_gate(first, "r1")
+        resumed = []
+
+        def overlapping_create(argv, **kwargs):
+            if argv[:4] == ["gcloud", "compute", "instances", "create"] and not resumed:
+                resumed.append(None)
+                resumed[0] = state_machine.resume_run(second, other_config, "r1", now_fn=lambda: 103)["state"]
+                self.assertEqual(resumed[0], "GATING")
+                self.assertFalse(store.renew_run_leases(
+                    second, "r1", keys, now=103, ttl_sec=1800, pid=os.getpid() + 1, state="GATING",
+                ))
+            return self.cloud(argv, **kwargs)
+
+        with patch.object(gce, "_call", side_effect=overlapping_create):
+            done = state_machine.resume_run(first, config, "r1", now_fn=lambda: 102)
+        self.assertEqual(done["state"], "DONE", done)
+        self.assertEqual(resumed, ["GATING"])
+        self.assertEqual(self.cloud.actions.count((C, "create")), 1)
+        self.assertIsNone(store.load_run(first, "r1")["owner_pid"])
+        with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM charges").fetchone()[0], 1)
 
     def test_spec_approval_reacquires_gating_leases_for_spot_renew(self):
         cfg = RunnerConfig(state_dir=self.state)
@@ -2030,7 +2210,10 @@ class SpotTests(IsolatedRunnerTestCase):
             "SELECT resource_key, owner_step FROM resource_leases WHERE run_id='r-spec' ORDER BY resource_key"
         ).fetchall()
         self.assertEqual([(r["resource_key"], r["owner_step"]) for r in rows], [(k, "GATING") for k in keys])
-        self.assertTrue(store.renew_run_leases(conn, "r-spec", keys, now=104, ttl_sec=1800, state="GATING"))
+        self.assertTrue(store.claim_waiting_run(conn, store.load_run(conn, "r-spec"), pid=os.getpid(), now=104))
+        self.assertTrue(store.renew_run_leases(
+            conn, "r-spec", keys, now=104, ttl_sec=1800, pid=os.getpid(), state="GATING",
+        ))
 
     def test_invalid_public_key_content_fails_before_reserving_money(self):
         pub = self.home / "id.pub"

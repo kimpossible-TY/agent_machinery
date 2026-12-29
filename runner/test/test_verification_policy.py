@@ -1,6 +1,7 @@
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
 
+from omb_runner.repo_profile import may_match_posix_glob_under
 from omb_runner.verification_policy import build_plan, validate_policy
 
 
@@ -48,6 +49,24 @@ def make_policy():
 
 
 class VerificationPolicyTest(IsolatedRunnerTestCase):
+    def test_write_directory_rules_normalize_posix_paths(self):
+        policy = make_policy()
+        policy["stages"]["pr"]["rules"][1]["when_paths"] = ["runner/foo.py"]
+        for directory, matched in (
+            ("runner/", ["contract"]), ("./runner", ["contract"]), ("./", ["docs", "contract"]),
+            ("other/runner", []),
+        ):
+            with self.subTest(directory=directory):
+                plan = build_plan(policy, stage="pr", changed_paths=[], write_dirs=[directory])
+                self.assertEqual(plan["matched_rules"], matched)
+                self.assertEqual(bool(matched), may_match_posix_glob_under(directory, [None, "runner/foo.py"]))
+
+    def test_invalid_write_directories_cannot_silently_skip_required_rules(self):
+        for directories in ("runner", [None], [""], ["runner/../elsewhere"], ["/runner"], ["runner\0dir"]):
+            with self.subTest(directories=directories):
+                with self.assertRaisesRegex(ValueError, "write_dirs"):
+                    build_plan(make_policy(), stage="pr", changed_paths=[], write_dirs=directories)
+
     def test_slice_uses_direct_tests_without_model(self):
         plan = build_plan(make_policy(), stage="slice", changed_paths=["runner/src/foo.py"])
         self.assertEqual(plan["test_commands"], ["lint"])

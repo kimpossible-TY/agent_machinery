@@ -730,12 +730,13 @@ def commit_step(
     return load_run(conn, safe_run_id)
 
 
-def claim_waiting_run(conn, snapshot, *, pid, now, lease_horizon=0):
-    """Register a live owner before any VM admission wait, without stealing a run."""
+def claim_waiting_run(conn, snapshot, *, pid, now, lease_horizon=0, reclaim_dead_owner=False):
+    """Claim the unchanged active run before admission, refusing live owners."""
     with transaction(conn):
         current = load_run(conn, snapshot["run_id"])
-        if (current != snapshot or current["owner_pid"] is not None
-                or current["state"] not in ACTIVE_STATES):
+        owner = current["owner_pid"]
+        if (current != snapshot or current["state"] not in ACTIVE_STATES
+                or (owner is not None and (not reclaim_dead_owner or is_pid_alive(owner)))):
             return False
         conn.execute("UPDATE runs SET owner_pid=?, heartbeat_at=? WHERE run_id=?",
                      (pid, now, snapshot["run_id"]))
@@ -775,13 +776,16 @@ def touch_run_heartbeat(
     *,
     pid: int,
     now: int | None = None,
-) -> None:
+    require_owner: bool = False,
+) -> bool:
     ts = int(time.time()) if now is None else int(now)
     with transaction(conn):
-        conn.execute(
-            "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
-            (int(pid), ts, sanitize_utf8_text(run_id)),
+        cur = conn.execute(
+            """UPDATE runs SET owner_pid = ?, heartbeat_at = ?
+               WHERE run_id = ? AND (NOT ? OR owner_pid = ?)""",
+            (int(pid), ts, sanitize_utf8_text(run_id), require_owner, int(pid)),
         )
+        return cur.rowcount == 1
 
 
 def clear_run_owner(conn: sqlite3.Connection, run_id: str) -> None:
@@ -893,11 +897,12 @@ def acquire_leases(
         )
 
 
-def renew_run_leases(conn, run_id, keys, *, now, ttl_sec, state="EXECUTING"):
-    """Extend only existing unexpired grants. Never reclaim a resource lost while queued."""
+def renew_run_leases(conn, run_id, keys, *, now, ttl_sec, pid: int, state="EXECUTING"):
+    """Extend the current owner's unexpired grants."""
     with transaction(conn):
-        run = conn.execute("SELECT state,authorized FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        if not run or run["state"] != state or not run["authorized"]:
+        run = conn.execute("SELECT state,authorized,owner_pid FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if (not run or run["state"] != state or not run["authorized"]
+                or run["owner_pid"] is None or run["owner_pid"] != pid):
             return False
         held = {row[0] for row in conn.execute(
             "SELECT resource_key FROM resource_leases WHERE run_id=? AND expires_at>?", (run_id, now)

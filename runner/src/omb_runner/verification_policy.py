@@ -117,10 +117,21 @@ def _sorted_paths(changed_paths: list[str]) -> list[str]:
 def matching_rules(actions, paths, write_dirs=()):
     from .repo_profile import match_posix_glob, may_match_posix_glob_under
 
+    if not isinstance(write_dirs, (list, tuple)):
+        raise ValueError("write_dirs must be a list or tuple")
+    directories = set()
+    for raw in write_dirs:
+        if not _is_nonempty_text(raw):
+            raise ValueError("write_dirs must contain repository-relative directories")
+        directory = PurePosixPath(raw)
+        if directory.is_absolute() or ".." in directory.parts:
+            raise ValueError("write_dirs must contain repository-relative directories")
+        directories.add(directory.as_posix())
+
     return [
         rule for rule in actions.get("rules", [])
         if paths is None or any(match_posix_glob(path, rule["when_paths"]) for path in paths)
-        or any(may_match_posix_glob_under(directory, rule["when_paths"]) for directory in write_dirs)
+        or any(may_match_posix_glob_under(directory, rule["when_paths"]) for directory in directories)
     ]
 
 

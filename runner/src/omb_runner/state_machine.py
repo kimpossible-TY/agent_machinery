@@ -289,7 +289,10 @@ def _resolve_verify_files_paths(
     for raw in write_paths:
         wp = PurePosixPath(raw).as_posix()
         try:
-            is_dir = _write_scope_is_dir(repo_root, verify_rev, wp)
+            is_dir = _write_scope_is_dir(repo_root, verify_rev, wp) or (
+                bool(base_sha and base_sha != verify_rev)
+                and _write_scope_is_dir(repo_root, base_sha, wp)
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             return [], str(exc)[:300]
         if is_dir:
@@ -1798,7 +1801,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return False
         keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
         return store.renew_run_leases(
-            conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
+            conn, run_id, keys, now=int(now_fn()), pid=os.getpid(),
+            ttl_sec=max(config.default_lease_ttl_sec, duration),
         )
 
     def worker_started():
@@ -1852,6 +1856,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
     if res.status == "ok":
+        if ctx.get("spot_checks"):
+            ctx["spot_requires_clean_commit"] = spot_requires_commit
         ctx["last_worker_result"] = res.structured_output
         ctx["last_exec_profile_id"] = cand["id"]
         ctx["fix_feedback"] = None
@@ -2359,7 +2365,7 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
 
         def guard(duration):
             return store.renew_run_leases(
-                conn, run["run_id"], keys, now=int(now_fn()), state=run["state"],
+                conn, run["run_id"], keys, now=int(now_fn()), state=run["state"], pid=os.getpid(),
                 ttl_sec=max(config.default_lease_ttl_sec, duration),
             )
 
@@ -2438,6 +2444,101 @@ def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, 
         include_log_path=True,
         gate_name="repo_invariants",
     )
+
+
+def _requires_clean_commit(run, ctx, profile, commands):
+    return not ctx.get("review_only") and (
+        bool(ctx.get("require_clean_commit"))
+        or bool((profile or {}).get("require_clean_commit"))
+        or bool(ctx.get("spot_requires_clean_commit"))
+        or spot.requires_clean_candidate(run["repo_root"], ctx, commands)
+    )
+
+
+def _check_candidate_commit(config, run, snapshot, require_clean_commit):
+    """Check the worker's commit and the permitted working-tree bytes."""
+    gate_checks = {}
+    failures = []
+    cur_sha = snapshot["head"] if snapshot is not None else run["current_sha"]
+    status_changes = snapshot.get("changes", []) if snapshot is not None else []
+    worker_out = run["context"].get("last_worker_result") or {}
+    commit_sha = worker_out.get("commit_sha")
+    dirty = bool(snapshot and snapshot.get("dirty"))
+    if require_clean_commit and snapshot is not None:
+        clean_commit_ok = (not dirty) and (cur_sha != run["base_sha"])
+        gate_checks["clean_commit"] = {
+            "required": True,
+            "dirty": dirty,
+            "base_sha": run["base_sha"],
+            "head": cur_sha,
+            "passed": clean_commit_ok,
+        }
+        if dirty:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "working_tree_dirty",
+                "head": cur_sha,
+                "base_sha": run["base_sha"],
+            })
+        if cur_sha == run["base_sha"]:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "no_new_commit_created",
+                "head": cur_sha,
+                "base_sha": run["base_sha"],
+            })
+
+    verify_rev = None
+    if isinstance(commit_sha, str) and commit_sha.strip() and (commit_sha.strip() != run["base_sha"] or not dirty):
+        verify_rev = commit_sha.strip()
+    elif require_clean_commit and snapshot is not None and not dirty and cur_sha != run["base_sha"]:
+        verify_rev = cur_sha
+
+    if verify_rev and require_clean_commit and snapshot is not None:
+        reported_rev = verify_rev
+        if verify_rev != cur_sha:
+            try:
+                verify_rev = _candidate_git(
+                    run["repo_root"], "rev-parse", "--verify", "--end-of-options", verify_rev + "^{commit}",
+                ).strip().decode("ascii")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                verify_rev = None
+        if verify_rev != cur_sha:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "commit_sha_mismatch_head",
+                "commit_sha": reported_rev,
+                "head": cur_sha,
+            })
+            gate_checks["clean_commit"]["passed"] = False
+
+    write_paths = run["context"]["task_snapshot"]["write_paths"]
+    if verify_rev and write_paths:
+        verify_paths, vf_resolve_err = _resolve_verify_files_paths(
+            run["repo_root"], run["base_sha"], verify_rev, write_paths, status_changes,
+        )
+        if vf_resolve_err is not None:
+            gate_checks["verify_files"] = {"error": vf_resolve_err}
+            failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
+        elif not verify_paths:
+            gate_checks["verify_files"] = {"status": "ok", "skipped": "no_modified_regular_files", "revision": verify_rev}
+        else:
+            rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, verify_paths)
+            gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
+            if rc_vf != 0:
+                failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
+            elif require_clean_commit:
+                resolved_rev = (vf_out or {}).get("result", {}).get("revision")
+                if resolved_rev and resolved_rev != cur_sha and verify_rev == cur_sha:
+                    failures.append({
+                        "gate": "clean_commit",
+                        "reason": "commit_sha_mismatch_head",
+                        "commit_sha": verify_rev,
+                        "head": cur_sha,
+                    })
+                    if "clean_commit" in gate_checks:
+                        gate_checks["clean_commit"]["passed"] = False
+    return gate_checks, failures
 
 
 def _verification_preflight(conn, config, run, ctx, now_fn):
@@ -2537,16 +2638,24 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     )
     if policy is None and not commands and not invariant_rules:
         return None
-    # Never reserve money or ship source to Spot when candidate changes escape write_paths.
+    # Apply the candidate gates before reserving money or transferring source to Spot.
     if ctx.get("spot_checks") and not ctx.get("review_only"):
         _unexpected, scope_failure = _check_write_scope(
             run["repo_root"], run["base_sha"], snapshot["head"],
             ctx["task_snapshot"].get("write_paths", []), snapshot.get("changes", []),
         )
         if scope_failure is not None:
+            candidate_failures = [scope_failure]
+        else:
+            try:
+                require_clean_commit = _requires_clean_commit(run, ctx, profile, commands)
+            except spot.Unavailable as exc:
+                return _spot_interrupted(conn, run, ctx, exc, now_fn)
+            _, candidate_failures = _check_candidate_commit(config, run, snapshot, require_clean_commit)
+        if candidate_failures:
             evidence = {
                 "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
-                "fingerprint": fingerprint, "results": [], "failures": [scope_failure],
+                "fingerprint": fingerprint, "results": [], "failures": candidate_failures,
                 "invariant_results": [], "warnings": [],
             }
             ctx["verification_preflight"] = evidence
@@ -2618,7 +2727,7 @@ def _guard_verifier_leases(conn, config, run, keys, now_fn):
     def renew(duration):
         def check(db):
             return store.renew_run_leases(
-                db, run["run_id"], keys, now=int(now_fn()), state="VERIFYING",
+                db, run["run_id"], keys, now=int(now_fn()), state="VERIFYING", pid=os.getpid(),
                 ttl_sec=max(config.default_lease_ttl_sec, duration),
             )
 
@@ -3259,15 +3368,16 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     review_only = bool(ctx.get("review_only"))
 
     # 1. Check repo status & enforce write_paths scope
-    status_changes: list[dict] = []
+    repo_snapshot = None
+    status_changes = []
     rc_st, st_out, err_st = integrations.repo_status(config, run["repo_root"])
     if rc_st != 0 or not st_out or st_out.get("status") != "ok":
         failures.append({"gate": "repo_status", "reason": "repo_status_failed", "detail": err_st[:300]})
         cur_sha = run["current_sha"]
     else:
-        res_st = st_out["result"]
-        cur_sha = res_st["head"]
-        status_changes = list(res_st.get("changes", []))
+        repo_snapshot = st_out["result"]
+        cur_sha = repo_snapshot["head"]
+        status_changes = repo_snapshot.get("changes", [])
         if ctx.get("spot_checks") and cur_sha != run["current_sha"]:
             failures.append({"gate": "repo_status", "reason": "spot_candidate_changed", "head": cur_sha})
         unexpected = []
@@ -3276,7 +3386,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             unexpected, scope_failure = _check_write_scope(
                 run["repo_root"], run["base_sha"], cur_sha, task["write_paths"], status_changes,
             )
-        gate_checks["repo_status"] = {"head": cur_sha, "dirty": res_st.get("dirty"), "unexpected_paths": unexpected}
+        gate_checks["repo_status"] = {"head": cur_sha, "dirty": repo_snapshot.get("dirty"), "unexpected_paths": unexpected}
         if scope_failure is not None:
             failures.append(scope_failure)
 
@@ -3288,103 +3398,35 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         spec_profile = spec_successors.guard_profile(config, Path(run["repo_root"]), run, profile)
     except (ValueError, OSError) as exc:
         profile_error = exc
-    require_clean_commit = (
-        False
-        if review_only
-        else (bool(ctx.get("require_clean_commit")) or bool((profile or {}).get("require_clean_commit")))
-    )
-
-    worker_out = ctx.get("last_worker_result") or {}
-    commit_sha = worker_out.get("commit_sha")
-    dirty = bool(gate_checks.get("repo_status", {}).get("dirty"))
-    if require_clean_commit and "repo_status" in gate_checks:
-        clean_commit_ok = (not dirty) and (cur_sha != run["base_sha"])
-        gate_checks["clean_commit"] = {
-            "required": True,
-            "dirty": dirty,
-            "base_sha": run["base_sha"],
-            "head": cur_sha,
-            "passed": clean_commit_ok,
-        }
-        if dirty:
-            failures.append({
-                "gate": "clean_commit",
-                "reason": "working_tree_dirty",
-                "head": cur_sha,
-                "base_sha": run["base_sha"],
-            })
-        if cur_sha == run["base_sha"]:
-            failures.append({
-                "gate": "clean_commit",
-                "reason": "no_new_commit_created",
-                "head": cur_sha,
-                "base_sha": run["base_sha"],
-            })
-
-    verify_rev = None
-    if isinstance(commit_sha, str) and commit_sha.strip() and (commit_sha.strip() != run["base_sha"] or not dirty):
-        verify_rev = commit_sha.strip()
-    elif require_clean_commit and ("repo_status" in gate_checks) and not dirty and cur_sha != run["base_sha"]:
-        verify_rev = cur_sha
-
-    if verify_rev and require_clean_commit and "repo_status" in gate_checks:
-        reported_rev = verify_rev
-        if verify_rev != cur_sha:
-            try:
-                verify_rev = _candidate_git(
-                    run["repo_root"], "rev-parse", "--verify", "--end-of-options", verify_rev + "^{commit}",
-                ).strip().decode("ascii")
-            except (OSError, ValueError, subprocess.SubprocessError):
-                verify_rev = None
-        if verify_rev != cur_sha:
-            failures.append({
-                "gate": "clean_commit",
-                "reason": "commit_sha_mismatch_head",
-                "commit_sha": reported_rev,
-                "head": cur_sha,
-            })
-            gate_checks["clean_commit"]["passed"] = False
-
-    if verify_rev and task["write_paths"]:
-        verify_paths, vf_resolve_err = _resolve_verify_files_paths(
-            run["repo_root"], run["base_sha"], verify_rev, task["write_paths"], status_changes,
-        )
-        if vf_resolve_err is not None:
-            gate_checks["verify_files"] = {"error": vf_resolve_err}
-            failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
-        elif not verify_paths:
-            gate_checks["verify_files"] = {"status": "ok", "skipped": "no_modified_regular_files", "revision": verify_rev}
-        else:
-            rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, verify_paths)
-            gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
-            if rc_vf != 0:
-                failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
-            elif require_clean_commit:
-                resolved_rev = (vf_out or {}).get("result", {}).get("revision")
-                if resolved_rev and resolved_rev != cur_sha and verify_rev == cur_sha:
-                    failures.append({
-                        "gate": "clean_commit",
-                        "reason": "commit_sha_mismatch_head",
-                        "commit_sha": verify_rev,
-                        "head": cur_sha,
-                    })
-                    if "clean_commit" in gate_checks:
-                        gate_checks["clean_commit"]["passed"] = False
+    commands = task.get("verification", [])
+    if not any(f["gate"] in {"repo_status", "write_scope"} for f in failures):
+        commit_commands = [*commands, *(ctx.get("verification_plan") or {}).get("test_commands", [])]
+    else:
+        commit_commands = []
+    try:
+        require_clean_commit = _requires_clean_commit(run, ctx, profile, commit_commands)
+    except spot.Unavailable as exc:
+        return _spot_interrupted(conn, run, ctx, exc, now_fn)
+    commit_checks, commit_failures = _check_candidate_commit(config, run, repo_snapshot, require_clean_commit)
+    gate_checks.update(commit_checks)
+    failures.extend(commit_failures)
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
     if preflight:
         verify_results = preflight["results"]
-        failures.extend(preflight["failures"])
+        failures.extend(failure for failure in preflight["failures"] if failure not in failures)
         if (preflight["candidate_sha"] != cur_sha
                 or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
-    elif ctx.get("spot_checks") and any(f.get("gate") in {"repo_status", "write_scope"} for f in failures):
+    elif ctx.get("spot_checks") and any(
+        f["gate"] in {"repo_status", "write_scope", "clean_commit", "verify_files"} for f in failures
+    ):
         verify_results = []
     else:
         try:
             verify_results, command_failures = _run_plan_commands(
-                conn, config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify", now_fn=now_fn,
+                conn, config, run, ctx, commands, f"gate-attempt-{attempt}-verify", now_fn=now_fn,
             )
         except spot.Unavailable as exc:
             return _spot_interrupted(conn, run, ctx, exc, now_fn)
@@ -3808,24 +3850,23 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
         return build_summary(conn, run_id)
     pid = os.getpid()
     vm = os.environ.get("OMB_VM_CAPACITY") == "1"
-    if vm and not store.claim_waiting_run(
-        conn, run, pid=pid, now=int(now_fn()),
-        lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec,
-    ):
-        return build_summary(conn, run_id)
-    try:
-        if run["context"].get("spot_checks"):
-            with spot.controller(_run_dir(config, run_id)) as acquired:
-                if not acquired:
-                    return build_summary(conn, run_id)
-                return _drive_admitted(conn, config, run, pid, vm, now_fn)
-        return _drive_admitted(conn, config, run, pid, vm, now_fn)
-    finally:
-        if vm:
-            store.release_waiting_run(conn, run_id, pid)
+    spot_enabled = bool(run["context"].get("spot_checks"))
+    exclusive_owner = vm or spot_enabled
+    with (spot.controller(_run_dir(config, run_id)) if spot_enabled else nullcontext(True)) as acquired:
+        if not acquired or (exclusive_owner and not store.claim_waiting_run(
+            conn, run, pid=pid, now=int(now_fn()),
+            lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec if vm else 0,
+            reclaim_dead_owner=spot_enabled and not vm,
+        )):
+            return build_summary(conn, run_id)
+        try:
+            return _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn)
+        finally:
+            if exclusive_owner:
+                store.release_waiting_run(conn, run_id, pid)
 
 
-def _drive_admitted(conn, config, run, pid, vm, now_fn):
+def _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn):
     run_id = run["run_id"]
     lane = capacity.workload(run, coding=not run["context"].get("review_only"))
     with capacity.admit(config, run_id, group=lane) as slot, (
@@ -3834,7 +3875,7 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
         if slot.expired:
             current = store.load_run(conn, run_id)
             if (current["state"] in store.TERMINAL_OR_PAUSED
-                    or current["owner_pid"] != (pid if vm else None)):
+                    or current["owner_pid"] != (pid if exclusive_owner else None)):
                 return build_summary(conn, run_id)
             ctx = dict(current["context"])
             now = int(now_fn())
@@ -3856,20 +3897,23 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
                               resume_after=now + 60 if resumable else None,
                               current_sha=candidate or current["current_sha"], now=now)
             return build_summary(conn, run_id)
-        if not vm:
+        if not exclusive_owner:
             store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:
                 run = store.load_run(conn, run_id)
-                if run["state"] in store.TERMINAL_OR_PAUSED or (vm and run["owner_pid"] != pid):
+                if run["state"] in store.TERMINAL_OR_PAUSED:
                     return build_summary(conn, run_id)
-                store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+                if not store.touch_run_heartbeat(
+                    conn, run_id, pid=pid, now=int(now_fn()), require_owner=exclusive_owner,
+                ) and exclusive_owner:
+                    return build_summary(conn, run_id)
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
-                if not vm:
+                if not exclusive_owner:
                     store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
         finally:
-            if not vm:
+            if not exclusive_owner:
                 try:
                     store.clear_run_owner(conn, run_id)
                 except Exception:

@@ -293,6 +293,7 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                                  base_sha="a"*40, context={}, authorized=True)
             for state in ["PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"]:
                 store.commit_step(db, "r", next_state=state, reason="fixture", context={})
+            self.assertTrue(store.claim_waiting_run(db, store.load_run(db, "r"), pid=os.getpid(), now=0))
             keys = ["write:path"]
             def acquire(name, now):
                 return store.acquire_leases(db, run_id=name, owner_step="EXECUTING",
@@ -305,7 +306,7 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                     self.assertFalse(acquire("other", 1801))
                     store.release_run_leases(db, "r")
                     self.assertTrue(acquire("other", now))
-                return store.renew_run_leases(db, "r", keys, now=now, ttl_sec=duration)
+                return store.renew_run_leases(db, "r", keys, now=now, ttl_sec=duration, pid=os.getpid())
             request = CliRequest(run_id="r", step_name="exec", repo_root=home, executor="opencode",
                                  model="example/model", effort=None, prompt="test", renew_leases=renew)
             with patch("subprocess.Popen") as launch:
@@ -357,6 +358,8 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                              base_sha="a"*40, context={}, authorized=True)
             for state in ["PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING"]:
                 run = store.commit_step(db, "r", next_state=state, reason="fixture", context={})
+            self.assertTrue(store.claim_waiting_run(db, run, pid=os.getpid(), now=0))
+            run = store.load_run(db, "r")
             keys = ["res:gpu"]
             store.acquire_leases(db, run_id="r", owner_step="verify:test", resource_keys=keys, now=0)
             with patch.dict(os.environ, OMB_VM_CAPACITY="1"):
@@ -488,7 +491,7 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
             def execute(conn, config, run, now_fn):
                 clock[0] += 2
                 self.assertTrue(store.renew_run_leases(
-                    conn, "r", keys, now=now_fn(), ttl_sec=1800))
+                    conn, "r", keys, now=now_fn(), ttl_sec=1800, pid=os.getpid()))
                 store.commit_step(conn, "r", next_state="GATING", reason="checked",
                                   context=run["context"], now=now_fn())
 
@@ -548,6 +551,7 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                 state_machine.resume_run(db, cfg, "r")
                 drive.assert_called_once()
             self.assertEqual(store.load_run(db, "r")["state"], "EXECUTING")
+            self.assertTrue(store.claim_waiting_run(db, store.load_run(db, "r"), pid=os.getpid(), now=0))
 
             # A failed admission must not consume the saved checkpoint before a retry.
             from contextlib import nullcontext

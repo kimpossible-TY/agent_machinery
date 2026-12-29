@@ -198,14 +198,37 @@ def _remaining_timeout(limit: float, deadline: float | None) -> float:
     return min(limit, remaining)
 
 
-def _create_capacity_error(diagnostic, zone, resource_zone):
+_CAPACITY_CODE = r"ZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?|POOL_CAPACITY_INSUFFICIENT"
+_YAML_DOCUMENT = re.compile(r"^---[ \t]*\r?\n", re.MULTILINE)
+_YAML_ERROR_CODE = re.compile(r"^code:[ \t]*([A-Z0-9_]+)[ \t]*\r?$", re.MULTILINE)
+_CREATE_ERROR_HEADER = re.compile(
+    r"^ERROR: \(gcloud\.compute\.instances\.create\)[ \t][^\r\n]*\r?\n", re.MULTILINE,
+)
+
+
+def _create_capacity_error(error, diagnostic, zone, resource_zone):
     if re.search(r"permission[_ ]denied|forbidden|not authorized|required .* permission",
                  diagnostic, re.IGNORECASE):
         return False
     # A standalone reason code refers to the scope of this single create request.
-    if re.fullmatch(r"ZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?|POOL_CAPACITY_INSUFFICIENT",
-                    diagnostic):
+    if re.fullmatch(_CAPACITY_CODE, diagnostic):
         return True
+    header = _CREATE_ERROR_HEADER.search(error)
+    if header:
+        body = error[header.end():]
+        preamble, *documents = _YAML_DOCUMENT.split(body)
+        if documents and not preamble.strip():
+            # gcloud prints one YAML document per error. A code inside an
+            # indented detail or multiline message is not an operation code.
+            for document in documents:
+                codes = _YAML_ERROR_CODE.findall(document)
+                if len(codes) != 1 or not re.fullmatch(_CAPACITY_CODE, codes[0]):
+                    return False
+            return True
+        # The SDK's plain list formatter can also emit a bare code as an item.
+        items = [line.strip() for line in body.splitlines() if line.strip()]
+        if items and all(item.startswith("- ") and re.fullmatch(_CAPACITY_CODE, item[2:]) for item in items):
+            return True
     zone_ref = rf"(?:{re.escape(zone)}|{re.escape(resource_zone)})"
     return bool(
         re.search(rf"The zone '{zone_ref}' does not have enough resources available\b", diagnostic)
@@ -279,7 +302,7 @@ class Worker:
             error = result.stderr.decode(errors="replace")
             zone = f"projects/{self.policy.project}/zones/{self.zone}"
             normalized = " ".join(error.split())
-            if action == "create" and _create_capacity_error(normalized, self.zone, zone):
+            if action == "create" and _create_capacity_error(error, normalized, self.zone, zone):
                 raise Capacity("Spot capacity unavailable")
             if (action == "create" or (not self.spot and action == "start")) and _create_rejected_error(normalized):
                 # Never persist SDK diagnostics that could contain operator data.
