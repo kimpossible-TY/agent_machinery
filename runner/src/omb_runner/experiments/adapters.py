@@ -3,7 +3,8 @@
 import math
 from collections import Counter
 
-from .registry import digest, positive
+from .common import digest
+from .registry import positive
 
 # Same digest inputs as #14 review_capture. Local paths are deliberately not identities.
 PROJECT_KEY = digest(["github", "kimpossible-ty/agent_machinery"])

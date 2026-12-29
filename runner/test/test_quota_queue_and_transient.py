@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli_runner, state_machine, store
@@ -19,7 +20,7 @@ def _write_exec_script(path: Path, body: str) -> Path:
     return path
 
 
-class QuotaGroupQueueAndTransientTests(unittest.TestCase):
+class QuotaGroupQueueAndTransientTests(IsolatedRunnerTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -40,6 +41,7 @@ with events.open("a", encoding="utf-8") as f:
 time.sleep(0.15)
 with events.open("a", encoding="utf-8") as f:
     f.write(f"END {{time.time():.6f}} {{tag}}\\n")
+print(json.dumps({{"type": "step_start", "sessionID": "ses_q"}}))
 print(json.dumps({{
     "type": "text",
     "sessionID": "ses_q",
@@ -52,6 +54,7 @@ print(json.dumps({{
         "question": None,
     }})}}
 }}))
+print(json.dumps({{"type": "step_finish", "sessionID": "ses_q", "part": {{"reason": "stop"}}}}))
 PY
 """,
         )
@@ -88,6 +91,22 @@ PY
         self.assertNotEqual(lines[0][2], lines[2][2])
         self.assertLessEqual(float(lines[1][1]), float(lines[2][1]))
         self.assertTrue((self.root / "state" / "locks" / "qg-aws-bedrock.lock").exists())
+
+    def test_provider_failure_transient_classification_without_duplicate_regex(self):
+        from omb_runner import provider_diagnostics
+        # The unused duplicate TRANSIENT_ERR_RE was removed after a full
+        # caller check; transport and coded-5xx classification are preserved.
+        self.assertFalse(hasattr(provider_diagnostics, "TRANSIENT_ERR_RE"))
+        self.assertEqual(provider_diagnostics.provider_failure("ECONNRESET socket hang up")[0],
+                         "transient_error")
+        self.assertEqual(provider_diagnostics.provider_failure("socket connection was closed unexpectedly")[0],
+                         "transient_error")
+        self.assertEqual(provider_diagnostics.provider_failure("502 Bad Gateway")[0],
+                         "transient_error")
+        self.assertEqual(provider_diagnostics.provider_failure("504 Gateway Timeout")[0],
+                         "transient_error")
+        self.assertIsNone(provider_diagnostics.provider_failure("502"))
+        self.assertIsNone(provider_diagnostics.provider_failure("Service Unavailable"))
 
     def test_econnreset_classified_as_transient_error_but_429_wins_when_both_present(self):
         script_reset = _write_exec_script(

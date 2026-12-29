@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest import mock
 
 from omb_runner import cli as runner_cli
@@ -39,7 +40,7 @@ CREATE TABLE runs (
 """
 
 
-class LifecycleAndIndexTests(unittest.TestCase):
+class LifecycleAndIndexTests(IsolatedRunnerTestCase):
     def test_legacy_db_migration_is_idempotent_and_indexed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

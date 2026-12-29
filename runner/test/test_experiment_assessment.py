@@ -1,7 +1,9 @@
+import json
 import unittest
 
 from omb_runner.experiments.assessment import assess, reasons
-from omb_runner.experiments.registry import Registry
+from omb_runner.experiments.common import digest
+from omb_runner.experiments.registry import DATA, Registry, read_json, validate_policy
 
 
 class Assessment(unittest.TestCase):
@@ -114,3 +116,22 @@ class Assessment(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self.evaluate(**options)
+
+    def test_policy_integer_normalization_preserves_fingerprint(self):
+        policy_text = (DATA / "policy.json").read_text(encoding="utf-8")
+        policy_with_floats = json.loads(policy_text, parse_int=float)
+        normalized = validate_policy(policy_with_floats)
+        from_float = assess(self.entry, normalized, self.report, **self.times)
+        from_int = self.evaluate()
+        self.assertEqual(from_float["observation"]["definition"], from_int["observation"]["definition"])
+        self.assertEqual(from_float["observation"]["fingerprint"], from_int["observation"]["fingerprint"])
+        self.assertEqual(from_float["observation"]["definition"], digest([self.entry, self.policy]))
+        self.assertEqual(
+            from_float["observation"]["fingerprint"],
+            digest([self.entry, self.policy, self.report]),
+        )
+        # Ensure read_json(policy.json) -> validate_policy also normalizes to identical digest.
+        self.assertEqual(
+            validate_policy(read_json(DATA / "policy.json")),
+            self.policy,
+        )

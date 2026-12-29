@@ -3,7 +3,8 @@
 from datetime import UTC, datetime, timedelta
 
 from .adapters import observe
-from .registry import REASONS, digest
+from .common import digest
+from .registry import REASONS
 
 
 def utc(value):
