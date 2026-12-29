@@ -25,6 +25,21 @@ from .config import RunnerConfig
 from . import capacity, integrations, spot
 from .private_lock import open_lock_file
 from .preflight import review_evidence_lines
+from .review_scope import (
+    BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
+    MALFORMED_ACCEPTANCE_PREFIX,
+    MALFORMED_EVIDENCE_PREFIX,
+    MALFORMED_LEASE_PREFIX,
+    MALFORMED_VERIFICATION_PREFIX,
+    checkpoint_acceptance_errors,
+    checkpoint_dict,
+    checkpoint_evidence_errors,
+    lease_errors,
+    lease_lists,
+    verification_commands,
+    verification_errors,
+)
 from .prompts import (
     FIX_RETRY_GUIDANCE,
     _build_verifier_prompt,
@@ -118,17 +133,24 @@ def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
     merge = ctx.get("merge_candidate")
     if not merge:
         return False
+    if not isinstance(merge, dict):
+        return True
     if merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
         return True
-    v_results = ctx.get("verification_results") or {}
+    v_results = checkpoint_dict(ctx.get("verification_results"))
     for spec in ctx.get("verification_specs") or []:
+        if not isinstance(spec, dict):
+            return True
         if not spec.get("required", True) or spec.get("strategy") != "code-review-deep":
             continue
-        vr = v_results.get(spec["role"])
+        role = spec.get("role")
+        vr = v_results.get(role)
         if vr is None:
             if completed:
                 return True
             continue
+        if not isinstance(vr, dict):
+            return True
         if vr.get("verdict") == "pass" and (
             vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
             or vr.get("synthesizer_skipped")
@@ -894,14 +916,14 @@ def start_review_run(
         else f"Headless branch-wide code verification for {effective_base_ref}..{head_sha[:8]} ({len(branch_changed)} changed file(s): {changed_summary})"
     )
     synthetic_task = {
-        "task_id": "BRANCH-REVIEW",
+        "task_id": BRANCH_REVIEW_TASK_ID,
         "title": "Branch-wide verification",
         "goal": review_goal,
         "depends_on": [],
         "acceptance": [
             f"Audit the full branch diff ({effective_base_ref}..{head_sha[:8]}, {len(branch_changed)} changed file(s): {changed_summary}) and confirm zero BLOCKER or SHOULD_FIX findings.",
             "Headless CLI-only code review and automated test verification (no GUI or browser interaction required).",
-            "All configured verifiers and repository invariants pass cleanly.",
+            BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
         ],
         "verification": list(test_commands or []),
         "write_paths": [],
@@ -1032,6 +1054,9 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "init")
     checks = ctx.get("merge_gui", {})
@@ -1060,12 +1085,18 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     base_sha = status_out["result"]["head"]
 
     merge_candidate = ctx.get("merge_candidate")
-    if merge_candidate and merge_candidate.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+    if merge_candidate and (
+        not isinstance(merge_candidate, dict)
+        or merge_candidate.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+    ):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
             context=ctx, now=now,
         )
-    if merge_candidate and not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"]):
+    if isinstance(merge_candidate, dict) and merge_candidate and (
+        not isinstance(merge_candidate.get("candidate_sha"), str)
+        or not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"])
+    ):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
             context=ctx, now=now,
@@ -1197,6 +1228,9 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     if ctx.pop("selector_diagnostic", None) is not None:
         ctx.pop("question", None)
     rdir = _run_dir(config, run_id)
@@ -1383,10 +1417,81 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     )
 
 
+def _malformed_checkpoint_reason(ctx) -> str | None:
+    """Single malformed-checkpoint policy shared by every entry path.
+
+    A missing/non-dict ``task_snapshot`` is always malformed; for merge
+    checkpoints acceptance is additionally validated via
+    ``checkpoint_acceptance_errors``.  Explicitly malformed optional
+    ``verification`` and task lease inputs (``write_paths``/``resources``:
+    non-list values or invalid entries) are rejected for every dict snapshot,
+    while omission and an empty list remain valid.  Non-merge dict snapshots
+    keep their existing acceptance contract.
+    """
+    if not isinstance(ctx, dict):
+        return "malformed_task_snapshot"
+    task = ctx.get("task_snapshot")
+    if not isinstance(task, dict):
+        return MALFORMED_ACCEPTANCE_PREFIX if ctx.get("merge_candidate") else "malformed_task_snapshot"
+    if ctx.get("merge_candidate"):
+        errors = checkpoint_acceptance_errors(ctx)
+        if errors:
+            if any(
+                error != MALFORMED_VERIFICATION_PREFIX
+                and not error.startswith(f"{MALFORMED_VERIFICATION_PREFIX}:")
+                for error in errors
+            ):
+                return MALFORMED_ACCEPTANCE_PREFIX
+            return MALFORMED_VERIFICATION_PREFIX
+    if verification_errors(task):
+        return MALFORMED_VERIFICATION_PREFIX
+    if lease_errors(task):
+        return MALFORMED_LEASE_PREFIX
+    return None
+
+
+def _task_lease_keys(run: dict, task: dict) -> list[str]:
+    """Single lease-key contract for task snapshots across every state path."""
+    write_paths, resources = lease_lists(task)
+    return store.build_resource_keys(run["repo_root"], write_paths, resources)
+
+
+def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
+    """Structured BLOCKED rejection for a malformed checkpoint, or None.
+
+    Every active/paused state may transition directly to ``BLOCKED`` (see
+    ``store.ALLOWED_TRANSITIONS``; only the paused states gained that edge,
+    for this block), so the rejection is a single atomic transition that
+    never fabricates an intermediate VERIFYING visit.  Pause/approval
+    fields are cleared in the same commit so no stale resume state survives.
+    """
+    reason = _malformed_checkpoint_reason(ctx)
+    if reason is None:
+        return None
+    run_id = run["run_id"]
+    if reason == MALFORMED_LEASE_PREFIX:
+        ctx["lease_input_errors"] = lease_errors(ctx.get("task_snapshot"))
+    specs = ctx.get("verification_specs")
+    preserve_exhausted_deep_reviews(
+        config, run, ctx, list(specs) if isinstance(specs, list) else [], reason=reason,
+    )
+    ctx["pending_approval_step"] = None
+    ctx["pending_spec_approval"] = None
+    ctx["question"] = None
+    ctx["paused_from_state"] = None
+    return store.commit_step(
+        conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
+        pause_reason=None, resume_after=None, now=now,
+    )
+
+
 def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     task = ctx["task_snapshot"]
 
     if ctx.get("review_only"):
@@ -1423,7 +1528,7 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             now=now,
         )
 
-    keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+    keys = _task_lease_keys(run, task)
     ok, conflicts = store.acquire_leases(
         conn,
         run_id=run_id,
@@ -1713,6 +1818,9 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     task = ctx["task_snapshot"]
     rdir = _run_dir(config, run_id)
 
@@ -1723,7 +1831,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="coding_checkout_changed_during_quota_pause", context=ctx, now=now)
     packet_path = rdir / "dispatch-candidates.json"
-    dispatch_task = {**ctx["selector_input"], "verification": task["verification"]}
+    dispatch_task = {**ctx["selector_input"], "verification": verification_commands(task)}
     dispatch_assessment = dict(ctx.get("assessment", {}))
     fix_tier_override = ctx.get("fix_minimum_tier_override")
     if isinstance(fix_tier_override, int) and fix_tier_override >= 1:
@@ -1773,7 +1881,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         exec_profile = None
     try:
         spot_requires_commit = spot.requires_clean_candidate(run["repo_root"], ctx, [
-            *task["verification"], *ctx.get("verification_plan", {}).get("test_commands", []),
+            *verification_commands(task), *(ctx.get("verification_plan") or {}).get("test_commands", []),
             *_potential_policy_commands(run, ctx, task),
         ])
     except spot.Unavailable as exc:
@@ -1799,7 +1907,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     def renew_leases(duration):
         if saved and saved != _coding_checkpoint(run["repo_root"]):
             return False
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        keys = _task_lease_keys(run, task)
         return store.renew_run_leases(
             conn, run_id, keys, now=int(now_fn()), pid=os.getpid(),
             ttl_sec=max(config.default_lease_ttl_sec, duration),
@@ -2360,8 +2468,7 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
         records.append(record)
 
     if commands and ctx.get("spot_checks"):
-        task = ctx["task_snapshot"]
-        keys = store.build_resource_keys(run["repo_root"], task.get("write_paths", []), task.get("resources", []))
+        keys = _task_lease_keys(run, ctx["task_snapshot"])
 
         def guard(duration):
             return store.renew_run_leases(
@@ -2512,7 +2619,7 @@ def _check_candidate_commit(config, run, snapshot, require_clean_commit):
             })
             gate_checks["clean_commit"]["passed"] = False
 
-    write_paths = run["context"]["task_snapshot"]["write_paths"]
+    write_paths, _ = lease_lists(run["context"]["task_snapshot"])
     if verify_rev and write_paths:
         verify_paths, vf_resolve_err = _resolve_verify_files_paths(
             run["repo_root"], run["base_sha"], verify_rev, write_paths, status_changes,
@@ -2546,7 +2653,32 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     run_id = run["run_id"]
     number = store.next_attempt_number(conn, run_id, "verify:preflight")
     policy = ctx.get("verification_policy")
-    commands = list(ctx["task_snapshot"].get("verification", []))
+    _task_snapshot = ctx.get("task_snapshot")
+    _task_snapshot = _task_snapshot if isinstance(_task_snapshot, dict) else {}
+    task_verification_errors = verification_errors(_task_snapshot)
+    if task_verification_errors:
+        ctx["verification_plan_error"] = ", ".join(task_verification_errors)
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []),
+            reason=MALFORMED_VERIFICATION_PREFIX,
+        )
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason=MALFORMED_VERIFICATION_PREFIX,
+            context=ctx, now=now,
+        )
+    task_lease_errors = lease_errors(_task_snapshot)
+    if task_lease_errors:
+        ctx["lease_input_errors"] = task_lease_errors
+        ctx["verification_plan_error"] = ", ".join(task_lease_errors)
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []),
+            reason=MALFORMED_LEASE_PREFIX,
+        )
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason=MALFORMED_LEASE_PREFIX,
+            context=ctx, now=now,
+        )
+    commands = verification_commands(_task_snapshot)
     try:
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
@@ -2624,7 +2756,10 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         commands = list(dict.fromkeys([*commands, *plan["test_commands"]]))
     invariant_paths = paths
     if invariant_paths is not None:
-        invariant_paths = list(set(invariant_paths) | set(ctx["task_snapshot"].get("write_paths", [])))
+        _write_paths = _task_snapshot.get("write_paths", [])
+        invariant_paths = list(
+            set(invariant_paths) | (set(_write_paths) if isinstance(_write_paths, list) else set())
+        )
         if base_sha != run["base_sha"]:
             slice_paths = (
                 _policy_paths(run["repo_root"], run["base_sha"], merge["candidate_sha"], merge=True)
@@ -2748,18 +2883,34 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
+    if "verification_results" in ctx and not isinstance(ctx.get("verification_results"), dict):
+        ctx["verification_results"] = {}
     if _is_stale_merge_run(ctx):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="stale_merge_review",
         )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
                                  context=ctx, now=now)
-    if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
+    preflight = ctx.get("verification_preflight")
+    if not isinstance(preflight, dict):
+        if "verification_preflight" in ctx:
+            ctx.pop("verification_preflight", None)
+        preflight = None
+    if not (preflight or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
             return transition
-    preflight = ctx.get("verification_preflight")
-    if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
+        refreshed_preflight = ctx.get("verification_preflight")
+        if isinstance(refreshed_preflight, dict):
+            preflight = refreshed_preflight
+        else:
+            if "verification_preflight" in ctx:
+                ctx.pop("verification_preflight", None)
+            preflight = None
+    if preflight and preflight.get("fingerprint") != _policy_snapshot(run["repo_root"], run["current_sha"]):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
         )
@@ -2829,7 +2980,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     task_keys = []
     if not ctx.get("review_only") and _needs_lease_renewal(ctx):
         task = ctx["task_snapshot"]
-        task_keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        task_keys = _task_lease_keys(run, task)
         config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
 
     parallel_specs = [
@@ -3309,11 +3460,40 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
+def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int):
+    """Reject malformed stored review evidence before GATING consumes it.
+
+    Omitted optional fields remain valid legacy/unset data; any explicitly
+    stored mapping/list field with a shape GATING cannot safely consume is a
+    structured BLOCKED transition that preserves the original evidence and
+    performs no gate work, commands, or model calls.
+    """
+    errors = checkpoint_evidence_errors(ctx)
+    if not errors:
+        return None
+    ctx["checkpoint_evidence_errors"] = errors
+    ctx["pending_approval_step"] = None
+    ctx["pending_spec_approval"] = None
+    ctx["question"] = None
+    ctx["paused_from_state"] = None
+    return store.commit_step(
+        conn, run["run_id"], next_state="BLOCKED", reason=MALFORMED_EVIDENCE_PREFIX,
+        context=ctx, pause_reason=None, resume_after=None, now=now,
+    )
+
+
 def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
+    blocked = _block_malformed_gating_evidence(conn, run, ctx, now)
+    if blocked is not None:
+        return blocked
     task = ctx["task_snapshot"]
+    write_paths, _ = lease_lists(task)
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "gate")
 
@@ -3358,7 +3538,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         gate_checks["verifying"] = v_summary
     if merge:
         checks = merge_gui.check(conn, config, run["repo_root"], merge,
-                                 ctx["verification_repo_profile"], specs)
+                                 ctx.get("verification_repo_profile") or {}, specs)
         if checks or ctx.get("merge_gui"):
             gate_checks["merge_gui"] = checks
             if checks != ctx.get("merge_gui") or any(c.get("verdict") != "pass" for c in checks.values()):
@@ -3384,7 +3564,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         scope_failure = None
         if not review_only:
             unexpected, scope_failure = _check_write_scope(
-                run["repo_root"], run["base_sha"], cur_sha, task["write_paths"], status_changes,
+                run["repo_root"], run["base_sha"], cur_sha, write_paths, status_changes,
             )
         gate_checks["repo_status"] = {"head": cur_sha, "dirty": repo_snapshot.get("dirty"), "unexpected_paths": unexpected}
         if scope_failure is not None:
@@ -3398,7 +3578,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         spec_profile = spec_successors.guard_profile(config, Path(run["repo_root"]), run, profile)
     except (ValueError, OSError) as exc:
         profile_error = exc
-    commands = task.get("verification", [])
+    task_verification_errors = verification_errors(task)
+    commands = [] if task_verification_errors else verification_commands(task)
     if not any(f["gate"] in {"repo_status", "write_scope"} for f in failures):
         commit_commands = [*commands, *(ctx.get("verification_plan") or {}).get("test_commands", [])]
     else:
@@ -3413,7 +3594,15 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
-    if preflight:
+    if task_verification_errors:
+        verify_results = []
+        gate_checks["verification_errors"] = task_verification_errors
+        failures.append({
+            "gate": "verification",
+            "reason": MALFORMED_VERIFICATION_PREFIX,
+            "errors": task_verification_errors,
+        })
+    elif preflight:
         verify_results = preflight["results"]
         failures.extend(failure for failure in preflight["failures"] if failure not in failures)
         if (preflight["candidate_sha"] != cur_sha
@@ -3494,7 +3683,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             orig = entry.get("original_path")
             if isinstance(orig, str) and orig.strip():
                 touched_paths_set.add(orig.strip())
-        for wp in task.get("write_paths", []):
+        for wp in write_paths:
             if isinstance(wp, str) and wp.strip():
                 touched_paths_set.add(wp.strip())
 
@@ -3681,6 +3870,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     ctx["active_candidate_idx"] = 0
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)
@@ -3908,6 +4100,13 @@ def _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn):
                     conn, run_id, pid=pid, now=int(now_fn()), require_owner=exclusive_owner,
                 ) and exclusive_owner:
                     return build_summary(conn, run_id)
+                # Common dispatch entry: no handler (and no work it could
+                # launch) is reachable with a malformed checkpoint, even if
+                # a handler lacks its own guard or routes into another state.
+                if _block_malformed_checkpoint(
+                    conn, config, run, dict(run["context"]), int(now_fn()),
+                ) is not None:
+                    return build_summary(conn, run_id)
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
                 if not exclusive_owner:
@@ -3927,6 +4126,8 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         if run["resume_after"] is not None and now < run["resume_after"]:
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
+        if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
+            return build_summary(conn, run_id)
         if "coding_checkpoint" in ctx:
             saved = ctx["coding_checkpoint"]
             if not saved or saved != _coding_checkpoint(run["repo_root"]):
@@ -3934,48 +4135,45 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
             ctx["paused_from_state"] = None
             store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
-                              context=ctx, pause_reason=None, resume_after=None, now=now)
+                              context=ctx, expected_run=run, pause_reason=None, resume_after=None, now=now)
             return drive(conn, config, run_id, now_fn=now_fn)
-        task = ctx["task_snapshot"]
-        ctx["blocked_quota_groups"] = list(task.get("blocked_quota_groups", []))
+        task = ctx.get("task_snapshot")
+        _quota_groups = task.get("blocked_quota_groups", [])
+        ctx["blocked_quota_groups"] = list(_quota_groups) if isinstance(_quota_groups, list) else []
         ctx["quota_resets"] = []
         ctx["active_candidate_idx"] = 0
         target_state = ctx.get("paused_from_state") or "EXECUTING"
         ctx["paused_from_state"] = None
 
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
-        ok, conflicts = store.acquire_leases(
-            conn,
-            run_id=run_id,
-            owner_step=target_state,
-            resource_keys=keys,
-            now=now,
-            ttl_sec=config.default_lease_ttl_sec,
-        )
-        if not ok:
+        try:
+            store.commit_step(
+                conn,
+                run_id,
+                next_state=target_state,
+                reason="quota_cooldown_elapsed_resume",
+                context=ctx,
+                expected_run=run,
+                lease_keys=_task_lease_keys(run, task),
+                lease_ttl_sec=config.default_lease_ttl_sec,
+                pause_reason=None,
+                resume_after=None,
+                now=now,
+            )
+        except store.LeaseConflictError as exc:
             ctx["pending_approval_step"] = target_state if target_state == "VERIFYING" else "MODEL_SELECTED"
-            ctx["lease_conflicts"] = conflicts
+            ctx["lease_conflicts"] = exc.conflicts
             store.commit_step(
                 conn,
                 run_id,
                 next_state="PAUSED_APPROVAL",
                 reason="resource_lease_conflict_on_quota_resume",
                 context=ctx,
+                expected_run=run,
                 pause_reason="resource_conflict",
                 now=now,
             )
             return build_summary(conn, run_id)
 
-        store.commit_step(
-            conn,
-            run_id,
-            next_state=target_state,
-            reason="quota_cooldown_elapsed_resume",
-            context=ctx,
-            pause_reason=None,
-            resume_after=None,
-            now=now,
-        )
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
@@ -3997,6 +4195,11 @@ def approve_run(
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
     ctx = dict(run["context"])
+    # Guard before any approval mutation, spec-successor grant, or resume:
+    # a malformed checkpoint is blocked atomically without recording an
+    # approval the checkpoint cannot support.
+    if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
+        return build_summary(conn, run_id)
     if note:
         ctx["human_note"] = note
     if acceptance_plan_path:
@@ -4033,14 +4236,10 @@ def approve_run(
                 spec_grant = spec_successors.grant(conn, config, run, ctx["spec_change_approval"])
             ctx["pending_spec_approval"] = None
         next_state = "GATING"
-        lease_keys = store.build_resource_keys(
-            run["repo_root"], task.get("write_paths") or [], task.get("resources") or [],
-        )
+        lease_keys = _task_lease_keys(run, task)
     else:
         next_state = pending if pending in ("VERIFYING", "GATING") else "EXECUTING"
-        lease_keys = store.build_resource_keys(
-            run["repo_root"], task.get("write_paths") or [], task.get("resources") or [],
-        )
+        lease_keys = _task_lease_keys(run, task)
 
     ctx["pending_approval_step"] = None
     ctx["question"] = None

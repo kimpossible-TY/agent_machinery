@@ -396,8 +396,14 @@ class SelectorStatusTests(SemanticTests):
         with closing(store.connect(self.config.db_path)) as db:
             run = store.create_run(db, run_id="test", plan_id="plan", task_id="task", repo_root=str(self.root),
                                    base_sha="a"*40, max_retries=0, now=1,
-                                   context={"selector_input": {"task_id": "case"},
-                                            "catalog_path": "catalog", "selector_state_path": "state"})
+                                   context={
+                                       "task_snapshot": {
+                                           "task_id": "task", "title": "Selector pause",
+                                           "goal": "Exercise selector clarification pause",
+                                           "acceptance": ["pause reason and assigned restore are preserved"],
+                                           "verification": [], "write_paths": []},
+                                       "selector_input": {"task_id": "case"},
+                                       "catalog_path": "catalog", "selector_state_path": "state"})
             run = store.commit_step(db, "test", next_state="PLAN_VALIDATED", reason="fixture",
                                     context=run["context"], now=2)
             with patch.object(integrations, "recommend_model", return_value=(2, {

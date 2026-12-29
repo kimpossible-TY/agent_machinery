@@ -1913,6 +1913,12 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assert_no_spot_spend()
 
     def test_implicit_spot_commit_gate_rejects_base_sha_with_empty_directory_diff(self):
+        self.check_spot_base_sha_mismatch()
+
+    def test_implicit_spot_preflight_rejects_base_sha_with_empty_directory_diff(self):
+        self.check_spot_base_sha_mismatch("--verify-role", "code-reviewer")
+
+    def check_spot_base_sha_mismatch(self, *args):
         (self.repo / "scope").mkdir()
         (self.repo / "scope/seed").touch()
         self.git("add", "scope/seed")
@@ -1924,7 +1930,7 @@ class SpotTests(IsolatedRunnerTestCase):
             return self.worker_result([], base)
 
         rc, result = self.start_worker(
-            coder, [CHECK], "--spot-checks", "normal", "--max-retries", "0", write_paths=["scope"],
+            coder, [CHECK], "--spot-checks", "normal", "--max-retries", "0", *args, write_paths=["scope"],
         )
         self.assertEqual(rc, 1, result)
         self.assertIn("commit_sha_mismatch_head", [f["reason"] for f in result["gate_summary"]["failures"]
@@ -2185,6 +2191,45 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertIsNone(store.load_run(first, "r1")["owner_pid"])
         with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM charges").fetchone()[0], 1)
+
+    def test_stale_spot_quota_resume_preserves_completed_run_and_released_leases(self):
+        database = self.home / "shared.sqlite3"
+        first = self.enterContext(closing(store.connect(database)))
+        second = self.enterContext(closing(store.connect(database)))
+        config = RunnerConfig(state_dir=self.state)
+        other_config = RunnerConfig(state_dir=self.home / "other-state")
+        run_id = "quota-race"
+        task = {"write_paths": ["check"], "resources": ["compiler"], "verification": [CHECK]}
+        ctx = {**self.ctx, "task_snapshot": task, "last_worker_result": {"commit_sha": self.sha},
+               "paused_from_state": "VERIFYING"}
+        store.create_run(first, run_id=run_id, plan_id="p", task_id="t", repo_root=str(self.repo),
+                         base_sha=self.git("rev-parse", "HEAD^"), authorized=True, context=ctx,
+                         max_retries=0, now=100)
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+            store.commit_step(first, run_id, next_state=state, reason="fixture",
+                              context=ctx, current_sha=self.sha, now=101)
+        store.commit_step(first, run_id, next_state="PAUSED_QUOTA", reason="quota_exhausted",
+                          context=ctx, resume_after=102, now=101)
+        real_load = store.load_run
+        resumed = False
+
+        def interleave_load(conn, key):
+            nonlocal resumed
+            snapshot = real_load(conn, key)
+            if conn is first and not resumed:
+                resumed = True
+                done = state_machine.resume_run(second, other_config, key, now_fn=lambda: 102)
+                self.assertEqual(done["state"], "DONE", done)
+            return snapshot
+
+        with patch.object(store, "load_run", side_effect=interleave_load):
+            done = state_machine.resume_run(first, config, run_id, now_fn=lambda: 103)
+
+        self.assertEqual(done["state"], "DONE", done)
+        self.assertEqual(self.cloud.actions.count((C, "create")), 1)
+        self.assertEqual(first.execute("SELECT COUNT(*) FROM resource_leases").fetchone()[0], 0)
+        transitions = store.list_transition_events(first, run_id)
+        self.assertEqual(sum(event["reason"] == "quota_cooldown_elapsed_resume" for event in transitions), 1)
 
     def test_spec_approval_reacquires_gating_leases_for_spot_renew(self):
         cfg = RunnerConfig(state_dir=self.state)

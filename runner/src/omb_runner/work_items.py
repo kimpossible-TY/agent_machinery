@@ -243,15 +243,40 @@ def bind(conn, item, run):
         WHERE work_item_id=? AND kind IN ('started','reopened') ORDER BY seq DESC LIMIT 1""", (run, item))
 
 
+def _typed_map(ctx, key):
+    """Return a typed mapping for consumed checkpoint evidence, or None if corrupt.
+
+    Absent and explicit ``None`` optional fields retain their legacy empty-map
+    meaning (for example the initial ``gate_summary`` value).  Any other
+    non-mapping value is corrupt evidence and must not be consumed.
+    """
+    value = ctx.get(key)
+    if value is None:
+        return {}
+    return value if isinstance(value, dict) else None
+
+
 def eligible_results(ctx, sha, *, replay=False):
     """Use the same role-specific checkout proofs for live and replayed evidence."""
-    if not sha or ctx.get("dry_run"):
+    if not isinstance(ctx, dict) or not sha or ctx.get("dry_run"):
         return {}
-    results = ctx.get("verification_results") or {}
+    results = _typed_map(ctx, "verification_results")
+    if results is None:
+        return {}
     if replay:
-        proof = ctx.get("verification_preflight") or {}
-        gate = (ctx.get("gate_summary") or {}).get("checks", {}).get("repo_status") or {}
+        proof = _typed_map(ctx, "verification_preflight")
+        if proof is None:
+            return {}
         if proof.get("candidate_sha") != sha or proof.get("dirty") is not False:
+            return {}
+        gate_summary = _typed_map(ctx, "gate_summary")
+        if gate_summary is None:
+            return {}
+        checks = gate_summary.get("checks", {})
+        if not isinstance(checks, dict):
+            return {}
+        gate = checks.get("repo_status", {})
+        if not isinstance(gate, dict):
             return {}
         if gate and (gate.get("head") != sha or gate.get("dirty") is not False):
             return {}
@@ -259,13 +284,17 @@ def eligible_results(ctx, sha, *, replay=False):
             # Preserve preflight-only replay for legacy runs without a checkout field.
             # An explicit failed checkout must never fall back to preflight.
             return results if ctx.get("work_item_verified_checkout", sha) == sha else {}
-    proofs = ctx.get("work_item_role_checkouts") or {}
+    proofs = _typed_map(ctx, "work_item_role_checkouts")
+    if proofs is None:
+        return {}
     return {role: result for role, result in results.items() if proofs.get(role) == sha}
 
 
 def record_results(conn, run, sha, records, results, previous, now, only_item=None):
-    if not results:
+    if not isinstance(results, dict) or not results:
         return
+    if not isinstance(previous, dict):
+        previous = {}
     for link in conn.execute("""SELECT l.work_item_id FROM work_item_epochs l
             JOIN work_item_events e ON e.cursor=l.epoch WHERE l.run_id=? AND e.candidate_sha=?
             AND NOT EXISTS (SELECT 1 FROM work_item_events n WHERE n.work_item_id=e.work_item_id

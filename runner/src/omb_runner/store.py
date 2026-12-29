@@ -40,8 +40,8 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
-    "PAUSED_QUOTA":    {"INIT", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
-    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "CANCELLED"},
+    "PAUSED_QUOTA":    {"INIT", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "CANCELLED"},
+    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "BLOCKED", "CANCELLED"},
 }
 
 SCHEMA_SQL = """
@@ -722,7 +722,13 @@ def commit_step(
         if from_state == "VERIFYING" and safe_context.get("verification_results"):
             results = work_items.eligible_results(safe_context, new_current_sha)
             if results:
-                previous = json.loads(row["context_json"]).get("verification_results", {})
+                prior_context = json.loads(row["context_json"])
+                previous = (
+                    prior_context.get("verification_results", {})
+                    if isinstance(prior_context, dict) else {}
+                )
+                if not isinstance(previous, dict):
+                    previous = {}
                 work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
         if safe_next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))

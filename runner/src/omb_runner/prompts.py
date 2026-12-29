@@ -5,11 +5,22 @@ import json
 import sys
 
 from . import verifiers
+from .review_scope import lease_lists, verification_commands
 
 
 def _collab(name: str, default):
     sm = sys.modules.get("omb_runner.state_machine")
     return getattr(sm, name, default) if sm is not None else default
+
+
+def _prompt_write_paths(task: dict) -> list[str]:
+    """Resolve optional write_paths through the single lease validation contract."""
+    return lease_lists(task)[0]
+
+
+def _prompt_verification(task: dict) -> list[str]:
+    """Resolve optional verification through the shared verification contract."""
+    return verification_commands(task)
 
 
 FIX_RETRY_GUIDANCE = (
@@ -51,9 +62,9 @@ def _build_worker_prompt(
     )
     lines = [
         f"목표: {task['goal']}",
-        f"수정 허용 파일(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
+        f"수정 허용 파일(write_paths): {json.dumps(_prompt_write_paths(task), ensure_ascii=False)}",
         f"완료 기준(acceptance): {json.dumps(task['acceptance'], ensure_ascii=False)}",
-        f"검증 명령(verification): {json.dumps(task['verification'], ensure_ascii=False)}",
+        f"검증 명령(verification): {json.dumps(_prompt_verification(task), ensure_ascii=False)}",
         f"출력 계약(유일한 최종 응답은 설명 없이 순수 JSON 객체 하나만 출력): {schema_hint}",
         "금지 사항: write_paths 밖의 파일을 수정하거나 삭제하지 말 것. commit_sha는 새 커밋을 생성한 경우에만 채우고 커밋하지 않았으면 null로 둘 것. 결과를 반드시 지정된 JSON 스키마로만 반환할 것.",
     ]
@@ -112,7 +123,7 @@ def _build_verifier_prompt(
         f"검수 역할(role): {spec['role']}",
         f"검수 대상 수정본(checked_sha): {current_sha}",
         f"원래 작업 목표(goal): {task['goal']}",
-        f"수정 허용 범위(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
+        f"수정 허용 범위(write_paths): {json.dumps(_prompt_write_paths(task), ensure_ascii=False)}",
         f"완료 기준(acceptance): {json.dumps(task['acceptance'], ensure_ascii=False)}",
         f"실행 결과 요약(worker_result): {json.dumps(worker_result, ensure_ascii=False)}",
         f"조작/공유 자원(resources): {json.dumps(spec['resources'], ensure_ascii=False)}",
