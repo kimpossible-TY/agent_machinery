@@ -6,6 +6,7 @@ import re
 import sys
 
 from ..adapters import CliRequest
+from ..capacity import workload
 from ..config import RunnerConfig
 from .. import gui_backends, store
 from .gui_plan import (
@@ -801,6 +802,7 @@ def _run_gui_verify(
     started_at = int(now_fn())
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run_id,
             step_name=step_name,
             repo_root=str(repo_root),
