@@ -11,11 +11,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import runner_test_case
 from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import state_machine, store, verifiers
 from omb_runner.adapters.base import CliResult
-from omb_runner.config import RunnerConfig
+from omb_runner.config import HOST_ENV_KEYS, RunnerConfig
 from omb_runner.repo_profile import clean_git_env
 from omb_runner.review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
@@ -38,6 +39,16 @@ from omb_runner.review_scope import (
 )
 from omb_runner.verifiers.code_review import _run_code_review_deep
 from omb_runner.verifiers.merge_findings import MERGE_FINDINGS_VERSION
+
+
+# Keep ambient selector-path overrides from another checkout from leaking
+# into isolated in-process runner tests loaded after this module.
+runner_test_case._ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {
+    "OMB_DEFAULT_CATALOG",
+    "OMB_MODEL_SELECTOR_ROOT",
+    "OMB_DEFAULT_READINESS",
+    "OMB_DEFAULT_SELECTOR_STATE",
+})
 
 
 def branch_ctx(acceptance, goal="verify the diff", **extra):
