@@ -212,10 +212,18 @@ def _finder(entry, obj):
                 areas[name].append(n * float(auc))
     if not (counts["baselines"] or counts["transitions"]):
         issues.add("no_current_measurement")
-    notes = obj.get("selection_notes")
-    if isinstance(notes, dict) and _count(notes.get("repeated_heads")):
-        counts["export_repeated_heads"] = notes["repeated_heads"]
-    repeated = counts.get("export_repeated_heads", 0)
+    repeated = 0
+    if "selection_notes" in obj:
+        notes = obj["selection_notes"]
+        if not isinstance(notes, dict):
+            issues.add("measurement_gap")
+        elif "repeated_heads" in notes:
+            value = notes["repeated_heads"]
+            if _count(value):
+                counts["export_repeated_heads"] = value
+                repeated = value
+            else:
+                issues.add("measurement_gap")
     # Validate the whole export even when every in-scope round was scored.
     if comparison_versions:
         possible_versions = comparison_versions

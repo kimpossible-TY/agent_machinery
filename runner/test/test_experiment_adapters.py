@@ -388,6 +388,74 @@ class Adapters(unittest.TestCase):
                 self.assertEqual(result["counts"].get("not_scored", 0), 0)
                 self.assertEqual(result["issues"], issues)
 
+    def test_selection_notes_and_repeated_heads_validation_table(self):
+        base = json.dumps(self.payload(self.row(), self.row(2)), ensure_ascii=False)
+        suffix_cases = [
+            # (label, raw JSON field snippet, expected export_repeated_heads or missing sentinel, expected issues, expected priority)
+            ("omitted", "", None, [], "review_due"),
+            ("empty_notes", ', "selection_notes": {}', None, [], "review_due"),
+            ("other_key_only", ', "selection_notes": {"other": "note"}', None, [], "review_due"),
+            ("zero_int", ', "selection_notes": {"repeated_heads": 0}', 0, [], "review_due"),
+            ("zero_float", ', "selection_notes": {"repeated_heads": 0.0}', 0, [], "review_due"),
+            ("neg_zero_float", ', "selection_notes": {"repeated_heads": -0.0}', 0, [], "review_due"),
+            ("one_int", ', "selection_notes": {"repeated_heads": 1}', 1, ["measurement_gap"], "measurement_blocked"),
+            ("one_float", ', "selection_notes": {"repeated_heads": 1.0}', 1, ["measurement_gap"], "measurement_blocked"),
+            ("max_int", ', "selection_notes": {"repeated_heads": 2147483647}', 2147483647, ["measurement_gap"], "measurement_blocked"),
+            ("str_1", ', "selection_notes": {"repeated_heads": "1"}', None, ["measurement_gap"], "measurement_blocked"),
+            ("str_0", ', "selection_notes": {"repeated_heads": "0"}', None, ["measurement_gap"], "measurement_blocked"),
+            ("str_empty", ', "selection_notes": {"repeated_heads": ""}', None, ["measurement_gap"], "measurement_blocked"),
+            ("neg_1", ', "selection_notes": {"repeated_heads": -1}', None, ["measurement_gap"], "measurement_blocked"),
+            ("bool_true", ', "selection_notes": {"repeated_heads": true}', None, ["measurement_gap"], "measurement_blocked"),
+            ("bool_false", ', "selection_notes": {"repeated_heads": false}', None, ["measurement_gap"], "measurement_blocked"),
+            ("null", ', "selection_notes": {"repeated_heads": null}', None, ["measurement_gap"], "measurement_blocked"),
+            ("over_max", ', "selection_notes": {"repeated_heads": 2147483648}', None, ["measurement_gap"], "measurement_blocked"),
+            ("over_max_float", ', "selection_notes": {"repeated_heads": 2147483648.0}', None, ["measurement_gap"], "measurement_blocked"),
+            ("one_sci", ', "selection_notes": {"repeated_heads": 1e0}', 1, ["measurement_gap"], "measurement_blocked"),
+            ("frac_0_1", ', "selection_notes": {"repeated_heads": 0.1}', None, ["measurement_gap"], "measurement_blocked"),
+            ("frac_1_ulp", ', "selection_notes": {"repeated_heads": 1.000000000000000001}', None, ["measurement_gap"], "measurement_blocked"),
+            ("tiny_decimal", ', "selection_notes": {"repeated_heads": 1e-400}', None, ["measurement_gap"], "measurement_blocked"),
+            ("list", ', "selection_notes": {"repeated_heads": []}', None, ["measurement_gap"], "measurement_blocked"),
+            ("dict", ', "selection_notes": {"repeated_heads": {}}', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_null", ', "selection_notes": null', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_str_empty", ', "selection_notes": ""', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_str", ', "selection_notes": "notes"', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_list", ', "selection_notes": []', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_true", ', "selection_notes": true', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_false", ', "selection_notes": false', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_zero", ', "selection_notes": 0', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_one", ', "selection_notes": 1', None, ["measurement_gap"], "measurement_blocked"),
+            ("notes_frac", ', "selection_notes": 0.1', None, ["measurement_gap"], "measurement_blocked"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "finder.json"
+            for name, snippet, expected_count, expected_issues, expected_priority in suffix_cases:
+                with self.subTest(case=name):
+                    path.write_text(base[:-1] + snippet + "}", encoding="utf-8")
+                    evaluated = assess(
+                        self.finder,
+                        self.reg.policy,
+                        read_json(path),
+                        as_of="2026-12-26T00:00:00Z",
+                        started_at="2026-12-25T00:00:00Z",
+                    )
+                    obs = evaluated["observation"]
+                    if expected_count is None:
+                        self.assertNotIn("export_repeated_heads", obs["counts"])
+                    else:
+                        self.assertIs(type(obs["counts"]["export_repeated_heads"]), int)
+                        self.assertEqual(obs["counts"]["export_repeated_heads"], expected_count)
+                    self.assertEqual(obs["issues"], expected_issues)
+                    self.assertEqual(evaluated["priority"], expected_priority)
+                    self.assertEqual(
+                        evaluated["reasons"],
+                        ["measurement_blocked", "review_due"] if expected_issues else ["review_due"],
+                    )
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(case=f"nonfinite_{bad}"):
+                obs = self.report(self.row(), self.row(2), selection_notes={"repeated_heads": bad})
+                self.assertNotIn("export_repeated_heads", obs["counts"])
+                self.assertEqual(obs["issues"], ["measurement_gap"])
+
     def test_only_complete_ranked_rounds_with_valid_comparisons_identify_exporter(self):
         target = self.row(2)
         old = self.row(3, version="old")
