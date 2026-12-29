@@ -151,6 +151,7 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
    `spot_cleanup.failed`는 다음 회차에 다시 확인합니다.
    이전 컨트롤러가 잠금을 해제하기 전에 `approve --run-now`나 `resume`을 호출하면 승인 대기(11)나
    쿼터 대기(10) 상태를 유지합니다. 잠금 경합으로 `spot_controller_busy`가 반환되면 잠금 해제 후 다시 호출할 수 있습니다.
+   `approval_request_changed`가 반환되면 새 예산 요청을 확인한 뒤 다시 승인할 수 있습니다.
    만료된 VM은 삭제가 완료되거나 이미 사라진 것을 확인한 시점의 비용을 반영해 남은 예약액을 환불합니다.
    `reuse`를 `false`로 설정하면 묶음 종료 시 바로 삭제합니다. 검증 실패나 통신 오류가 난 Spot은 재사용하지 않습니다.
    명령 종료 상태와 필수 호스트 로그 검증을 모두 확인한 뒤 재사용 풀에 등록합니다.

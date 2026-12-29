@@ -4246,7 +4246,11 @@ def approve_run(
             if not run_now:
                 raise RunnerError("spot_controller_busy")
             return _controller_busy_summary(conn, run_id)
-        run = store.load_run(conn, run_id)
+        current = store.load_run(conn, run_id)
+        if current != run:
+            if current["state"] == "PAUSED_APPROVAL":
+                raise RunnerError("approval_request_changed")
+            raise RunnerError(f"run_not_paused_for_approval:{current['state']}")
         approved = _approve_paused_run(
             conn, config, run, now=int(now_fn()), note=note, allow_spec_successors=allow_spec_successors,
             acceptance_plan_path=acceptance_plan_path, acceptance_results_path=acceptance_results_path,
@@ -4262,8 +4266,6 @@ def approve_run(
 def _approve_paused_run(conn, config, run, *, now, note, allow_spec_successors,
                         acceptance_plan_path, acceptance_results_path, authorize_live_gui) -> bool:
     run_id = run["run_id"]
-    if run["state"] != "PAUSED_APPROVAL":
-        raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
     ctx = dict(run["context"])
     # Guard before any approval mutation, spec-successor grant, or resume:
     # a malformed checkpoint is blocked atomically without recording an

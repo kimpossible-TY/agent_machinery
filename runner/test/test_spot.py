@@ -2329,6 +2329,37 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(final["state"], "GATING")
         self.assertIn("token", final["context"]["spot_approval"])
 
+    def test_stale_approve_cannot_authorize_a_replacement_budget_request(self):
+        self.budget(50)
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        cfg = RunnerConfig.from_env(state_dir=self.state)
+        first = self.enterContext(closing(store.connect(cfg.db_path)))
+        second = self.enterContext(closing(store.connect(cfg.db_path)))
+        self.seed_spot_gate(first, "r1")
+        self.assertEqual(state_machine.drive(first, cfg, "r1", now_fn=lambda: 102)["state"], "PAUSED_APPROVAL")
+        real_load = store.load_run
+        original = real_load(first, "r1")
+        self.assertFalse(original["context"]["pending_spot"]["over_budget"])
+        replacement = None
+
+        def interleave_load(conn, run_id):
+            nonlocal replacement
+            if conn is first and replacement is None:
+                self.budget(60)
+                state_machine.approve_run(second, cfg, run_id, run_now=True, now_fn=lambda: 103)
+                replacement = real_load(second, run_id)
+                self.assertEqual(replacement["state"], "PAUSED_APPROVAL")
+                self.assertTrue(replacement["context"]["pending_spot"]["over_budget"])
+                return original
+            return real_load(conn, run_id)
+
+        with patch.object(store, "load_run", side_effect=interleave_load):
+            with self.assertRaisesRegex(state_machine.RunnerError, "approval_request_changed"):
+                state_machine.approve_run(first, cfg, "r1", now_fn=lambda: 104)
+        self.assertEqual(real_load(first, "r1"), replacement)
+        self.assertNotIn((B, "describe"), self.cloud.actions)
+
     def test_spot_resume_uses_database_owner_across_state_directories(self):
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("OMB_VM_CAPACITY", None)
