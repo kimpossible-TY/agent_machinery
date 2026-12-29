@@ -5,7 +5,9 @@ import math
 import os
 import re
 import stat
+import sys
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -37,11 +39,32 @@ TEXT = {
 
 
 def _exact_int(value):
-    """Return int for JSON integers (including integral finite floats), else None."""
+    """Return int for exact JSON integers (including integral finite floats), else None."""
     if type(value) is int:
         return value
-    if type(value) is float and math.isfinite(value) and value.is_integer():
-        return int(value)
+    if type(value) is float:
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return None
+    if type(value) is Decimal:
+        if not value.is_finite():
+            return None
+        sign, digits, exponent = value.as_tuple()
+        if not any(digits):
+            return 0
+        if exponent >= 0:
+            try:
+                return int(value)
+            except (ValueError, OverflowError):
+                return None
+        places = -exponent
+        if places >= len(digits) or any(digits[-places:]):
+            return None
+        try:
+            magnitude = int("".join(map(str, digits[:-places])))
+        except (ValueError, OverflowError):
+            return None
+        return -magnitude if sign else magnitude
     return None
 
 
@@ -61,9 +84,16 @@ def _unique(pairs):
     return obj
 
 
+def _reject_constant(value):
+    raise ValueError("invalid JSON number")
+
+
 def _finite(value):
-    number = float(value)
-    if not math.isfinite(number):
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        raise ValueError("invalid JSON number") from None
+    if not number.is_finite() or abs(number) > Decimal(sys.float_info.max):
         raise ValueError("invalid JSON number")
     return number
 
@@ -103,7 +133,10 @@ def read_json(path: Path):
     """Read an explicit, bounded regular file. Do not follow an input symlink or FIFO."""
     raw = read_regular_bytes(path, 4 * 1024 * 1024)
     return json.loads(
-        raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique,
+        parse_constant=_reject_constant,
+        parse_float=_finite,
     )
 
 
@@ -175,7 +208,7 @@ def parse_registry(obj):
     for row in obj["entries"]:
         _entry(row)
         rev = _exact_int(row["revision"])
-        if type(row["revision"]) is float:
+        if type(row["revision"]) is not int:
             row = {**row, "revision": rev}
         key = row["project"], row["id"], rev
         if key in index:

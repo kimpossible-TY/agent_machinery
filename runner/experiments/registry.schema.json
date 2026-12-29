@@ -3,7 +3,7 @@
   "$defs": {
     "source_path": {
       "$ref": "#/$defs/label",
-      "pattern": "^(?!\\/)(?!.*\\/$)(?!.*\\/\\/)(?!.*(?:^|\\/)\\.\\.?(?:\\/|$))"
+      "pattern": "^(?!\\/)(?!.*\\/(?![\\s\\S]))(?!.*\\/\\/)(?!.*(?:^|\\/)\\.\\.?(?:\\/|(?![\\s\\S])))"
     },
     "marker_paths": {
       "type": "array",
@@ -11,14 +11,14 @@
       "uniqueItems": true,
       "items": {
         "$ref": "#/$defs/source_path",
-        "pattern": "\\.py$"
+        "pattern": "\\.py(?![\\s\\S])"
       }
     },
     "label": {
       "type": "string",
       "minLength": 1,
       "maxLength": 768,
-      "pattern": "^(?!.*[\\u0000-\\u001f\\u007f-\\u00a0\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u1680\\u180e\\u2000-\\u200f\\u2028-\\u202f\\u205f-\\u206f\\u3000\\ud800-\\uf8ff\\ufeff\\ufff9-\\ufffb\\ufffe-\\uffff])\\S(?:.*\\S)?$"
+      "pattern": "^(?!.*[\\u0000-\\u001f\\u007f-\\u00a0\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u1680\\u180e\\u2000-\\u200f\\u2028-\\u202f\\u205f-\\u206f\\u3000\\ud800-\\uf8ff\\ufeff\\ufff9-\\ufffb\\ufffe-\\uffff])\\S(?:.*\\S)?(?![\\s\\S])"
     }
   },
   "type": "object",
@@ -80,7 +80,7 @@
           },
           "id": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            "pattern": "^[a-z][a-z0-9-]{0,62}(?![\\s\\S])"
           },
           "metric": {
             "$ref": "#/$defs/label"
@@ -104,7 +104,7 @@
           },
           "project": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9_-]{0,62}$"
+            "pattern": "^[a-z][a-z0-9_-]{0,62}(?![\\s\\S])"
           },
           "review": {
             "$ref": "#/$defs/label"

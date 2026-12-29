@@ -375,3 +375,73 @@ class ExperimentRegistry(unittest.TestCase):
                     item = payload["entries"][0] if argv[0] == "list" else payload["definition"]
                     self.assertEqual(item["revision"], 1)
                     self.assertIs(type(item["revision"]), int)
+
+    def test_json_number_validation_preserves_exact_decimal_precision(self):
+        obj = read_json(DATA / "registry.json")
+        row = obj["entries"][0]
+        registry_text = json.dumps({**obj, "schema_version": 1, "entries": [{**row, "revision": 1}]})
+        policy_text = json.dumps(read_json(DATA / "policy.json"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for token in ("1.00000000000000001", "2147483647.00000001"):
+                raw = registry_text.replace('"revision": 1', f'"revision": {token}', 1)
+                path = tmp_dir / "registry.json"
+                path.write_text(raw, encoding="utf-8")
+                with self.subTest(revision_token=token), self.assertRaises(ValueError):
+                    parse_registry(read_json(path))
+
+            raw = registry_text.replace('"revision": 1', '"revision": 1.0', 1)
+            path = tmp_dir / "registry.json"
+            path.write_text(raw, encoding="utf-8")
+            parsed = parse_registry(read_json(path))
+            stored = parsed[(row["project"], row["id"], 1)]
+            self.assertEqual(stored["revision"], 1)
+            self.assertIs(type(stored["revision"]), int)
+
+            raw = registry_text.replace('"schema_version": 1', '"schema_version": 1.00000000000000001', 1)
+            path = tmp_dir / "registry.json"
+            path.write_text(raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_registry(read_json(path))
+
+            for field, old, token in (
+                ("maximum_unsafe_events", '"maximum_unsafe_events": 0', "1e-400"),
+                ("max_attempts", '"max_attempts": 4', "4.00000000000000001"),
+            ):
+                raw = policy_text.replace(old, f'"{field}": {token}', 1)
+                path = tmp_dir / "policy.json"
+                path.write_text(raw, encoding="utf-8")
+                with self.subTest(policy_field=field, token=token), self.assertRaises(ValueError):
+                    validate_policy(read_json(path))
+
+            raw = policy_text.replace(
+                '"maximum_unsafe_events": 0', '"maximum_unsafe_events": 0.0', 1
+            )
+            path = tmp_dir / "policy.json"
+            path.write_text(raw, encoding="utf-8")
+            validate_policy(read_json(path))
+
+    def test_schema_patterns_reject_trailing_newline_like_runtime(self):
+        schema = read_json(DATA / "registry.schema.json")
+        fields = schema["properties"]["entries"]["items"]["properties"]
+        marker_pattern = schema["$defs"]["marker_paths"]["items"]["pattern"]
+        for pattern, value in (
+            (fields["id"]["pattern"], "sample\n"),
+            (fields["project"]["pattern"], "agent_machinery\n"),
+            (marker_pattern, "config.py\n"),
+        ):
+            with self.subTest(value=repr(value)):
+                self.assertIsNone(re.search(pattern, value))
+        for pattern, value in (
+            (fields["id"]["pattern"], "sample"),
+            (fields["project"]["pattern"], "agent_machinery"),
+            (marker_pattern, "config.py"),
+        ):
+            with self.subTest(valid=repr(value)):
+                self.assertIsNotNone(re.search(pattern, value))
+
+        obj = read_json(DATA / "registry.json")
+        row = obj["entries"][0]
+        for key, value in (("id", "sample\n"), ("project", "agent_machinery\n")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                parse_registry({**obj, "entries": [{**row, key: value}]})
