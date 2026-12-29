@@ -1,3 +1,4 @@
+import os
 import importlib.machinery
 import importlib.util
 import json
@@ -5,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "omb-github-merge-gate"
@@ -13,7 +15,7 @@ GATE = importlib.util.module_from_spec(importlib.util.spec_from_loader(LOADER.na
 LOADER.exec_module(GATE)
 
 
-class GitHubMergeGateTests(unittest.TestCase):
+class GitHubMergeGateTests(IsolatedRunnerTestCase):
     def setUp(self):
         self.candidate = GATE.Candidate("a" * 40, "b" * 40, "c" * 40)
         self.digest = "d" * 64
@@ -110,6 +112,22 @@ class GitHubMergeGateTests(unittest.TestCase):
                         self.assertEqual((checkout / "test.txt").read_text(), "candidate\n")
                         common_dirs.append(GATE.git(checkout, "rev-parse", "--git-common-dir"))
                     self.assertFalse(checkout.exists())
+            persistent = root / "saved"
+            with patch.object(GATE, "ORIGIN", str(remote)):
+                original = os.umask(0o077)
+                try:
+                    for _ in range(2):
+                        with GATE.candidate_checkout(state, 31, candidate, persistent=persistent) as checkout:
+                            self.assertEqual(checkout, persistent)
+                        self.assertTrue(persistent.stat().st_mode & 0o001)
+                        self.assertTrue((persistent / "test.txt").stat().st_mode & 0o004)
+                        self.assertFalse(persistent.parent.stat().st_mode & 0o077)
+                finally:
+                    os.umask(original)
+                (persistent / "test.txt").write_text("modified")
+                with self.assertRaisesRegex(GATE.GateError, "saved checkout"):
+                    with GATE.candidate_checkout(state, 31, candidate, persistent=persistent):
+                        self.fail("accepted a dirty checkout")
             self.assertEqual(common_dirs, [str((state / "candidates.git").resolve())] * 2)
             with patch.object(GATE, "resolve_candidate", return_value=candidate), patch.object(
                 GATE, "github", return_value={"state": "success", "context": GATE.CONTEXT},

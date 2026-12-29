@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import sys
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import state_machine as sm
 from omb_runner import store
@@ -15,7 +16,6 @@ from omb_runner.cli import main as runner_main
 from omb_runner.config import RunnerConfig
 
 MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
-EGM_PLUGIN_ROOT = RunnerConfig.from_env().egm_plugin_root
 
 
 def _write_exec(path: Path, body: str) -> str:
@@ -72,7 +72,7 @@ def _acceptance_contract_sha256(plan: dict, case: dict) -> str:
     ).hexdigest()
 
 
-class SpecialVerifiersTests(unittest.TestCase):
+class SpecialVerifiersTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv, *, now_val=1000):
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -366,7 +366,7 @@ print(json.dumps({{"conversation_id": "conv-a", "structured_output": out}}))
                     os.environ["OMB_AGY_BIN"] = old_agy
 
     def test_egm_docs_comprehension_isolation_and_retry_once_not_run(self):
-        if not EGM_PLUGIN_ROOT.is_dir():
+        if not RunnerConfig.from_env().egm_plugin_root.is_dir():
             self.skipTest("EGM plugin not present")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

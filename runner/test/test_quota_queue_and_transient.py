@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli_runner, state_machine, store
@@ -19,7 +20,7 @@ def _write_exec_script(path: Path, body: str) -> Path:
     return path
 
 
-class QuotaGroupQueueAndTransientTests(unittest.TestCase):
+class QuotaGroupQueueAndTransientTests(IsolatedRunnerTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from ..adapters import CliRequest
+from ..capacity import workload
 from ..config import RunnerConfig
 from .. import store
 
@@ -266,6 +267,7 @@ def _run_gui_design(
     started_at = int(now_fn())
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run_id,
             step_name=step_name,
             repo_root=str(repo_root),
