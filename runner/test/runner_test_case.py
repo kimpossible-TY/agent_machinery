@@ -2,10 +2,9 @@
 
 Host tests must not depend on the developer's ``~/.config/omb-runner/host.env``,
 ambient ``OMB_*`` tuning variables, an external ``AGENT_MACHINERY_ROOT`` hub
-checkout or selector paths, or the current machine's Linux memory pressure.
-Inheriting from ``IsolatedRunnerTestCase`` applies those guards once for every
-test class, including suites that only invoke ``cli.main()`` or spawn
-``omb-runner``.
+checkout or selector paths, or the current machine's Linux memory pressure.  Inheriting from
+``IsolatedRunnerTestCase`` applies those guards once for every test class,
+including suites that only invoke ``cli.main()`` or spawn ``omb-runner``.
 """
 from __future__ import annotations
 

@@ -1,10 +1,10 @@
 """Process-isolated CLI runner with timeout group kill, 429/auth classification, and output validation."""
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes
 from dataclasses import replace
-from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,18 +14,28 @@ import stat
 import subprocess
 import sys
 import time
+import tempfile
 from typing import BinaryIO
 
 from . import capacity
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
+from .adapters.base import extract_last_expected_result
+from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, read_verifier_output
+from .opencode_stream import (
+    MAX_PARSE_STDOUT_BYTES,
+    TAIL_BYTES,
+    diagnostic_tail as _diagnostic_tail,
+    read_tail as _read_tail,
+    worker_output,
+)
+from .utf8_safe import sanitize_utf8_value
 from .config import RunnerConfig
 from .state_locks import ensure_locks_dir
+from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
+from .provider_diagnostics import parse_retry_after_sec, provider_failure
 
-TAIL_BYTES = 65536
-MAX_PARSE_STDOUT_BYTES = 16 * 1024 * 1024  # Bounded full stdout read for large structured CLI responses
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
 RSS_BREACH_STREAK = 2
@@ -35,36 +45,11 @@ EGM_DEADLINE_FAIL = "egm_deadline_fail"
 EGM_DEADLINE_UNVERIFIED = "egm_deadline_unverified"
 EGM_REPORT_READY = "egm_report_ready"
 EGM_FINDING_REF = re.compile(r"`([^\n`]+?):([1-9]\d*)(?:[-,]\d+)*`")
-WORKER_KEYS = frozenset({"status", "changed_files", "commit_sha", "test_summary", "remaining_issues", "question"})
-VERIFIER_KEYS = frozenset({"role", "verdict", "findings", "checked_sha", "evidence", "unverified_items", "next_action"})
-
-QUOTA_429_RE = re.compile(
-    r"(?:\b429\b|rate[_ -]?limit|too many requests|quota(?: exceeded| exhausted)?|usage[_ ]limit|limit[_ ]reset)",
-    re.IGNORECASE,
-)
-AUTH_ERR_RE = re.compile(
-    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired[_ ]?(?:token|credentials)|authentication failed|auth(?:entication)? required|provider\.auth|session(?: has)? expired|please reauthenticate|credential chain failed)",
-    re.IGNORECASE,
-)
-TRANSIENT_ERR_RE = re.compile(
-    r"(?:\bECONNRESET\b|\bETIMEDOUT\b|\bEPIPE\b|\bECONNREFUSED\b|socket hang up|connection reset|socket connection was closed unexpectedly|fetch failed|\b50[234]\b.*(?:bad gateway|service unavailable|gateway timeout))",
-    re.IGNORECASE,
-)
-RETRY_DURATION_RE = re.compile(
-    r"(?:retry[- ]after|try again in|resets? in)\s*[:=]?\s*(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
-    re.IGNORECASE,
-)
-RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*[:=]\s*(\d{10,13})", re.IGNORECASE)
-RESET_DATE_RE = re.compile(
-    r"try again (?:at|on)\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
-    re.IGNORECASE,
-)
-
 
 def validate_worker_result(obj) -> str | None:
     if not isinstance(obj, dict):
         return "worker_output_not_object"
-    if set(obj.keys()) != WORKER_KEYS:
+    if obj.keys() != WORKER_RESULT_KEYS:
         return "worker_output_keys_mismatch"
     if obj["status"] not in ("completed", "needs_input", "blocked"):
         return "worker_output_invalid_status"
@@ -84,7 +69,7 @@ def validate_worker_result(obj) -> str | None:
 def validate_verifier_result(obj) -> str | None:
     if not isinstance(obj, dict):
         return "verifier_output_not_object"
-    if set(obj.keys()) != VERIFIER_KEYS:
+    if obj.keys() != VERIFIER_RESULT_KEYS:
         return "verifier_output_keys_mismatch"
     if not isinstance(obj["role"], str) or not obj["role"].strip():
         return "verifier_output_invalid_role"
@@ -101,49 +86,6 @@ def validate_verifier_result(obj) -> str | None:
     if obj["next_action"] is not None and not isinstance(obj["next_action"], str):
         return "verifier_output_invalid_next_action"
     return None
-
-
-def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
-    current = int(time.time()) if now is None else now
-    epoch_match = RESET_EPOCH_RE.search(text)
-    if epoch_match:
-        raw = int(epoch_match.group(1))
-        if raw > 10_000_000_000:
-            raw //= 1000
-        if raw > current:
-            return raw - current
-    date_match = RESET_DATE_RE.search(text)
-    if date_match:
-        cleaned = re.sub(r"(\d{1,2})(st|nd|rd|th)\b", r"\1", date_match.group(1), flags=re.IGNORECASE)
-        cleaned = re.sub(r"\s+", " ", cleaned.strip())
-        for fmt in ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p", "%b %d, %Y %I:%M%p", "%B %d, %Y %I:%M%p"):
-            try:
-                dt = datetime.strptime(cleaned, fmt)
-                ts = int(dt.timestamp())
-                if ts > current:
-                    return ts - current
-            except ValueError:
-                continue
-    dur_match = RETRY_DURATION_RE.search(text)
-    if dur_match:
-        qty = int(dur_match.group(1))
-        unit = (dur_match.group(2) or "s").lower()
-        if unit.startswith("h"):
-            return qty * 3600
-        if unit.startswith("m"):
-            return qty * 60
-        return qty
-    return None
-
-
-def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
-    if not path.is_file():
-        return ""
-    size = path.stat().st_size
-    with path.open("rb") as stream:
-        if size > max_bytes:
-            stream.seek(size - max_bytes)
-        return stream.read(max_bytes).decode("utf-8", errors="replace")
 
 
 def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
@@ -340,6 +282,81 @@ def _log_review_deadline(stream: BinaryIO, event: str, **details) -> None:
     stream.flush()
 
 
+EGM_EXPORT_LIMIT = 8 * 1024 * 1024
+
+
+def _prepare_export_ticket(slot) -> bool:
+    """Release a finished CLI group before reusing its still-active ticket."""
+    key = getattr(slot, "key", None)
+    root = getattr(slot, "root", None)
+    if key is None or root is None:
+        return True
+    try:
+        with closing(capacity.connect(root)) as db, capacity.transaction(db):
+            row = db.execute(
+                "SELECT pid,owner,active FROM tickets WHERE id=?", (key,),
+            ).fetchone()
+            pid = os.getpid()
+            if (
+                not row or not row["active"] or row["pid"] != pid
+                or row["owner"] != capacity.owner(pid)
+            ):
+                return False
+            group = db.execute(
+                "SELECT pgid,boot FROM cli_groups WHERE ticket=?", (key,),
+            ).fetchone()
+            if group is None:
+                return True
+            if capacity.group_alive(db, key):
+                return False
+            db.execute("DELETE FROM cli_groups WHERE ticket=?", (key,))
+            return True
+    except Exception:
+        return False
+
+
+def _export_completed_jobs(progress, config, cmd, env, slot=None):
+    # OpenCode run omits synthetic completion events. Keep the standalone
+    # session export private and bound both the process and the JSON input.
+    sid = progress.raw_session_id
+    if not sid or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", sid):
+        return set()
+    try:
+        if not _prepare_export_ticket(slot):
+            return set()
+        export_argv = _build_spawn_argv(
+            [config.opencode_bin, "session", "export", "--standalone", sid],
+            config.subprocess_nice,
+        )
+        spawn_argv = slot.command(export_argv) if slot is not None else export_argv
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen(
+                spawn_argv,
+                cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            ) as proc:
+                try:
+                    code, reason, _ = _wait_with_memory_guard(
+                        proc, 15, config.max_subprocess_rss_mb, poll_sec=0.1,
+                        report_ready=lambda: os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT,
+                    )
+                    if reason:
+                        _terminate_process_group(proc)
+                        return set()
+                    if code or os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT:
+                        return set()
+                except BaseException:
+                    _terminate_process_group(proc)
+                    raise
+            output.seek(0)
+            data = output.read(EGM_EXPORT_LIMIT + 1)
+            if len(data) <= EGM_EXPORT_LIMIT:
+                return completed_review_jobs(progress, json.loads(data))
+    except (ValueError, OSError, RecursionError, subprocess.SubprocessError):
+        pass
+    return set()
+
+
 def _checked_egm_report(req: CliRequest, progress: OpenCodeReviewProgress) -> dict | None:
     report = progress.report
     if validate_verifier_result(report) or report["checked_sha"] != req.egm_checked_sha:
@@ -349,9 +366,9 @@ def _checked_egm_report(req: CliRequest, progress: OpenCodeReviewProgress) -> di
 
 def _can_keep_egm_failure(req: CliRequest, progress: OpenCodeReviewProgress, report: dict | None) -> bool:
     # A wait event cannot prove any required child result was incorporated.
-    return (
+    return bool(
         not req.egm_required_jobs
-        and any(child in progress.launched_jobs for child in progress.waiting_jobs)
+        and progress.waiting_on_launched_titles()
         and progress.report_is_current and report is not None
         and report["verdict"] == "fail" and any(item.strip() for item in report["evidence"])
         and _has_blocking_finding(report, req.repo_root)
@@ -375,7 +392,7 @@ def _egm_background_failure(req: CliRequest, stdout_path: Path, err_f: BinaryIO)
         last_line = tail.rstrip("\n").rsplit("\n", 1)[-1]
         if '"background_wait"' not in last_line:
             return None
-        progress = read_review_progress(stdout_path)
+        progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
     except OSError:
         return None
     report = _checked_egm_report(req, progress)
@@ -393,10 +410,10 @@ def _review_deadline(
     req: CliRequest, config: RunnerConfig, proc: subprocess.Popen,
     stdout_path: Path, err_f: BinaryIO, deadline: float,
 ) -> tuple[int | None, str | None, float | None, dict | None, str | None]:
-    progress = read_review_progress(stdout_path)
+    progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
     waiting = progress.waiting_jobs
     required = set(req.egm_required_jobs)
-    pending_required = required.intersection(progress.launched_jobs.get(child) for child in waiting)
+    pending_required = required.intersection(progress.waiting_on_launched_titles())
     grace_deadline = deadline + EGM_BACKGROUND_GRACE_SEC
     if pending_required and req.egm_observe_after_sec is None and time.monotonic() < grace_deadline:
         _log_review_deadline(
@@ -409,7 +426,7 @@ def _review_deadline(
         )
         if kill_reason != "timeout":
             return exit_code, kill_reason, rss_mb, None, None
-        progress = read_review_progress(stdout_path)
+        progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
         waiting = progress.waiting_jobs
 
     report = _checked_egm_report(req, progress)
@@ -496,6 +513,11 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
     log_dir = Path(req.log_dir) if req.log_dir else (config.state_dir / "runs" / req.run_id / "logs")
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_step = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.step_name)
+    if req.result_kind == "verifier":
+        # Keep ordinary UTF-8 digests unchanged while preserving distinct
+        # encodings for lone surrogates that lossy UTF-8 replacement collapses.
+        digest = hashlib.sha256(req.step_name.encode("utf-8", errors="surrogatepass")).hexdigest()
+        safe_step = f"{safe_step[:110]}-{digest}"
     prefix = f"{safe_step}-attempt-{req.attempt}"
     stdout_path = log_dir / f"{prefix}.stdout.log"
     stderr_path = log_dir / f"{prefix}.stderr.log"
@@ -518,10 +540,18 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
     env = {**os.environ}
     if cmd.env_overrides:
         for k, v in cmd.env_overrides:
-            env[str(k)] = str(v)
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
     if req.env_overrides:
         for k, v in req.env_overrides:
-            env[str(k)] = str(v)
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
+    for key in ("OMB_REVIEW_CAPTURE", "OMB_FINDER_SHADOW"):
+        env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["NO_COLOR"] = "1"
     # Child tests must never enqueue themselves behind the supervising runner.
@@ -593,8 +623,18 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                     and req.executor == "opencode" and req.read_only and not req.resume_session_id
                 )
 
+                last_snapshot = None
+
                 def capture_egm_failure() -> bool:
-                    nonlocal review_deadline_report
+                    nonlocal review_deadline_report, last_snapshot
+                    try:
+                        info = stdout_path.stat()
+                    except OSError:
+                        return False
+                    stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+                    if stamp == last_snapshot:
+                        return False
+                    last_snapshot = stamp
                     review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
                     return review_deadline_report is not None
 
@@ -607,7 +647,7 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                         midpoint_logged = True
                         verdict = None
                         if watch_egm:
-                            progress = read_review_progress(stdout_path)
+                            progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
                             report = _checked_egm_report(req, progress)
                             if report and progress.report_is_current:
                                 verdict = report["verdict"]
@@ -651,15 +691,45 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 _terminate_process_group(proc)
                 raise
 
-    stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
-    stdout_tail = (
-        _read_tail(stdout_path)
-        if stdout_path.is_file() and stdout_path.stat().st_size > TAIL_BYTES
-        else stdout_for_parse
-    )
+    stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
-    session_id, structured = adapter.parse_output(req_with_schema, stdout_for_parse, cmd.last_message_path)
+    progress = None
+    # Every OpenCode verifier is bound to the bounded parent-session
+    # snapshot; the legacy 16 MiB tail parse must never re-derive
+    # session/report from child events on timeout/deadline paths.
+    if req.executor == "opencode" and req.result_kind == "verifier":
+        # Bind the output, child evidence, and single-envelope fallback inside
+        # the OpenCode adapter owner.
+        progress, session_id, structured = read_verifier_output(
+            adapter,
+            req_with_schema,
+            stdout_path,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            review_deadline_detail=review_deadline_detail,
+            last_message_path=cmd.last_message_path,
+        )
+    elif req.executor == "opencode" and req.result_kind == "worker":
+        parent, output, failure = worker_output(
+            stdout_path, req.resume_session_id, failed=exit_code != 0, raw_session_id=True,
+            candidate_matches=lambda val: extract_last_expected_result(val, "worker") is not None)
+        if timed_out:
+            # A timed-out first worker attempt must still preserve the parent
+            # session established by step_start in the log for resume state.
+            parent = parent or req.resume_session_id
+            output, failure = "", None
+        session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
+        session_id = sanitize_utf8_value(parent or session_id)
+        plain = _diagnostic_tail(stdout_path, parent_session_id=parent, from_reduced_log=True)
+        # An incomplete-log marker must not mask plain-text provider
+        # diagnostics (e.g. a bare HTTP 429 line) on stdout.
+        combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
+        if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
+            structured = None
+    else:
+        stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
+        session_id, structured = adapter.parse_output(req_with_schema, stdout_for_parse, cmd.last_message_path)
 
     if review_deadline_detail:
         return CliResult(
@@ -696,43 +766,48 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
         else validate_worker_result(structured)
     )
 
+    missing_egm_report = (
+        progress is not None and req.egm_required_jobs and exit_code == 0 and schema_err is not None
+    )
+    stdout_diagnostics = ""
+    if progress is not None:
+        # Exclude stdout report text. A retained diagnostic belongs to the
+        # parent or is process-level and can classify a provider failure.
+        stdout_diagnostics = progress.provider_error or ""
+        combined_tail = stdout_diagnostics
+        if exit_code != 0 or structured is None or not req.egm_required_jobs:
+            stdout_diagnostics += "\n" + _diagnostic_tail(
+                stdout_path, parent_session_id=progress.raw_session_id, from_reduced_log=True,
+            )
+            combined_tail = stdout_diagnostics + "\n" + stderr_tail
+
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
-    if not (exit_code == 0 and schema_err is None):
-        if QUOTA_429_RE.search(combined_tail):
-            return CliResult(
-                status="quota_429",
-                exit_code=exit_code,
-                session_id=session_id,
-                structured_output=structured,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail="quota_or_rate_limit_detected",
-                retry_after_sec=parse_retry_after_sec(combined_tail),
-            )
+    diagnosis = None if exit_code == 0 and schema_err is None else provider_failure(combined_tail)
+    if missing_egm_report and diagnosis and diagnosis[0] == "auth_error":
+        # Stderr alone on a successful exit cannot mark the profile as
+        # unauthenticated when the required report is missing.
+        diagnosis = provider_failure(stdout_diagnostics)
+    if diagnosis:
+        status, detail, retry_after = diagnosis
+        return CliResult(
+            status=status,
+            exit_code=exit_code,
+            session_id=session_id,
+            structured_output=structured,
+            stdout_log_path=str(stdout_path),
+            stderr_log_path=str(stderr_path),
+            error_detail=detail,
+            retry_after_sec=retry_after,
+        )
 
-        if AUTH_ERR_RE.search(combined_tail):
-            return CliResult(
-                status="auth_error",
-                exit_code=exit_code,
-                session_id=session_id,
-                structured_output=structured,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail="authentication_error_detected",
-                retry_after_sec=None,
-            )
-
-        if TRANSIENT_ERR_RE.search(combined_tail):
-            return CliResult(
-                status="transient_error",
-                exit_code=exit_code,
-                session_id=session_id,
-                structured_output=structured,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail="transient_transport_error",
-                retry_after_sec=None,
-            )
+    if missing_egm_report:
+        # Successful process exit with incomplete EGM evidence is not a
+        # provider failure, even if the reviewed content quotes an API error.
+        return CliResult(
+            status="invalid_output", exit_code=exit_code, session_id=session_id,
+            structured_output=None, stdout_log_path=str(stdout_path), stderr_log_path=str(stderr_path),
+            error_detail="egm_required_jobs_unverified", retry_after_sec=None,
+        )
 
     if exit_code != 0:
         return CliResult(
@@ -759,6 +834,21 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
         )
 
     if req.result_kind == "verifier":
+        if req.egm_required_jobs:
+            required = set(req.egm_required_jobs)
+            if (
+                structured["checked_sha"] != req.egm_checked_sha
+                or progress is None
+                or not progress.raw_report_message_id
+                or not required.issubset(progress.launched_titles())
+                or not required.issubset(_export_completed_jobs(progress, config, cmd, env, slot))
+            ):
+                return CliResult(
+                    status="invalid_output", exit_code=exit_code, session_id=session_id,
+                    structured_output=structured, stdout_log_path=str(stdout_path),
+                    stderr_log_path=str(stderr_path), error_detail="egm_required_jobs_unverified",
+                    retry_after_sec=None,
+                )
         return CliResult(
             status="ok",
             exit_code=exit_code,
