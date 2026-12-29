@@ -509,6 +509,104 @@ class Session(unittest.TestCase):
         with self.assertRaises(ValueError):
             plans.build(spec(),batch)
 
+    def _no_transition_record(self,view,mental="low",visual="low"):
+        record=sample(view,mental,visual)
+        extent=record["layouts"][0]["height"]
+        record["intervals"]=[["view",1000,0,0,extent]]
+        record["elapsed_ms"]=1000
+        return record
+
+    def _selected_variant(self,step):
+        ctx=trials.context(self.run,self.pin,self.audit)
+        family=step["draw"]["family"]
+        variant=next(c for c in trials.groups(ctx[1],ctx[2])[family]
+                     if c["id"]==step["draw"]["id"])
+        return ctx,variant
+
+    def test_no_transition_keeps_direct_effort_learning(self):
+        step=self.select()
+        view,_=trials.session(self.plan,step)
+        record=self._no_transition_record(view,"low","low")
+        self.session.write_bytes(_bytes(record))
+        ctx,variant=self._selected_variant(step)
+        result=trials.observe(ctx,step,self.session)
+        self.assertEqual(result["assessment"]["transitions"],[])
+        self.assertEqual(result["assessment"]["not_observed"],[])
+        self.assertEqual(result["assessment"]["blocks_observed"],
+                         len(view["graph"]["nodes"]))
+        self.assertIn("no_transition",result["assessment"]["exclusions_from_model"])
+        labels={"mental":"low","visual":"low"}
+        expected=model.update(model.PRIOR,variant,labels)
+        self.assertNotEqual(expected,model.PRIOR)
+        self.assertEqual(result["state"]["posterior"],expected)
+        self.assertEqual(result["state"]["support"],{variant["operation"]:1})
+        self.assertEqual(result["complete_topics"],1)
+        summary=result["state"]["history"][-1]
+        self.assertEqual(summary["axes_used"],2)
+        self.assertEqual(summary["exclusions"],[])
+        self.assertEqual(summary["effort"],labels)
+        self.assertEqual(summary["active_proxy_ms"],1000)
+        self.assertEqual(summary["reserved_seconds"],step["draw"]["seconds"])
+        self.assertEqual(summary["charged_seconds"],step["draw"]["seconds"])
+        self.assertEqual(result["state"]["charged"],step["draw"]["seconds"])
+        self.assertEqual(result["remaining_seconds"],
+                         120-step["draw"]["seconds"])
+        self.assertEqual(result["overshoot_seconds"],0)
+        self.assertEqual(result["status"],"updated")
+
+    def test_no_transition_partial_and_invalid_responses_not_overcredited(self):
+        step=self.select()
+        view,_=trials.session(self.plan,step)
+        ctx,variant=self._selected_variant(step)
+        # One reported axis still updates the posterior as a partial response.
+        partial=self._no_transition_record(view,"high",None)
+        self.session.write_bytes(_bytes(partial))
+        result=trials.observe(ctx,step,self.session)
+        self.assertEqual(result["assessment"]["transitions"],[])
+        self.assertIn("no_transition",result["assessment"]["exclusions_from_model"])
+        labels={"mental":"high","visual":None}
+        self.assertEqual(result["state"]["posterior"],
+                         model.update(model.PRIOR,variant,labels))
+        self.assertEqual(result["state"]["support"],{})
+        self.assertEqual(result["state"]["partial"],1)
+        self.assertEqual(result["state"]["history"][-1]["axes_used"],1)
+        self.assertEqual(result["state"]["history"][-1]["exclusions"],[])
+        # Incomplete/truncated observations remain descriptive only.
+        for change,reason in (("finish","toolbar"),("finish","limit")):
+            invalid=self._no_transition_record(view,"low","low")
+            invalid[change]=reason
+            self.session.write_bytes(_bytes(invalid))
+            blocked=trials.observe(ctx,step,self.session)
+            self.assertEqual(blocked["state"]["posterior"],model.PRIOR)
+            self.assertEqual(blocked["state"]["support"],{})
+            self.assertEqual(blocked["complete_topics"],0)
+            self.assertEqual(blocked["state"]["partial"],0)
+            self.assertEqual(blocked["status"],"descriptive_only")
+            exclusions=blocked["state"]["history"][-1]["exclusions"]
+            self.assertTrue(exclusions)
+            self.assertNotIn("no_transition",exclusions)
+            self.assertEqual(blocked["state"]["history"][-1]["axes_used"],0)
+        # A missing prerequisite/target block still prevents response credit.
+        missing=self._no_transition_record(view,"low","low")
+        extent=missing["layouts"][0]["height"]
+        missing["intervals"]=[["view",1000,0,extent//3,extent*2//3]]
+        missing["elapsed_ms"]=1000
+        self.session.write_bytes(_bytes(missing))
+        blocked=trials.observe(ctx,step,self.session)
+        self.assertEqual(blocked["assessment"]["transitions"],[])
+        self.assertTrue(blocked["assessment"]["not_observed"])
+        self.assertEqual(blocked["state"]["posterior"],model.PRIOR)
+        self.assertEqual(blocked["state"]["support"],{})
+        self.assertEqual(blocked["state"]["history"][-1]["axes_used"],0)
+        self.assertIn("unseen_prerequisite_or_target_block",
+                      blocked["state"]["history"][-1]["exclusions"])
+        # Corrupted or malformed records fail closed without crediting effort.
+        corrupted=self._no_transition_record(view,"low","low")
+        corrupted["effort"]["mental"]="unknown"
+        self.session.write_bytes(_bytes(corrupted))
+        with self.assertRaises(ValueError):
+            trials.observe(ctx,step,self.session)
+
 
 class ControlReserve(unittest.TestCase):
     def test_weight_and_cost(self):

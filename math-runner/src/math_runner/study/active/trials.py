@@ -94,7 +94,12 @@ def _next(ctx,step,path):
     entry = next(e for e in plan["spec"]["entries"] if e["article"]["family"]==family)
     targets = [variant["patch"]["site"]] if variant["patch"] else entry["sites"]
     missing = set(assessment["not_observed"])
-    exclusions = list(assessment["exclusions_from_model"])
+    # Movement-prediction exclusions are budgeted for transition learning only.
+    # A complete direct effort response remains usable even without a transition.
+    exclusions = [
+        reason for reason in assessment["exclusions_from_model"]
+        if reason != "no_transition"
+    ]
     if any(s["source"] in missing or s["target"] in missing for s in targets):
         exclusions.append("unseen_prerequisite_or_target_block")
     labels = assessment["effort"]

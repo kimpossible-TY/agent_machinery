@@ -57,6 +57,28 @@ def _is_within_dir(path: Path, directory: Path) -> bool:
         return False
 
 
+def _needs_standalone_mount(
+    target_path: Path, render_root: Path, replace_relpath: str | Path
+) -> bool:
+    """Mount the candidate unless it already sits at its required logical path.
+
+    A copy inside render_root at a different location must still be forked so
+    relative imports resolve from the logical parent. Escaping or absolute
+    mount paths are sent to fork_typst_sources so its containment checks reject
+    them instead of compiling the misplaced file directly.
+    """
+    rel = Path(replace_relpath)
+    if rel.is_absolute() or ".." in rel.parts:
+        return True
+    root = render_root.resolve()
+    mount_target = (root / rel).resolve()
+    try:
+        mount_target.relative_to(root)
+    except ValueError:
+        return True
+    return target_path.resolve() != mount_target
+
+
 def _infer_book_repo_root(
     target_path: Path, *, content_path: Path | None = None
 ) -> Path | None:
@@ -1221,7 +1243,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if (
                         render_root is not None
                         and replace_relpath is not None
-                        and not _is_within_dir(target_path, render_root)
+                        and _needs_standalone_mount(
+                            target_path, render_root, replace_relpath
+                        )
                     ):
                         import tempfile
                         from math_agent_linter.engine.renderer import fork_typst_sources
