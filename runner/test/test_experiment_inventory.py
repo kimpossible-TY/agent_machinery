@@ -278,9 +278,55 @@ class ExperimentInventory(unittest.TestCase):
         self.assertTrue(any(item["marker"] == "OMB_UNKNOWN_SHADOW" for item in payload["unregistered"]))
         stdout.getvalue().encode("utf-8")
 
+    def test_non_utf8_unscanned_path_produces_valid_utf8_json(self):
+        bad_path = b"bad\xff.py".decode("utf-8", "surrogateescape")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(inventory_mod, "_files", return_value=[bad_path]), mock.patch.object(
+            inventory_mod,
+            "read_repo_regular_bytes",
+            side_effect=PermissionError("mock opaque read failure"),
+        ), mock.patch.object(
+            inventory_mod,
+            "repo_path_is_absent",
+            return_value=False,
+        ), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(["inventory", "--repo", str(self.root)])
+        self.assertEqual(code, 0, stderr.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(len(payload["unscanned"]), 1)
+        self.assertTrue(payload["unscanned"][0].endswith(".py"))
+        stdout.getvalue().encode("utf-8")
+
+    def test_git_history_inspection_failure_is_not_swallowed(self):
+        source = self.root / "runner/src/omb_runner/review_shadow.py"
+        source.parent.mkdir(parents=True)
+        source.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        subprocess.run(["git", "-C", str(self.root), "add", str(source.relative_to(self.root))], check=True)
+        subprocess.run(
+            [
+                "git", "-C", str(self.root),
+                "-c", "user.name=test", "-c", "user.email=test@example.com",
+                "commit", "-qm", "baseline source",
+            ],
+            check=True,
+        )
+        source.unlink()
+        original = inventory_mod._git
+
+        def fail_log(repo, *args):
+            if args and args[0] == "log":
+                raise subprocess.CalledProcessError(128, ["git", *args])
+            return original(repo, *args)
+
+        with mock.patch.object(inventory_mod, "_git", side_effect=fail_log):
+            with self.assertRaises(subprocess.CalledProcessError):
+                inventory(self.reg, self.root, project="agent_machinery")
+
     def test_list_filters_validate_explicit_values(self):
         for argv in (
             ["list", "--project", ""],
+            ["list", "--project", "BAD!"],
             ["list", "--category", ""],
             ["list", "--category", "bogus"],
         ):

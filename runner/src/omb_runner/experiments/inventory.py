@@ -99,17 +99,15 @@ def _integrated_sources(root: Path, sources) -> set:
     sources = sorted(sources)
     if not sources:
         return set()
-    integrated = set()
+    out = _git(root, "ls-files", "--cached", "-z")
+    integrated = {os.fsdecode(p) for p in out.split(b"\0") if p}
     try:
-        out = _git(root, "ls-files", "--cached", "-z")
-        integrated.update(os.fsdecode(p) for p in out.split(b"\0") if p)
+        _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
     except subprocess.CalledProcessError:
-        pass
-    try:
-        out = _git(root, "log", "--format=", "--name-only", "-z", "--", *sources)
-        integrated.update(os.fsdecode(p) for p in out.split(b"\0") if p)
-    except subprocess.CalledProcessError:
-        pass
+        # An initialized repository with no commits yet has no history to consult.
+        return integrated
+    out = _git(root, "log", "--format=", "--name-only", "-z", "--", *sources)
+    integrated.update(os.fsdecode(p) for p in out.split(b"\0") if p)
     return integrated
 
 
