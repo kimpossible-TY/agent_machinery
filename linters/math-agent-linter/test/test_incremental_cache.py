@@ -550,6 +550,7 @@ def test_cli_cache_dir_no_cache_env_and_dry_run_flags(
     total_q = out1["cache_stats"]["total"]
     assert total_q > 20
     assert out1["cache_stats"] == {"hits": 0, "misses": total_q, "total": total_q}
+    assert out1["api_called"] is True
     assert len(mock_genai.decisions.calls) == 1
 
     # 3. Second CLI run hits 100% (`hits == total, misses == 0`) with 0 API calls
@@ -568,6 +569,7 @@ def test_cli_cache_dir_no_cache_env_and_dry_run_flags(
     assert rc2 == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["cache_stats"] == {"hits": total_q, "misses": 0, "total": total_q}
+    assert out2["api_called"] is False
     assert out2["overall_score"] == out1["overall_score"]
     assert mock_genai.decisions.calls == []
 
@@ -656,6 +658,7 @@ def test_cli_cache_dir_no_cache_env_and_dry_run_flags(
     rdr_out2 = json.loads(capsys.readouterr().out)
     assert rdr_out2["cache_stats"] == {"hits": rdr_total, "misses": 0, "total": rdr_total}
     assert rdr_out2["reader_tool_advisory"]["cache_stats"]["hits"] == advisory_total
+    assert rdr_out2["api_called"] is False
     assert mock_genai.decisions.calls == []
 
 
