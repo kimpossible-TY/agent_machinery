@@ -11,6 +11,9 @@
       "track": "candidate",
       "origin": "pr14",
       "source": "runner/src/omb_runner/review_shadow.py",
+      "marker_sources": [
+        "runner/src/omb_runner/config.py"
+      ],
       "entry_points": [
         "OMB_FINDER_SHADOW",
         "shadow_plans",
@@ -438,6 +441,9 @@
       "track": "support",
       "origin": "pr14",
       "source": "runner/src/omb_runner/review_capture.py",
+      "marker_sources": [
+        "runner/src/omb_runner/config.py"
+      ],
       "entry_points": [
         "OMB_REVIEW_CAPTURE",
         "review_rounds",

@@ -100,7 +100,17 @@ class ExperimentRegistry(unittest.TestCase):
         fields = item_schema["properties"]
         label_ref = "#/$defs/label"
         label_re = re.compile(schema["$defs"]["label"]["pattern"])
-        source_re = re.compile(fields["source"]["pattern"])
+        source_path_ref = "#/$defs/source_path"
+        source_re = re.compile(schema["$defs"]["source_path"]["pattern"])
+        self.assertEqual(schema["$defs"]["source_path"]["$ref"], label_ref)
+        self.assertEqual(fields["source"]["$ref"], source_path_ref)
+        marker_sources = fields["marker_sources"]
+        self.assertNotIn("marker_sources", item_schema["required"])
+        self.assertEqual(marker_sources["type"], "array")
+        self.assertEqual(marker_sources["minItems"], 1)
+        self.assertTrue(marker_sources["uniqueItems"])
+        self.assertEqual(marker_sources["items"]["$ref"], source_path_ref)
+        marker_source_re = re.compile(marker_sources["items"]["pattern"])
         for bad in (
             "../src", "a/../b", "a/..", "..", "/abs/path",
             "dashboard.py/", "a//b", "a/./b", "./a", "a/",
@@ -113,7 +123,7 @@ class ExperimentRegistry(unittest.TestCase):
         self.assertIsNone(label_re.fullmatch(" line"))
         self.assertIsNotNone(label_re.fullmatch("정상 제목"))
         for key in ("baseline", "decision_role_proposed", "metric", "next_action", "owner_role_proposed",
-                    "review", "rollback", "source", "stop_condition", "title", "unit", "version"):
+                    "review", "rollback", "stop_condition", "title", "unit", "version"):
             self.assertEqual(fields[key]["$ref"], label_ref, msg=key)
         self.assertEqual(fields["entry_points"]["items"]["$ref"], label_ref)
         for bad in ("a\u061cb", "a\u0600b", "a\u180eb", "a\u205fb", "a\ufff9b", "a\ufffeb"):
@@ -132,9 +142,9 @@ class ExperimentRegistry(unittest.TestCase):
                 )
 
         obj = read_json(DATA / "registry.json")
-        for row in obj["entries"]:
-            self.assertIsNotNone(source_re.search(row["source"]), msg=row["source"])
-            self.assertIsNotNone(label_re.fullmatch(row["source"]), msg=row["source"])
+
+        def source_path_matches(path):
+            return isinstance(path, str) and label_re.fullmatch(path) and source_re.search(path)
 
         def matches_schema_rules(entry):
             for key, spec in fields.items():
@@ -142,6 +152,18 @@ class ExperimentRegistry(unittest.TestCase):
                     continue
                 if key == "entry_points":
                     if not all(label_re.fullmatch(item) for item in entry[key]):
+                        return False
+                elif key == "marker_sources":
+                    paths = entry[key]
+                    if (
+                        not isinstance(paths, list)
+                        or len(paths) < marker_sources["minItems"]
+                        or not all(source_path_matches(path) and marker_source_re.search(path) for path in paths)
+                        or len(paths) != len(set(paths))
+                    ):
+                        return False
+                elif key == "source":
+                    if not source_path_matches(entry[key]):
                         return False
                 elif isinstance(entry[key], str):
                     if spec.get("$ref") == label_ref and not label_re.fullmatch(entry[key]):
@@ -161,6 +183,9 @@ class ExperimentRegistry(unittest.TestCase):
                         return False
             return True
 
+        for row in obj["entries"]:
+            self.assertTrue(matches_schema_rules(row), msg=row["id"])
+
         base = obj["entries"][0]
         invalid_cases = [
             {**base, "source": "../src"},
@@ -170,6 +195,16 @@ class ExperimentRegistry(unittest.TestCase):
             {**base, "title": "a\u061cb"},
             {**base, "entry_points": ["ok", "a\u061cb"]},
             {**base, "entry_points": ["internal\ttab"]},
+            {**base, "marker_sources": "config.py"},
+            {**base, "marker_sources": []},
+            {**base, "marker_sources": ["config.py", "config.py"]},
+            {**base, "marker_sources": ["../config.py"]},
+            {**base, "marker_sources": ["/config.py"]},
+            {**base, "marker_sources": ["runner//config.py"]},
+            {**base, "marker_sources": ["config.py/"]},
+            {**base, "marker_sources": ["config\u061c.py"]},
+            {**base, "marker_sources": ["config.json"]},
+            {**base, "marker_sources": [None]},
             {**base, "category": "warn", "track": "candidate", "origin": "external"},
             {**base, "category": "warn", "track": "unconfirmed", "origin": "main"},
             {**base, "category": "planned", "track": "candidate"},
@@ -182,6 +217,7 @@ class ExperimentRegistry(unittest.TestCase):
                     parse_registry({**obj, "entries": [case]})
         valid_cases = [
             base,
+            {**base, "marker_sources": ["config.py", "pkg/arguments.py"]},
             {**base, "category": "warn", "track": "unconfirmed", "origin": "external"},
             {**base, "category": "planned", "track": "future"},
         ]

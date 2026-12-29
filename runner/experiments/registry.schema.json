@@ -1,6 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
+    "source_path": {
+      "$ref": "#/$defs/label",
+      "pattern": "^(?!\\/)(?!.*\\/$)(?!.*\\/\\/)(?!.*(?:^|\\/)\\.\\.?(?:\\/|$))"
+    },
     "label": {
       "type": "string",
       "minLength": 1,
@@ -100,8 +104,18 @@
             "$ref": "#/$defs/label"
           },
           "source": {
-            "$ref": "#/$defs/label",
-            "pattern": "^(?!\\/)(?!.*\\/$)(?!.*\\/\\/)(?!.*(?:^|\\/)\\.\\.?(?:\\/|$))"
+            "$ref": "#/$defs/source_path",
+            "description": "Implementation path for source presence, history and VERSION checks. External warning entries may instead name a profile rule."
+          },
+          "marker_sources": {
+            "description": "Python files whose declarations satisfy this entry's markers. When omitted, use source. An unreadable or unscanned declaration file leaves unmatched markers unverified.",
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/source_path",
+              "pattern": "\\.py$"
+            }
           },
           "stop_condition": {
             "$ref": "#/$defs/label"

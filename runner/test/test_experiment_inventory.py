@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -29,8 +30,10 @@ class ExperimentInventory(unittest.TestCase):
     def test_new_and_removed_flags_and_version_change(self):
         source = self.root / "runner/src/omb_runner/review_shadow.py"
         source.parent.mkdir(parents=True)
+        config = source.with_name("config.py")
+        config.write_text('flag = "OMB_FINDER_SHADOW"\n')
         source.write_text(
-            'VERSION = "v2"\nprint("OMB_FINDER_SHADOW")\n'
+            'VERSION = "v2"\n'
             'add_parser("shadow-new")\n# OMB_FAKE_SHADOW\nraise SystemExit()\n'
         )
         other = self.root / "runner/other.py"
@@ -42,6 +45,7 @@ class ExperimentInventory(unittest.TestCase):
         self.assertIn(_ident("observer-shadow"), report["missing"])
         self.assertIn(_ident("ops-context"), report["pending_source"])
         source.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\n')
+        config.write_text('flag = "disabled"\n')
         self.assertIn(_ident("finder-ranking"), inventory(self.reg, self.root)["missing"])
 
     def test_profile_is_project_scoped_and_scan_reports_gaps(self):
@@ -75,6 +79,73 @@ class ExperimentInventory(unittest.TestCase):
         unregistered = {item["marker"]: item["files"] for item in report["unregistered"]}
         self.assertEqual(unregistered.get("shadow"), ["runner/other.py"])
         self.assertEqual(unregistered.get("OMB_REVIEW_CAPTURE"), ["runner/other.py"])
+
+    def test_central_flags_match_separate_implementations_and_version(self):
+        package = self.root / "runner/src/omb_runner"
+        package.mkdir(parents=True)
+        finder = package / "review_shadow.py"
+        capture = package / "review_capture.py"
+        config = package / "config.py"
+        finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\n')
+        capture.write_text('TABLE = "review_rounds"\n')
+        config.write_text(
+            'VERSION = "other"\n'
+            'def from_env(env):\n'
+            '    return env.get("OMB_FINDER_SHADOW"), env.get("OMB_REVIEW_CAPTURE")\n'
+        )
+        unrelated = package / "other.py"
+        unrelated.write_text('flag = "OMB_REVIEW_CAPTURE"\n')
+        subprocess.run(["git", "-C", str(self.root), "add", "runner"], check=True)
+
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        finder_id, capture_id = _ident("finder-ranking"), _ident("review-capture")
+        self.assertNotIn(finder_id, report["missing"])
+        self.assertNotIn(capture_id, report["missing"])
+        self.assertNotIn(finder_id, report["version_changed"])
+        self.assertEqual(report["unregistered"], [
+            {"marker": "OMB_REVIEW_CAPTURE", "files": ["runner/src/omb_runner/other.py"]},
+        ])
+
+        finder.write_text('VERSION = "other"\n')
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertEqual(report["version_changed"], [finder_id])
+        self.assertNotIn(finder_id, report["missing"])
+
+        capture.unlink()
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(capture_id, report["missing"])
+        self.assertNotIn(capture_id, report["pending_source"])
+        self.assertEqual(report["unregistered"][0]["files"], ["runner/src/omb_runner/other.py"])
+
+        config.unlink()
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(finder_id, report["missing"])
+        self.assertNotIn(finder_id, report["pending_source"])
+        self.assertEqual(report["version_changed"], [finder_id])
+
+    def test_marker_sources_combine_declarations_and_report_scan_gaps(self):
+        row = {
+            **self.reg.resolve("agent_machinery", "finder-ranking"),
+            "source": "finder.py",
+            "marker_sources": ["config.py", "arguments.py"],
+            "entry_points": ["OMB_FINDER_SHADOW", "--shadow-finder"],
+        }
+        reg = Registry(parse_registry({
+            "schema_version": 1, "manager": "Experiment Manager", "entries": [row],
+        }), self.reg.policy)
+        (self.root / "finder.py").write_text('VERSION = "mix/ppr-cited-s-0.5@1"\n')
+        (self.root / "config.py").write_text('flag = "OMB_FINDER_SHADOW"\n')
+        arguments = self.root / "arguments.py"
+        arguments.write_text('parser.add_argument("--shadow-finder")\n')
+        report = inventory(reg, self.root)
+        for field in ("missing", "pending_source", "version_changed", "unregistered", "unscanned"):
+            self.assertEqual(report[field], [], msg=field)
+
+        arguments.write_text("def broken(\n")
+        report = inventory(reg, self.root)
+        self.assertEqual(report["unscanned"], ["arguments.py"])
+        self.assertEqual(report["missing"], [])
+        self.assertEqual(report["unregistered"], [])
 
     def test_profile_contract_defaults_null_lists_and_cli_errors(self):
         self.assertEqual(warning_names({}), {"missing_ledger"})
@@ -387,7 +458,8 @@ class ExperimentInventory(unittest.TestCase):
     def test_registered_version_missing_is_reported(self):
         source = self.root / "runner/src/omb_runner/review_shadow.py"
         source.parent.mkdir(parents=True)
-        source.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        source.write_text('STRATEGY = "finder"\n')
+        source.with_name("config.py").write_text('flag = "OMB_FINDER_SHADOW"\n')
         report = inventory(self.reg, self.root, project="agent_machinery")
         self.assertIn(_ident("finder-ranking"), report["version_changed"])
         self.assertNotIn(_ident("finder-ranking"), report["missing"])
@@ -571,6 +643,54 @@ class ExperimentInventory(unittest.TestCase):
             {"shadow-review extra", "shadow-domains selector", "--shadow"},
         )
 
+    def test_shadow_review_choices_use_late_bindings_in_registration_functions(self):
+        source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
+        source.parent.mkdir(parents=True)
+        for definition, invocation in [
+            (
+                'def register(subparsers):\n'
+                '    review = subparsers.add_parser("shadow-review")\n'
+                '    review.add_argument("domain", choices=DOMAINS)\n',
+                'register(subparsers)\n',
+            ),
+            (
+                'class Registrar:\n'
+                '    DOMAINS = ("math",)\n'
+                '    def register(self, subparsers):\n'
+                '        review = subparsers.add_parser("shadow-review")\n'
+                '        review.add_argument("domain", choices=DOMAINS)\n',
+                'Registrar().register(subparsers)\n',
+            ),
+            (
+                'def register(subparsers):\n'
+                '    def add_review():\n'
+                '        review = subparsers.add_parser("shadow-review")\n'
+                '        review.add_argument("domain", choices=DOMAINS)\n'
+                '    DOMAINS = ("acceptance", "egm")\n'
+                '    add_review()\n',
+                'register(subparsers)\n',
+            ),
+        ]:
+            with self.subTest(definition=definition):
+                source.write_text(
+                    'import argparse\n' + definition
+                    + 'DOMAINS = ("acceptance", "egm")\n'
+                    'help_text = "shadow-review math"\n'
+                    'parser = argparse.ArgumentParser()\n'
+                    'subparsers = parser.add_subparsers()\n' + invocation
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                for domain in ("acceptance", "egm"):
+                    self.assertEqual(parser.parse_args(["shadow-review", domain]).domain, domain)
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    parser.parse_args(["shadow-review", "math"])
+                self.assertEqual(error.exception.code, 2)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertNotIn(_ident("shadow-review-acceptance"), report["missing"])
+                self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+                self.assertIn(_ident("shadow-review-math"), report["missing"])
+                self.assertEqual(report["unregistered"], [])
+
     def test_unrelated_choices_preserve_explicit_markers(self):
         source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
         source.parent.mkdir(parents=True)
@@ -731,6 +851,7 @@ class ExperimentInventory(unittest.TestCase):
         actual = self.root / "demo?.py"
         actual.write_text("x = 1\n")
         row = {**self.reg.resolve("agent_machinery", "finder-ranking", 1), "source": "demo?.py", "version": "v-good"}
+        del row["marker_sources"]
         reg = Registry(parse_registry({
             "schema_version": 1,
             "manager": "Experiment Manager",

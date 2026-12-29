@@ -63,7 +63,16 @@ class _ShadowChoices(ast.NodeVisitor):
 
     def __init__(self):
         self.bindings = ChainMap()
+        self.function_bindings = self.bindings
+        self.functions = []
         self.domains = defaultdict(set)
+
+    def visit_Module(self, node):
+        self.generic_visit(node)
+        # Function bodies can read globals assigned after their definitions.
+        # Visiting a body can queue nested functions with the same late binding rule.
+        for function, enclosing in self.functions:
+            self._visit_function_body(function, enclosing)
 
     def _resolve(self, node):
         if isinstance(node, ast.Name):
@@ -109,22 +118,28 @@ class _ShadowChoices(ast.NodeVisitor):
         self._assign(node.targets, None)
 
     def visit_FunctionDef(self, node):
+        self.functions.append((node, self.function_bindings))
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def _visit_function_body(self, node, enclosing):
         args = node.args
         params = args.posonlyargs + args.args + args.kwonlyargs
         outer = self.bindings
-        self.bindings = outer.new_child({param.arg: None for param in params})
+        self.bindings = enclosing.new_child({param.arg: None for param in params})
+        self.function_bindings = self.bindings
         for param in (args.vararg, args.kwarg):
             if param is not None:
                 self.bindings[param.arg] = None
         for stmt in node.body:
             self.visit(stmt)
-        self.bindings = outer
-
-    visit_AsyncFunctionDef = visit_FunctionDef
+        self.bindings = self.function_bindings = outer
 
     def visit_ClassDef(self, node):
         outer = self.bindings
-        self.bindings = outer.new_child()
+        # A class namespace is visible in its own body, while methods close over
+        # the nearest enclosing function or the module.
+        self.bindings = self.function_bindings.new_child()
         for stmt in node.body:
             self.visit(stmt)
         self.bindings = outer
@@ -361,48 +376,49 @@ def inventory(registry, root: Path, *, profile=None, project=None):
         for row in registry.entries.values()
         if project is None or row["project"] == project
     ]
+    local_rows = [row for row in rows if row["origin"] not in ("external", "planned")]
+    paths = {path for row in local_rows for path in (row["source"], *row.get("marker_sources", []))}
     unscanned = set(missed)
-    availability = {}
-    absent_non_main_sources = set()
-    for row in rows:
-        source, origin = row["source"], row["origin"]
-        if origin in ("external", "planned") or source in unscanned:
-            continue
-        if source not in availability:
-            availability[source] = is_regular_repo_file(root, source)
-        if not availability[source] and origin != "main":
-            absent_non_main_sources.add(source)
+    availability = {path: is_regular_repo_file(root, path) for path in paths - unscanned}
+    unscanned.update(
+        path for path, available in availability.items()
+        if available and path.endswith(".py") and path not in scanned_files
+    )
+    absent_non_main_sources = {
+        row["source"] for row in local_rows
+        if row["origin"] != "main" and availability.get(row["source"]) is False
+    }
     integrated, unknown = _integrated_sources(root, absent_non_main_sources)
     missing, pending, changed = [], [], []
     aliases = set()
-    for row in rows:
+    for row in local_rows:
         source, origin = row["source"], row["origin"]
-        if origin in ("external", "planned"):
-            continue
+        marker_sources = row.get("marker_sources", [source])
+        markers = set(_markers(row))
+        matched = set()
+        for path in marker_sources:
+            if path in scanned_files and availability[path]:
+                for marker in markers & observed_by_file[path]:
+                    matched.add(marker)
+                    aliases.add((path, marker))
+                    if " " in marker:
+                        aliases.add((path, marker.split(" ", 1)[0]))
         if source in unscanned:
             continue
-        available = availability[source]
         ident = _identity(row)
-        if not available:
+        if not availability[source]:
             if origin == "main" or source in integrated:
                 missing.append(ident)
             elif source not in unknown:
                 pending.append(ident)
             continue
-        if source not in scanned_files:
-            if source.endswith(".py"):
-                unscanned.add(source)
-            continue
-        markers = set(_markers(row))
-        symbols = observed_by_file[source]
-        for marker in markers:
-            if marker in symbols:
-                aliases.add((source, marker))
-                if " " in marker:
-                    aliases.add((source, marker.split(" ", 1)[0]))
-        if markers - symbols:
+        if (
+            (source in scanned_files or "marker_sources" in row)
+            and markers - matched
+            and unscanned.isdisjoint(marker_sources)
+        ):
             missing.append(ident)
-        if "version" in row and versions.get(source) != row["version"]:
+        if source in scanned_files and "version" in row and versions.get(source) != row["version"]:
             changed.append(ident)
 
     unregistered_by_marker = defaultdict(set)
