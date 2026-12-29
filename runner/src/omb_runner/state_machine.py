@@ -2561,9 +2561,14 @@ def _ignored_input_provenance_mismatch(
     return False
 
 
+def _stored_preflight_present(ctx: dict) -> bool:
+    """Whether a stored preflight record exists; None is legitimate absence."""
+    return ctx.get("verification_preflight") is not None
+
+
 def _preflight_shape_mismatch(preflight: object, *, require_evidence_fields: bool) -> bool:
     """Whether stored preflight evidence has a malformed structural shape."""
-    if not isinstance(preflight, dict):
+    if not isinstance(preflight, dict) or not preflight:
         return True
     for key in ("results", "failures"):
         if key not in preflight:
@@ -2576,20 +2581,27 @@ def _preflight_shape_mismatch(preflight: object, *, require_evidence_fields: boo
     return False
 
 
+def _stored_preflight_valid(ctx: dict, *, require_evidence_fields: bool) -> bool:
+    """Whether a present preflight record passes structural validation."""
+    preflight = ctx.get("verification_preflight")
+    return preflight is not None and not _preflight_shape_mismatch(
+        preflight, require_evidence_fields=require_evidence_fields,
+    )
+
+
 def _checked_snapshot_malformed(ctx: dict) -> bool:
-    """Whether a stored review snapshot is present but not a mapping."""
+    """Whether a stored review snapshot is present but not a non-empty mapping."""
     if "review_checked_snapshot" not in ctx:
         return False
     snapshot = ctx.get("review_checked_snapshot")
-    return snapshot is not None and not isinstance(snapshot, dict)
+    return snapshot is not None and (not isinstance(snapshot, dict) or not snapshot)
 
 
 def _stored_verification_evidence_malformed(ctx: dict) -> bool:
     if _checked_snapshot_malformed(ctx):
         return True
-    preflight = ctx.get("verification_preflight")
-    return preflight is not None and _preflight_shape_mismatch(
-        preflight, require_evidence_fields=False,
+    return _stored_preflight_present(ctx) and not _stored_preflight_valid(
+        ctx, require_evidence_fields=True,
     )
 
 
@@ -2733,10 +2745,6 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
                                  context=ctx, now=now)
-    if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
-        transition = _verification_preflight(conn, config, run, ctx, now_fn)
-        if transition is not None:
-            return transition
     preflight = ctx.get("verification_preflight")
     ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
     review_only = bool(ctx.get("review_only"))
@@ -2750,23 +2758,66 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
         )
-    if preflight:
+    preflight_required_fields = bool(ignored_paths or review_only)
+    if (
+        _checked_snapshot_malformed(ctx)
+        or (preflight is not None and _preflight_shape_mismatch(
+            preflight, require_evidence_fields=preflight_required_fields,
+        ))
+    ):
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+        )
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+            context=ctx, now=now,
+        )
+    if preflight is None:
+        checked_snap = ctx.get("review_checked_snapshot")
+        if checked_snap is not None:
+            current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
+            current_plan_fp = _acceptance_plan_fingerprint(config, run, ctx)
+            current_catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
+            current_fingerprint = _policy_snapshot(run["repo_root"], run["current_sha"])
+            if (
+                _ignored_input_provenance_mismatch(
+                    ctx,
+                    checked_snap,
+                    ignored_paths=ignored_paths,
+                    current_ignored_sha256=current_ignored_fp,
+                )
+                or review_cache.verification_evidence_mismatch(
+                    ctx,
+                    candidate_sha=run["current_sha"],
+                    fingerprint=current_fingerprint,
+                    ignored_inputs_sha256=current_ignored_fp,
+                    acceptance_plan_sha256=current_plan_fp,
+                    catalog_sha256=current_catalog_fp,
+                    require_source=True,
+                    require_checked_head=True,
+                    check_catalog=review_only,
+                    check_recorded_catalog=review_only,
+                    check_recorded_plan=True,
+                )
+            ):
+                preserve_exhausted_deep_reviews(
+                    config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+                )
+                return store.commit_step(
+                    conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+                    context=ctx, now=now,
+                )
+    if not (_stored_preflight_present(ctx) or ctx.get("verification_preflight_invalidated")):
+        transition = _verification_preflight(conn, config, run, ctx, now_fn)
+        if transition is not None:
+            return transition
+        preflight = ctx.get("verification_preflight")
+    if preflight is not None:
         current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
         current_plan_fp = _acceptance_plan_fingerprint(config, run, ctx)
         current_catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
         current_base_sha = _policy_base_sha(run, ctx)
         current_fingerprint = _policy_snapshot(run["repo_root"], run["current_sha"])
-        if (
-            _preflight_shape_mismatch(preflight, require_evidence_fields=bool(ignored_paths))
-            or _checked_snapshot_malformed(ctx)
-        ):
-            preserve_exhausted_deep_reviews(
-                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
-            )
-            return store.commit_step(
-                conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
-                context=ctx, now=now,
-            )
         if _is_legacy_preflight_mismatch(
             ctx,
             preflight,
@@ -2786,7 +2837,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if transition is not None:
                 return transition
             preflight = ctx.get("verification_preflight")
-        if preflight and ignored_paths and "ignored_inputs_sha256" not in preflight:
+        if preflight is not None and ignored_paths and "ignored_inputs_sha256" not in preflight:
             preserve_exhausted_deep_reviews(
                 config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
             )
@@ -2794,7 +2845,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
                 context=ctx, now=now,
             )
-        if preflight and (
+        if preflight is not None and (
             _ignored_input_provenance_mismatch(
                 ctx,
                 preflight,
@@ -3559,7 +3610,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
-    preflight_valid = not _preflight_shape_mismatch(preflight, require_evidence_fields=True)
+    preflight_present = _stored_preflight_present(ctx)
+    preflight_valid = _stored_preflight_valid(ctx, require_evidence_fields=True)
     checked_snapshot_malformed = _checked_snapshot_malformed(ctx)
     ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
     current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
@@ -3567,11 +3619,15 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     current_catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
     current_fingerprint = _policy_snapshot(run["repo_root"], cur_sha)
     recorded_catalog = ctx.get("review_verified_catalog_sha256")
+    verification_untrusted = False
+    verify_results = []
     if review_only and recorded_catalog is not None and recorded_catalog != current_catalog_fp:
         failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
-    if preflight:
+        verification_untrusted = True
+    if preflight_present:
         if not preflight_valid:
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+            verification_untrusted = True
             verify_results = []
         else:
             verify_results = preflight["results"]
@@ -3600,6 +3656,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 )
             ):
                 failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+                verification_untrusted = True
     else:
         checked_snap = ctx.get("review_checked_snapshot")
         checked_ok = True
@@ -3608,15 +3665,17 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if reason:
                 failures.append({"gate": "verification", "reason": reason})
                 checked_ok = False
+                verification_untrusted = True
             elif checked_snap is not None and checked_snap != checked:
                 failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
                 checked_ok = False
+                verification_untrusted = True
             else:
                 ctx["review_checked_snapshot"] = checked
                 if ctx.get("review_verified_acceptance_plan_sha256") is None:
                     ctx["review_verified_acceptance_plan_sha256"] = checked.get("acceptance_plan_sha256")
                 checked_snap = checked
-        if checked_snap and checked_ok:
+        if checked_ok and (checked_snap is not None or checked_snapshot_malformed):
             if (
                 checked_snapshot_malformed
                 or _ignored_input_provenance_mismatch(
@@ -3641,10 +3700,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 )
             ):
                 failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
-        verify_results, command_failures = _run_plan_commands(
-            config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
-        )
-        failures.extend(command_failures)
+                verification_untrusted = True
+        if not verification_untrusted:
+            verify_results, command_failures = _run_plan_commands(
+                config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
+            )
+            failures.extend(command_failures)
+        else:
+            verify_results = []
     gate_checks["verification"] = verify_results
     if review_only and ctx.get("review_verified_catalog_sha256") is None:
         ctx["review_verified_catalog_sha256"] = current_catalog_fp
@@ -3745,7 +3808,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             ]
         else:
             matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
-        if (
+        if verification_untrusted:
+            invariant_results = []
+        elif (
             preflight_valid
             and isinstance(preflight.get("invariant_results"), list)
             and isinstance(preflight.get("warnings"), list)
