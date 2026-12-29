@@ -12,7 +12,8 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from omb_runner import cli, spot
+from omb_runner import cli, spot, state_machine, store
+from omb_runner.config import RunnerConfig
 from omb_runner.spot import gce, policy, snapshot
 from runner_test_case import IsolatedRunnerTestCase
 
@@ -412,3 +413,58 @@ class SpotTests(IsolatedRunnerTestCase):
         self.batch(CHECK, timeout=600)
         self.assertEqual(self.ctx["spot_report"]["reserved_usd"], preview["reserved_usd"])
         self.assertEqual(self.ctx["spot_report"]["routes"], [C, A, B])
+
+    def test_controller_lock_is_exclusive_and_reusable(self):
+        with spot.controller(self.home) as first:
+            self.assertTrue(first)
+            with spot.controller(self.home) as duplicate:
+                self.assertFalse(duplicate)
+        with spot.controller(self.home) as next_owner:
+            self.assertTrue(next_owner)
+
+    def test_no_new_attempt_after_authorization_is_lost(self):
+        self.cloud.fail[C, OTHER] = "lost"
+        with self.assertRaisesRegex(spot.Unavailable, "lost the run"):
+            spot.run_checks(self.run_info, self.ctx, [CHECK, OTHER], self.paths[:2], {}, 10,
+                            guard=lambda _: C not in self.cloud.lost)
+        self.assertNotIn((A, "create"), self.cloud.actions)
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER)])
+
+    def test_reusing_an_already_consumed_override_does_not_spend_twice(self):
+        self.budget(60)
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK)
+        spot.approve(self.ctx)
+        replay = dict(self.ctx["spot_approval"])
+        self.batch(CHECK)
+        self.ctx["spot_approval"] = replay
+        with self.assertRaises(spot.Unavailable):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_gate_pause_reacquires_resource_leases_before_paying(self):
+        self.budget(60)
+        cfg = RunnerConfig(state_dir=self.state)
+        conn = self.enterContext(closing(store.connect(self.state / "runs.sqlite3")))
+        ctx = {**self.ctx, "task_snapshot": {"write_paths": [], "resources": ["compiler"],
+                                            "verification": [CHECK]}}
+        store.create_run(conn, run_id="r1", plan_id="p", task_id="t", repo_root=str(self.repo),
+                         base_sha=self.sha, authorized=True, context=ctx, max_retries=0, now=100)
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+            store.commit_step(conn, "r1", next_state=state, reason="fixture", context=ctx, now=101)
+        keys = store.build_resource_keys(str(self.repo), [], ["compiler"])
+        store.acquire_leases(conn, run_id="r1", owner_step="GATING", resource_keys=keys, now=101)
+        paused = state_machine.drive(conn, cfg, "r1", now_fn=lambda: 102)
+        self.assertEqual(paused["state"], "PAUSED_APPROVAL", paused)
+        self.assertFalse(self.cloud.actions)
+        done = state_machine.approve_run(conn, cfg, "r1", run_now=True, now_fn=lambda: 103)
+        self.assertEqual(done["state"], "DONE", done)
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_validation_of_incomplete_unittest_logs_still_runs_on_host(self):
+        command = "echo incomplete-unittest"
+        self.write("spot.json", {**self.settings, "commands": [command]})
+        rc, blocked = self.review([command], "--spot-checks", "normal")
+        self.assertEqual(rc, 1, blocked)
+        self.assertEqual(blocked["gate_summary"]["failures"][0]["reason"], "unittest_log_unverified")
+        self.assertEqual(self.cloud.checks, [(C, command)])

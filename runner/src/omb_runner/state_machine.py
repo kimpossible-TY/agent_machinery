@@ -2134,7 +2134,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
     return attempt_records, needs_retry
 
 
-def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None, env_overrides=None):
+def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, base_sha=None, env_overrides=None):
     records = []
     failures = []
     rdir = _run_dir(config, run["run_id"])
@@ -2152,8 +2152,17 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
 
     remote = None
     if commands and ctx.get("spot_checks"):
+        task = ctx["task_snapshot"]
+        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+
+        def guard(duration):
+            return store.renew_run_leases(
+                conn, run["run_id"], keys, now=int(now_fn()), state=run["state"],
+                ttl_sec=max(config.default_lease_ttl_sec, duration),
+            )
+
         remote = spot.run_checks(
-            run, ctx, commands, paths, command_env, config.default_gate_timeout_sec, local=local,
+            run, ctx, commands, paths, command_env, config.default_gate_timeout_sec, local=local, guard=guard,
         )
     for index, command in enumerate(commands):
         log_path = paths[index]
@@ -2180,6 +2189,9 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
 
 
 def _spot_interrupted(conn, run, ctx, exc, now_fn):
+    current = store.load_run(conn, run["run_id"])
+    if current["state"] != run["state"] or current["owner_pid"] != run["owner_pid"]:
+        return current
     pause = isinstance(exc, spot.ApprovalRequired)
     reason = "spot_budget_approval" if pause else "spot_unavailable"
     if pause:
@@ -2188,7 +2200,7 @@ def _spot_interrupted(conn, run, ctx, exc, now_fn):
     ctx.setdefault("spot_report", {})["message"] = str(exc)
     return store.commit_step(
         conn, run["run_id"], next_state="PAUSED_APPROVAL" if pause else "BLOCKED",
-        reason=reason, pause_reason=reason if pause else None, context=ctx, now=int(now_fn()),
+        reason=reason, pause_reason=reason if pause else None, context=ctx, expected_run=current, now=int(now_fn()),
     )
 
 
@@ -2337,7 +2349,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     preflight_env = {"PYTHONDONTWRITEBYTECODE": "1"}
     try:
         results, failures = _run_plan_commands(
-            config, run, ctx, commands, f"policy-preflight-{number}",
+            conn, config, run, ctx, commands, f"policy-preflight-{number}", now_fn=now_fn,
             base_sha=base_sha if policy is not None else None, env_overrides=preflight_env,
         )
     except spot.Unavailable as exc:
@@ -3130,7 +3142,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     else:
         try:
             verify_results, command_failures = _run_plan_commands(
-                config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
+                conn, config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify", now_fn=now_fn,
             )
         except spot.Unavailable as exc:
             return _spot_interrupted(conn, run, ctx, exc, now_fn)
@@ -3563,6 +3575,11 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     ):
         return build_summary(conn, run_id)
     try:
+        if run["context"].get("spot_checks"):
+            with spot.controller(_run_dir(config, run_id)) as acquired:
+                if not acquired:
+                    return build_summary(conn, run_id)
+                return _drive_admitted(conn, config, run, pid, vm, now_fn)
         return _drive_admitted(conn, config, run, pid, vm, now_fn)
     finally:
         if vm:
@@ -3716,7 +3733,7 @@ def approve_run(
         raise RunnerError("not_a_pending_spec_approval")
     if pending == "PLAN_VALIDATED":
         next_state = "PLAN_VALIDATED"
-    elif pending == "GATING":
+    elif pending == "GATING" and run["pause_reason"] != "spot_budget_approval":
         pending_spec = ctx.get("pending_spec_approval")
         if isinstance(pending_spec, dict) and pending_spec.get("paths"):
             ctx["spec_change_approval"] = {
@@ -3734,7 +3751,7 @@ def approve_run(
     else:
         task = ctx["task_snapshot"]
         keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
-        target_step = "VERIFYING" if pending == "VERIFYING" else "EXECUTING"
+        target_step = pending if pending in ("VERIFYING", "GATING") else "EXECUTING"
         ok, conflicts = store.acquire_leases(
             conn,
             run_id=run_id,

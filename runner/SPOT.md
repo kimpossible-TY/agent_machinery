@@ -1,0 +1,149 @@
+# 서울 Spot에서 Linux 검증 실행
+
+맥에서 `omb-runner`를 실행합니다. 실행 DB, 승인, 모델 선택, 코드 수정, 검수 판정,
+불변식 검사와 최종 게이트는 맥에 남습니다. `--spot-checks`를 생략하면 종전 경로를 사용합니다.
+
+## 적용 범위
+
+- `start`의 작업 계획에 있는 `verification`, `review`의 `--test-cmd`, 적용된
+  `verification_policy`의 `test_commands`에만 적용합니다. 같은 명령이 별도 검수자의
+  격리 테스트에도 지정됐다면 그 검수자는 기존 절차대로 실행합니다.
+- 운영자가 Linux에서 여러 번 실행해도 안전하다고 지정한 **신뢰된 코드와 명령**만 사용하세요.
+  테스트·린트·빌드 확인에 적합합니다. 매번 빈 작업 폴더에서 시작합니다.
+  명령을 이어서 실행해야 한다면 `build && test`처럼 하나로 등록하세요.
+  종료 상태와 로그만 돌아옵니다. 빌드 산출물은 보관하지 않습니다.
+- 맥 전용 검사와 Git 이력이 필요한 검사는 `local_commands`에 넣습니다.
+  양쪽 모두에 없거나 중복된 명령은 차단합니다. 검증할 커밋과 호스트의 허용 목록을 분리합니다.
+- 검증 명령이 저장소 스크립트를 실행할 수 있습니다. 허용 목록은 샌드박스가 아닙니다.
+  외부 기여자의 검토 전 코드, 배포, 게시, 푸시, 비가역적 변경, GUI 조작을 보내지 마세요.
+  공식 `merge` 검수와 `deliver`에는 적용할 수 없습니다.
+
+## 호스트와 VM 준비
+
+1. 맥에 Python 3.11 이상, Git, OpenSSH, `gcloud`와 기존 Runner 도구를 준비합니다.
+   운영자가 선택한 프로젝트에서 폐기용 VM 생성·조회·게스트 속성 읽기·삭제와
+   지정된 일반 VM 조회·시작 권한이 필요합니다. 이 기능은 IAM, 방화벽, 프로젝트 메타데이터를 변경하지 않습니다.
+2. 기본 VPC에서 맥이 외부 IPv4로 SSH 접속할 수 있어야 합니다. 신뢰할 수 있는 출발지에서만 SSH를 허용하세요.
+   c·a존에는 이름을 지정한 이미지로 `e2-standard-8`과 30GB `pd-balanced` 부팅 디스크를 만듭니다.
+   서비스 계정을 연결하지 않고 프로젝트 공통 SSH 키를 차단합니다. VM별 메타데이터 공개 키와
+   [게스트 속성에 게시되는 SSH 호스트 키](https://docs.cloud.google.com/compute/docs/metadata/manage-guest-attributes)를 사용합니다.
+   OS Login 강제 환경은 이 접속 방식을 지원하지 않습니다.
+3. 이미지에 Python 3.11 이상, bash, Google 게스트 에이전트와 필요한 빌드·테스트 도구를 설치해 두세요.
+   부팅 시 새 Ed25519 호스트 키를 게시해야 합니다. 운영 비밀, 개인 계정, 기존 SSH 호스트 키가 포함된 이미지를 사용하지 마세요.
+4. b존에는 동일 사양의 일반 Runner가 필요합니다. 미리 전용 공개 키를 등록하고, 별도로 확인한
+   인스턴스 숫자 ID와 SSH 호스트 공개 키를 고정합니다. 해당 사용자의
+   `~/Developer/agent_machinery/runner/state/locks/run-slot-0.lock` 잠금을 인식하는 기존 유휴 종료 정책이 필요합니다.
+   이미 켜져 있으면 그대로 사용하고, 정지 상태면 시작합니다. 이 경로는 공유 VM을 중지하거나 삭제하지 않습니다.
+5. 맥의 저장소 바깥에 아래 두 파일을 만듭니다. 각 파일은 본인 소유의 일반 파일이어야 하며
+   `chmod 600`을 사용하세요. 예시 프로젝트·이미지·경로·VM·키·요금은 실제 운영 값으로 교체하세요.
+
+### `~/.config/omb-runner/spot.json`
+
+```json
+{
+  "project": "example-project",
+  "repo": "/absolute/path/to/agent_machinery",
+  "image": "projects/example-project/global/images/runner-linux-20261201",
+  "user": "runner",
+  "key": "/absolute/path/to/.ssh/runner_ed25519",
+  "standard": "example-runner",
+  "standard_id": "1234567890123456789",
+  "standard_key": "ssh-ed25519 REPLACE_WITH_VERIFIED_HOST_PUBLIC_KEY",
+  "commands": [
+    "cd runner && env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test"
+  ],
+  "local_commands": [
+    "git diff --check \"$OMB_DIFF_BASE\""
+  ],
+  "spot_rate": 180000,
+  "standard_rate": 350000
+}
+```
+
+`repo`는 심볼릭 링크를 해소한 단일 체크아웃 경로입니다. `key`는 비대화식 SSH에 쓸 전용 키 경로입니다.
+같은 경로에 `.pub`를 붙인 파일도 준비합니다. 개인 키 내용은 설정에 적지 마세요.
+요금 단위는 VM 한 대의 시간당 백만분의 1달러입니다. 예시 180000은 시간당 $0.18입니다.
+[Spot 가격](https://cloud.google.com/spot-vms/pricing)과 일반 VM 단가를 확인해 갱신하세요.
+이미 시작한 실행은 설정 변경을 감지하면 차단됩니다.
+
+### `~/.config/omb-runner/spot-budget.json`
+
+```json
+{
+  "project": "example-project",
+  "month": "2026-12",
+  "other_micro_usd": 15000000
+}
+```
+
+UTC 기준으로 매달 갱신합니다. `other_micro_usd`는 이 맥의 Runner가 기록한 계산 비용을 제외한
+프로젝트의 월 예상 총액입니다. 디스크·IP·네트워크·백업·API·다른 호스트의 사용액을 포함하세요.
+예시 값은 $15입니다. 실제 Cloud Billing과 자동으로 연동하지 않습니다.
+
+## 미리보기와 실행
+
+`verification_policy`가 있는 저장소에서 먼저 계획을 확인합니다. 이 단계에서는 VM을 조회하거나 시작하지 않으며 비용도 예약하지 않습니다.
+
+```sh
+omb-runner review --repo "$PWD" --base origin/main --stage pr \
+  --spot-checks normal --preview-policy
+```
+
+`spot_preview.commands`에서 명령별 `local`, `spot`, `blocked`를 확인합니다.
+`spot_preview.status`가 `unconfigured` 또는 `command_not_allowed`라면 설정부터 수정하세요.
+미리보기는 허용 목록과 예상 요금만 확인합니다. 실제 실행 시 체크아웃·호스트·승인·비용을 다시 검사합니다.
+
+다음 명령은 **실제 비용이 발생할 수 있습니다**. 검증 계획을 확인한 뒤 필요한 명령 하나를 선택하세요.
+
+```sh
+omb-runner review --repo "$PWD" --base origin/main --stage pr --spot-checks normal
+omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
+  --spot-checks urgent --authorize
+```
+
+실행 중에는 다음 순서를 따릅니다.
+
+1. 깨끗한 HEAD에서 Git이 추적하는 일반 파일만 읽고 객체 ID와 실행 비트를 확인합니다.
+   수정·미추적 파일, 링크, 서브모듈, 10만 파일 초과, 합계 128 MiB 초과는 차단합니다.
+   Git 이력과 무시된 파일은 제외합니다. **커밋된 비밀도 전송 대상**이므로 저장소 자체를 먼저 확인하세요.
+2. 서울 c존 Spot을 요청하고, 용량 부족이나 인스턴스 중단·소실이 확인되면 a존 Spot을 요청합니다.
+   두 경로가 모두 소진되면 예산에 따라 b존 일반 VM으로 넘어갑니다. 각 존은 한 번만 시도합니다.
+   정상 종료한 명령의 로그를 맥에 남기고 결과를 받지 못한 명령부터 이어갑니다.
+3. 원격 검증은 별도 임시 홈과 작업 폴더에서 실행합니다. 호스트에서 전달할 수 있는 환경 변수는
+   `OMB_DIFF_BASE`와 `PYTHONDONTWRITEBYTECODE`입니다. 로그는 명령당 최대 16 MiB입니다.
+   맥에서 시도 ID, 소스와 로그의 해시, 종료 상태, 시간 초과 여부, 실행 후 커밋을 확인합니다.
+   기존 `omb-common test-log` 판정을 유지합니다.
+4. 테스트 실패와 테스트 시간 초과는 기존 검증 실패로 기록합니다.
+   인증 오류, 잘못된 호스트, 불확실한 SSH 단절, 불완전한 결과, 정리 실패는 `BLOCKED`로 끝납니다.
+   인프라 오류만으로 코드 수정 루프를 시작하지 않습니다.
+5. 같은 묶음 안에서는 VM을 재사용하고 끝나면 해당 시도에서 생성한 Spot만 삭제합니다.
+   [실행 시간 제한](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)과
+   [종료 시 삭제](https://docs.cloud.google.com/compute/docs/instances/create-use-spot)를 함께 설정합니다.
+   컨트롤러가 사라져도 Spot에 종료 기한이 적용됩니다. 시간 제한을 합쳐 24시간이 넘는 묶음은 거부합니다.
+
+## 월 예산과 승인
+
+| 월 비용 예상치 | 동작 |
+| --- | --- |
+| $40 이상 | `credit_warning` 표시 |
+| 일반 VM까지 포함하면 $50 초과 | `normal`은 c·a만 시도하고 둘 다 소진되면 b 사용 승인 요청. `urgent`는 b까지 허용 |
+| 허용된 경로의 예약으로 $60 초과 | 새 유료 묶음을 시작하기 전에 `PAUSED_APPROVAL`과 종료 코드 11 반환. 이미 실행 중인 묶음은 계속 진행 |
+
+`--authorize`는 예산 초과 동의를 대신하지 않습니다. 다음 명령으로 `question`, `spot_report`의
+예약액·시도 내역을 확인하고 해당 묶음만 승인할 수 있습니다.
+
+```sh
+omb-runner status --run-id RUN_ID --history
+omb-runner approve --run-id RUN_ID --run-now
+```
+
+비용은 같은 맥·사용자·프로젝트의 SQLite 원장에 먼저 예약합니다.
+경로는 `~/.local/state/omb-runner/spot/PROJECT/charges.sqlite3`입니다.
+계산에는 명령별 제한 시간과 전송·부팅 여유, 일반 VM의 유휴 시간 45분을 포함합니다.
+완료 후에는 시도별 경과 시간을 최소 60초로 계산하고 이 실행이 일반 VM을 켰다면 유휴 시간을 더합니다.
+월 경계는 예약을 시작한 UTC 월을 따릅니다. 실제 유휴 시간이 다르거나 외부 지출이 늘면 예상액도 달라집니다.
+
+컨트롤러 중단이나 정리 여부가 불확실한 경우 예약액을 유지합니다. 원장 `charges`에서
+`settled = 0`인 행에는 실행 중인 작업도 포함됩니다. `spot_report.receipt`는 해당 행의 `rowid`입니다.
+실행 상태와 GCP의 VM·디스크·청구 내역을 대조하기 전에 예약을 지우지 마세요.
+기존 경로로 돌아가려면 새 실행에서 `--spot-checks`를 생략하세요.

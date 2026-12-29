@@ -1,6 +1,9 @@
 """Opt-in Linux checks controlled by the local Runner."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 import math
@@ -10,10 +13,24 @@ import re
 import sqlite3
 import subprocess
 import time
+from typing import Callable
 import uuid
 
 from . import gce, snapshot
 from .policy import ApprovalRequired, IDLE_SECONDS, Policy, USD, Unavailable, charge, preview_cost, quote, reserve
+
+
+@contextmanager
+def controller(directory):
+    """Prevent simultaneous resume/drive calls from purchasing duplicate workers."""
+    fd = os.open(directory / "spot.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def bind(ctx, repo, mode, stage):
@@ -63,11 +80,28 @@ def approve(ctx):
     ctx["spot_approval"] = {**pending, "token": uuid.uuid4().hex}
 
 
-def _execute(policy, ticket, commands, paths, data, env, timeout, duration, report, completed, local):
+@dataclass
+class _Plan:
+    commands: list[str]
+    paths: list[Path]
+    env: dict
+    timeout: int
+    local: Callable | None
+    guard: Callable | None
+
+    def check_owner(self):
+        if self.guard and not self.guard(self.timeout + gce.TRANSFER_SECONDS + gce.BOOT_SECONDS + 240):
+            raise Unavailable("Spot controller lost the run or its resource leases")
+
+
+def _execute(plan, policy, ticket, data, duration, report, completed):
+    commands, paths = plan.commands, plan.paths
+
     def local_prefix():
         while len(completed) < len(commands) and commands[len(completed)] in policy.local_commands:
             index = len(completed)
-            code, timed_out = local(index)
+            plan.check_owner()
+            code, timed_out = plan.local(index)
             completed.append({"code": code, "timed_out": timed_out, "zone": "local",
                               "log_sha256": hashlib.sha256(paths[index].read_bytes()).hexdigest()})
 
@@ -75,6 +109,7 @@ def _execute(policy, ticket, commands, paths, data, env, timeout, duration, repo
     if len(completed) == len(commands):
         return
     for zone in ticket.zones:
+        plan.check_owner()
         worker = gce.Worker(policy, zone)
         attempt = {"zone": zone, "worker": worker.name, "from_index": len(completed), "state": "starting"}
         report["attempts"].append(attempt)
@@ -86,7 +121,8 @@ def _execute(policy, ticket, commands, paths, data, env, timeout, duration, repo
                     index = len(completed)
                     attempt_id = uuid.uuid4().hex
                     attempt.update(index=index, attempt_id=attempt_id)
-                    result = worker.check(commands[index], data, env, timeout, attempt_id)
+                    plan.check_owner()
+                    result = worker.check(commands[index], data, plan.env, plan.timeout, attempt_id)
                     path = paths[index]
                     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -112,7 +148,8 @@ def _execute(policy, ticket, commands, paths, data, env, timeout, duration, repo
             break
 
 
-def _batch(run, ctx, commands, paths, env, timeout, local):
+def _batch(run, ctx, plan):
+    commands, paths, env, timeout = plan.commands, plan.paths, plan.env, plan.timeout
     repo = run["repo_root"]
     policy = Policy.read(repo)
     options = ctx["spot_checks"]
@@ -128,6 +165,7 @@ def _batch(run, ctx, commands, paths, env, timeout, local):
             or env.get("PYTHONDONTWRITEBYTECODE", "1") != "1"
             or ("OMB_DIFF_BASE" in env and not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", env["OMB_DIFF_BASE"]))):
         raise Unavailable("unsupported remote environment")
+    plan.check_owner()
     data = snapshot.package(repo, run["current_sha"])
     digest = hashlib.sha256(data).hexdigest()
     batch = hashlib.sha256(json.dumps([
@@ -150,7 +188,7 @@ def _batch(run, ctx, commands, paths, env, timeout, local):
         with reserve(policy, duration, urgent=options["mode"] == "urgent",
                      approval=grant.get("token"), standard_only=grant.get("standard_only", False)) as ticket:
             report.update(ticket.summary())
-            _execute(policy, ticket, commands, paths, data, env, timeout, duration, report, completed, local)
+            _execute(plan, policy, ticket, data, duration, report, completed)
             report["batch_estimate_usd"] = ticket.used / USD
     except ApprovalRequired as exc:
         report.update(exc.quote.summary())
@@ -166,14 +204,15 @@ def _batch(run, ctx, commands, paths, env, timeout, local):
             f"Spot routes exhausted. Approve up to ${fallback.hold/USD:.4f} "
             "for remaining checks on standard b?", fallback,
         )
+    plan.check_owner()
     if data != snapshot.package(repo, run["current_sha"]):
         raise Unavailable("candidate changed during Spot checks")
     return completed
 
 
-def run_checks(run, ctx, commands, paths: list[Path], env, timeout, local=None):
+def run_checks(run, ctx, commands, paths: list[Path], env, timeout, *, local=None, guard=None):
     try:
-        return _batch(run, ctx, commands, paths, env, timeout, local)
+        return _batch(run, ctx, _Plan(commands, paths, env, timeout, local, guard))
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
             subprocess.SubprocessError, sqlite3.Error) as exc:
         raise Unavailable(f"Spot configuration, staging or transport error ({type(exc).__name__})") from exc

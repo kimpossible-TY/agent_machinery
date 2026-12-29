@@ -101,6 +101,13 @@ omb-runner start --plan /path/to/plan.json --task-id TASK-001 --repo /path/to/re
   --authorize
 ```
 
+### 5. 서울 Spot으로 Linux 검증 실행 (선택)
+
+맥에 상태와 승인을 유지하고 재실행 가능한 검증 명령만 보내려면
+[서울 Spot 설정과 비용 미리보기](SPOT.md)를 참고하세요.
+`start`와 `review`에 `--spot-checks normal` 또는 `--spot-checks urgent`를 지정한 실행에만 적용됩니다.
+먼저 `--preview-policy`에서 대상과 예상 비용을 확인하세요.
+
 ## 동반 도구 의존성 매트릭스
 
 | 도구 / 구성요소 | 필수 여부 | 용도 | 기본 탐색 경로 / 환경변수 |
