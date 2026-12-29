@@ -2,14 +2,11 @@
 
 import argparse
 import json
-import subprocess
 import sys
 from collections import Counter
-from pathlib import Path
 
 from ..utf8_safe import sanitize_utf8_value
-from .inventory import inventory
-from .registry import CATEGORIES, PROJECT, ROOT, Registry, read_json
+from .registry import CATEGORIES, PROJECT, Registry
 
 
 def parser():
@@ -22,19 +19,10 @@ def parser():
     lookup.add_argument("--project", default="agent_machinery")
     lookup.add_argument("--id", required=True)
     lookup.add_argument("--revision", type=int)
-    scan = groups.add_parser("inventory", allow_abbrev=False)
-    scan.add_argument("--repo", type=Path, default=ROOT.parent)
-    scan.add_argument("--profile", type=Path)
-    scan.add_argument("--project")
     return p
 
 
 def execute(args, registry):
-    if args.command == "inventory":
-        profile = read_json(args.profile) if args.profile is not None else None
-        if args.profile is not None and not isinstance(profile, dict):
-            raise ValueError("expected a profile object")
-        return inventory(registry, args.repo, profile=profile, project=args.project)
     if args.command == "list":
         if args.project is not None and not PROJECT.fullmatch(args.project):
             raise ValueError("invalid project")
@@ -75,8 +63,8 @@ def main(argv=None):
             )
         )
         return 0
-    except (OSError, RecursionError, ValueError, subprocess.SubprocessError) as e:
-        # Never echo raw report contents, paths or credentials in a diagnostic.
+    except (OSError, RecursionError, ValueError) as e:
+        # Keep registry input and file paths out of diagnostics.
         detail = str(e) if type(e) is ValueError else "invalid or unavailable input"
         print(json.dumps({"error": detail, "execution_authorized": False}), file=sys.stderr)
         return 2

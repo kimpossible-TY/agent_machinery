@@ -7,7 +7,7 @@ import tempfile
 import unicodedata
 import unittest
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from omb_runner.experiments import cli
@@ -22,6 +22,23 @@ from omb_runner.experiments.registry import (
 
 
 class ExperimentRegistry(unittest.TestCase):
+    def test_list_filters_validate_explicit_values(self):
+        for argv in (
+            ["list", "--project", ""],
+            ["list", "--project", "BAD!"],
+            ["list", "--category", ""],
+            ["list", "--category", "bogus"],
+        ):
+            stderr = io.StringIO()
+            with self.subTest(argv=argv), redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                code = cli.main(argv)
+            self.assertEqual(code, 2)
+            self.assertFalse(json.loads(stderr.getvalue())["execution_authorized"])
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(cli.main(["list", "--category", "named"]), 0)
+        self.assertEqual(json.loads(stdout.getvalue())["count"], 17)
+
     def test_status_entrypoint_reports_definition_without_execution(self):
         for argv, prefix in (
             (["status", "--id", "finder-ranking"], []),

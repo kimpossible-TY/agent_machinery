@@ -1,1 +1,1 @@
-"""Local experiment inventory and observation tools. Kept separate from runner execution."""
+"""Read-only experiment definitions and registry queries."""
