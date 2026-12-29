@@ -3,6 +3,7 @@ import fnmatch
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import sys
@@ -603,6 +604,11 @@ def _match_single_posix_glob(norm: str, pat: str) -> bool:
         prefix = pat.rstrip("/")
         if not prefix or norm == prefix or norm.startswith(prefix + "/"):
             return True
+        if re.search(r"[*?\[]", prefix):
+            return _match_single_posix_glob(norm, prefix) or any(
+                _match_single_posix_glob(parent.as_posix(), prefix)
+                for parent in PurePosixPath(norm).parents
+            )
     if fnmatch.fnmatch(norm, pat):
         return True
     if pat.startswith("**/") and _match_single_posix_glob(norm, pat[3:]):
@@ -628,13 +634,39 @@ def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     for raw in patterns:
         if not isinstance(raw, str):
             continue
-        pat = raw.strip()
-        while pat.startswith("./"):
-            pat = pat[2:]
-        pat = pat.lstrip("/")
+        pat = _normalize_posix_glob(raw)
         if not pat:
             continue
         if _match_single_posix_glob(norm, pat):
+            return True
+    return False
+
+
+def _normalize_posix_glob(pattern: str) -> str:
+    pattern = pattern.strip()
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    return pattern.lstrip("/")
+
+
+def may_match_posix_glob_under(directory: str, patterns: list[str]) -> bool:
+    """Conservatively match a rule against possible files in a write directory."""
+    dir_parts = PurePosixPath(directory).parts
+    for raw in patterns:
+        pat = _normalize_posix_glob(raw)
+        if not pat:
+            continue
+        if _match_single_posix_glob(directory, pat) or pat.startswith(directory + "/"):
+            return True
+        # An initial literal prefix bounds wildcard matches, including directory
+        # suffixes and the zero-directory cases of **/. Wildcards can span '/'.
+        wildcard = re.search(r"[*?\[]", pat)
+        if wildcard:
+            prefix = PurePosixPath(pat[:wildcard.start()].rpartition("/")[0]).parts
+            common = min(len(dir_parts), len(prefix))
+            if dir_parts[:common] == prefix[:common]:
+                return True
+        elif directory == ".":
             return True
     return False
 

@@ -90,6 +90,8 @@ class Cloud:
             return reply([])
         assert argv[0] == "ssh" and "StrictHostKeyChecking=yes" in argv
         if argv[-1] == "true":
+            if fault := self.fail.get((self.actions[-1][0], "ssh-probe")):
+                return reply(code=255, error=fault)
             return reply()
         zone = self.actions[-1][0]
         header = json.loads(data.split(b"\n", 1)[0])
@@ -376,6 +378,44 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertGreater(cost, 0)
         self.assertEqual(settled, 0)
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
+    def test_confirmed_spot_deletion_settles_ssh_failures_without_reserving_unused_routes(self):
+        ledger = policy.Policy.read(str(self.repo)).ledger
+        self.cloud.fail[C, "ssh-probe"] = "Permission denied (publickey)."
+        with self.assertRaisesRegex(spot.Unavailable, "authentication"):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.actions[-1], (C, "delete"))
+        self.assertEqual(self.cloud.checks, [])
+
+        self.cloud.actions.clear()
+        self.cloud.fail.clear()
+        self.cloud.fail[C, CHECK] = "host-key"
+        with self.assertRaisesRegex(spot.Unavailable, "transport"):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.actions[-1], (C, "delete"))
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+        self.assertTrue(all(zone == C for zone, _ in self.cloud.actions))
+
+        with closing(sqlite3.connect(ledger)) as db:
+            cost = policy.charge(self.settings["spot_rate"], 60)
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges ORDER BY rowid").fetchall(),
+                             [(cost, 1), (cost, 1)])
+
+    def test_failed_ssh_on_reused_spot_refunds_prior_idle_hold_after_deletion(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        self.cloud.actions.clear()
+        self.cloud.fail[C, "ssh-probe"] = "Permission denied (publickey)."
+        with patch("time.time", return_value=1090):
+            with self.assertRaisesRegex(spot.Unavailable, "authentication"):
+                self.batch(OTHER)
+        self.assertEqual(self.cloud.actions, [(C, "describe"), (C, "describe"), (C, "delete")])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone(), (0,))
+            cost = policy.charge(cfg.spot_rate, 60)
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges ORDER BY rowid").fetchall(),
+                             [(cost + policy.charge(cfg.spot_rate, 90), 1), (cost, 1)])
 
     def test_refuse_dirty_untracked_or_linked_checkout_before_spending(self):
         file = self.repo / "extra"
@@ -732,6 +772,10 @@ class SpotTests(IsolatedRunnerTestCase):
                             guard=lambda _: C not in self.cloud.lost)
         self.assertNotIn((A, "create"), self.cloud.actions)
         self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER)])
+        cfg = policy.Policy.read(str(self.repo))
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges").fetchone(),
+                             (policy.charge(cfg.spot_rate, 60), 1))
 
     def test_reusing_an_already_consumed_override_does_not_spend_twice(self):
         self.budget(60)
@@ -1032,6 +1076,105 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertFalse(self.cloud.actions)
         self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
 
+    def test_gating_status_failure_does_not_send_unchecked_commit_to_spot(self):
+        self.check_gating_does_not_send_unchecked_commit("repo_status_failed")
+
+    def test_gating_rejects_spot_candidate_different_from_scope_check(self):
+        self.check_gating_does_not_send_unchecked_commit("spot_candidate_changed")
+
+    def check_gating_does_not_send_unchecked_commit(self, reason):
+        from omb_runner.adapters import CliResult
+
+        repo_status = integrations.repo_status
+        candidate = None
+        reads_after_worker = 0
+
+        def status(*args, **kwargs):
+            nonlocal reads_after_worker
+            if candidate is not None:
+                reads_after_worker += 1
+                if reads_after_worker == 2:  # After the worker completion status read.
+                    if reason == "repo_status_failed":
+                        return 1, None, "status unavailable"
+                    self.git("checkout", "-q", "--detach", self.sha)
+                    try:
+                        return repo_status(*args, **kwargs)
+                    finally:
+                        self.git("checkout", "-q", "--detach", candidate)
+            return repo_status(*args, **kwargs)
+
+        def coder(request, config):
+            nonlocal candidate
+            (self.repo / "outside.txt").write_text("outside scope\n")
+            self.git("add", "outside.txt")
+            self.git("commit", "-qm", "Commit outside write_paths")
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            candidate = self.git("rev-parse", "HEAD")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["outside.txt"],
+                                 "commit_sha": candidate, "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        with patch.object(integrations, "repo_status", side_effect=status):
+            rc, result = self.start_worker(coder, [CHECK], "--max-retries", "0", "--spot-checks", "normal")
+        self.assertEqual(rc, 1, result)
+        self.assertIn(reason, {f["reason"] for f in result["gate_summary"]["failures"]})
+        self.assertEqual(self.cloud.actions, [])
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_clean_commit_accepts_abbreviated_head_through_local_gate(self):
+        from omb_runner.adapters import CliResult
+
+        def coder(request, config):
+            (self.repo / "marker").write_text("changed\n")
+            self.git("add", "marker")
+            self.git("commit", "-qm", "Commit marker")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["marker"],
+                                 "commit_sha": self.git("rev-parse", "--short", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        rc, result = self.start_worker(coder, ["true"], "--max-retries", "0", "--require-clean-commit")
+        self.assertEqual(rc, 0, result)
+        self.assertTrue(result["gate_summary"]["checks"]["clean_commit"]["passed"])
+        self.assertEqual(result["gate_summary"]["checks"]["verify_files"]["result"]["revision"],
+                         self.git("rev-parse", "HEAD"))
+
+    def test_preview_expands_original_git_tree_despite_replacement_commit(self):
+        original = self.repo / "scope/original.py"
+        original.parent.mkdir()
+        original.write_text("# original\n")
+        self.git("add", "scope")
+        self.git("commit", "-qm", "Original tree")
+        head = self.git("rev-parse", "HEAD")
+        self.git("rm", "-qr", "scope")
+        (self.repo / "scope").write_text("replacement file\n")
+        self.git("add", "scope")
+        self.git("commit", "-qm", "Replacement tree")
+        replacement = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", head)
+        self.git("replace", head, replacement)
+
+        verify_paths, error = state_machine._resolve_verify_files_paths(str(self.repo), self.sha, head, ["scope"], [])
+        self.assertIsNone(error)
+        self.assertEqual(verify_paths, ["scope/original.py"])
+        paths, directories = state_machine._expand_write_scope_paths(str(self.repo), head, ["scope"])
+        self.assertEqual(paths, ["scope/original.py"])
+        self.assertEqual(directories, ["scope"])
+        config = RunnerConfig.from_env(state_dir=self.state)
+        rc, status, err = integrations.repo_status(config, str(self.repo), revision=head)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(status["result"]["dirty"])
+        rc, _, err = integrations.verify_files(config, str(self.repo), head, verify_paths)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(snapshot.package(str(self.repo), head))
+
     def test_directory_write_path_expands_preview_commit_instruction_and_verify_files(self):
         from omb_runner.adapters import CliResult
         from test_state_machine import _seed_readiness
@@ -1262,11 +1405,23 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertFalse(result["gate_summary"]["checks"]["clean_commit"]["passed"])
 
     def test_new_file_under_directory_write_path_gets_commit_instruction_before_spot_planning(self):
+        self.check_new_file_policy("notes", "notes/new.py", "notes/new.py", existing="notes/existing.txt")
+
+    def test_empty_directory_scope_plans_wildcard_rule_before_spot_worker(self):
+        (self.repo / "notes").mkdir()
+        self.check_new_file_policy("notes", "notes/new.py", "**/notes/")
+
+    def test_missing_directory_scope_plans_nested_wildcard_rule_before_spot_worker(self):
+        self.check_new_file_policy("runner/new", "runner/new/spot/new.py", "runner/**/spot/")
+
+    def check_new_file_policy(self, scope, new_path, pattern, *, existing=None):
         from omb_runner.adapters import CliResult
         from test_state_machine import _seed_readiness
 
-        (self.repo / "notes").mkdir()
-        (self.repo / "notes/existing.txt").write_text("existing\n")
+        if existing:
+            file = self.repo / existing
+            file.parent.mkdir(parents=True)
+            file.write_text("existing\n")
         (self.repo / ".omb-runner.json").write_text(json.dumps({
             "verification_policy": {
                 "version": 1,
@@ -1276,8 +1431,12 @@ class SpotTests(IsolatedRunnerTestCase):
                         "test_commands": ["git diff --check"],
                         "rules": [{
                             "name": "new notes rule",
-                            "when_paths": ["notes/new.py"],
+                            "when_paths": [pattern],
                             "test_commands": [CHECK],
+                        }, {
+                            "name": "unrelated rule",
+                            "when_paths": ["unrelated/**/nested/"],
+                            "test_commands": [OTHER],
                         }],
                     },
                     "pr": {"test_commands": ["git diff --check"]},
@@ -1291,7 +1450,7 @@ class SpotTests(IsolatedRunnerTestCase):
         self.git("commit", "-qm", "Add new-file policy fixture")
         self.sha = self.git("rev-parse", "HEAD")
         task = dict(task_id="T1", title="Add note", goal="Add new file",
-                    acceptance=["Added"], write_paths=["notes"], read_paths=[],
+                    acceptance=["Added"], write_paths=[scope], read_paths=[],
                     resources=[], required_tools=["repository", "shell"], environment="local",
                     role="worker", requested_profile="agy-neon-high",
                     depends_on=[], verification=["git diff --check"])
@@ -1300,16 +1459,21 @@ class SpotTests(IsolatedRunnerTestCase):
                                         goal="Test new file rule", tasks=[task])))
         readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
         prompts = []
+        preview_rc, preview = self.command("start", "--plan", str(plan), "--task-id", "T1",
+                                           "--stage", "slice", "--preview-policy", "--spot-checks", "normal")
+        self.assertEqual(preview_rc, 0, preview)
 
         def coder(request, config):
             prompts.append(request.prompt)
-            (self.repo / "notes/new.py").write_text("# added\n")
-            self.git("add", "notes/new.py")
+            file = self.repo / new_path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("# added\n")
+            self.git("add", new_path)
             self.git("commit", "-qm", "Add new notes file")
             return CliResult(status="ok", exit_code=0, session_id=None,
                              stdout_log_path="", stderr_log_path="", error_detail=None,
                              retry_after_sec=None, structured_output={
-                                 "status": "completed", "changed_files": ["notes/new.py"],
+                                 "status": "completed", "changed_files": [new_path],
                                  "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
                                  "remaining_issues": [], "question": None,
                              })
@@ -1326,6 +1490,8 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(done["state"], "DONE")
         self.assertIn("커밋 필수 규칙(require_clean_commit)", prompts[0])
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
+        self.assertEqual(preview["verification_plan"]["matched_rules"], ["new notes rule"])
+        self.assertEqual(preview["verification_plan"]["test_commands"], ["git diff --check", CHECK])
 
     def test_standard_batch_shares_one_deadline_across_start_ready_handshake_check_and_finish(self):
         cfg = policy.Policy.read(str(self.repo))
@@ -2065,6 +2231,8 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(self.cloud.actions, [(C, "describe"), (C, "delete")])
         with closing(sqlite3.connect(cfg.ledger)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges WHERE rowid=2").fetchone(),
+                             (policy.charge(cfg.spot_rate, 60), 1))
 
     def test_ssh_keepalive_and_startup_probe_timeout_detects_preemption(self):
         seen_ssh = []
@@ -2572,6 +2740,35 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
         finally:
             conn.close()
         self.assertFalse(snapshot_path.exists())
+
+    def test_dispatch_bounds_retries_when_journal_appears_during_every_copy(self):
+        from omb_runner.spot import dispatch
+
+        journal = Path(str(self.db) + "-journal")
+        real_sidecars = dispatch._sidecars
+        for command in ("status", "approve", "resume"):
+            with self.subTest(command=command):
+                appearances = iter([False, True] * 8 + [False, False])
+
+                def oscillating_sidecars(db):
+                    if next(appearances, False):
+                        journal.touch()
+                    else:
+                        journal.unlink(missing_ok=True)
+                    return real_sidecars(db)
+
+                err = io.StringIO()
+                with (patch.object(dispatch, "_sidecars", side_effect=oscillating_sidecars) as sidecars,
+                      patch.object(dispatch.os, "execv", side_effect=OSError("unexpected delegation")) as delegate,
+                      patch.object(sys, "stderr", err)):
+                    code = dispatch.main([
+                        "--spot-cli", str(self.spot_cli), "--legacy-cli", str(self.legacy_cli),
+                        "--spot-db", str(self.db), "--", command, "--run-id", "known-spot",
+                    ])
+                self.assertEqual(code, 2)
+                self.assertIn("database changed during snapshot", err.getvalue())
+                self.assertEqual(sidecars.call_count, 6)
+                delegate.assert_not_called()
 
     def test_dispatch_handles_vm_flag_env_db_precedence_and_shared_db(self):
         # Explicit --vm (before or after subcommand, = or space) always routes to legacy.

@@ -158,11 +158,15 @@ def _needs_lease_renewal(ctx: dict) -> bool:
     )
 
 
-def _git_ls_tree_entry(repo: str, revision: str, rel_path: str) -> bytes:
+def _candidate_git(repo: str, *args: str) -> bytes:
     return subprocess.check_output(
-        ["git", "--no-optional-locks", "-C", repo, "ls-tree", "-z", revision, "--", rel_path],
+        ["git", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "-C", repo, *args],
         env=repo_profile.clean_git_env(), timeout=30,
-    ).split(b"\0", 1)[0]
+    )
+
+
+def _git_ls_tree_entry(repo: str, revision: str, rel_path: str) -> bytes:
+    return _candidate_git(repo, "ls-tree", "-z", revision, "--", rel_path).split(b"\0", 1)[0]
 
 
 def _write_scope_is_dir(repo: str, revision: str, rel_path: str) -> bool:
@@ -176,86 +180,37 @@ def _write_scope_is_dir(repo: str, revision: str, rel_path: str) -> bool:
     return (root / rel_path).is_dir() and not (root / rel_path).is_symlink()
 
 
-def _expand_write_scope_paths(repo: str, base_sha: str, write_paths: list[str]) -> list[str] | None:
-    """Expand directory write_paths to tracked files at base_sha for policy preview and matching."""
-    expanded: list[str] = []
-    seen: set[str] = set()
+def _expand_write_scope_paths(
+    repo: str, base_sha: str, write_paths: list[str],
+) -> tuple[list[str] | None, list[str]]:
+    """Use the base tree for tracked paths and keep scopes where new descendants can appear."""
+    expanded: dict[str, None] = {}
+    directories: dict[str, None] = {}
     for raw in write_paths:
         wp = PurePosixPath(raw).as_posix()
         try:
-            is_dir = _write_scope_is_dir(repo, base_sha, wp)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if not is_dir:
-            if wp not in seen:
-                seen.add(wp)
-                expanded.append(wp)
-            continue
-        try:
-            args = ["git", "--no-optional-locks", "-C", repo, "ls-tree", "-r", "--name-only", "-z", base_sha]
+            info = b"" if wp == "." else _git_ls_tree_entry(repo, base_sha, wp)
+            is_tree = wp == "." or info.startswith(b"040000 tree ")
+            if not is_tree:
+                if not info:
+                    path = Path(repo) / wp
+                    if not path.is_symlink():
+                        if path.is_dir():
+                            directories[wp] = None
+                            continue
+                        if not path.exists():
+                            directories[wp] = None
+                expanded[wp] = None
+                continue
+            args = ["ls-tree", "-r", "--name-only", "-z", base_sha]
             if wp != ".":
                 args.extend(["--", wp])
-            out = subprocess.check_output(args, env=repo_profile.clean_git_env(), timeout=30)
+            out = _candidate_git(repo, *args)
         except (OSError, subprocess.SubprocessError):
-            return None
-        for raw_entry in out.split(b"\0"):
-            if not raw_entry:
-                continue
-            entry = os.fsdecode(raw_entry)
-            if entry not in seen:
-                seen.add(entry)
-                expanded.append(entry)
-    return expanded
-
-
-def _glob_may_match_under_dir(pattern: str, dir_path: str) -> bool:
-    """Conservatively decide whether a repository glob can match a new file under dir_path."""
-    pat = pattern.strip()
-    while pat.startswith("./"):
-        pat = pat[2:]
-    pat = pat.lstrip("/")
-    if not pat:
-        return False
-    if dir_path == ".":
-        return True
-    dir_parts = PurePosixPath(dir_path).parts
-    if pat.endswith("/"):
-        pat = pat.rstrip("/")
-        if not pat:
-            return True
-        prefix = PurePosixPath(pat).parts
-        if len(prefix) <= len(dir_parts):
-            return tuple(dir_parts[:len(prefix)]) == tuple(prefix)
-        return tuple(prefix[:len(dir_parts)]) == tuple(dir_parts)
-    if not any(ch in pat for ch in "*?["):
-        return pat.startswith(dir_path + "/")
-    leading: list[str] = []
-    for component in pat.split("/"):
-        if not component or any(ch in component for ch in "*?["):
-            break
-        leading.append(component)
-    if not leading:
-        return True
-    if len(leading) <= len(dir_parts):
-        return tuple(dir_parts[:len(leading)]) == tuple(leading)
-    return tuple(leading[:len(dir_parts)]) == tuple(dir_parts)
-
-
-def _write_scope_can_match_patterns(repo: str, revision: str, write_paths: list[str], patterns: list[str]) -> bool:
-    for raw in write_paths:
-        wp = PurePosixPath(raw).as_posix()
-        try:
-            is_dir = _write_scope_is_dir(repo, revision, wp)
-        except (OSError, subprocess.SubprocessError):
-            return True
-        if is_dir:
-            if wp == "." or any(
-                isinstance(pattern, str) and _glob_may_match_under_dir(pattern, wp) for pattern in patterns
-            ):
-                return True
-        elif repo_profile.match_posix_glob(wp, patterns):
-            return True
-    return False
+            return None, []
+        directories[wp] = None
+        expanded.update(dict.fromkeys(os.fsdecode(entry) for entry in out.split(b"\0") if entry))
+    return list(expanded), list(directories)
 
 
 def _potential_policy_commands(run: dict, ctx: dict, task: dict) -> list[str]:
@@ -272,15 +227,11 @@ def _potential_policy_commands(run: dict, ctx: dict, task: dict) -> list[str]:
     if not write_paths:
         return []
     base_sha = _policy_base_sha(run, ctx)
-    commands: list[str] = []
-    for rule in actions.get("rules", []):
-        if not isinstance(rule, dict):
-            continue
-        if _write_scope_can_match_patterns(
-            run["repo_root"], base_sha, write_paths, rule.get("when_paths") or [],
-        ):
-            commands.extend(rule.get("test_commands") or [])
-    return list(dict.fromkeys(cmd.strip() for cmd in commands if isinstance(cmd, str)))
+    paths, directories = _expand_write_scope_paths(run["repo_root"], base_sha, write_paths)
+    return list(dict.fromkeys(
+        cmd.strip() for rule in verification_policy.matching_rules(actions, paths, directories)
+        for cmd in rule.get("test_commands", [])
+    ))
 
 
 def _check_write_scope(
@@ -507,9 +458,9 @@ def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None, *, merg
         return None
 
 
-def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
+def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha, *, write_dirs=()):
     plan = verification_policy.build_plan(
-        policy, stage=stage, changed_paths=changed_paths, review_base=base_sha,
+        policy, stage=stage, changed_paths=changed_paths, review_base=base_sha, write_dirs=write_dirs,
     )
     by_role = {spec["role"]: spec for spec in plan["verification_specs"]}
     for spec in explicit_specs:
@@ -660,12 +611,13 @@ def start_run(
             if not resolved_review_base_sha:
                 raise RunnerError(f"invalid_review_base:{clean_review_base}")
         policy_base_sha = resolved_review_base_sha or base_sha
-        paths = _expand_write_scope_paths(target_repo, policy_base_sha, task.get("write_paths", []))
+        paths, directories = _expand_write_scope_paths(target_repo, policy_base_sha, task.get("write_paths", []))
         if stage == "pr" and paths is not None:
             branch_paths = _policy_paths(target_repo, policy_base_sha)
             paths = [*paths, *branch_paths] if branch_paths is not None else None
         verification_plan = _verification_plan(
             policy, stage, paths, verification_specs, policy_base_sha,
+            write_dirs=directories if preview_policy else (),
         )
         if preview_policy:
             commands = list(dict.fromkeys([*task.get("verification", []), *verification_plan["test_commands"]]))
@@ -3316,6 +3268,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         res_st = st_out["result"]
         cur_sha = res_st["head"]
         status_changes = list(res_st.get("changes", []))
+        if ctx.get("spot_checks") and cur_sha != run["current_sha"]:
+            failures.append({"gate": "repo_status", "reason": "spot_candidate_changed", "head": cur_sha})
         unexpected = []
         scope_failure = None
         if not review_only:
@@ -3373,14 +3327,22 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     elif require_clean_commit and ("repo_status" in gate_checks) and not dirty and cur_sha != run["base_sha"]:
         verify_rev = cur_sha
 
-    if verify_rev and require_clean_commit and "repo_status" in gate_checks and verify_rev != cur_sha:
-        failures.append({
-            "gate": "clean_commit",
-            "reason": "commit_sha_mismatch_head",
-            "commit_sha": verify_rev,
-            "head": cur_sha,
-        })
-        if "clean_commit" in gate_checks:
+    if verify_rev and require_clean_commit and "repo_status" in gate_checks:
+        reported_rev = verify_rev
+        if verify_rev != cur_sha:
+            try:
+                verify_rev = _candidate_git(
+                    run["repo_root"], "rev-parse", "--verify", "--end-of-options", verify_rev + "^{commit}",
+                ).strip().decode("ascii")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                verify_rev = None
+        if verify_rev != cur_sha:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "commit_sha_mismatch_head",
+                "commit_sha": reported_rev,
+                "head": cur_sha,
+            })
             gate_checks["clean_commit"]["passed"] = False
 
     if verify_rev and task["write_paths"]:
@@ -3417,7 +3379,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if (preflight["candidate_sha"] != cur_sha
                 or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
-    elif ctx.get("spot_checks") and any(f.get("gate") == "write_scope" for f in failures):
+    elif ctx.get("spot_checks") and any(f.get("gate") in {"repo_status", "write_scope"} for f in failures):
         verify_results = []
     else:
         try:

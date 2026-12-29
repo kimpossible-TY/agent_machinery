@@ -136,8 +136,9 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
         return
     plan.check_owner()
     warm = pool.claim(policy, duration, ticket) if len(ticket.zones) > 1 else None
+    claim_time = time.monotonic() if warm else None
     warm_opened = False
-    settle_if_clean = False
+    settle_if_clean = warm is None
     try:
         routes = list(ticket.zones)
         if warm:
@@ -151,6 +152,7 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
             report["attempts"].append(attempt)
             start = time.monotonic()
             batch_deadline = start + duration
+            settle_if_clean = False
             try:
                 if worker is warm:
                     warm_opened = True
@@ -182,6 +184,7 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
                 attempt["state"] = "finished"
             except gce.Capacity:
                 attempt["state"] = "capacity"
+                settle_if_clean = True
                 continue
             except gce.Lost:
                 attempt["state"] = "lost"
@@ -189,18 +192,27 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
                 attempt["state"] = "rejected"
                 settle_if_clean = True
                 raise
-            elapsed = math.ceil(time.monotonic() - start)
-            # Include the full potential idle extension for the shared worker,
-            # even when it was already running.
-            if not worker.spot:
-                elapsed += IDLE_SECONDS
-            ticket.used += charge(policy.spot_rate if worker.spot else policy.standard_rate, elapsed)
+            except Exception:
+                attempt["state"] = "failed"
+                raise
+            finally:
+                if worker.deleted or attempt["state"] in ("finished", "lost"):
+                    billed_from = claim_time if worker is warm else start
+                    elapsed = math.ceil(time.monotonic() - billed_from)
+                    # Include the full potential idle extension for the shared worker.
+                    if not worker.spot:
+                        elapsed += IDLE_SECONDS
+                    rate = policy.spot_rate if worker.spot else policy.standard_rate
+                    ticket.used += charge(rate, elapsed)
+                    settle_if_clean = True
             if len(completed) == len(commands):
                 break
-    except BaseException:
+    except BaseException as exc:
         if warm is not None and not warm_opened and not warm.retained:
             warm.delete_spot()
-        if settle_if_clean:
+            ticket.used += charge(policy.spot_rate, math.ceil(time.monotonic() - claim_time))
+            settle_if_clean = True
+        if settle_if_clean and isinstance(exc, Exception):
             ticket.settle_on_error = True
         raise
     if warm is not None and not warm_opened and not warm.retained:

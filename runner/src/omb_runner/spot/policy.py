@@ -406,8 +406,8 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: dict | Non
         try:
             yield ticket
         except BaseException:
-            # Only settle confirmed zero-cost failures; leave the full hold in
-            # place on crash, interruption, or uncertain create/delete state.
+            # Settle known costs after a confirmed rejection or cleanup. Keep
+            # the hold when the controller is interrupted or costs are uncertain.
             if ticket.settle_on_error:
                 _settle(db, policy, ticket, month)
             raise

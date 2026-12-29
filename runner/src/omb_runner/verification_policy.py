@@ -114,17 +114,29 @@ def _sorted_paths(changed_paths: list[str]) -> list[str]:
     return sorted(set(changed_paths))
 
 
+def matching_rules(actions, paths, write_dirs=()):
+    from .repo_profile import match_posix_glob, may_match_posix_glob_under
+
+    return [
+        rule for rule in actions.get("rules", [])
+        if paths is None or any(match_posix_glob(path, rule["when_paths"]) for path in paths)
+        or any(may_match_posix_glob_under(directory, rule["when_paths"]) for directory in write_dirs)
+    ]
+
+
 def build_plan(
     policy: dict,
     *,
     stage: str,
     changed_paths: list[str] | None,
     review_base: str | None = None,
+    write_dirs: tuple[str, ...] | list[str] = (),
 ) -> dict:
     """Resolve tests and verifier specs without executing any of them.
 
     None indicates that the caller could not determine scope. Include all path
     rules in that case. An empty list represents a verified empty diff.
+    Before coding, write_dirs also includes scopes where new files may appear.
     """
     from .repo_profile import match_posix_glob
 
@@ -138,10 +150,7 @@ def build_plan(
     )
     if documentation_only and "documentation_test_commands" in actions:
         actions = {**actions, "test_commands": actions["documentation_test_commands"]}
-    matches = [
-        rule for rule in actions.get("rules", [])
-        if paths is None or any(match_posix_glob(path, rule["when_paths"]) for path in paths)
-    ]
+    matches = matching_rules(actions, paths, write_dirs)
     reasons = [f"stage:{stage}"]
     if paths is None:
         reasons.append("unknown_change_scope")

@@ -88,14 +88,14 @@ def repo_status(config: RunnerConfig, repo_root: str, *, revision: str | None = 
     argv = [config.omb_common_bin, "repo-status", "--repo", repo_root]
     if revision:
         argv.extend(["--revision", revision])
-    return _run_json_tool(argv)
+    return _run_json_tool(argv, env={"GIT_NO_REPLACE_OBJECTS": "1"})
 
 
 def verify_files(config: RunnerConfig, repo_root: str, revision: str, paths: list[str]) -> tuple[int, dict | None, str]:
     argv = [config.omb_common_bin, "verify-files", "--repo", repo_root, "--revision", revision]
     for rel in paths:
         argv.extend(["--path", rel])
-    return _run_json_tool(argv)
+    return _run_json_tool(argv, env={"GIT_NO_REPLACE_OBJECTS": "1"})
 
 
 def test_log(config: RunnerConfig, log_path: str, exit_code: int, *, fmt: str = "unittest") -> tuple[int, dict | None, str]:

@@ -93,90 +93,75 @@ def _open_snapshot_connection(path):
     return _SnapshotConnection(conn, path)
 
 
-def _open_readonly_db(db):
-    if not _check_regular_file(db, "database"):
-        return None
+def _open_live_db(db, opened_info):
+    # SQLite handles concurrency and recovery while a journal is present.
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)
     try:
-        fd = os.open(db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise OSError(f"refusing symlink database: {db}") from exc
+        current = db.lstat()
+        if not stat.S_ISREG(current.st_mode):
+            raise OSError(f"database path changed during open: {db}")
+        if (current.st_dev, current.st_ino) != (opened_info.st_dev, opened_info.st_ino):
+            raise OSError(f"database changed during open: {db}")
+    except BaseException:
+        conn.close()
         raise
+    return conn
+
+
+def _copy_snapshot(db, source_fd, before):
+    # A checkpoint may update the source while we copy it. Open only a stable
+    # private copy as immutable so SQLite cannot create sidecars on the source.
+    temp_fd, raw_path = tempfile.mkstemp(prefix="omb-spot-db-", suffix=".sqlite3")
+    temp_path = Path(raw_path)
+    keep_temp = False
     try:
-        opened_info = os.fstat(fd)
-        if not stat.S_ISREG(opened_info.st_mode):
-            raise OSError(f"regular file required for database: {db}")
-    finally:
-        os.close(fd)
-    sidecars = _sidecars(db)
-    if sidecars:
-        # SQLite owns concurrency and recovery for a live WAL/SHM/journal DB.
-        # Do not mark a mutable DB immutable; use normal read-only locking.
-        uri = db.as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        while chunk := os.read(source_fd, 1024 * 1024):
+            offset = 0
+            while offset < len(chunk):
+                offset += os.write(temp_fd, chunk[offset:])
         try:
-            current_info = db.lstat()
-            if stat.S_ISLNK(current_info.st_mode) or not stat.S_ISREG(current_info.st_mode):
-                raise OSError(f"database path changed during open: {db}")
-            if (current_info.st_dev, current_info.st_ino) != (opened_info.st_dev, opened_info.st_ino):
-                raise OSError(f"database changed during open: {db}")
-        except BaseException:
-            conn.close()
-            raise
+            current = db.lstat()
+        except FileNotFoundError:
+            return None
+        if (_file_identity(os.fstat(source_fd)) != _file_identity(before)
+                or not stat.S_ISREG(current.st_mode)
+                or _file_identity(current) != _file_identity(before)
+                or _sidecars(db)):
+            return None
+        conn = _open_snapshot_connection(temp_path)
+        keep_temp = True
         return conn
-    # With no sidecar present the DB may still be updated concurrently in WAL
-    # mode. Copy a validated, stable snapshot and open only that private copy as
-    # immutable=1 so the live Runner DB is never treated as immutable.
-    for _attempt in range(3):
-        if _sidecars(db):
-            return _open_readonly_db(db)
-        temp_fd, raw_path = tempfile.mkstemp(prefix="omb-spot-db-", suffix=".sqlite3")
-        temp_path = Path(raw_path)
-        keep_temp = False
+    finally:
         try:
-            try:
-                fd = os.open(db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except FileNotFoundError:
-                return None
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise OSError(f"refusing symlink database: {db}") from exc
-                raise
-            try:
-                before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode):
-                    raise OSError(f"regular file required for database: {db}")
-                while chunk := os.read(fd, 1024 * 1024):
-                    offset = 0
-                    while offset < len(chunk):
-                        offset += os.write(temp_fd, chunk[offset:])
-                after = os.fstat(fd)
-            finally:
-                os.close(fd)
-            if _file_identity(before) != _file_identity(after):
-                continue
-            try:
-                current_info = db.lstat()
-            except FileNotFoundError:
-                return None
-            if (stat.S_ISLNK(current_info.st_mode) or not stat.S_ISREG(current_info.st_mode)
-                    or _file_identity(current_info) != _file_identity(before)):
-                continue
-            if _sidecars(db):
-                continue
             os.close(temp_fd)
-            temp_fd = None
-            conn = _open_snapshot_connection(temp_path)
-            keep_temp = True
-            return conn
         finally:
-            if temp_fd is not None:
-                os.close(temp_fd)
             if not keep_temp:
                 _unlink_quiet(temp_path)
-    raise OSError(f"database changed during snapshot: {db}")
+
+
+def _open_readonly_db(db):
+    for _attempt in range(3):
+        try:
+            fd = os.open(db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise OSError(f"refusing symlink database: {db}") from exc
+            raise
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise OSError(f"regular file required for database: {db}")
+            if _sidecars(db):
+                break
+            if conn := _copy_snapshot(db, fd, before):
+                return conn
+        finally:
+            os.close(fd)
+    else:
+        raise OSError(f"database changed during snapshot: {db}")
+    return _open_live_db(db, before)
 
 
 def _known_run(db, run_id):

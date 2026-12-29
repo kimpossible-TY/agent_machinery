@@ -247,6 +247,7 @@ class Worker:
         self.name = "omb-spot-" + self.token if self.spot else policy.standard
         self.instance_id = None if self.spot else policy.standard_id
         self.reused = self.retained = False
+        self.deleted = False
         self.host_key = None
         self.deadline = 0
         self._batch_deadline = None
@@ -459,6 +460,7 @@ class Worker:
             self._batch_deadline = None
             if self.spot and created_or_reused and not self.retained:
                 self.delete_spot()
+                self.deleted = True
 
     def delete_spot(self):
         if not self.spot or self.zone not in ZONES[:2] or self.name != "omb-spot-" + self.token:
