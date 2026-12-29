@@ -1,26 +1,20 @@
 """Hand off idle Spot VMs using the same local transaction as their cost receipt."""
-from contextlib import closing, contextmanager
-import fcntl
+from contextlib import closing
 import json
-import os
 import sqlite3
 import subprocess
 import time
 
 from . import gce
-from .policy import WARM_SECONDS, Policy, Unavailable, charge, open_ledger
-
-
-@contextmanager
-def _cleanup_lock(directory):
-    fd = os.open(directory / "spot-cleanup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+b") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        yield True
+from .policy import (
+    WARM_SECONDS,
+    Policy,
+    Unavailable,
+    charge,
+    file_lock,
+    open_ledger,
+    table_exists,
+)
 
 
 def park(ticket, worker):
@@ -51,6 +45,8 @@ def claim(policy, duration, ticket):
     if db is None:
         return None
     with closing(db):
+        if not table_exists(db, "idle"):
+            return None
         db.execute("BEGIN IMMEDIATE")
         now = int(time.time())
         row = db.execute(
@@ -81,10 +77,10 @@ def release_due(*, now: int | None = None):
         db = open_ledger(policy)
         if db is None:
             return {}
-        with closing(db), _cleanup_lock(policy.ledger.parent) as acquired:
+        with closing(db), file_lock(policy.ledger.parent / "spot-cleanup.lock") as acquired:
             if not acquired:
                 return {"spot_cleanup": {"status": "skipped_locked"}}
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle'").fetchone():
+            if not table_exists(db, "idle"):
                 return {}
             current = int(time.time()) if now is None else int(now)
             db.execute("BEGIN IMMEDIATE")

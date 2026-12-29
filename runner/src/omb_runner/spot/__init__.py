@@ -1,7 +1,6 @@
 """Opt-in Linux checks controlled by the local Runner."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -23,7 +22,9 @@ from .policy import (
     ApprovalRequired,
     Policy,
     Unavailable,
+    approval_fields,
     charge,
+    file_lock,
     preview_cost,
     quote,
     reserve,
@@ -33,14 +34,8 @@ from .policy import (
 @contextmanager
 def controller(directory):
     """Prevent simultaneous resume/drive calls from purchasing duplicate workers."""
-    fd = os.open(directory / "spot.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+b") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        yield True
+    with file_lock(directory / "spot.lock") as acquired:
+        yield acquired
 
 
 def bind(ctx, repo, mode, stage):
@@ -165,7 +160,9 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
             except gce.Lost:
                 attempt["state"] = "lost"
             elapsed = math.ceil(time.monotonic() - start)
-            if worker.started:
+            # Any b-zone check resets the shared Runner's idle shutdown timer,
+            # even when the VM was already running.
+            if not worker.spot:
                 elapsed += IDLE_SECONDS
             ticket.used += charge(policy.spot_rate if worker.spot else policy.standard_rate, elapsed)
             if len(completed) == len(commands):
@@ -214,19 +211,26 @@ def _batch(run, ctx, plan):
     }
     try:
         with reserve(policy, duration, urgent=options["mode"] == "urgent",
-                     approval=grant.get("token"), standard_only=grant.get("standard_only", False)) as ticket:
+                     approval=grant or None, standard_only=grant.get("standard_only", False)) as ticket:
             report.update(ticket.summary())
             _execute(plan, policy, ticket, data, duration, report, completed)
             report["batch_estimate_usd"] = ticket.used / USD
     except ApprovalRequired as exc:
         report.update(exc.quote.summary())
-        ctx["pending_spot"] = {"batch": batch}
+        pending = {"batch": batch, **approval_fields(exc.quote)}
+        if grant:
+            pending.update({key: grant[key] for key in ("completed", "attempts", "standard_only")
+                            if key in grant})
+        ctx["pending_spot"] = pending
         raise
     if len(completed) != len(commands):
-        ctx["pending_spot"] = {"batch": batch, "completed": completed,
-                               "attempts": report["attempts"], "standard_only": True}
+        refund = ticket.refund[0] if ticket.refund else 0
         fallback = quote(policy, _duration(len(commands) - len(completed), timeout),
-                         urgent=False, estimate=ticket.estimate + ticket.used, standard_only=True)
+                         urgent=False, estimate=ticket.estimate + ticket.used - refund, standard_only=True)
+        fallback.month = ticket.month
+        ctx["pending_spot"] = {"batch": batch, "completed": completed,
+                               "attempts": report["attempts"], "standard_only": True,
+                               **approval_fields(fallback)}
         report["fallback"] = fallback.summary()
         raise ApprovalRequired(
             f"Spot routes exhausted. Approve up to ${fallback.hold/USD:.4f} "

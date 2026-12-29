@@ -1,9 +1,7 @@
 """Command-line interface for omb-runner."""
 import argparse
 from contextlib import closing, nullcontext
-import fcntl
 import json
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -19,6 +17,7 @@ from .egm_semantic import prioritize
 from . import acceptance_coverage, semantic
 from . import lifecycle
 from .spot import pool as spot_pool
+from .spot.policy import file_lock as _spot_file_lock
 from . import state_machine as sm
 from . import store, work_items
 
@@ -335,36 +334,28 @@ def main(argv=None, *, now_fn=None) -> int:
                 return 0
             config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             lock_path = config.state_dir / "resume-due.lock"
-            if lock_path.is_symlink():
-                raise store.StoreError("refusing symlink resume-due lock")
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             skipped_locked = False
             should_sweep_spot = False
             results = []
             try:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    skipped_locked = True
-                else:
-                    with closing(store.connect(config.db_path)) as conn:
-                        has_spot_runs = conn.execute(
-                            "SELECT 1 FROM runs WHERE json_extract(context_json, '$.spot_checks') IS NOT NULL LIMIT 1"
-                        ).fetchone() is not None
-                        is_default_db = (
-                            not args.db
-                            and not args.state_dir
-                            and config.db_path.resolve() == RunnerConfig().db_path.resolve()
-                        )
-                        should_sweep_spot = is_default_db or has_spot_runs
-                        due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                        results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
-            finally:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(lock_fd)
+                with _spot_file_lock(lock_path) as acquired:
+                    if not acquired:
+                        skipped_locked = True
+                    else:
+                        with closing(store.connect(config.db_path)) as conn:
+                            has_spot_runs = conn.execute(
+                                "SELECT 1 FROM runs WHERE json_extract(context_json, '$.spot_checks') IS NOT NULL LIMIT 1"
+                            ).fetchone() is not None
+                            is_default_db = (
+                                not args.db
+                                and not args.state_dir
+                                and config.db_path.resolve() == RunnerConfig().db_path.resolve()
+                            )
+                            should_sweep_spot = is_default_db or has_spot_runs
+                            due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
+                            results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
+            except OSError as exc:
+                raise store.StoreError(str(exc)) from exc
             if skipped_locked:
                 _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
                 return 0

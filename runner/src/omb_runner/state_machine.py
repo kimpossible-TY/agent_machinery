@@ -23,6 +23,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import capacity, integrations, spot
+from .spot.policy import open_lock_file
 from .preflight import review_evidence_lines
 from .prompts import (
     FIX_RETRY_GUIDANCE,
@@ -3493,10 +3494,7 @@ HANDLERS = {
 
 def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
     lock_path = locks_dir / f"run-slot-{idx}.lock"
-    if lock_path.is_symlink():
-        raise OSError(f"refusing symlink run-slot lock: {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    return os.open(lock_path, flags, 0o600)
+    return open_lock_file(lock_path)
 
 
 @contextmanager

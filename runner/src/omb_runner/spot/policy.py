@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +19,26 @@ USD = 1_000_000
 IDLE_SECONDS = 45 * 60
 WARM_SECONDS = 10 * 60
 ZONES = ("asia-northeast3-c", "asia-northeast3-a", "asia-northeast3-b")
+INSTANCE_ID_RE = r"[0-9]{1,20}"
+ED25519_BLOB_RE = r"[a-zA-Z0-9+/]+=*"
+HOST_KEY_RE = rf"ssh-ed25519 {ED25519_BLOB_RE}"
+
+
+def valid_instance_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(INSTANCE_ID_RE, value) is not None
+
+
+def valid_ed25519_blob(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(ED25519_BLOB_RE, value) is not None
+
+
+def valid_host_key(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(HOST_KEY_RE, value) is not None
+
+
+def worker_lifetime(policy: Policy, duration: int) -> int:
+    """Single lifetime calculation shared by budget quotes and VM creation."""
+    return duration + (WARM_SECONDS if policy.reuse else 0)
 
 
 class Unavailable(RuntimeError):
@@ -81,8 +102,8 @@ class Policy:
             ("image", r"projects/[a-z][a-z0-9-]+/global/images/[a-z][a-z0-9-]{0,62}"),
             ("user", r"[a-z_][a-z0-9_-]{0,30}"),
             ("standard", r"[a-z][a-z0-9-]{0,62}"),
-            ("standard_id", r"[0-9]{1,20}"),
-            ("standard_key", r"ssh-ed25519 [a-zA-Z0-9+/]+=*"),
+            ("standard_id", INSTANCE_ID_RE),
+            ("standard_key", HOST_KEY_RE),
         ):
             value = getattr(policy, name)
             if not isinstance(value, str) or not re.fullmatch(pattern, value):
@@ -130,7 +151,7 @@ class Policy:
             raise Unavailable("dedicated ed25519 identity required")
         pubkey = lines[0].split()
         if (len(pubkey) < 2 or pubkey[0] != "ssh-ed25519"
-                or not re.fullmatch(r"[a-zA-Z0-9+/]+=*", pubkey[1])):
+                or not valid_ed25519_blob(pubkey[1])):
             raise Unavailable("dedicated ed25519 identity required")
         return pubkey[1]
 
@@ -159,6 +180,42 @@ def charge(rate: int, seconds: int) -> int:
 def _check_private_regular(info: os.stat_result, label: str) -> None:
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise Unavailable(f"private regular file required: {label}")
+
+
+def open_lock_file(path: Path) -> int:
+    """Open an existing or new private regular lock file without following links."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, f"refusing symlink lock file: {path.name}") from exc
+        raise
+    try:
+        opened = os.fstat(fd)
+        current = path.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
+                or opened.st_mode & 0o077
+                or not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid()
+                or current.st_mode & 0o077
+                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise OSError(f"private regular lock file required: {path.name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextmanager
+def file_lock(path: Path):
+    """Non-blocking flock shared by controller, cleanup and resume locks."""
+    fd = open_lock_file(path)
+    with os.fdopen(fd, "r+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def _check_ledger_ancestors(policy: Policy, *, create: bool) -> Path:
@@ -257,6 +314,27 @@ class Reservation:
         }
 
 
+LEDGER_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS charges (
+        month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
+        settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""",
+    """CREATE TABLE IF NOT EXISTS idle (
+        receipt INTEGER PRIMARY KEY, policy TEXT NOT NULL, parked INTEGER NOT NULL,
+        deadline INTEGER NOT NULL, data TEXT NOT NULL, draining INTEGER NOT NULL DEFAULT 0)""",
+)
+
+
+def initialize_ledger(db: sqlite3.Connection) -> None:
+    for statement in LEDGER_SCHEMA:
+        db.execute(statement)
+
+
+def table_exists(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
 def _budget(policy):
     month = datetime.now(UTC).strftime("%Y-%m")
     budget = _private_json(Path.home() / ".config/omb-runner/spot-budget.json")
@@ -268,13 +346,20 @@ def _budget(policy):
 
 
 def _booked(db, month):
+    if not table_exists(db, "charges"):
+        return 0
     return db.execute(
         "SELECT COALESCE(SUM(amount),0) FROM charges WHERE month=?", (month,)
     ).fetchone()[0]
 
 
+def approval_fields(ticket: Reservation) -> dict:
+    """Record the UTC month and $60 budget judgment an operator approved."""
+    return {"month": ticket.month, "over_budget": ticket.estimate + ticket.hold >= 60 * USD}
+
+
 def quote(policy, duration, *, urgent, estimate, approved=False, standard_only=False):
-    lifetime = duration + (WARM_SECONDS if policy.reuse else 0)
+    lifetime = worker_lifetime(policy, duration)
     spot = 0 if standard_only else 2 * charge(policy.spot_rate, lifetime)
     # b is shared. Its operator's idle timer, not this client, owns shutdown.
     standard = charge(policy.standard_rate, duration + IDLE_SECONDS)
@@ -298,22 +383,37 @@ def preview_cost(policy, duration, urgent):
 
 
 @contextmanager
-def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None = None,
+def reserve(policy: Policy, duration: int, *, urgent: bool, approval: dict | None = None,
             standard_only: bool = False):
     """Commit a hold before any VM call. Interrupted controllers leave their hold intact."""
     month, other = _budget(policy)
+    approval_token = None
+    if approval is not None:
+        if isinstance(approval, str):
+            approval = {"token": approval}
+        if not isinstance(approval, dict):
+            raise Unavailable("invalid Spot budget approval")
+        token = approval.get("token")
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise Unavailable("invalid Spot budget approval")
+        approval_token = token
     db = open_ledger(policy, create=True)
     with closing(db):
-        db.execute("""CREATE TABLE IF NOT EXISTS charges (
-            month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
-            settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""")
-        db.execute("""CREATE TABLE IF NOT EXISTS idle (
-            receipt INTEGER PRIMARY KEY, policy TEXT NOT NULL, parked INTEGER NOT NULL,
-            deadline INTEGER NOT NULL, data TEXT NOT NULL, draining INTEGER NOT NULL DEFAULT 0)""")
+        initialize_ledger(db)
         db.execute("BEGIN IMMEDIATE")
-        ticket = quote(policy, duration, urgent=urgent, estimate=other + _booked(db, month),
-                       approved=bool(approval), standard_only=standard_only)
+        estimate = other + _booked(db, month)
+        ticket = quote(policy, duration, urgent=urgent, estimate=estimate,
+                       approved=approval is not None, standard_only=standard_only)
         ticket.month = month
+        if approval is not None:
+            over_budget = ticket.estimate + ticket.hold >= 60 * USD
+            if (approval.get("month") != month
+                    or type(approval.get("over_budget")) is not bool
+                    or (over_budget and approval["over_budget"] is not True)):
+                approval_token = None
+                ticket = quote(policy, duration, urgent=urgent, estimate=estimate,
+                               approved=False, standard_only=standard_only)
+                ticket.month = month
         if ticket.needs_approval:
             raise ApprovalRequired(
                 f"Estimated month ${ticket.estimate/USD:.2f}. Approve up to "
@@ -321,7 +421,7 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
             )
         ticket.receipt = db.execute(
             "INSERT INTO charges(month,started,amount,approval) VALUES(?,?,?,?)",
-            (month, int(time.time()), ticket.hold, approval),
+            (month, int(time.time()), ticket.hold, approval_token),
         ).lastrowid
         db.commit()
         yield ticket

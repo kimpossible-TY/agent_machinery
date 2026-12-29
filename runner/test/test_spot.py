@@ -31,6 +31,9 @@ class Cloud:
         self.fail = {}
         self.lost = set()
         self.standard_id = "103"
+        self.ids = {}
+        self.status = {}
+        self.scheduling = {}
         self.stopped = True
         self.edit = None
 
@@ -51,9 +54,13 @@ class Cloud:
                 return reply({
                     "name": name, "zone": "zones/" + zone, "machineType": "machineTypes/e2-standard-8",
                     "labels": {"omb-attempt": name.removeprefix("omb-spot-")},
-                    "id": {C: "101", A: "102", B: self.standard_id}[zone],
-                    "status": "TERMINATED" if zone == B and self.stopped else "RUNNING",
-                    "scheduling": {"provisioningModel": "STANDARD" if zone == B else "SPOT"},
+                    "id": self.ids.get(zone, {C: "101", A: "102", B: self.standard_id}[zone]),
+                    "status": self.status.get(
+                        zone, "TERMINATED" if zone == B and self.stopped else "RUNNING"
+                    ),
+                    "scheduling": self.scheduling.get(
+                        zone, {"provisioningModel": "STANDARD" if zone == B else "SPOT"}
+                    ),
                     "networkInterfaces": [{"accessConfigs": [{"natIP": "192.0.2.1"}]}],
                 })
             if action == "get-guest-attributes":
@@ -127,6 +134,7 @@ class SpotTests(IsolatedRunnerTestCase):
         self.write("spot.json", self.settings)
         self.budget(15)
         self.cloud = Cloud()
+        self.real_call = gce._call
         self.enterContext(patch.object(gce, "_call", self.cloud))
         self.run_info = {"repo_root": str(self.repo), "current_sha": self.sha,
                          "run_id": "r1", "state": "VERIFYING", "authorized": True}
@@ -658,12 +666,7 @@ class SpotTests(IsolatedRunnerTestCase):
         big_hold = 36 * policy.USD
         cfg.ledger.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with closing(policy.open_ledger(cfg, create=True)) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS charges (
-                month TEXT NOT NULL, started INTEGER NOT NULL, amount INTEGER NOT NULL,
-                settled INTEGER NOT NULL DEFAULT 0, approval TEXT UNIQUE)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS idle (
-                receipt INTEGER PRIMARY KEY, policy TEXT NOT NULL, parked INTEGER NOT NULL,
-                deadline INTEGER NOT NULL, data TEXT NOT NULL, draining INTEGER NOT NULL DEFAULT 0)""")
+            policy.initialize_ledger(db)
             item = {
                 "token": "a" * 32, "id": "101", "zone": C,
                 "key": "ssh-ed25519 YWJj", "parked": now - 10,
@@ -956,3 +959,236 @@ class SpotTests(IsolatedRunnerTestCase):
         cfg.ledger.parent.symlink_to(outside_dir)
         with self.assertRaisesRegex(spot.Unavailable, "symlink"):
             policy.open_ledger(cfg, create=True)
+
+    def test_cleanup_refunds_only_after_delete_completes_or_instance_is_gone(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        self.cloud.status[C] = "STOPPING"
+        self.cloud.scheduling[C] = {
+            "provisioningModel": "SPOT", "instanceTerminationAction": "DELETE",
+        }
+        self.cloud.fail[C, "delete"] = "manual stop still pending"
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            before, = db.execute("SELECT amount FROM charges WHERE rowid=1").fetchone()
+        with patch("time.time", return_value=1601):
+            result = spot.pool.release_due()
+        self.assertEqual(result["spot_cleanup"]["failed"], [1])
+        self.assertIn((C, "delete"), self.cloud.actions)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 1)
+            after, = db.execute("SELECT amount FROM charges WHERE rowid=1").fetchone()
+        self.assertEqual(before, after)
+        self.cloud.fail.clear()
+        with patch("time.time", return_value=1602):
+            result = spot.pool.release_due()
+        self.assertEqual(result["spot_cleanup"]["released"], [1])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+
+    def test_stale_budget_approval_requires_a_fresh_decision(self):
+        self.budget(50)
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK)
+        self.assertFalse(self.ctx["pending_spot"]["over_budget"])
+        spot.approve(self.ctx)
+        with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+            db.execute(
+                "INSERT INTO charges(month,started,amount,settled) VALUES(?,?,?,1)",
+                (datetime.now(UTC).strftime("%Y-%m"), 1000, 11 * policy.USD),
+            )
+            db.commit()
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK)
+        self.assertTrue(self.ctx["pending_spot"]["over_budget"])
+        self.assertNotIn((B, "describe"), self.cloud.actions)
+        spot.approve(self.ctx)
+        result = self.batch(CHECK)
+        self.assertEqual(result[0]["zone"], B)
+        self.assertEqual(self.cloud.checks, [(B, CHECK)])
+
+    def test_approval_month_mismatch_cannot_authorize_new_reservation(self):
+        self.budget(50)
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK)
+        spot.approve(self.ctx)
+        self.ctx["spot_approval"]["month"] = "2000-01"
+        with self.assertRaises(spot.ApprovalRequired):
+            self.batch(CHECK)
+        self.assertNotIn((B, "describe"), self.cloud.actions)
+        spot.approve(self.ctx)
+        self.assertEqual(self.batch(CHECK)[0]["zone"], B)
+
+    def test_standard_fallback_accepts_omitted_provisioning_model_and_rejects_preemptible(self):
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.stopped = False
+        self.cloud.scheduling[B] = {}
+        self.assertEqual(self.batch(CHECK)[0]["zone"], B)
+        for scheduling in (
+            {"provisioningModel": "STANDARD", "preemptible": True},
+            {"preemptible": True},
+            {"provisioningModel": "SPOT"},
+        ):
+            with self.subTest(scheduling=scheduling):
+                self.cloud.actions.clear()
+                self.cloud.checks.clear()
+                self.cloud.scheduling[B] = scheduling
+                with self.assertRaisesRegex(spot.Unavailable, "identity"):
+                    self.batch(CHECK)
+                self.assertEqual(self.cloud.actions, [(C, "create"), (A, "create"), (B, "describe")])
+
+    def test_already_running_standard_worker_settles_extended_idle_time(self):
+        self.budget(15)
+        self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.fail[A, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        self.cloud.stopped = False
+        result = self.batch(CHECK)
+        self.assertEqual(result[0]["zone"], B)
+        self.assertNotIn((B, "start"), self.cloud.actions)
+        with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+            amount, = db.execute("SELECT amount FROM charges").fetchone()
+        self.assertGreaterEqual(
+            amount, policy.charge(self.settings["standard_rate"], policy.IDLE_SECONDS)
+        )
+
+    def test_host_bounds_both_ssh_output_streams_while_streaming(self):
+        script = (
+            "import os\n"
+            "chunk = b'x' * 65536\n"
+            "for _ in range(200):\n"
+            "    os.write(1, chunk)\n"
+            "    os.write(2, chunk)\n"
+        )
+        with patch.object(gce, "_call", self.real_call):
+            with self.assertRaisesRegex(spot.Unavailable, "oversized"):
+                gce._call([sys.executable, "-c", script], timeout=10)
+            proc = self.real_call(
+                [sys.executable, "-c", "import sys; d=sys.stdin.buffer.read(); print(len(d)); sys.stderr.write('e')"],
+                timeout=5, data=b"abc",
+            )
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"3\n", b"e"))
+
+    def test_empty_ledger_is_zero_cost_for_preview_and_claim(self):
+        cfg = self.enable_reuse()
+        cfg.ledger.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cfg.ledger.write_bytes(b"")
+        cfg.ledger.chmod(0o600)
+        preview = policy.preview_cost(cfg, 60, False)
+        self.assertEqual(preview.estimate, 15 * policy.USD)
+        self.assertEqual(cfg.ledger.stat().st_size, 0)
+        self.assertEqual(spot.pool.release_due(), {})
+        ticket = policy.Reservation((C, A), 1, 0, False, month=datetime.now(UTC).strftime("%Y-%m"))
+        self.assertIsNone(spot.pool.claim(cfg, 60, ticket))
+        with policy.reserve(cfg, 60, urgent=False) as reserved:
+            self.assertGreater(reserved.hold, 0)
+
+    def test_controller_cleanup_and_resume_locks_reject_unsafe_files(self):
+        decoy = self.home / "decoy"
+        decoy.write_text("untouched")
+        decoy.chmod(0o600)
+        run_dir = self.home / "run-dir"
+        run_dir.mkdir(mode=0o700)
+        (run_dir / "spot.lock").symlink_to(decoy)
+        with self.assertRaises(OSError):
+            with spot.controller(run_dir):
+                self.fail("acquired symlink controller lock")
+        self.assertEqual(decoy.read_text(), "untouched")
+        (run_dir / "spot.lock").unlink()
+        (run_dir / "spot.lock").write_text("")
+        (run_dir / "spot.lock").chmod(0o644)
+        with self.assertRaises(OSError):
+            with spot.controller(run_dir):
+                self.fail("acquired readable controller lock")
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        cleanup = cfg.ledger.parent / "spot-cleanup.lock"
+        cleanup.write_text("")
+        cleanup.chmod(0o600)
+        with patch("time.time", return_value=1601):
+            self.assertEqual(spot.pool.release_due()["spot_cleanup"]["released"], [1])
+        cleanup.chmod(0o644)
+        with patch("time.time", return_value=1602):
+            self.assertEqual(spot.pool.release_due()["spot_cleanup"]["status"], "unavailable")
+        cleanup.unlink()
+        cleanup.symlink_to(decoy)
+        self.assertEqual(spot.pool.release_due()["spot_cleanup"]["status"], "unavailable")
+        self.assertEqual(decoy.read_text(), "untouched")
+        state_dir = self.state / "resume-due-check"
+        state_dir.mkdir(parents=True, mode=0o700)
+        with closing(store.connect(state_dir / "runner.sqlite3")):
+            pass
+        resume_lock = state_dir / "resume-due.lock"
+        resume_lock.write_text("")
+        resume_lock.chmod(0o644)
+        rc, error = self.command("--state-dir", str(state_dir), "resume", "--due")
+        self.assertEqual(rc, 2)
+        self.assertEqual(error["status"], "error")
+
+    def test_instance_id_and_host_key_validation_are_shared(self):
+        self.cloud.ids[C] = "1" * 21
+        with self.assertRaisesRegex(spot.Unavailable, "identity"):
+            self.batch(CHECK)
+        self.assertFalse(self.cloud.checks)
+        cfg = self.enable_reuse()
+        with self.assertRaisesRegex(spot.Unavailable, "invalid idle"):
+            gce.Worker.restore(cfg, {
+                "zone": C, "token": "a" * 32, "id": "101",
+                "key": "ssh-ed25519 YWJj\n", "deadline": 1,
+            })
+        self.assertEqual(gce.Worker.restore(cfg, {
+            "zone": C, "token": "a" * 32, "id": "101",
+            "key": "ssh-ed25519 YWJj", "deadline": 1,
+        }).instance_id, "101")
+
+    def test_vm_lifetime_is_shared_by_budget_quote_and_creation(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK, timeout=10)
+        create = next(
+            r for r in self.cloud.requests if r[0] == "gcloud" and r[3] == "create"
+        )
+        duration = spot._duration(1, 10)
+        lifetime = policy.worker_lifetime(cfg, duration)
+        self.assertIn(f"--max-run-duration={lifetime}s", create)
+        quote = policy.quote(cfg, duration, urgent=False, estimate=0)
+        expected = (
+            2 * policy.charge(cfg.spot_rate, lifetime)
+            + policy.charge(cfg.standard_rate, duration + policy.IDLE_SECONDS)
+        )
+        self.assertEqual(quote.hold, expected)
+
+    def test_guest_rejects_unsafe_standard_runner_lock(self):
+        locks = self.home / "Developer/agent_machinery/runner/state/locks"
+        locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = locks / "run-slot-0.lock"
+        lock.write_text("")
+        lock.chmod(0o644)
+        data = snapshot.package(str(self.repo), self.sha)
+        payload = json.dumps({
+            "id": "lock-check", "command": "true", "timeout": 10, "env": {},
+            "standard": True,
+            "snapshot": __import__("hashlib").sha256(data).hexdigest(),
+        }).encode() + b"\n" + data
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", gce._guest_program()],
+            input=payload, capture_output=True, timeout=20,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"unsafe standard Runner lock", proc.stderr)
+
+    def test_run_slot_lock_rejects_group_readable_existing_file(self):
+        cfg = RunnerConfig(state_dir=self.state)
+        locks = self.state / "locks"
+        locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = locks / "run-slot-0.lock"
+        lock.write_text("")
+        lock.chmod(0o644)
+        with self.assertRaises(OSError):
+            with state_machine._acquire_run_slot_lock(cfg):
+                self.fail("acquired shared run-slot lock")

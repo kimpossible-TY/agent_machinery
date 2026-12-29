@@ -34,6 +34,7 @@
    인스턴스 숫자 ID와 SSH 호스트 공개 키를 고정합니다. 해당 사용자의
    `~/Developer/agent_machinery/runner/state/locks/run-slot-0.lock` 잠금을 인식하는 기존 유휴 종료 정책이 필요합니다.
    이미 켜져 있으면 그대로 사용하고, 정지 상태면 시작합니다. 이 경로는 공유 VM을 중지하거나 삭제하지 않습니다.
+   조회 응답에서 `provisioningModel`을 생략한 일반 VM은 허용하지만 `preemptible=true`이거나 Spot VM이면 거부합니다.
 5. 맥의 저장소 바깥에 아래 두 파일을 만듭니다. 각 파일은 본인 소유의 일반 파일이어야 하며
    `chmod 600`을 사용하세요. 예시 프로젝트·이미지·경로·VM·키·요금은 실제 운영 값으로 교체하세요.
 
@@ -121,6 +122,7 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
 3. 원격 검증은 별도 임시 홈과 작업 폴더에서 실행합니다. 호스트에서 전달할 수 있는 환경 변수는
    `OMB_DIFF_BASE`와 `PYTHONDONTWRITEBYTECODE`입니다. 로그는 명령당 최대 16 MiB입니다.
    맥에서 시도 ID, 소스와 로그의 해시, 종료 상태, 시간 초과 여부, 실행 후 커밋을 확인합니다.
+   호스트는 SSH의 표준 출력과 표준 오류를 받는 동안 같은 로그 상한으로 메모리 사용을 제한합니다.
    기존 `omb-common test-log` 판정을 유지합니다.
 4. 테스트 실패와 테스트 시간 초과는 기존 검증 실패로 기록합니다.
    인증 오류, 잘못된 호스트, 불확실한 SSH 단절, 불완전한 결과, 정리 실패는 `BLOCKED`로 끝납니다.
@@ -142,6 +144,9 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
 | $40 이상 | `credit_warning` 표시 |
 | 일반 VM까지 포함하면 $50 이상 | `normal`은 c·a만 시도하고 둘 다 소진되면 b 사용 승인 요청. `urgent`는 b까지 허용 |
 | 허용된 경로의 예약으로 $60 이상 | 새 유료 묶음을 시작하기 전에 `PAUSED_APPROVAL`과 종료 코드 11 반환. 이미 실행 중인 묶음은 계속 진행 |
+
+b 사용 승인은 요청 당시의 UTC 월과 그 달의 $60 기준 예산 판단에 묶입니다.
+승인 뒤 원장이 갱신되거나 월이 바뀌어 예산 판단이 달라지면 새 승인을 요청합니다.
 
 `--authorize`는 예산 초과 동의를 대신하지 않습니다. 다음 명령으로 `question`, `spot_report`의
 예약액·시도 내역을 확인하고 해당 묶음만 승인할 수 있습니다.

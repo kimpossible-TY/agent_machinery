@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import selectors
 import shlex
 import subprocess
 import tempfile
@@ -14,10 +16,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .policy import WARM_SECONDS, ZONES, Policy, Unavailable
+from .guest import MAX_LOG_BYTES
+from .policy import (
+    ZONES,
+    Policy,
+    Unavailable,
+    valid_ed25519_blob,
+    valid_host_key,
+    valid_instance_id,
+    worker_lifetime,
+)
 
 BOOT_SECONDS = 180
 TRANSFER_SECONDS = 120
+MAX_TRANSPORT_BYTES = MAX_LOG_BYTES + 65536  # shared log cap plus bounded header/stderr
 
 
 class Capacity(Unavailable):
@@ -35,13 +47,132 @@ class Result:
     log: bytes
 
 
+def _stop_process(proc) -> None:
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _call(argv, *, timeout, data=b""):
-    return subprocess.run(argv, input=data, capture_output=True, timeout=timeout)
+    """Run a command with bounded, streaming stdio on both output streams."""
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    )
+    stdout = bytearray()
+    stderr = bytearray()
+    deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+    timed_out = overflow = False
+    try:
+        stdin_fd = proc.stdin.fileno()
+        stdout_fd = proc.stdout.fileno()
+        stderr_fd = proc.stderr.fileno()
+        for fd in (stdin_fd, stdout_fd, stderr_fd):
+            os.set_blocking(fd, False)
+        selector.register(stdout_fd, selectors.EVENT_READ, "stdout")
+        selector.register(stderr_fd, selectors.EVENT_READ, "stderr")
+        written = 0
+        stdin_open = True
+        stdout_open = stderr_open = True
+        if not data:
+            proc.stdin.close()
+            stdin_open = False
+        else:
+            selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+        while stdin_open or stdout_open or stderr_open:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(timeout=remaining)
+            if not events:
+                continue
+            for key, _ in events:
+                kind = key.data
+                fd = key.fd
+                if kind == "stdin":
+                    try:
+                        chunk = data[written:written + 65536]
+                        if not chunk:
+                            selector.unregister(fd)
+                            proc.stdin.close()
+                            stdin_open = False
+                            continue
+                        written += os.write(fd, chunk)
+                        if written >= len(data):
+                            selector.unregister(fd)
+                            proc.stdin.close()
+                            stdin_open = False
+                    except BlockingIOError:
+                        pass
+                    except (BrokenPipeError, ConnectionResetError):
+                        selector.unregister(fd)
+                        proc.stdin.close()
+                        stdin_open = False
+                    continue
+                if (kind == "stdout" and not stdout_open) or (kind == "stderr" and not stderr_open):
+                    continue
+                limit_left = MAX_TRANSPORT_BYTES - len(stdout) - len(stderr)
+                if limit_left <= 0:
+                    overflow = True
+                    break
+                try:
+                    chunk = os.read(fd, min(65536, limit_left + 1))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(fd)
+                    if kind == "stdout":
+                        proc.stdout.close()
+                        stdout_open = False
+                    else:
+                        proc.stderr.close()
+                        stderr_open = False
+                    continue
+                if len(chunk) > limit_left:
+                    overflow = True
+                    break
+                (stdout if kind == "stdout" else stderr).extend(chunk)
+            if overflow:
+                break
+        if timed_out or overflow:
+            _stop_process(proc)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _stop_process(proc)
+            else:
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _stop_process(proc)
+    finally:
+        selector.close()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            _stop_process(proc)
+    if timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    if overflow:
+        raise Unavailable("oversized command output")
+    return subprocess.CompletedProcess(argv, proc.returncode, bytes(stdout), bytes(stderr))
 
 
 def _decode(output: bytes, request: dict) -> Result:
     header, separator, log = output.partition(b"\n")
-    if not separator or len(header) > 1024 or len(log) > 16 * 1024 * 1024:
+    if not separator or len(header) > 1024 or len(log) > MAX_LOG_BYTES:
         raise Unavailable("incomplete or oversized guest result")
     result = json.loads(header)
     if (not isinstance(result, dict) or result.get("id") != request["id"]
@@ -74,9 +205,11 @@ class Worker:
 
     @classmethod
     def restore(cls, policy, item):
-        if (item["zone"] not in ZONES[:2] or not re.fullmatch("[0-9a-f]{32}", item["token"])
-                or not re.fullmatch("[0-9]{1,20}", item["id"])
-                or not re.fullmatch("ssh-ed25519 [a-zA-Z0-9+/]+=*", item["key"])):
+        if (item.get("zone") not in ZONES[:2]
+                or not isinstance(item.get("token"), str)
+                or not re.fullmatch("[0-9a-f]{32}", item["token"])
+                or not valid_instance_id(item.get("id"))
+                or not valid_host_key(item.get("key"))):
             raise Unavailable("invalid idle Spot identity")
         worker = cls(policy, item["zone"])
         worker.token = item["token"]
@@ -118,15 +251,28 @@ class Worker:
 
     def _describe(self):
         vm = self._gcloud("describe")
-        if (not isinstance(vm, dict) or vm.get("name") != self.name
+        if not isinstance(vm, dict):
+            raise Unavailable("unexpected GCE instance identity or configuration")
+        scheduling = vm.get("scheduling", {})
+        if not isinstance(scheduling, dict):
+            raise Unavailable("unexpected GCE instance identity or configuration")
+        if self.spot:
+            scheduling_ok = scheduling.get("provisioningModel") == "SPOT"
+        else:
+            scheduling_ok = (
+                scheduling.get("provisioningModel") in (None, "STANDARD")
+                and scheduling.get("preemptible") in (None, False)
+            )
+        labels = vm.get("labels", {})
+        if (vm.get("name") != self.name
                 or str(vm.get("zone", "")).split("/")[-1] != self.zone
                 or str(vm.get("machineType", "")).split("/")[-1] != "e2-standard-8"
-                or not re.fullmatch(r"[0-9]+", str(vm.get("id", "")))
-                or (self.instance_id and str(vm["id"]) != self.instance_id)
-                or vm.get("scheduling", {}).get("provisioningModel") != ("SPOT" if self.spot else "STANDARD")
-                or (self.spot and vm.get("labels", {}).get("omb-attempt") != self.token)):
+                or not valid_instance_id(vm.get("id"))
+                or (self.instance_id and vm["id"] != self.instance_id)
+                or not scheduling_ok
+                or (self.spot and (not isinstance(labels, dict) or labels.get("omb-attempt") != self.token))):
             raise Unavailable("unexpected GCE instance identity or configuration")
-        self.instance_id = str(vm["id"])
+        self.instance_id = vm["id"]
         return vm
 
     def _create(self, directory: Path, duration: int):
@@ -145,7 +291,10 @@ class Worker:
         )
 
         if isinstance(created, list) and len(created) == 1 and created[0].get("id"):
-            self.instance_id = str(created[0]["id"])
+            instance_id = created[0]["id"]
+            if not valid_instance_id(instance_id):
+                raise Unavailable("unexpected GCE instance identity or configuration")
+            self.instance_id = instance_id
 
     def _host_key(self):
         if not self.spot:
@@ -154,9 +303,13 @@ class Worker:
             return self.host_key
         attributes = self._gcloud("get-guest-attributes", "--query-path=hostkeys/")
         for item in attributes:
-            if item.get("namespace") == "hostkeys" and item.get("key") == "ssh-ed25519":
-                value = item["value"].split()[0]
-                if not re.fullmatch(r"[a-zA-Z0-9+/]+=*", value):
+            if (isinstance(item, dict) and item.get("namespace") == "hostkeys"
+                    and item.get("key") == "ssh-ed25519"):
+                raw = item.get("value")
+                if not isinstance(raw, str) or not raw.split():
+                    raise Unavailable("invalid guest host key")
+                value = raw.split()[0]
+                if not valid_ed25519_blob(value):
                     raise Unavailable("invalid guest host key")
                 return "ssh-ed25519 " + value
         return None
@@ -208,7 +361,7 @@ class Worker:
             with tempfile.TemporaryDirectory(prefix="omb-gce-") as scratch:
                 directory = Path(scratch)
                 if self.spot and not self.reused:
-                    lifetime = duration + (WARM_SECONDS if self.policy.reuse else 0)
+                    lifetime = worker_lifetime(self.policy, duration)
                     self.deadline = int(time.time()) + lifetime
                     self._create(directory, lifetime)
                     created_or_reused = True
@@ -229,13 +382,16 @@ class Worker:
         if not self.spot or self.zone not in ZONES[:2] or self.name != "omb-spot-" + self.token:
             raise Unavailable("refusing to delete a non-Spot worker")
         try:
-            vm = self._describe()
-            deleting = (vm["status"] == "STOPPING" and
-                        vm["scheduling"].get("instanceTerminationAction") == "DELETE")
-            if not deleting:
-                self._gcloud("delete", timeout=120)
+            self._describe()
         except Lost:
-            pass  # GCE already removed our Spot VM during preemption.
+            return  # GCE already removed our Spot VM during preemption.
+        try:
+            # gcloud delete waits for the operation. Only a completed delete or
+            # a confirmed "not found" proves the VM and boot disk are gone;
+            # STOPPING with a DELETE termination action can also be a manual stop.
+            self._gcloud("delete", timeout=120)
+        except Lost:
+            pass  # Disappeared between describe and delete; confirmed gone.
 
     def check(self, command, snapshot, env, timeout, attempt_id):
         request = {"id": attempt_id, "command": command, "timeout": timeout, "env": env,

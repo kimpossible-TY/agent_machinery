@@ -5,6 +5,7 @@ import io
 import json
 import os
 import selectors
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,17 @@ def _slot(standard):
     if locks.is_symlink() or not locks.parent.is_dir() or locks.parent.is_symlink():
         raise ValueError("missing standard Runner state")
     locks.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(locks / "run-slot-0.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    lock_path = locks / "run-slot-0.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "r+b") as slot:
+        opened = os.fstat(slot.fileno())
+        current = os.lstat(lock_path)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
+                or opened.st_mode & 0o077
+                or not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid()
+                or current.st_mode & 0o077
+                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise ValueError("unsafe standard Runner lock")
         deadline = time.monotonic() + 45
         while True:
             try:
