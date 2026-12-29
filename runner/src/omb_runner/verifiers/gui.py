@@ -229,37 +229,54 @@ def _set_aside_previous_output(path: Path, attempt: int) -> Path | None:
     return target
 
 
+def _resolve_local_gui_evidence(ref: str, artifacts_dir: Path) -> tuple[Path | None, str | None]:
+    """Resolve a local evidence reference inside `artifacts_dir`.
+
+    Returns `(None, None)` for non-file references, `(None, reason)` for
+    malformed or escaping local references, and `(resolved, None)` otherwise.
+    """
+    if "://" in ref:
+        return None, None
+    try:
+        candidate = Path(ref)
+        if not candidate.is_absolute():
+            candidate = artifacts_dir / candidate
+        root = artifacts_dir.resolve()
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        return None, "invalid"
+    if not resolved.is_relative_to(root):
+        return None, "outside"
+    return resolved, None
+
+
 def _verify_fresh_gui_evidence_files(
     cases: list[dict],
     artifacts_dir: Path,
     before: dict[str, tuple],
 ) -> list[str]:
-    """Reject screenshot/log references that predate this verifier attempt."""
+    """Reject local evidence references that predate this verifier attempt."""
     errors: list[str] = []
-    artifacts_root = artifacts_dir.parent.resolve()
     for row in cases:
         if not isinstance(row, dict) or row.get("status") != "passed":
             continue
         cid = str(row.get("id") or "unknown")
-        for ref in row.get("evidence") or []:
+        ev_list = row.get("evidence")
+        if not isinstance(ev_list, list):
+            continue
+        for ref in ev_list:
             if not isinstance(ref, str) or not ref.strip():
                 continue
             ref_s = ref.strip()
-            low = ref_s.lower()
-            is_abs = ref_s.startswith("/")
-            is_img = low.endswith(_IMAGE_EXTS)
-            if not (is_abs or is_img):
+            path, _ = _resolve_local_gui_evidence(ref_s, artifacts_dir)
+            if path is None:
                 continue
-            candidate = Path(ref_s) if is_abs else (artifacts_dir / ref_s)
             try:
-                resolved = candidate.resolve()
-                if not resolved.is_relative_to(artifacts_root):
-                    continue
-                if not candidate.is_file():
+                if not path.is_file():
                     continue
             except OSError:
                 continue
-            if not _is_fresh_artifact(before, candidate):
+            if not _is_fresh_artifact(before, path):
                 errors.append(f"stale_gui_evidence_file:{cid}:{ref_s}")
     return errors
 
@@ -268,55 +285,74 @@ def capture_digest(rows, artifacts_dir):
     """Bind GUI screenshots and non-GUI evidence files to the verified results."""
     digest = hashlib.sha256()
     for row in rows:
-        if row.get("status") != "passed":
+        if not isinstance(row, dict) or row.get("status") != "passed":
             continue
         needs_image = row.get("mode") not in ("automated_test", "code_review", "document_review")
+        ev_list = row.get("evidence")
+        if not isinstance(ev_list, list):
+            return None
         found = False
-        for ref in row.get("evidence", []):
-            if not isinstance(ref, str) or "://" in ref:
+        for ref in ev_list:
+            if not isinstance(ref, str) or not ref.strip():
+                return None
+            ref_s = ref.strip()
+            if "://" in ref_s:
                 continue
-            ref = ref.strip()
-            path = (artifacts_dir / ref).resolve()
-            if needs_image and path.suffix.lower() not in _IMAGE_EXTS:
+            if needs_image and Path(ref_s).suffix.lower() not in _IMAGE_EXTS:
                 continue
-            if path.is_relative_to(artifacts_dir.resolve()) and (path.exists() or path.suffix.lower() in _IMAGE_EXTS):
-                if not path.is_file() or not path.stat().st_size:
+            path, rejection = _resolve_local_gui_evidence(ref_s, artifacts_dir)
+            if path is None:
+                if rejection is None:
+                    continue
+                return None
+            try:
+                if not path.is_file() or path.stat().st_size <= 0:
                     return None
                 digest.update(hashlib.sha256(path.read_bytes()).digest())
-                found = True
+            except (OSError, ValueError):
+                return None
+            found = True
         if not found:
             return None
     return digest.hexdigest()
 
 
 def _verify_gui_evidence_files(cases: list[dict], artifacts_dir: Path) -> list[str]:
-    """Ensure local screenshot/artifact references cited by passed cases actually exist and are non-empty."""
+    """Ensure local evidence references cited by passed cases exist, are readable, and stay contained."""
     errors: list[str] = []
     for row in cases:
         if not isinstance(row, dict) or row.get("status") != "passed":
             continue
         cid = str(row.get("id") or "unknown")
-        ev_list = row.get("evidence") or []
+        ev_list = row.get("evidence")
         if not isinstance(ev_list, list):
+            errors.append(f"invalid_gui_evidence_file:{cid}:evidence")
             continue
         for ref in ev_list:
             if not isinstance(ref, str) or not ref.strip():
+                errors.append(f"invalid_gui_evidence_file:{cid}:{ref!r}")
                 continue
             ref_s = ref.strip()
-            low = ref_s.lower()
-            is_abs = ref_s.startswith("/")
-            is_img = low.endswith(_IMAGE_EXTS)
-            if not (is_abs or is_img):
-                continue
-            candidate = Path(ref_s) if is_abs else (artifacts_dir / ref_s)
-            if not candidate.is_file():
-                errors.append(f"missing_gui_evidence_file:{cid}:{ref_s}")
-            else:
-                try:
-                    if candidate.stat().st_size <= 0:
-                        errors.append(f"empty_gui_evidence_file:{cid}:{ref_s}")
-                except OSError:
+            path, rejection = _resolve_local_gui_evidence(ref_s, artifacts_dir)
+            if path is None:
+                if rejection is None:
+                    continue
+                if rejection == "outside":
+                    errors.append(f"outside_gui_evidence_file:{cid}:{ref_s}")
+                else:
                     errors.append(f"unreadable_gui_evidence_file:{cid}:{ref_s}")
+                continue
+            try:
+                if not path.is_file():
+                    errors.append(f"missing_gui_evidence_file:{cid}:{ref_s}")
+                    continue
+                if path.stat().st_size <= 0:
+                    errors.append(f"empty_gui_evidence_file:{cid}:{ref_s}")
+                    continue
+                with path.open("rb") as stream:
+                    stream.read(1)
+            except (OSError, ValueError):
+                errors.append(f"unreadable_gui_evidence_file:{cid}:{ref_s}")
     return errors
 
 def _merge_acceptance_results(
