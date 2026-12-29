@@ -10,6 +10,7 @@ from unittest.mock import patch
 from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import cli, state_locks, store
+from omb_runner.config import RunnerConfig
 
 RUNNER = Path(__file__).resolve().parents[1] / "bin/omb-runner"
 PROC_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
@@ -25,9 +26,13 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         self.state = self.root / 'state'
         self.db = self.state / 'runner.sqlite3'
         self.item = 'reader-studio'
+        repo_lock = self.repo_admission_lock()
+        self.assertEqual(repo_lock, RunnerConfig.state_dir / "locks" / "admission.lock")
+        self.repo_lock_before = repo_lock.read_bytes() if repo_lock.is_file() else None
         self.cli('register', '--id', self.item, '--project', 'Lagrangian', '--title', 'Reader Studio',
                  '--acceptance', 'Current candidate passes review and GUI', '--candidate-sha', A,
                  '--require-role', 'code', '--require-role', 'gui')
+        self.assert_repo_admission_lock_unchanged()
 
     def cli(self, *args):
         raw = subprocess.check_output([RUNNER, '--state-dir', str(self.state), '--db', str(self.db),
@@ -52,7 +57,15 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
                 for path in self.state.glob(self.db.name + "*") if path.is_file()}
 
     def repo_admission_lock(self):
-        return RUNNER.parent / "state/locks/admission.lock"
+        return RUNNER.parents[1] / "state/locks/admission.lock"
+
+    def assert_repo_admission_lock_unchanged(self):
+        lock = self.repo_admission_lock()
+        if self.repo_lock_before is None:
+            self.assertFalse(lock.exists(), f"unexpected repository admission lock: {lock}")
+        else:
+            self.assertTrue(lock.is_file(), f"repository admission lock removed: {lock}")
+            self.assertEqual(lock.read_bytes(), self.repo_lock_before)
 
     def run_for(self, run, sha):
         with closing(store.connect(self.db)) as conn:
@@ -121,7 +134,7 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         lock = self.state / "locks" / "admission.lock"
         self.assertTrue(lock.is_file())
         self.assertFalse(lock.is_symlink())
-        self.assertFalse(self.repo_admission_lock().exists())
+        self.assert_repo_admission_lock_unchanged()
 
         boot_id_file = self.root / "boot_id"
         boot_id_file.write_bytes(b"fixture-boot-id\n")
@@ -141,7 +154,7 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         self.assertEqual(lock.read_bytes(), marker)
         self.assertEqual(self.db_snapshot(), db_before)
         self.assertEqual([item["work_item_id"] for item in self.cli("list")["items"]], [self.item])
-        self.assertFalse(self.repo_admission_lock().exists())
+        self.assert_repo_admission_lock_unchanged()
 
         if PROC_BOOT_ID.is_file():
             real_boot_id = PROC_BOOT_ID.read_bytes()
@@ -159,13 +172,14 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
             self.assertEqual(lock.read_bytes(), real_boot_id)
             self.assertEqual(self.db_snapshot(), db_before)
             self.assertEqual([item["work_item_id"] for item in self.cli("list")["items"]], [self.item])
-            self.assertFalse(self.repo_admission_lock().exists())
+            self.assert_repo_admission_lock_unchanged()
+        self.assert_repo_admission_lock_unchanged()
 
     def test_temp_admission_lock_allows_unavailable_or_nonmatching_boot(self):
         lock = self.state / "locks" / "admission.lock"
         self.assertTrue(lock.is_file())
         self.assertFalse(lock.is_symlink())
-        self.assertFalse(self.repo_admission_lock().exists())
+        self.assert_repo_admission_lock_unchanged()
 
         boot_id_file = self.root / "boot_id"
         boot_id_file.write_bytes(b"current-boot\n")
@@ -197,7 +211,7 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         self.assertEqual(
             {item["work_item_id"] for item in self.cli("list")["items"]},
             {self.item, "allowed-nonmatching", "allowed-unavailable"})
-        self.assertFalse(self.repo_admission_lock().exists())
+        self.assert_repo_admission_lock_unchanged()
 
     def test_attach_old_writer_replays_exact_candidate_once(self):
         with closing(store.connect(self.db)) as conn:
