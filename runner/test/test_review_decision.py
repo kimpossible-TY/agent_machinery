@@ -110,7 +110,7 @@ class ReviewDecision(unittest.TestCase):
         recur = (row("1", "x"), row("2", "", "x"), row("3", "x"), row("4", "", "x"), row("5", "x"))
         stalled_tails = [
             replace(c, head="d", complete=False),
-            replace(a, verified_closed=frozenset({"z"})),
+            replace(a, repair_id="z"),
             replace(c, head="d", repair_id="b"),
             row("d", "12"),
             row("d", "1234", "4"),
@@ -118,7 +118,7 @@ class ReviewDecision(unittest.TestCase):
         ]
         recur_tails = [
             row("6", "x", complete=False),
-            row("1", "x", "z"),
+            replace(row("1", "x"), repair_id="z"),
             replace(row("6", "x"), repair_id="2"),
             row("6", ""),
             row("6", "x", "x"),
@@ -134,6 +134,15 @@ class ReviewDecision(unittest.TestCase):
                 h = progress((*recur, tail))
                 self.assertEqual(h, Progress.UNKNOWN)
                 self.assertEqual(proposal(FIX, history=h), Action.VERIFY)
+        # A strict monotonic supplement to an earlier candidate (extra
+        # closure z) is normalized back to that candidate, so it matches
+        # the direct form where z was present from the start.
+        a_z = replace(a, verified_closed=frozenset({"z"}))
+        self.assertEqual(progress((a_z, b, c)), Progress.STALLED)
+        self.assertEqual(progress((a, b, c, a_z)), Progress.STALLED)
+        r1_z = row("1", "x", "z")
+        self.assertEqual(progress((r1_z, *recur[1:])), Progress.RECURRENT)
+        self.assertEqual(progress((*recur, r1_z)), Progress.RECURRENT)
 
     def test_progress_resets_stall_on_base_change_or_resolution_and_recurrent_when_all_closed(self):
         a, b, c = row("a", "123"), row("b", "123"), row("c", "1234")
@@ -286,8 +295,13 @@ class ReviewDecision(unittest.TestCase):
         refreshed = replace(gap, base="new")
         history = (opened, gap, refreshed, partial)
         self.assertEqual(progress(history), Progress.UNKNOWN)
+        # A monotonic supplement bound to the refreshed candidate is valid
+        # for that candidate only; it cannot cure the original candidate's
+        # outstanding B.  The original candidate's own full closure can.
+        refreshed_full = replace(full, base="new")
+        self.assertEqual(progress((*history, refreshed_full)), Progress.UNKNOWN)
+        self.assertEqual(progress((*history, refreshed_full, full)), Progress.ACTIVE)
         for invalid in (
-            replace(full, base="new"),
             replace(full, repair_id="other"),
             row("h2", "B", "A"),
             replace(full, complete=False),
@@ -344,3 +358,68 @@ class ReviewDecision(unittest.TestCase):
         unseen_recur = (row("0", "a"), row("1", "a", "x"), row("2", "ax"), row("3", "a", "x"), row("4", "ax"))
         self.assertEqual(progress(unseen_recur), Progress.RECURRENT)
         self.assertEqual(proposal(FIX, history=progress(unseen_recur)), Action.REPLAN)
+
+    def test_monotonic_supplement_after_release_matches_direct_delivery(self):
+        # Supplier-order / delivery-order law: for one candidate (same
+        # base/head/repair/open, complete, closures disjoint from open),
+        # delivering verified_closed in a strict monotonic chain -- even
+        # after an intermediate delivery already released the hold, after
+        # a later head, or after a base refresh -- must match sending the
+        # final set directly, at the candidate's original position.
+        direct = (row("h1", "A"), row("h2", "", "AX"))
+        nxt = row("h3", "", "AX")
+        nxt_b2 = replace(nxt, base="b2")
+        direct_next = (*direct, nxt)
+        direct_refresh = (*direct, nxt_b2)
+        recurrent_direct = (row("1", "", "X"), row("2", "X"), row("3", "", "X"), row("4", "X"))
+        cases = [
+            # First A releases the hold; A+X afterwards (supplement order).
+            (direct, (row("h1", "A"), row("h2", "", "A"), row("h2", "", "AX"))),
+            # Chain through the releasing step, not just released-then-final.
+            (direct, (row("h1", "A"), row("h2", ""), row("h2", "", "A"), row("h2", "", "AX"))),
+            # Final supplement delivered after the next candidate / at the end.
+            (direct_next, (row("h1", "A"), row("h2", "", "A"), nxt, row("h2", "", "AX"))),
+            (direct_next, (row("h1", "A"), row("h2", "", "A"), row("h2", "", "AX"), nxt)),
+            # Base-refresh candidate intervenes before the supplement.
+            (direct_refresh, (row("h1", "A"), row("h2", "", "A"), nxt_b2, row("h2", "", "AX"))),
+            # Exact retransmission of already-accepted rows stays idempotent.
+            (direct, (row("h1", "A"), row("h2", "", "A"), row("h2", "", "AX"), row("h2", "", "A"), row("h2", "", "AX"))),
+            # Late extra closure on the first candidate: recurrence still
+            # counted at the original position.
+            (
+                recurrent_direct,
+                (row("1", ""), row("2", "X"), row("3", "", "X"), row("4", "X"), row("1", "", "X")),
+            ),
+        ]
+        for direct_form, variant in cases:
+            with self.subTest(variant=variant):
+                expected = progress(direct_form)
+                self.assertIsNot(expected, Progress.UNKNOWN)
+                self.assertEqual(progress(variant), expected)
+                for evidence in (GOOD, FIX):
+                    self.assertEqual(
+                        proposal(evidence, Budget(0, 0) if evidence is GOOD else Budget(1, 1), history=progress(variant)),
+                        proposal(evidence, Budget(0, 0) if evidence is GOOD else Budget(1, 1), history=expected),
+                    )
+        self.assertEqual(progress(cases[-1][1]), Progress.RECURRENT)
+        self.assertEqual(proposal(FIX, history=progress(cases[-1][1])), Action.REPLAN)
+        self.assertEqual(
+            proposal(GOOD, Budget(0, 0), history=progress(cases[2][1])), Action.RECHECK_PUBLICATION
+        )
+        # Negative controls stay UNKNOWN/VERIFY: unobserved regression,
+        # unaccepted subset after the full set, changed open/repair,
+        # incomplete report, wrong-candidate attribution, other gap unfilled.
+        for invalid in (
+            (row("h1", "AB"), row("h2", "", "A"), row("h2", ""), row("h2", "", "AB")),
+            (row("h1", "AB"), row("h2", "", "AB"), row("h2", "", "A")),
+            (row("h1", "AB"), row("h2", "", "A"), row("h2", "C", "AB")),
+            (row("h1", "AB"), row("h2", "", "A"), replace(row("h2", "", "AB"), repair_id="other")),
+            (row("h1", "AB"), row("h2", "", "A"), row("h2", "", "AB", complete=False)),
+            (row("h1", "AB"), row("h2", ""), row("h3", "", "AB")),
+            (row("h1", "AB"), row("h2", "B"), row("h3", "", "B")),
+            (row("h1", "AB"), row("h2", "", "Z"), row("h2", "", "AB")),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(progress(invalid), Progress.UNKNOWN)
+                self.assertEqual(proposal(GOOD, Budget(0, 0), history=progress(invalid)), Action.VERIFY)
+                self.assertEqual(proposal(FIX, history=progress(invalid)), Action.VERIFY)
