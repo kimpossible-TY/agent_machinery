@@ -30,14 +30,17 @@ _PATTERNS = {
     "digest": re.compile(r"^[0-9a-f]{64}$"),
     "obligation": re.compile(r"^obl_[0-9a-f]{64}$"),
 }
-_TOKEN = re.compile(r"(?:gh[pousr]_|github_pat_|glpat-|sk-|pk_(?:live|test)_|xox[baprs]-|"
-                    r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.)",
+_TOKEN = re.compile(r"(?:gh[pousr]_|github_pat_|glpat-|"
+                    r"(?<![A-Za-z0-9])sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}|"
+                    r"pk_(?:live|test)_|xox[baprs]-|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|"
+                    r"AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.)",
                     re.IGNORECASE)
 _BREAKING = frozenset({
     "incomplete_round", "unverified_predecessor", "missing_predecessor_link",
     "sequence_gap", "missing_initial_rounds", "policy_changed", "spec_changed",
-    "contradictory_pass", "rereported_overrides_closure", "same_candidate_closure",
-    "closure_blocked_by_context_change", "closure_blocked_by_incomplete_round"})
+    "candidate_context_conflict", "contradictory_pass", "rereported_overrides_closure",
+    "same_candidate_closure", "closure_blocked_by_context_change",
+    "closure_blocked_by_incomplete_round"})
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS obligations (obligation_id TEXT PRIMARY KEY, repo TEXT NOT NULL,
   pr INTEGER NOT NULL CHECK(pr > 0), cause_id TEXT NOT NULL, UNIQUE(repo, pr, cause_id));
@@ -584,33 +587,63 @@ class _State:
     observation_count: int = 0
 
 
+def _candidate_key(rnd: Round) -> tuple[str, str, str, str, str, str | None]:
+    """Precise candidate identity for proof binding and supplement ordering."""
+    return (rnd.base_sha, rnd.head_sha, rnd.candidate_sha,
+            rnd.policy_id, rnd.spec_id, rnd.repair_id)
+
+
 def _project(rounds: tuple[Round, ...], payloads: dict[str, str]):
-    """Pure sequential projection: stored rounds -> views, states, closures."""
-    states: dict[str, _State] = {}
-    views, closures_out = [], []
-    candidate_closed: dict[tuple[str, str], set[str]] = {}
-    prev: Round | None = None
+    """Pure projection: stored rounds -> views, states, closures.
+
+    Rounds are projected in authoritative candidate order: first occurrence of
+    each ``_candidate_key``. Later rounds for an earlier candidate supplement
+    it and are applied at that candidate's original position before subsequent
+    candidates are reprojected. Recorded lineage gaps stay attached to the
+    recorded round chain. Each candidate keeps its own proof cache, and the
+    live closed set prunes every cache after recurrence.
+    """
+    grouped: dict[tuple, list[Round]] = {}
     for rnd in rounds:
+        grouped.setdefault(_candidate_key(rnd), []).append(rnd)
+    ordered = tuple(rnd for group in grouped.values() for rnd in group)
+    lineage: dict[str, set[str]] = {}
+    for index, rnd in enumerate(rounds):
         gaps: set[str] = set()
         if not rnd.complete:
             gaps.add("incomplete_round")
         gaps.update(f"incomplete_reason:{r}" for r in rnd.incomplete_reasons)
-        if prev is None:
+        if index == 0:
             if rnd.round_seq > 1:
                 gaps.add("missing_initial_rounds")
             if rnd.previous_round_id is not None:
                 gaps.add("unverified_predecessor")
         else:
-            if rnd.round_seq > prev.round_seq + 1:
+            recorded_prev = rounds[index - 1]
+            if rnd.round_seq > recorded_prev.round_seq + 1:
                 gaps.add("sequence_gap")
             if rnd.previous_round_id is None:
                 gaps.add("missing_predecessor_link")
-            elif rnd.previous_round_id != prev.round_id:
+            elif rnd.previous_round_id != recorded_prev.round_id:
                 gaps.add("unverified_predecessor")
+        lineage[rnd.round_id] = gaps
+    states: dict[str, _State] = {}
+    views, closures_out = [], []
+    candidate_closed: dict[tuple, set[str]] = {}
+    candidate_by_head: dict[tuple[str, str], tuple] = {}
+    prev: Round | None = None
+    for rnd in ordered:
+        key = _candidate_key(rnd)
+        gaps: set[str] = set(lineage[rnd.round_id])
+        if prev is not None:
             gaps.update(g for fld, g in (("policy_id", "policy_changed"),
                                          ("spec_id", "spec_changed"),
                                          ("base_sha", "base_changed"))
                         if getattr(rnd, fld) != getattr(prev, fld))
+        head_key = (rnd.base_sha, rnd.head_sha)
+        first_key = candidate_by_head.setdefault(head_key, key)
+        if first_key != key:
+            gaps.add("candidate_context_conflict")
         blocking = {_obl(rnd, o.cause_id) for o in rnd.observations
                     if o.severity in BLOCKING_SEVERITIES}
         if rnd.verdict is RoundVerdict.PASS and blocking:
@@ -643,7 +676,7 @@ def _project(rounds: tuple[Round, ...], payloads: dict[str, str]):
                                             clo.ref, clo.evidence_digest,
                                             clo.related_prior_obligation_id,
                                             reason is None, reason))
-        candidate_closed.setdefault((rnd.base_sha, rnd.head_sha), set()).update(closed_now)
+        candidate_closed.setdefault(key, set()).update(closed_now)
         reopened, uncertain = set(), set()
         targets = {c.obligation_id for c in rnd.closures}
         ctx_now = (rnd.base_sha, rnd.candidate_sha, rnd.policy_id, rnd.spec_id)
@@ -673,7 +706,7 @@ def _project(rounds: tuple[Round, ...], payloads: dict[str, str]):
             rnd.scope, rnd.base_sha, rnd.head_sha, rnd.candidate_sha, rnd.policy_id,
             rnd.spec_id, rnd.verdict, rnd.complete, rnd.repair_id, rnd.previous_round_id,
             payloads[rnd.round_id], frozenset(blocking),
-            frozenset(candidate_closed[(rnd.base_sha, rnd.head_sha)]),
+            frozenset(candidate_closed[key]),
             frozenset(uncertain), frozenset(reopened), tuple(sorted(gaps))))
         prev = rnd
     return tuple(views), states, tuple(closures_out)
@@ -784,7 +817,7 @@ def record_round(conn: sqlite3.Connection, rnd: Round) -> RoundView:
                         [(data.round_id, c.obligation_id, c.attempt_id, c.ref,
                           c.evidence_digest, c.related_prior_obligation_id)
                          for c in data.closures])
-        return views[-1]
+        return next(v for v in views if v.round_id == data.round_id)
 
 
 def get_scope_state(conn: sqlite3.Connection, *, repo: str, pr: int, scope: str) -> ScopeState:

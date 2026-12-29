@@ -795,6 +795,301 @@ class LedgerTests(unittest.TestCase):
             self.assertFalse(row.open_ids & row.verified_closed)
         self.assertIs(rd.progress(rows), rd.Progress.ACTIVE)
 
+    def test_late_supplement_reprojects_subsequent_candidate_and_reopen(self):
+        oa = make_obligation_id(REPO, PR, CA)
+        record_round(self.conn, rnd(observations=(obs(CA),)))
+        snap2 = record_round(self.conn, rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1"))
+        self.assertEqual(snap2.uncertain_ids, {oa})
+        self.assertEqual(snap2.verified_closed_ids, frozenset())
+        record_round(self.conn, rnd(
+            "r3", 3, head=H3, cand=C3, prev="r2",
+            observations=(obs(CA, attempt=30, tag="recurrence"),)))
+        late = rnd(
+            "r4", 4, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r3",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r4", attempt=40),))
+        snap4 = record_round(self.conn, late)
+        self.assertEqual(snap4.verified_closed_ids, {oa})
+        state = self.state()
+        self.assertEqual(state.latest_round_id, "r3")
+        latest = state.rounds[-1]
+        self.assertEqual((latest.round_id, latest.round_seq), ("r3", 3))
+        self.assertEqual(latest.confirmed_open_ids, {oa})
+        self.assertEqual(latest.verified_closed_ids, frozenset())
+        self.assertEqual(latest.reopened_ids, {oa})
+        self.assertEqual(latest.tracking_gaps, ())
+        self.assertTrue(latest.decision_complete)
+        self.assertEqual([o.cause_id for o in state.confirmed_open], [CA])
+        self.assertEqual(state.confirmed_open[0].reopen_count, 1)
+        self.assertEqual([o.cause_id for o in state.reopened], [CA])
+        self.assertEqual(state.verified_closed, ())
+        self.assertEqual([(c.round_id, c.credited) for c in state.closures], [("r4", True)])
+        replay = record_round(self.conn, late)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.payload_sha256, snap4.payload_sha256)
+        self.assertTrue(record_round(self.conn, rnd(observations=(obs(CA),))).replayed)
+        after = self.state()
+        self.assertEqual(after.latest_round_id, "r3")
+        self.assertEqual(after.confirmed_open[0].reopen_count, 1)
+        record_round(self.conn, rnd(
+            "r5", 5, head=H4, cand=C4, verdict=RoundVerdict.PASS, prev="r4",
+            closures=(clo(CA, head=H4, cand=C4, round_id="r5", attempt=50),)))
+        snap6 = record_round(self.conn, rnd(
+            "r6", 6, head=_h("head-5"), cand=_h("cand-5"), prev="r5",
+            observations=(obs(CA, attempt=60, tag="second-recurrence"),)))
+        self.assertEqual(snap6.reopened_ids, {oa})
+        state = self.state()
+        self.assertEqual(state.confirmed_open[0].reopen_count, 2)
+        rows = tuple(rd.Round(**kw) for kw in state.decision_rounds())
+        self.assertIs(rd.progress(rows), rd.Progress.RECURRENT)
+        for view in state.rounds:
+            kw = view.as_round_kwargs()
+            self.assertFalse(kw["open_ids"] & kw["verified_closed"])
+
+    def test_late_supplement_multiple_ids_preserves_missing_and_other_obligations(self):
+        oa, ob = make_obligation_id(REPO, PR, CA), make_obligation_id(REPO, PR, CB)
+        record_round(self.conn, rnd(observations=(
+            obs(CA, attempt=10), obs(CB, attempt=11, ref="synth.2", tag="b1"))))
+        snap2 = record_round(self.conn, rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1"))
+        self.assertEqual(snap2.confirmed_open_ids, frozenset())
+        self.assertEqual(snap2.verified_closed_ids, frozenset())
+        self.assertEqual(snap2.uncertain_ids, {oa, ob})
+        self.assertIn("unexplained_disappearance", snap2.tracking_gaps)
+        state2 = self.state()
+        self.assertEqual(state2.confirmed_open, ())
+        self.assertEqual(state2.verified_closed, ())
+        self.assertEqual({o.cause_id for o in state2.uncertain}, {CA, CB})
+        record_round(self.conn, rnd(
+            "r3", 3, head=H3, cand=C3, prev="r2",
+            observations=(obs(CA, attempt=30, tag="recurrence"),)))
+        late_a = rnd(
+            "r4", 4, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r3",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r4", attempt=40),))
+        snap4 = record_round(self.conn, late_a)
+        self.assertEqual(snap4.verified_closed_ids, {oa})
+        self.assertEqual(snap4.uncertain_ids, {ob})
+        state4 = self.state()
+        self.assertEqual([o.cause_id for o in state4.confirmed_open], [CA])
+        self.assertEqual(state4.confirmed_open[0].reopen_count, 1)
+        self.assertEqual([o.cause_id for o in state4.uncertain], [CB])
+        self.assertEqual(state4.verified_closed, ())
+        late_b = rnd(
+            "r5", 5, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r4",
+            closures=(clo(CB, head=H2, cand=C2, round_id="r5", attempt=51,
+                          ref="synth.fix.2", tag="evidence-b"),))
+        snap5 = record_round(self.conn, late_b)
+        self.assertEqual(snap5.verified_closed_ids, {oa, ob})
+        state5 = self.state()
+        self.assertEqual([o.cause_id for o in state5.confirmed_open], [CA])
+        self.assertEqual(state5.confirmed_open[0].reopen_count, 1)
+        self.assertEqual([o.cause_id for o in state5.verified_closed], [CB])
+        self.assertEqual(state5.uncertain, ())
+        duplicate = rnd(
+            "r6", 6, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r5",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r6", attempt=40),))
+        snap6 = record_round(self.conn, duplicate)
+        self.assertEqual(snap6.verified_closed_ids, {oa, ob})
+        state6 = self.state()
+        self.assertEqual([o.cause_id for o in state6.confirmed_open], [CA])
+        self.assertEqual(state6.confirmed_open[0].reopen_count, 1)
+        self.assertEqual([o.cause_id for o in state6.verified_closed], [CB])
+        self.assertEqual(
+            [(c.round_id, c.credited, c.rejection_reason) for c in state6.closures],
+            [("r4", True, None), ("r5", True, None), ("r6", False, "already_closed")])
+        self.assertTrue(record_round(self.conn, duplicate).replayed)
+        self.assertEqual(self.state().confirmed_open[0].reopen_count, 1)
+
+    def test_candidate_proof_binds_full_context_and_flags_context_conflicts(self):
+        oa = make_obligation_id(REPO, PR, CA)
+        variants = (
+            ("cand", dict(cand=C3)),
+            ("policy", dict(policy=PA2)),
+            ("spec", dict(spec=SA2)),
+            ("repair", dict(repair="repair-2")),
+        )
+        for name, override in variants:
+            with self.subTest(conflict=name):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    ensure_schema(conn)
+                    record_round(conn, rnd(observations=(obs(CA),)))
+                    closed = record_round(conn, rnd(
+                        "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+                        closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),)))
+                    self.assertEqual(closed.verified_closed_ids, {oa})
+                    snap3 = record_round(conn, rnd(
+                        "r3", 3, head=H2, verdict=RoundVerdict.PASS, prev="r2", **override))
+                    self.assertEqual(snap3.verified_closed_ids, frozenset())
+                    self.assertEqual(snap3.confirmed_open_ids, frozenset())
+                    self.assertIn("candidate_context_conflict", snap3.tracking_gaps)
+                    self.assertFalse(snap3.decision_complete)
+                    state = get_scope_state(conn, repo=REPO, pr=PR, scope=SCOPE)
+                    self.assertEqual(state.rounds[-1].verified_closed_ids, frozenset())
+                    self.assertIn("candidate_context_conflict", state.latest_round_gaps)
+                    self.assertEqual(
+                        [(c.round_id, c.credited) for c in state.closures], [("r2", True)])
+                    rows = tuple(rd.Round(**kw) for kw in state.decision_rounds())
+                    self.assertIsNot(rd.progress(rows), rd.Progress.ACTIVE)
+                    for view in state.rounds:
+                        kw = view.as_round_kwargs()
+                        self.assertFalse(kw["open_ids"] & kw["verified_closed"])
+                finally:
+                    conn.close()
+
+    def test_late_ordering_matrix_matches_decision(self):
+        oa = make_obligation_id(REPO, PR, CA)
+        H5, C5 = _h("head-5"), _h("cand-5")
+        ideal = (
+            rd.Round(B1, H1, frozenset({oa})),
+            rd.Round(B1, H2, frozenset(), frozenset({oa})),
+            rd.Round(B1, H3, frozenset({oa})),
+            rd.Round(B1, H4, frozenset(), frozenset({oa})),
+            rd.Round(B1, H5, frozenset({oa})),
+        )
+        self.assertIs(rd.progress(ideal), rd.Progress.RECURRENT)
+        for late_h2 in (False, True):
+            for late_h4 in (False, True):
+                with self.subTest(late_h2=late_h2, late_h4=late_h4):
+                    conn = sqlite3.connect(":memory:")
+                    try:
+                        ensure_schema(conn)
+                        heads = ((H1, C1), (H2, C2), (H3, C3), (H4, C4), (H5, C5))
+                        for index, (head, cand) in enumerate(heads, start=1):
+                            rid = f"r{index}"
+                            prev = None if index == 1 else f"r{index - 1}"
+                            observations = (
+                                (obs(CA, attempt=10 + index, tag=f"a{index}"),)
+                                if index % 2 == 1 else ())
+                            closures = ()
+                            if index in (2, 4) and not (
+                                    (index == 2 and late_h2) or (index == 4 and late_h4)):
+                                closures = (clo(
+                                    CA, head=head, cand=cand, round_id=rid,
+                                    attempt=20 + index, ref=f"synth.fix.{index}",
+                                    tag=f"evidence-{index}"),)
+                            record_round(conn, rnd(
+                                rid, index, head=head, cand=cand, verdict=RoundVerdict.PASS
+                                if not observations else RoundVerdict.FAIL,
+                                prev=prev, observations=observations, closures=closures))
+                        seq, prev_id = 5, "r5"
+                        for index, late in ((2, late_h2), (4, late_h4)):
+                            if not late:
+                                continue
+                            seq += 1
+                            rid = f"late-{index}"
+                            head, cand = heads[index - 1]
+                            closure = clo(
+                                CA, head=head, cand=cand, round_id=rid,
+                                attempt=40 + index, ref=f"synth.fix.{index}",
+                                tag=f"evidence-{index}")
+                            record_round(conn, rnd(
+                                rid, seq, head=head, cand=cand, verdict=RoundVerdict.PASS,
+                                prev=prev_id, closures=(closure,)))
+                            prev_id = rid
+                        state = get_scope_state(conn, repo=REPO, pr=PR, scope=SCOPE)
+                        rows = tuple(rd.Round(**kw) for kw in state.decision_rounds())
+                        self.assertIs(rd.progress(rows), rd.Progress.RECURRENT)
+                        self.assertEqual(state.latest_round_id, "r5")
+                        latest = state.rounds[-1]
+                        self.assertEqual(latest.head_sha, H5)
+                        self.assertEqual(latest.confirmed_open_ids, {oa})
+                        self.assertEqual(latest.verified_closed_ids, frozenset())
+                        self.assertEqual(latest.reopened_ids, {oa})
+                        self.assertEqual(latest.tracking_gaps, ())
+                        self.assertEqual([o.cause_id for o in state.confirmed_open], [CA])
+                        self.assertEqual(state.confirmed_open[0].reopen_count, 2)
+                        self.assertEqual(state.verified_closed, ())
+                        for view in state.rounds:
+                            kw = view.as_round_kwargs()
+                            self.assertFalse(kw["open_ids"] & kw["verified_closed"])
+                        for row in rows:
+                            self.assertFalse(row.open_ids & row.verified_closed)
+                    finally:
+                        conn.close()
+
+    def test_late_supplements_are_isolated_across_concurrent_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scopes.sqlite3"
+            init = sqlite3.connect(path)
+            init.execute("PRAGMA journal_mode=WAL")
+            ensure_schema(init)
+            init.close()
+            barrier, errs = threading.Barrier(2), []
+
+            def run(scope, prefix, cause):
+                try:
+                    conn = sqlite3.connect(path, timeout=5.0)
+                    try:
+                        barrier.wait()
+                        record_round(conn, rnd(
+                            f"{prefix}1", 1, scope=scope, observations=(obs(cause),)))
+                        record_round(conn, rnd(
+                            f"{prefix}2", 2, scope=scope, head=H2, cand=C2,
+                            verdict=RoundVerdict.PASS, prev=f"{prefix}1"))
+                        record_round(conn, rnd(
+                            f"{prefix}3", 3, scope=scope, head=H3, cand=C3, prev=f"{prefix}2",
+                            observations=(obs(cause, attempt=30, tag=f"{prefix}-recur"),)))
+                        record_round(conn, rnd(
+                            f"{prefix}4", 4, scope=scope, head=H2, cand=C2,
+                            verdict=RoundVerdict.PASS, prev=f"{prefix}3",
+                            closures=(clo(
+                                cause, scope=scope, head=H2, cand=C2,
+                                round_id=f"{prefix}4", attempt=40,
+                                tag=f"{prefix}-evidence"),)))
+                    finally:
+                        conn.close()
+                except BaseException as exc:
+                    errs.append(repr(exc))
+
+            threads = [
+                threading.Thread(target=run, args=("scope-a", "a", CA)),
+                threading.Thread(target=run, args=("scope-b", "b", CB)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(errs, [])
+            conn = sqlite3.connect(path)
+            try:
+                for scope, prefix, cause in (("scope-a", "a", CA), ("scope-b", "b", CB)):
+                    state = get_scope_state(conn, repo=REPO, pr=PR, scope=scope)
+                    self.assertEqual(state.latest_round_id, f"{prefix}3")
+                    self.assertEqual([o.cause_id for o in state.confirmed_open], [cause])
+                    self.assertEqual(state.confirmed_open[0].reopen_count, 1)
+                    self.assertEqual([o.cause_id for o in state.verified_closed], [])
+                    self.assertEqual(
+                        [(c.round_id, c.credited) for c in state.closures],
+                        [(f"{prefix}4", True)])
+                    rows = tuple(rd.Round(**kw) for kw in state.decision_rounds())
+                    self.assertIs(rd.progress(rows), rd.Progress.ACTIVE)
+                    for view in state.rounds:
+                        kw = view.as_round_kwargs()
+                        self.assertFalse(kw["open_ids"] & kw["verified_closed"])
+            finally:
+                conn.close()
+
+    def test_token_validation_accepts_identifier_shapes_and_rejects_credentials(self):
+        cause = "rule-v1/io/disk-full"
+        snap = record_round(self.conn, rnd(
+            "tok-r1", 1, scope="token-scope", policy="risk-policy-v1",
+            spec="risk-policy-v1", observations=(obs(cause),)))
+        self.assertEqual(
+            snap.confirmed_open_ids, {make_obligation_id(REPO, PR, cause)})
+        token_state = self.state(scope="token-scope")
+        self.assertEqual([o.cause_id for o in token_state.confirmed_open], [cause])
+        for over in (
+            dict(policy="prefix-sk-proj-1234567890abcdef"),
+            dict(spec="prefix-ghp_1234567890abcdef"),
+            dict(run="risk-sk-live-1234567890abcdef"),
+            dict(source="task-github_pat_1234567890"),
+        ):
+            with self.subTest(over=over), self.assertRaises(ValidationError):
+                record_round(self.conn, rnd("tok-bad", 1, scope="token-bad", **over))
+        self.assertEqual(
+            get_scope_state(self.conn, repo=REPO, pr=PR, scope="token-bad").round_count, 0)
+
 
 class HygieneTests(unittest.TestCase):
     def test_py311_stdlib_no_coupling_and_text(self):
