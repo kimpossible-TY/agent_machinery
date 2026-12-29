@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "source_path": {
+      "$ref": "#/$defs/label",
+      "pattern": "^(?!\\/)(?!.*\\/(?![\\s\\S]))(?!.*\\/\\/)(?!.*(?:^|\\/)\\.\\.?(?:\\/|(?![\\s\\S])))"
+    },
+    "marker_paths": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/source_path",
+        "pattern": "\\.py(?![\\s\\S])"
+      }
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 768,
+      "pattern": "^(?!.*[\\u0000-\\u001f\\u007f-\\u00a0\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u1680\\u180e\\u2000-\\u200f\\u2028-\\u202f\\u205f-\\u206f\\u3000\\ud800-\\uf8ff\\ufeff\\ufff9-\\ufffb\\ufffe-\\uffff])\\S(?:.*\\S)?(?![\\s\\S])"
+    }
+  },
+  "type": "object",
+  "required": [
+    "entries",
+    "manager",
+    "schema_version"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "manager": {
+      "const": "Experiment Manager"
+    },
+    "entries": {
+      "description": "Each entry must have a unique (project, id, revision) composite key; uniqueItems only rejects fully identical objects, so parse_registry enforces composite-key uniqueness at runtime. Label patterns reject assigned BMP non-printable characters portably in ECMA-262 and Python; registry.label additionally rejects unassigned (Cn) and non-BMP non-printable code points via str.isprintable().",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "required": [
+          "baseline",
+          "category",
+          "decision_role_proposed",
+          "entry_points",
+          "id",
+          "metric",
+          "next_action",
+          "origin",
+          "owner_role_proposed",
+          "project",
+          "review",
+          "revision",
+          "rollback",
+          "source",
+          "stop_condition",
+          "title",
+          "track",
+          "unit"
+        ],
+        "properties": {
+          "baseline": {
+            "$ref": "#/$defs/label"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "named",
+              "planned",
+              "related",
+              "support",
+              "warn"
+            ]
+          },
+          "decision_role_proposed": {
+            "$ref": "#/$defs/label"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,62}(?![\\s\\S])"
+          },
+          "metric": {
+            "$ref": "#/$defs/label"
+          },
+          "next_action": {
+            "$ref": "#/$defs/label"
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "external",
+              "main",
+              "planned",
+              "pr14",
+              "pr19",
+              "research"
+            ]
+          },
+          "owner_role_proposed": {
+            "$ref": "#/$defs/label"
+          },
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,62}(?![\\s\\S])"
+          },
+          "review": {
+            "$ref": "#/$defs/label"
+          },
+          "rollback": {
+            "$ref": "#/$defs/label"
+          },
+          "source": {
+            "$ref": "#/$defs/source_path",
+            "description": "Implementation path for source presence, history and VERSION checks. External warning entries may instead name a profile rule."
+          },
+          "marker_sources": {
+            "$ref": "#/$defs/marker_paths",
+            "description": "Python files whose declarations satisfy this entry's markers. When omitted, use source. An unreadable or unscanned declaration file leaves unmatched markers unverified."
+          },
+          "marker_references": {
+            "$ref": "#/$defs/marker_paths",
+            "description": "Python files where occurrences of this entry's markers count as registered references. Declaration checks use marker_sources or its default source."
+          },
+          "stop_condition": {
+            "$ref": "#/$defs/label"
+          },
+          "title": {
+            "$ref": "#/$defs/label"
+          },
+          "track": {
+            "type": "string",
+            "enum": [
+              "advisory",
+              "candidate",
+              "future",
+              "offline",
+              "research",
+              "support",
+              "unconfirmed"
+            ]
+          },
+          "unit": {
+            "$ref": "#/$defs/label"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "entry_points": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/label"
+            }
+          },
+          "version": {
+            "$ref": "#/$defs/label"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "category": {
+                  "const": "warn"
+                }
+              },
+              "required": [
+                "category"
+              ]
+            },
+            "then": {
+              "properties": {
+                "track": {
+                  "const": "unconfirmed"
+                },
+                "origin": {
+                  "const": "external"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category": {
+                  "const": "planned"
+                }
+              },
+              "required": [
+                "category"
+              ]
+            },
+            "then": {
+              "properties": {
+                "track": {
+                  "const": "future"
+                },
+                "origin": {
+                  "const": "planned"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "track": {
+                  "not": {
+                    "const": "future"
+                  }
+                },
+                "origin": {
+                  "not": {
+                    "const": "planned"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}
