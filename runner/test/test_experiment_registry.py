@@ -97,10 +97,24 @@ class ExperimentRegistry(unittest.TestCase):
         self.assertIn("(project, id, revision)", schema["properties"]["entries"]["description"])
         item_schema = schema["properties"]["entries"]["items"]
         source_re = re.compile(item_schema["properties"]["source"]["pattern"])
-        for bad in ("../src", "a/../b", "a/..", "..", "/abs/path"):
+        for bad in (
+            "../src", "a/../b", "a/..", "..", "/abs/path",
+            "dashboard.py/", "a//b", "a/./b", "./a", "a/",
+        ):
             self.assertIsNone(source_re.fullmatch(bad), msg=bad)
         for good in ("a..b/file.py", "runner/src/omb_runner/dashboard.py", "missing_ledger"):
             self.assertIsNotNone(source_re.fullmatch(good), msg=good)
+
+        title_re = re.compile(item_schema["properties"]["title"]["pattern"])
+        self.assertIsNone(title_re.fullmatch("tab\tinside"))
+        self.assertIsNone(title_re.fullmatch(" line"))
+        self.assertIsNotNone(title_re.fullmatch("정상 제목"))
+        for key in ("baseline", "decision_role_proposed", "metric", "next_action", "owner_role_proposed",
+                    "review", "rollback", "stop_condition", "title", "unit", "version"):
+            pattern = re.compile(item_schema["properties"][key]["pattern"])
+            self.assertIsNone(pattern.fullmatch("internal\ttab"), msg=key)
+        entry_point_re = re.compile(item_schema["properties"]["entry_points"]["items"]["pattern"])
+        self.assertIsNone(entry_point_re.fullmatch("internal\ttab"))
 
         obj = read_json(DATA / "registry.json")
         for row in obj["entries"]:
@@ -109,6 +123,15 @@ class ExperimentRegistry(unittest.TestCase):
         def matches_schema_rules(entry):
             if not source_re.fullmatch(entry["source"]):
                 return False
+            for key, spec in item_schema["properties"].items():
+                if key not in entry or not isinstance(spec, dict) or "pattern" not in spec:
+                    continue
+                if key == "entry_points":
+                    pattern = re.compile(spec["items"]["pattern"])
+                    if not all(pattern.fullmatch(item) for item in entry[key]):
+                        return False
+                elif isinstance(entry[key], str) and not re.fullmatch(spec["pattern"], entry[key]):
+                    return False
             for rule in item_schema["allOf"]:
                 cond = rule["if"]["properties"]
                 matched = all(entry.get(k) == spec["const"] for k, spec in cond.items())
@@ -125,6 +148,8 @@ class ExperimentRegistry(unittest.TestCase):
         base = obj["entries"][0]
         invalid_cases = [
             {**base, "source": "../src"},
+            {**base, "source": "runner/src/omb_runner/dashboard.py/"},
+            {**base, "title": "tab\tinside"},
             {**base, "category": "warn", "track": "candidate", "origin": "external"},
             {**base, "category": "warn", "track": "unconfirmed", "origin": "main"},
             {**base, "category": "planned", "track": "candidate"},

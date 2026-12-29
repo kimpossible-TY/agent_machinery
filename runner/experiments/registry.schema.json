@@ -45,7 +45,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "category": {
             "type": "string",
@@ -61,7 +61,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "id": {
             "type": "string",
@@ -71,13 +71,13 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "next_action": {
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "origin": {
             "type": "string",
@@ -94,7 +94,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "project": {
             "type": "string",
@@ -104,31 +104,31 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "rollback": {
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "source": {
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^(?!\\/)(?!\\.\\.(?:\\/|$))(?!.*\\/\\.\\.(?:\\/|$))\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])(?!\\/)(?!.*\\/$)(?!.*\\/\\/)(?!.*(?:^|\\/)\\.\\.?(?:\\/|$))\\S(?:.*\\S)?$"
           },
           "stop_condition": {
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "title": {
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "track": {
             "type": "string",
@@ -146,7 +146,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           },
           "revision": {
             "type": "integer",
@@ -161,14 +161,14 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 768,
-              "pattern": "^\\S(?:.*\\S)?$"
+              "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
             }
           },
           "version": {
             "type": "string",
             "minLength": 1,
             "maxLength": 768,
-            "pattern": "^\\S(?:.*\\S)?$"
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f\\u00a0\\u00ad\\u1680\\u2000-\\u200f\\u2028-\\u202f\\u2060-\\u206f\\u3000\\ufeff\\ue000-\\uf8ff])\\S(?:.*\\S)?$"
           }
         },
         "allOf": [

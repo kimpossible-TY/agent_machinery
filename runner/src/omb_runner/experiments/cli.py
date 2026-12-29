@@ -7,8 +7,9 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from ..utf8_safe import sanitize_utf8_value
 from .inventory import inventory
-from .registry import ROOT, Registry, read_json
+from .registry import CATEGORIES, PROJECT, ROOT, Registry, read_json
 
 
 def parser():
@@ -35,11 +36,15 @@ def execute(args, registry):
             raise ValueError("expected a profile object")
         return inventory(registry, args.repo, profile=profile, project=args.project)
     if args.command == "list":
+        if args.project is not None and not PROJECT.fullmatch(args.project):
+            raise ValueError("invalid project")
+        if args.category is not None and args.category not in CATEGORIES:
+            raise ValueError("invalid category")
         rows = [
             {k: row[k] for k in ("project", "id", "revision", "title", "category", "track", "origin")}
             for row in registry.entries.values()
-            if (not args.project or row["project"] == args.project)
-            and (not args.category or row["category"] == args.category)
+            if (args.project is None or row["project"] == args.project)
+            and (args.category is None or row["category"] == args.category)
         ]
         rows.sort(key=lambda r: (r["project"], r["id"], r["revision"]))
         return {"count": len(rows), "categories": Counter(r["category"] for r in rows), "entries": rows}
@@ -51,16 +56,19 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         result = execute(args, Registry.load())
+        payload = sanitize_utf8_value(
+            dict(
+                schema_version=1,
+                manager="Experiment Manager",
+                execution_authorized=False,
+                notifications_enabled=False,
+                eligible_for_promotion=False,
+                **result,
+            )
+        )
         print(
             json.dumps(
-                dict(
-                    schema_version=1,
-                    manager="Experiment Manager",
-                    execution_authorized=False,
-                    notifications_enabled=False,
-                    eligible_for_promotion=False,
-                    **result,
-                ),
+                payload,
                 ensure_ascii=False,
                 allow_nan=False,
                 sort_keys=True,

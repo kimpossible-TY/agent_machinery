@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from omb_runner.experiments import cli
+from omb_runner.experiments import inventory as inventory_mod
 from omb_runner.experiments.inventory import MAX_SOURCE_BYTES, inventory, warning_names
 from omb_runner.experiments.registry import Registry, parse_registry, read_json, read_repo_regular_bytes
 
@@ -149,11 +150,159 @@ class ExperimentInventory(unittest.TestCase):
             [_ident("finder-ranking", 1), _ident("finder-ranking", 2)],
         )
 
+    def test_shadow_scope_markers_are_compared_independently(self):
+        source = self.root / "model-selector/src/model_selector/ops/evaluation.py"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            'scope_selector = "scope=selector"\n'
+            'scope_acceptance = "scope=acceptance"\n'
+            'scope_egm = "scope=egm"\n'
+            'weekly = "weekly_shadow"\n'
+            'cli = "--shadow"\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        for experiment_id in ("ops-shadow-selector", "ops-shadow-acceptance", "ops-shadow-egm"):
+            self.assertNotIn(_ident(experiment_id), report["missing"])
+        source.write_text(
+            'scope_selector = "scope=selector"\n'
+            'scope_egm = "scope=egm"\n'
+            'weekly = "weekly_shadow"\n'
+            'cli = "--shadow"\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("ops-shadow-acceptance"), report["missing"])
+        self.assertNotIn(_ident("ops-shadow-egm"), report["missing"])
+        self.assertNotIn(_ident("ops-shadow-selector"), report["missing"])
+
+    def test_project_filter_does_not_use_other_project_aliases(self):
+        dashboard = self.root / "runner/src/omb_runner/dashboard.py"
+        dashboard.parent.mkdir(parents=True)
+        dashboard.write_text('env["OMB_DECISION_REPORT"]\n')
+        report = inventory(self.reg, self.root, project="lagrangian")
+        markers = {item["marker"]: item["files"] for item in report["unregistered"]}
+        self.assertEqual(markers.get("OMB_DECISION_REPORT"), ["runner/src/omb_runner/dashboard.py"])
+
+    def test_source_status_separates_deleted_unintegrated_and_read_failure(self):
+        source = self.root / "runner/src/omb_runner/review_shadow.py"
+        source.parent.mkdir(parents=True)
+        source.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        subprocess.run(["git", "-C", str(self.root), "add", str(source.relative_to(self.root))], check=True)
+        subprocess.run(
+            [
+                "git", "-C", str(self.root),
+                "-c", "user.name=test", "-c", "user.email=test@example.com",
+                "commit", "-qm", "baseline source",
+            ],
+            check=True,
+        )
+        source.unlink()
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("finder-ranking"), report["missing"])
+        self.assertNotIn(_ident("finder-ranking"), report["pending_source"])
+        self.assertNotIn("runner/src/omb_runner/review_shadow.py", report["unscanned"])
+        self.assertIn(_ident("ops-context"), report["pending_source"])
+
+        dashboard = self.root / "runner/src/omb_runner/dashboard.py"
+        dashboard.write_text('env["OMB_DECISION_REPORT"]\nprint("shadow")\n')
+        original = inventory_mod.read_repo_regular_bytes
+
+        def unreadable(repo, rel, limit):
+            if rel == "runner/src/omb_runner/dashboard.py":
+                raise PermissionError("mock opaque read failure")
+            return original(repo, rel, limit)
+
+        with mock.patch.object(inventory_mod, "read_repo_regular_bytes", side_effect=unreadable):
+            report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn("runner/src/omb_runner/dashboard.py", report["unscanned"])
+        self.assertNotIn(_ident("selector-dashboard"), report["missing"])
+        self.assertNotIn(_ident("selector-dashboard"), report["pending_source"])
+
+    def test_registered_version_missing_is_reported(self):
+        source = self.root / "runner/src/omb_runner/review_shadow.py"
+        source.parent.mkdir(parents=True)
+        source.write_text('flag = "OMB_FINDER_SHADOW"\n')
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(_ident("finder-ranking"), report["version_changed"])
+        self.assertNotIn(_ident("finder-ranking"), report["missing"])
+
+    def test_profile_scope_identity_and_redacted_validation_error(self):
+        profile = {
+            "invariant_rules": [
+                {"name": "same", "scope": "push", "enforcement": "warn", "when_paths": [], "commands": []},
+                {"name": "same", "scope": "gating", "enforcement": "warn", "when_paths": [], "commands": []},
+            ]
+        }
+        self.assertEqual(
+            warning_names(profile),
+            {"missing_ledger", "invariant_rules.same@push", "invariant_rules.same@gating"},
+        )
+        scoped = {
+            "missing_ledger": "warn",
+            "invariant_rules": [
+                {"name": "reviewer_findings", "scope": "gating", "enforcement": "warn", "when_paths": [], "commands": []}
+            ],
+        }
+        report = inventory(self.reg, self.root, profile=scoped, project="lagrangian")
+        self.assertNotIn("invariant_rules.reviewer_findings@gating", report["profile"]["matched"])
+        self.assertIn("invariant_rules.reviewer_findings@gating", report["profile"]["unregistered"])
+        self.assertIn("invariant_rules.reviewer_findings@push", report["profile"]["no_longer_warn"])
+
+        secret = "secret_rule_should_not_leak"
+        for bad in (
+            {"invariant_rules": [{"name": secret, "enforcement": "bogus", "when_paths": [], "commands": []}]},
+            {"verification_policy": {secret: True}},
+        ):
+            profile_path = self.root / "bad-secret.json"
+            profile_path.write_text(json.dumps(bad))
+            stderr = io.StringIO()
+            with self.subTest(bad=bad), redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                code = cli.main(
+                    ["inventory", "--repo", str(self.root), "--profile", str(profile_path), "--project", "lagrangian"]
+                )
+            self.assertEqual(code, 2)
+            self.assertNotIn(secret, stderr.getvalue())
+            self.assertNotIn(str(profile_path), stderr.getvalue())
+
+    def test_non_utf8_scan_path_produces_valid_utf8_json(self):
+        bad_path = b"bad\xff.py".decode("utf-8", "surrogateescape")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(inventory_mod, "_files", return_value=[bad_path]), mock.patch.object(
+            inventory_mod,
+            "read_repo_regular_bytes",
+            return_value=b'print("OMB_UNKNOWN_SHADOW")\n',
+        ), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(["inventory", "--repo", str(self.root)])
+        self.assertEqual(code, 0, stderr.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertTrue(any(item["marker"] == "OMB_UNKNOWN_SHADOW" for item in payload["unregistered"]))
+        stdout.getvalue().encode("utf-8")
+
+    def test_list_filters_validate_explicit_values(self):
+        for argv in (
+            ["list", "--project", ""],
+            ["list", "--category", ""],
+            ["list", "--category", "bogus"],
+        ):
+            stderr = io.StringIO()
+            with self.subTest(argv=argv), redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                code = cli.main(argv)
+            self.assertEqual(code, 2)
+            self.assertFalse(json.loads(stderr.getvalue())["execution_authorized"])
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(cli.main(["list", "--category", "named"]), 0)
+        self.assertEqual(json.loads(stdout.getvalue())["count"], 17)
+
     def test_bounded_fd_source_read_rejects_oversized_fifo_and_symlink_parent(self):
         oversized = self.root / "big.py"
         oversized.write_bytes(b"a = 1\n" + b" " * (MAX_SOURCE_BYTES + 16))
         with self.assertRaises(ValueError):
             read_repo_regular_bytes(self.root, "big.py", MAX_SOURCE_BYTES)
+        regular = self.root / "regular.py"
+        regular.write_text("x = 1\n")
+        with self.assertRaises(ValueError):
+            read_repo_regular_bytes(self.root, "regular.py/", MAX_SOURCE_BYTES)
 
         real_dir = self.root / "real"
         real_dir.mkdir()
