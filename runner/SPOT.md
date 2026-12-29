@@ -87,8 +87,9 @@ UTC 기준으로 매달 갱신합니다. `other_micro_usd`는 이 맥의 Runner�
 
 원격 디스패치(`omb-vm dispatch`)가 활성화된 Mac 설치 환경에서는 `origin` 원격이 있는 체크아웃에서
 `omb-runner` 래퍼를 실행하면 CLI 인자(`--preview-policy`, `--spot-checks`)를 처리하기 전에 기존 VM을 켜고
-저장소를 동기화합니다. 미리보기와 Spot 실행은 반드시 `OMB_EXEC_TARGET=local`을 지정하거나
+저장소를 동기화합니다. 미리보기와 Spot 실행은 `OMB_EXEC_TARGET=local`을 지정하거나
 (래퍼에서는 `--local` 플래그도 가능) 체크아웃의 `runner/bin/omb-runner`를 직접 호출해 맥에서 실행하세요.
+Spot 요청을 자동으로 분기하려면 아래 선택적 연동을 사용하세요.
 
 `verification_policy`가 있는 저장소에서 먼저 계획을 확인합니다. 이 단계에서는 VM을 조회하거나 시작하지 않으며 비용도 예약하지 않습니다.
 
@@ -113,10 +114,14 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
 
 1. 깨끗한 HEAD에서 Git이 추적하는 일반 파일만 읽고 객체 ID와 실행 비트를 확인합니다.
    수정·미추적 파일, 링크, 서브모듈, 10만 파일 초과, 합계 128 MiB 초과는 차단합니다.
+   Linux Spot 검사가 예정된 `start`는 작업자 프롬프트에 변경 허용 경로를 커밋하라는 지시를 추가합니다.
+   작업자가 성공을 보고해도 체크아웃이 더럽거나 검증할 커밋과 다르면 VM 생성 전에 차단합니다.
    Git 이력과 무시된 파일은 제외합니다. **커밋된 비밀도 전송 대상**이므로 저장소 자체를 먼저 확인하세요.
 2. 같은 설정으로 만든 Spot이 10분 이내에 대기 중이고 이번 묶음을 처리할 시간이 충분하면 우선 재사용합니다.
    맥의 SQLite 트랜잭션으로 한 실행만 VM을 가져갑니다. 이름·숫자 ID·시도 라벨과 이전 SSH 호스트 키를 확인합니다.
    사용 가능한 VM이 없으면 서울 c존 Spot을 요청하고, 용량 부족이나 인스턴스 중단·소실이 확인되면 a존 Spot을 요청합니다.
+   VM 사양을 명시하는 용량 오류는 요청한 사양과 존이 일치해야 합니다. 디스크 등 연결된 리소스가
+   설명에 포함되거나 메시지가 여러 줄에 걸쳐 있어도 같은 방식으로 판정합니다.
    대기 중인 a존을 먼저 사용하다 회수되면 c존을 시도합니다.
    두 경로가 모두 소진되면 예산에 따라 b존 일반 VM으로 넘어갑니다. 각 존은 한 번만 시도합니다.
    정상 종료한 명령의 로그를 맥에 남기고 결과를 받지 못한 명령부터 이어갑니다.
@@ -127,18 +132,47 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
    기존 `omb-common test-log` 판정을 유지합니다.
 4. 테스트 실패와 테스트 시간 초과는 기존 검증 실패로 기록합니다.
    인증 오류, 잘못된 호스트, 불확실한 SSH 단절, 불완전한 결과, 정리 실패는 `BLOCKED`로 끝납니다.
+   SSH 연결이 끊기거나 응답 시간이 초과되면 같은 Spot 인스턴스를 짧은 간격으로 다시 조회합니다.
+   GCE에서 `STOPPING`, `TERMINATED` 또는 해당 인스턴스의 소실을 확인해야 이어서 실행합니다.
+   GCE 자동 삭제와 정리 요청이 겹쳐 삭제 명령이 실패하면 해당 인스턴스가 사라졌는지 다시 확인합니다.
+   삭제 여부를 확인할 수 없으면 예약액을 유지합니다.
+   b존 검사 중 컨트롤러 연결이 끊기거나 게스트가 `SIGTERM` 또는 `SIGHUP`을 받으면
+   검사 프로세스 그룹을 종료한 뒤 슬롯 잠금을 풉니다.
    인프라 오류만으로 코드 수정 루프를 시작하지 않습니다.
 5. `reuse`의 기본값은 `true`입니다. 각 명령이 정상 종료한 Spot은 마지막 사용 후 10분 동안 재사용할 수 있습니다.
    이후 첫 `omb-runner resume --due`에서 정리합니다. [기존 LaunchAgent](README.md#launchagent-resume---due-자동-복구-macos)가
    5분마다 정상 실행되면 통상 10~15분 안에 삭제됩니다. 이 기능이 별도 스케줄러를 설치하지는 않습니다.
    같은 맥 계정의 기본 Runner DB(또는 Spot 실행 기록이 있는 DB)에서 `resume --due`를 실행해야 합니다.
-   만료된 Spot 정리는 쿼터 대기 작업 재개와 `resume-due.lock` 해제 뒤에 수행하며, `spot_cleanup.failed`는 다음 회차에 다시 확인합니다.
+   만료된 Spot 정리는 쿼터 대기 작업 재개를 시도하고 `resume-due.lock`을 해제한 뒤 수행합니다.
+   재개 중 오류가 발생해도 정리를 시도하고 원래 CLI 오류와 종료 코드를 반환합니다.
+   `spot_cleanup.failed`는 다음 회차에 다시 확인합니다.
    만료된 VM은 삭제가 완료되거나 이미 사라진 것을 확인한 시점의 비용을 반영해 남은 예약액을 환불합니다.
    `reuse`를 `false`로 설정하면 묶음 종료 시 바로 삭제합니다. 검증 실패나 통신 오류가 난 Spot은 재사용하지 않습니다.
    명령 종료 상태와 필수 호스트 로그 검증을 모두 확인한 뒤 재사용 풀에 등록합니다.
    [실행 시간 제한](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)과
    [종료 시 삭제](https://docs.cloud.google.com/compute/docs/instances/create-use-spot)를 함께 설정합니다.
    컨트롤러가 사라져도 Spot에 종료 기한이 적용됩니다. 시간 제한을 합쳐 24시간이 넘는 묶음은 거부합니다.
+
+## 기존 원격 디스패처와 선택적 연동
+
+별도 원격 디스패처를 사용하는 설치에서 기존 맥 래퍼가 원격 디스패처를 호출하는 위치에
+체크아웃의 `runner/bin/omb-spot-dispatch`를 연결할 수 있습니다. 기존 래퍼와 원격 디스패처는
+설치 환경에서 관리합니다. 도우미에는 맥 CLI, 종전 디스패처, 맥 Spot 실행 DB의 절대 경로를
+전달하고, `--` 뒤에 래퍼가 받은 인자를 그대로 넘기세요.
+
+```sh
+exec /absolute/checkout/runner/bin/omb-spot-dispatch \
+  --spot-cli /absolute/checkout/runner/bin/omb-runner \
+  --legacy-cli /absolute/path/to/legacy-dispatcher \
+  --spot-db /absolute/path/to/spot/runner.sqlite3 -- "$@"
+```
+
+`--spot-checks normal`과 `--spot-checks=normal` 형식 모두 미리보기를 포함해 맥 CLI로 보냅니다.
+Spot DB에 기록된 `--run-id`의 `status`, `approve`, `resume` 등 후속 명령도 맥 CLI로 보냅니다.
+`--spot-db`는 기존 DB의 읽기 전용 조회에 쓰입니다. 맥 CLI가 같은 DB를 사용하도록 설치 환경을
+설정하세요. 맥 CLI로 전달할 때 래퍼의 `--local` 플래그를 제거합니다.
+`--spot-checks`와 `--vm`을 함께 지정하면 실행 전에 오류를 반환합니다.
+일반 요청은 사용자 지정 `--db`나 `--state-dir`을 포함해 전체 인자를 종전 디스패처에 전달합니다.
 
 ## 월 예산과 승인
 

@@ -1,6 +1,6 @@
 """Command-line interface for omb-runner."""
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
 import json
 from pathlib import Path
 import sqlite3
@@ -354,8 +354,13 @@ def main(argv=None, *, now_fn=None) -> int:
                             should_sweep_spot = is_default_db or has_spot_runs
                             due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
                             results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
-            except OSError as exc:
-                raise store.StoreError(str(exc)) from exc
+            except BaseException as exc:
+                if should_sweep_spot:
+                    with suppress(Exception):
+                        spot_pool.release_due(now_fn=now_fn)
+                if isinstance(exc, OSError):
+                    raise store.StoreError(str(exc)) from exc
+                raise
             if skipped_locked:
                 _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
                 return 0

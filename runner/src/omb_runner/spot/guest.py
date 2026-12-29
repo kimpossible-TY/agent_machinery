@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 MAX_LOG_BYTES = 16 * 1024 * 1024
@@ -55,6 +55,53 @@ def execute(wait_group, terminate_group, open_lock_file):
         sys.stdout.buffer.write(_check(header, wait_group, terminate_group))
 
 
+@contextmanager
+def _batch_signals():
+    """Defer shutdown during child creation and process-group cleanup."""
+    interrupted = None
+    interruptible = True
+
+    def check_signal():
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted)
+
+    def stop(signum, _frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+            if interruptible:
+                check_signal()
+
+    @contextmanager
+    def wait_interruptibly():
+        nonlocal interruptible
+        try:
+            interruptible = True
+            check_signal()
+            yield
+        finally:
+            interruptible = False
+
+    @contextmanager
+    def checking():
+        nonlocal interruptible
+        try:
+            interruptible = False
+            yield wait_interruptibly
+        finally:
+            interruptible = True
+        check_signal()
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        for sig in previous:
+            signal.signal(sig, stop)
+        yield checking
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def execute_batch(wait_group, terminate_group, open_lock_file, snapshot_size, duration):
     """Hold the standard Runner slot from readiness through clean SSH EOF."""
     def io_timeout(*_args):
@@ -75,7 +122,7 @@ def execute_batch(wait_group, terminate_group, open_lock_file, snapshot_size, du
 
     signal.signal(signal.SIGALRM, io_timeout)
     source, output = sys.stdin.buffer, sys.stdout.buffer
-    with _slot(True, open_lock_file):
+    with _batch_signals() as checking, _slot(True, open_lock_file):
         with bounded_io():
             output.write(BATCH_READY)
             output.flush()
@@ -88,7 +135,9 @@ def execute_batch(wait_group, terminate_group, open_lock_file, snapshot_size, du
                     raise ValueError("incomplete standard batch request")
                 header = json.loads(raw)
                 data = source.read(snapshot_size)
-            result = _check(header, wait_group, terminate_group, data=data)
+            with checking() as wait_interruptibly:
+                result = _check(header, wait_group, terminate_group, data=data,
+                                wait_interruptibly=wait_interruptibly)
             del data
             with bounded_io():
                 output.write(len(result).to_bytes(4, "big"))
@@ -97,7 +146,7 @@ def execute_batch(wait_group, terminate_group, open_lock_file, snapshot_size, du
             del result
 
 
-def _check(header, wait_group, terminate_group, *, data=None):
+def _check(header, wait_group, terminate_group, *, data=None, wait_interruptibly=nullcontext):
     standard_batch = data is not None
     if data is None:
         data = sys.stdin.buffer.read()
@@ -136,19 +185,20 @@ def _check(header, wait_group, terminate_group, *, data=None):
                 if standard_batch:
                     # The host waits for our result before writing the next frame.
                     selector.register(sys.stdin.buffer, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not (events := selector.select(remaining)):
-                        raise subprocess.TimeoutExpired(proc.args, timeout)
-                    if any(key.fd != fd for key, _ in events):
-                        raise EOFError("standard batch connection closed during check")
-                    chunk = os.read(fd, min(65536, MAX_LOG_BYTES + 1 - len(buf)))
-                    if not chunk:
-                        code = wait_group(proc, max(0.0, deadline - time.monotonic()))
-                        break
-                    buf.extend(chunk)
-                    if len(buf) > MAX_LOG_BYTES:
-                        raise ValueError("oversized check log")
+                with wait_interruptibly():
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not (events := selector.select(remaining)):
+                            raise subprocess.TimeoutExpired(proc.args, timeout)
+                        if any(key.fd != fd for key, _ in events):
+                            raise EOFError("standard batch connection closed during check")
+                        chunk = os.read(fd, min(65536, MAX_LOG_BYTES + 1 - len(buf)))
+                        if not chunk:
+                            code = wait_group(proc, max(0.0, deadline - time.monotonic()))
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > MAX_LOG_BYTES:
+                            raise ValueError("oversized check log")
             except subprocess.TimeoutExpired:
                 terminate_group(proc)
                 code, timed_out = -1, True

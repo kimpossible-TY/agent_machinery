@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,8 @@ class Cloud:
         self.ids = {}
         self.status = {}
         self.scheduling = {}
+        self.transitions = {}
+        self.delete_conflicts = set()
         self.stopped = True
         self.edit = None
         self.connect = gce._connect
@@ -50,10 +53,21 @@ class Cloud:
             zone = next(v.split("=")[1] for v in argv if v.startswith("--zone="))
             self.actions.append((zone, action))
             self.requests.append(argv)
+            resource = f"projects/test-01/zones/{zone}/instances/{name}"
+            if action == "describe" and self.checks and self.checks[-1][0] == zone:
+                pending = self.transitions.get(self.checks[-1])
+                if pending:
+                    status = pending.pop(0)
+                    if status is None:
+                        self.lost.add(zone)
+                    else:
+                        self.status[zone] = status
             if (zone, action) in self.fail:
                 return reply(code=1, error=self.fail[zone, action])
             if zone in self.lost:
-                return reply(code=1, error=f"The resource 'projects/test-01/zones/{zone}/instances/{name}' was not found")
+                return reply(code=1, error=f"The resource '{resource}' was not found")
+            if action == "delete" and zone in self.delete_conflicts:
+                return reply(code=1, error=f"An operation is already in progress for '{resource}'")
             if action == "describe":
                 return reply({
                     "name": name, "zone": "zones/" + zone, "machineType": "machineTypes/e2-standard-8",
@@ -81,6 +95,14 @@ class Cloud:
         header = json.loads(data.split(b"\n", 1)[0])
         self.checks.append((zone, header["command"]))
         fault = self.fail.get(self.checks[-1])
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if fault == "link-reset":
+            return reply(code=255, error="client_loop: send disconnect: Broken pipe")
+        if fault == "host-key":
+            return reply(code=255, error="Host key verification failed.")
+        if fault == "unknown-network":
+            return reply(code=255, error="ssh: Could not resolve hostname fake-host")
         if fault in ("lost", "ssh"):
             if fault == "lost":
                 self.lost.add(zone)
@@ -229,6 +251,83 @@ class SpotTests(IsolatedRunnerTestCase):
                 self.assertFalse(self.paths[0].exists())
                 self.assertEqual(self.cloud.actions[-1], (C, "delete"))
         self.assertEqual(self.cloud.checks, [(C, CHECK)] * 3)
+
+    def test_second_check_disconnect_waits_for_confirmed_preemption_and_resumes(self):
+        for fault in ("link-reset", "timeout"):
+            for status in ("STOPPING", "TERMINATED", None):
+                with self.subTest(fault=fault, status=status):
+                    cloud = Cloud()
+                    cloud.fail[C, OTHER] = fault
+                    cloud.transitions[C, OTHER] = ["RUNNING", status]
+                    with patch.object(gce, "_call", cloud):
+                        results = self.batch(CHECK, OTHER)
+                    self.assertEqual([result["zone"] for result in results], [C, A])
+                    self.assertEqual(cloud.checks, [(C, CHECK), (C, OTHER), (A, OTHER)])
+                    self.assertEqual([p.read_bytes() for p in self.paths[:2]], [b"checked\n", b"next\n"])
+                    self.assertEqual(self.ctx["spot_report"]["attempts"][0]["state"], "lost")
+                    self.assertFalse(cloud.transitions[C, OTHER])
+
+    def test_second_check_transport_failure_never_replays_without_trusted_evidence(self):
+        for fault in ("link-reset", "timeout", "host-key", "unknown-network"):
+            with self.subTest(fault=fault):
+                cloud = Cloud()
+                cloud.fail[C, OTHER] = fault
+                if fault == "host-key":
+                    cloud.transitions[C, OTHER] = ["RUNNING", "STOPPING", "STOPPING"]
+
+                def call(argv, **kwargs):
+                    result = cloud(argv, **kwargs)
+                    if argv[:4] == ["gcloud", "compute", "instances", "delete"] and not result.returncode:
+                        cloud.lost.add(C)  # The controller's cleanup removed a VM we did not confirm lost.
+                    return result
+
+                with patch.object(gce, "_call", side_effect=call), self.assertRaises(spot.Unavailable):
+                    self.batch(CHECK, OTHER)
+                self.assertEqual(cloud.checks, [(C, CHECK), (C, OTHER)])
+                self.assertNotIn((A, "create"), cloud.actions)
+                self.assertIn(C, cloud.lost)
+                self.assertEqual(self.paths[0].read_bytes(), b"checked\n")
+                self.assertFalse(self.paths[1].exists())
+
+    def test_competing_delete_waits_for_exact_spot_resource_to_disappear(self):
+        self.cloud.fail[C, OTHER] = "link-reset"
+        self.cloud.transitions[C, OTHER] = ["RUNNING", "STOPPING", "STOPPING", "STOPPING", None]
+        self.cloud.scheduling[C] = {"provisioningModel": "SPOT", "instanceTerminationAction": "DELETE"}
+        self.cloud.delete_conflicts.add(C)
+
+        results = self.batch(CHECK, OTHER)
+
+        self.assertEqual([result["zone"] for result in results], [C, A])
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER), (A, OTHER)])
+        delete = self.cloud.actions.index((C, "delete"))
+        next_create = self.cloud.actions.index((A, "create"))
+        self.assertIn((C, "describe"), self.cloud.actions[delete + 1:next_create])
+        self.assertIn(C, self.cloud.lost)
+
+    def test_unconfirmed_competing_delete_keeps_hold_and_prevents_failover(self):
+        self.cloud.fail[C, OTHER] = "link-reset"
+        self.cloud.transitions[C, OTHER] = ["RUNNING", "STOPPING", "STOPPING"]
+        self.cloud.scheduling[C] = {"provisioningModel": "SPOT", "instanceTerminationAction": "DELETE"}
+        self.cloud.delete_conflicts.add(C)
+
+        def wrong_resource_after_delete(argv, **kwargs):
+            if argv[:4] == ["gcloud", "compute", "instances", "describe"] and (C, "delete") in self.cloud.actions:
+                self.cloud.fail[C, "describe"] = (
+                    f"The resource 'projects/test-01/zones/{C}/instances/unrelated' was not found"
+                )
+            return self.cloud(argv, **kwargs)
+
+        with patch.object(gce, "_call", side_effect=wrong_resource_after_delete):
+            with self.assertRaises(spot.Unavailable):
+                self.batch(CHECK, OTHER)
+
+        self.assertIn((C, "delete"), self.cloud.actions)
+        self.assertNotIn((A, "create"), self.cloud.actions)
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER)])
+        with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 0)
 
     def test_sdk_text_only_capacity_message_is_scoped_to_the_requested_zone(self):
         self.cloud.fail[C, "create"] = (
@@ -457,16 +556,20 @@ class SpotTests(IsolatedRunnerTestCase):
         with lock.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def test_standard_guest_terminates_active_check_on_controller_eof(self):
+    def standard_guest_request(self, command):
         data = snapshot.package(str(self.repo), self.sha)
-        marker = self.home / "started"
-        command = f"echo started > {shlex.quote(str(marker))}; exec sleep 60"
         header = {"id": "disconnect", "command": command, "timeout": 60, "env": {},
                   "snapshot": hashlib.sha256(data).hexdigest()}
         payload = json.dumps(header).encode() + b"\n" + data
         entry = f"execute_batch(wait_group, terminate_process_group, open_lock_file, {len(data)}, 60)"
-        argv = [sys.executable, "-I", "-c", gce._guest_program(entry)]
-        with self.cloud.connect(argv) as transport:
+        remote = shlex.join(["python3", "-I", "-c", gce._guest_program(entry)])
+        return ["ssh", "-o", "StrictHostKeyChecking=yes", remote], payload
+
+    def test_standard_guest_terminates_active_check_on_controller_eof(self):
+        marker = self.home / "started"
+        command = f"echo started > {shlex.quote(str(marker))}; exec sleep 60"
+        argv, payload = self.standard_guest_request(command)
+        with self.cloud.connect_batch(argv) as transport:
             deadline = time.monotonic() + 10
             self.assertEqual(transport.transfer(b"", deadline, count=len(guest.BATCH_READY)), guest.BATCH_READY)
             # Send the request, then disconnect once the real shell command starts.
@@ -480,6 +583,64 @@ class SpotTests(IsolatedRunnerTestCase):
         lock = self.home / "Developer/agent_machinery/runner/state/locks/run-slot-0.lock"
         with lock.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_standard_guest_reaps_active_child_before_unlock_on_term_or_hup(self):
+        lock = self.home / "Developer/agent_machinery/runner/state/locks/run-slot-0.lock"
+        child = (
+            "import fcntl, os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "started, marker, lock, cleanup = map(Path, sys.argv[1:])\n"
+            "def terminate(*_args):\n"
+            "    time.sleep(0.15)\n"
+            "    with lock.open('rb') as stream:\n"
+            "        try:\n"
+            "            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "        except BlockingIOError:\n"
+            "            cleanup.write_text('held')\n"
+            "        else:\n"
+            "            cleanup.write_text('released')\n"
+            "    raise SystemExit(143)\n"
+            "signal.signal(signal.SIGTERM, terminate)\n"
+            "ready = started.with_suffix('.tmp')\n"
+            "ready.write_text(str(os.getpid()))\n"
+            "ready.replace(started)\n"
+            "time.sleep(4)\n"
+            "marker.write_text('orphan survived')\n"
+        )
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig.name):
+                started, marker, cleanup = (self.home / f"{sig.name}-{name}"
+                                            for name in ("started", "marker", "cleanup"))
+                command = "exec " + shlex.join([sys.executable, "-c", child, *map(str, (started, marker, lock, cleanup))])
+                argv, payload = self.standard_guest_request(command)
+                with self.cloud.connect_batch(argv) as transport:
+                    deadline = time.monotonic() + 10
+                    self.assertEqual(transport.transfer(b"", deadline, count=len(guest.BATCH_READY)), guest.BATCH_READY)
+                    transport.transfer(payload, deadline, count=0)
+                    while not started.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(started.exists())
+                    started_at = time.monotonic()
+                    pid = int(started.read_text())
+                    self.assertNotEqual(pid, transport.proc.pid)
+                    self.assertEqual(os.getsid(pid), pid)
+                    time.sleep(1.5)
+                    transport.proc.send_signal(sig)
+                    # Keep stdin open so controller EOF cannot clean up on the signal's behalf.
+                    code = transport.proc.wait(timeout=5)
+                    with lock.open("rb") as stream:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        try:
+                            os.killpg(pid, 0)
+                        except ProcessLookupError:
+                            group_reaped = True
+                        else:
+                            group_reaped = False
+                    time.sleep(max(0, started_at + 4.1 - time.monotonic()))
+                    self.assertNotEqual(code, 0)
+                    self.assertFalse(marker.exists())
+                    self.assertTrue(group_reaped)
+                    self.assertEqual(cleanup.read_text(), "held")
 
     def test_cli_infrastructure_failure_cannot_enter_fix_loop(self):
         self.cloud.fail[C, CHECK] = "ssh"
@@ -708,8 +869,7 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(tick["resumed_count"], 0)
         self.assertEqual(tick["spot_cleanup"]["released"], [1])
 
-    def test_start_runs_coder_once_even_when_a_zone_is_reclaimed(self):
-        from omb_runner.adapters import CliResult
+    def start_worker(self, coder, commands, *args):
         from test_state_machine import _seed_readiness
 
         # The normal planner and selector fixture run locally. Only the model call is stubbed.
@@ -717,11 +877,24 @@ class SpotTests(IsolatedRunnerTestCase):
                     acceptance=["Marker exists"], write_paths=["marker"], read_paths=[],
                     resources=[], required_tools=["repository", "shell"], environment="local",
                     role="worker", requested_profile="agy-neon-high",
-                    depends_on=[], verification=[CHECK, OTHER])
+                    depends_on=[], verification=commands)
         plan = self.home / "plan.json"
         plan.write_text(json.dumps(dict(schema_version=1, plan_id="spot-test", project_root=str(self.repo),
                                         goal="Test worker recovery", tasks=[task])))
         readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(state_machine, "run_cli", side_effect=coder) as model:
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--authorize", "--run-id", "codertest", *args,
+            ], now_fn=lambda: 1000)
+        model.assert_called_once()
+        return rc, json.loads(output.getvalue())
+
+    def test_start_runs_coder_once_even_when_a_zone_is_reclaimed(self):
+        from omb_runner.adapters import CliResult
+
         self.cloud.fail[C, OTHER] = "lost"
 
         def coder(request, config):
@@ -737,19 +910,46 @@ class SpotTests(IsolatedRunnerTestCase):
                                  "remaining_issues": [], "question": None,
                              })
 
-        output = io.StringIO()
-        with redirect_stdout(output), patch.object(state_machine, "run_cli", side_effect=coder) as model:
-            rc = cli.main([
-                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
-                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
-                "--authorize", "--spot-checks", "normal", "--run-id", "codertest",
-            ], now_fn=lambda: 1000)
-        done = json.loads(output.getvalue())
+        rc, done = self.start_worker(coder, [CHECK, OTHER], "--spot-checks", "normal")
         self.assertEqual(rc, 0, done)
         self.assertEqual(done["state"], "DONE")
-        model.assert_called_once()
         self.assertEqual(done["spot_report"]["revision"], self.git("rev-parse", "HEAD"))
         self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER), (A, OTHER)])
+
+    def start_dirty_worker(self, commands, *args):
+        from omb_runner.adapters import CliResult
+
+        prompts = []
+
+        def coder(request, config):
+            self.assertEqual(request.step_name, "exec")
+            prompts.append(request.prompt)
+            (self.repo / "marker").write_text("uncommitted")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["marker"],
+                                 "commit_sha": None, "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        rc, result = self.start_worker(coder, commands, "--max-retries", "0", *args)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.sha)
+        self.assertEqual(self.git("status", "--porcelain"), "?? marker")
+        self.assertFalse(self.cloud.actions)
+        return rc, result, prompts[0]
+
+    def test_paid_start_requires_clean_commit_before_dispatch_and_cannot_spend_dirty(self):
+        rc, result, prompt = self.start_dirty_worker([CHECK], "--spot-checks", "normal")
+        self.assertIn("커밋 필수 규칙(require_clean_commit)", prompt)
+        self.assertEqual(rc, 1, result)
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_non_spot_start_preserves_commitless_worker_default(self):
+        rc, result, prompt = self.start_dirty_worker(["true"])
+        self.assertNotIn("커밋 필수 규칙(require_clean_commit)", prompt)
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["state"], "DONE")
 
     def test_ssh_file_preflight_happens_before_reserving_money(self):
         (self.home / "id").chmod(0o644)
@@ -787,6 +987,9 @@ class SpotTests(IsolatedRunnerTestCase):
         messages = [
             f"An e2-standard-8 VM instance is currently unavailable in the {C} zone.",
             f"A e2-standard-8 VM instance is currently\nunavailable in the 'projects/test-01/zones/{C}' zone.",
+            f"A e2-standard-8 VM instance with 1 persistent disk is currently unavailable in the {C} zone.",
+            f"A e2-standard-8 VM instance with 2 persistent disks and\n1 local SSD is currently\n"
+            f"unavailable in the {C} zone.",
             f"The zone '{C}' does not have enough resources available to fulfill the request.",
         ]
         for msg in messages:
@@ -795,15 +998,21 @@ class SpotTests(IsolatedRunnerTestCase):
                 self.cloud.checks.clear()
                 self.cloud.fail[C, "create"] = msg
                 self.assertEqual(self.batch(CHECK)[0]["zone"], A)
-        # Wrong zone in the message must NOT trigger failover.
-        self.cloud.actions.clear()
-        self.cloud.checks.clear()
-        self.cloud.fail[C, "create"] = (
-            f"An e2-standard-8 VM instance is currently unavailable in the {A} zone."
-        )
-        with self.assertRaisesRegex(spot.Unavailable, "create"):
-            self.batch(CHECK)
-        self.assertEqual(self.cloud.actions, [(C, "create")])
+        documented = messages[2]
+        non_capacity = [
+            documented.replace(C, A),
+            documented.replace("e2-standard-8", "e2-standard-16"),
+            f"Required 'compute.instances.create' permission in {C} for an e2-standard-8 VM instance.",
+            f"An e2-standard-8 VM instance in the {C} zone failed to start for an unknown reason.",
+        ]
+        for msg in non_capacity:
+            with self.subTest(msg=msg):
+                self.cloud.actions.clear()
+                self.cloud.checks.clear()
+                self.cloud.fail[C, "create"] = msg
+                with self.assertRaisesRegex(spot.Unavailable, "create"):
+                    self.batch(CHECK)
+                self.assertEqual(self.cloud.actions, [(C, "create")])
 
     def test_warm_vm_from_previous_utc_month_does_not_shift_budget(self):
         cfg = self.enable_reuse()
@@ -1049,6 +1258,47 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(order, [("resume", "q1"), ("cleanup", True, 2000)])
         self.assertEqual(out["resumed_count"], 1)
         self.assertEqual(out["spot_cleanup"]["released"], [1])
+
+    def test_resume_due_error_still_deletes_idle_spot_after_unlocking(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            rc, done = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 0, done)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            prior_charge, = db.execute("SELECT amount FROM charges").fetchone()
+        ctx = {"task_snapshot": {"verification": ["true"]}}
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            store.create_run(
+                conn, run_id="quota-error", plan_id="p", task_id="t", repo_root=str(self.repo),
+                base_sha=self.sha, authorized=True, context=ctx, max_retries=0, now=1000,
+            )
+            store.commit_step(conn, "quota-error", next_state="PAUSED_QUOTA", reason="quota",
+                              pause_reason="quota_exhausted", resume_after=1200, context=ctx, now=1000)
+        order = []
+
+        def fail_resume(conn, config, run_id, now_fn=None):
+            order.append(("resume", run_id))
+            raise state_machine.RunnerError("unrelated quota resume error")
+
+        def probe_delete(argv, **kwargs):
+            if argv[:4] == ["gcloud", "compute", "instances", "delete"]:
+                with (self.state / "resume-due.lock").open("rb") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    order.append(("delete", C))
+            return self.cloud(argv, **kwargs)
+
+        output = io.StringIO()
+        with (redirect_stdout(output), patch.object(state_machine, "resume_run", side_effect=fail_resume),
+              patch.object(gce, "_call", side_effect=probe_delete)):
+            rc = cli.main(["--state-dir", str(self.state), "resume", "--due"], now_fn=lambda: 1601)
+
+        self.assertEqual(rc, 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual((result["status"], result["error"]), ("error", "unrelated quota resume error"))
+        self.assertEqual(order, [("resume", "quota-error"), ("delete", C)])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+            self.assertLess(db.execute("SELECT amount FROM charges").fetchone()[0], prior_charge)
 
     def test_ownership_loss_after_warm_claim_still_deletes_vm(self):
         cfg = self.enable_reuse()
@@ -1424,3 +1674,95 @@ class SpotTests(IsolatedRunnerTestCase):
         with self.assertRaises(OSError):
             with state_machine._acquire_run_slot_lock(cfg):
                 self.fail("acquired shared run-slot lock")
+
+
+class SpotDispatchTests(IsolatedRunnerTestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.home = Path(temp).resolve()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        self.spot_cli = self.home / "mac spot cli"
+        self.legacy_cli = self.home / "legacy cli"
+        self.db = self.home / "spot runs #1.sqlite3"
+        for path, name, code in ((self.spot_cli, "spot", 19), (self.legacy_cli, "legacy", 17)):
+            path.write_text(f"#!/bin/sh\nprintf '%s\\n' {name} \"$@\"\nexit {code}\n")
+            path.chmod(0o700)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO runs VALUES (?)", ("known-spot",))
+            db.commit()
+        self.db.chmod(0o400)
+
+    def dispatch(self, *args, db=None):
+        entry = Path(__file__).resolve().parents[1] / "bin/omb-spot-dispatch"
+        return subprocess.run([str(entry), "--spot-cli", str(self.spot_cli), "--legacy-cli", str(self.legacy_cli),
+                               "--spot-db", str(db or self.db), "--", *args],
+                              cwd=self.home, capture_output=True, text=True, timeout=10)
+
+    def assert_delegated(self, result, backend, argv):
+        self.assertEqual(result.returncode, {"spot": 19, "legacy": 17}[backend], result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [backend, *argv])
+
+    def test_dispatch_explicit_spot_modes_and_preview_without_legacy(self):
+        absent_db = self.home / "absent.sqlite3"
+        for mode in ("normal", "urgent"):
+            for flag in (["--spot-checks", mode], [f"--spot-checks={mode}"]):
+                with self.subTest(flag=flag):
+                    argv = ["review", "--repo", "/repo with spaces", "--preview-policy", *flag]
+                    self.assert_delegated(self.dispatch("--local", *argv, db=absent_db), "spot", argv)
+        self.assertFalse(absent_db.exists())
+
+    def test_dispatch_known_run_followups_read_existing_db_without_writing(self):
+        before = self.db.read_bytes()
+        for args in (["resume", "--run-id", "known-spot"],
+                     ["status", "--run-id=known-spot", "--history"],
+                     ["approve", "--run-id", "known-spot", "--run-now"],
+                     ["cancel", "--run-id", "known-spot", "--reason", "operator request"],
+                     ["recover", "--run-id=known-spot", "--dry-run"],
+                     ["revoke-spec-successors", "--run-id", "known-spot", "--reason", "operator request"],
+                     ["watch", "--run-id", "known-spot", "--once"]):
+            with self.subTest(args=args):
+                self.assert_delegated(self.dispatch("--local", *args), "spot", args)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(set(self.home.iterdir()), {self.spot_cli, self.legacy_cli, self.db})
+
+    def test_dispatch_reads_live_and_checkpointed_wal_without_creating_sidecars(self):
+        sidecars = [Path(str(self.db) + suffix) for suffix in ("-wal", "-shm")]
+        self.db.chmod(0o600)
+        argv = ["status", "--run-id", "only-in-wal"]
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            checkpointed = self.db.read_bytes()
+            db.execute("INSERT INTO runs VALUES (?)", ("only-in-wal",))
+            db.commit()
+            self.assertEqual(self.db.read_bytes(), checkpointed)
+            self.assertTrue(all(path.is_file() for path in sidecars))
+            self.assert_delegated(self.dispatch(*argv), "spot", argv)
+        self.assertFalse(any(path.exists() for path in sidecars))
+        self.db.chmod(0o400)
+        self.assert_delegated(self.dispatch(*argv), "spot", argv)
+        self.assertFalse(any(path.exists() for path in sidecars))
+
+    def test_dispatch_ordinary_runs_and_unknown_ids_to_legacy_unchanged(self):
+        for args in (["--local", "--db", "/custom db", "start", "--run-id", "known-spot"],
+                     ["--state-dir=/custom state", "review", "--repo", "/repo", "--vm=custom"],
+                     ["--db=/custom.sqlite3", "--state-dir", "/custom state", "resume", "--due"],
+                     ["--db=/custom.sqlite3", "status", "--run-id", "known-spot"],
+                     ["--local", "status", "--run-id=unknown"],
+                     ["status", "--run-id", "' OR 1=1 --"],
+                     ["check", "fixture", "--", "--spot-checks=normal", "--local"]):
+            with self.subTest(args=args):
+                self.assert_delegated(self.dispatch(*args), "legacy", args)
+        missing = self.home / "missing" / "runner.sqlite3"
+        args = ["status", "--run-id", "known-spot"]
+        self.assert_delegated(self.dispatch(*args, db=missing), "legacy", args)
+        self.assertFalse(missing.parent.exists())
+
+    def test_dispatch_rejects_explicit_spot_and_vm_before_running_either_cli(self):
+        for vm in (["--vm", "legacy"], ["--vm=legacy"]):
+            with self.subTest(vm=vm):
+                result = self.dispatch(*vm, "review", "--spot-checks=normal", "--preview-policy")
+                self.assertNotIn(result.returncode, (0, 17, 19))
+                self.assertIn("--vm", result.stderr)
+                self.assertIn("--spot-checks", result.stderr)

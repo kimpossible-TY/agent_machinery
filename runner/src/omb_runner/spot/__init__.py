@@ -48,6 +48,24 @@ def bind(ctx, repo, mode, stage):
     ctx["spot_checks"] = {"mode": mode, "policy": policy.fingerprint()}
 
 
+def _bound_policy(repo, options):
+    policy = Policy.read(repo)
+    if policy.fingerprint() != options["policy"]:
+        raise Unavailable("Spot policy changed since run creation")
+    return policy
+
+
+def requires_clean_candidate(repo, ctx, commands):
+    options = ctx.get("spot_checks")
+    if not options or not commands:
+        return False
+    try:
+        policy = _bound_policy(repo, options)
+    except (OSError, ValueError) as exc:
+        raise Unavailable("Spot configuration unavailable before worker dispatch") from exc
+    return any(cmd in policy.commands for cmd in commands)
+
+
 def _duration(count, timeout):
     seconds = gce.BOOT_SECONDS + 180 + count * (timeout + gce.TRANSFER_SECONDS)
     if seconds > 86400:
@@ -180,10 +198,8 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
 def _batch(run, ctx, plan):
     commands, paths, env, timeout = plan.commands, plan.paths, plan.env, plan.timeout
     repo = run["repo_root"]
-    policy = Policy.read(repo)
     options = ctx["spot_checks"]
-    if policy.fingerprint() != options["policy"]:
-        raise Unavailable("Spot policy changed since run creation")
+    policy = _bound_policy(repo, options)
     if ctx.get("dry_run") or not run["authorized"] or ctx.get("merge_candidate"):
         raise Unavailable("this run is ineligible for Spot checks")
     if not all(cmd in policy.commands or cmd in policy.local_commands for cmd in commands):

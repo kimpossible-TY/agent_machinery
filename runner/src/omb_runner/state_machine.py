@@ -1592,9 +1592,15 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
     except (ValueError, OSError):
         exec_profile = None
+    try:
+        spot_requires_commit = spot.requires_clean_candidate(run["repo_root"], ctx, [
+            *task["verification"], *ctx.get("verification_plan", {}).get("test_commands", []),
+        ])
+    except spot.Unavailable as exc:
+        return _spot_interrupted(conn, run, ctx, exc, now_fn)
     effective_require_clean_commit = bool(ctx.get("require_clean_commit")) or bool(
         (exec_profile or {}).get("require_clean_commit")
-    )
+    ) or spot_requires_commit
     resume_sid = ctx.get("resume_sessions", {}).get(cand["id"])
     prompt = _build_worker_prompt(
         task,

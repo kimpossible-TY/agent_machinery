@@ -31,6 +31,10 @@ from .policy import (
 BOOT_SECONDS = 180
 TRANSFER_SECONDS = 120
 MAX_TRANSPORT_BYTES = MAX_LOG_BYTES + 65536  # shared log cap plus bounded header/stderr
+MACHINE_TYPE = "e2-standard-8"
+CONFIRM_ATTEMPTS = 3
+CONFIRM_INTERVAL = 0.25
+CONFIRM_TIMEOUT = 5
 
 
 class Capacity(Unavailable):
@@ -138,7 +142,38 @@ def _call(argv, *, timeout, data=b""):
     """Run a command with a shared deadline and bounded, streaming output."""
     deadline = time.monotonic() + timeout
     with _connect(argv) as transport:
-        return transport.finish(deadline, data)
+        try:
+            return transport.finish(deadline, data)
+        except subprocess.TimeoutExpired as exc:
+            exc.stderr = bytes(transport.stderr)
+            raise
+
+
+def _ssh_identity_failure(stderr):
+    diagnostic = (stderr or b"").lower()
+    return any(message in diagnostic for message in (
+        b"host key verification failed", b"remote host identification has changed",
+        b"permission denied", b"authentication failed", b"authentication failures",
+    ))
+
+
+def _create_capacity_error(diagnostic, zone, resource_zone):
+    if re.search(r"permission[_ ]denied|forbidden|not authorized|required .* permission",
+                 diagnostic, re.IGNORECASE):
+        return False
+    # A standalone reason code refers to the scope of this single create request.
+    if re.fullmatch(r"ZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?|POOL_CAPACITY_INSUFFICIENT",
+                    diagnostic):
+        return True
+    zone_ref = rf"(?:{re.escape(zone)}|{re.escape(resource_zone)})"
+    return bool(
+        re.search(rf"The zone '{zone_ref}' does not have enough resources available\b", diagnostic)
+        or re.search(
+            rf"\bAn? '?{re.escape(MACHINE_TYPE)}'? VM instance(?: with [^.!?;]+?)?"
+            rf" is currently unavailable in the '?{zone_ref}'? zone(?:\.|$)",
+            diagnostic,
+        )
+    )
 
 
 def _decode(output: bytes, request: dict) -> Result:
@@ -201,27 +236,19 @@ class Worker:
             error = result.stderr.decode(errors="replace")
             zone = f"projects/{self.policy.project}/zones/{self.zone}"
             normalized = " ".join(error.split())
-            zone_ref = rf"(?:{re.escape(self.zone)}|{re.escape(zone)})"
-            if action == "create" and (
-                re.search(r"\b(?:ZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?|POOL_CAPACITY_INSUFFICIENT)\b", error)
-                or re.search(rf"The zone '{zone_ref}' does not have enough resources available", normalized)
-                or re.search(
-                    rf"\bAn? '?e2-standard-8'? VM instance is currently unavailable in the '?{zone_ref}'? zone\b",
-                    normalized,
-                )
-            ):
+            if action == "create" and _create_capacity_error(normalized, self.zone, zone):
                 raise Capacity("Spot capacity unavailable")
             if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
                 return []
             if (action in ("describe", "delete", "get-guest-attributes") and self.spot
-                    and f"'{zone}/instances/{self.name}' was not found" in error):
+                    and f"'{zone}/instances/{self.name}' was not found" in normalized):
                 raise Lost("Spot instance no longer exists")
             # Never persist SDK diagnostics that could contain operator data.
             raise Unavailable(f"gcloud {action} failed in {self.zone} (exit {result.returncode})")
         return json.loads(result.stdout or b"null")
 
-    def _describe(self):
-        vm = self._gcloud("describe")
+    def _describe(self, *, timeout=30):
+        vm = self._gcloud("describe", timeout=timeout)
         if not isinstance(vm, dict):
             raise Unavailable("unexpected GCE instance identity or configuration")
         scheduling = vm.get("scheduling", {})
@@ -237,7 +264,7 @@ class Worker:
         labels = vm.get("labels", {})
         if (vm.get("name") != self.name
                 or str(vm.get("zone", "")).split("/")[-1] != self.zone
-                or str(vm.get("machineType", "")).split("/")[-1] != "e2-standard-8"
+                or str(vm.get("machineType", "")).split("/")[-1] != MACHINE_TYPE
                 or not valid_instance_id(vm.get("id"))
                 or (self.instance_id and vm["id"] != self.instance_id)
                 or not scheduling_ok
@@ -252,7 +279,7 @@ class Worker:
         metadata.write_text(f"{self.policy.user}:ssh-ed25519 {pubkey} {self.policy.user}\n")
         _, project, _, _, image = self.policy.image.split("/")
         created = self._gcloud(
-            "create", "--machine-type=e2-standard-8", "--image=" + image, "--image-project=" + project,
+            "create", "--machine-type=" + MACHINE_TYPE, "--image=" + image, "--image-project=" + project,
             "--provisioning-model=SPOT", "--maintenance-policy=TERMINATE", "--no-restart-on-failure",
             "--instance-termination-action=DELETE", f"--max-run-duration={duration}s",
             "--boot-disk-type=pd-balanced", "--boot-disk-size=30GB", "--boot-disk-auto-delete",
@@ -285,11 +312,18 @@ class Worker:
                 return "ssh-ed25519 " + value
         return None
 
-    def _running(self):
-        vm = self._describe()
+    def _running(self, *, timeout=30):
+        vm = self._describe(timeout=timeout)
         if self.spot and vm["status"] in ("STOPPING", "TERMINATED"):
             raise Lost("Spot instance stopped")
         return vm
+
+    def _confirm_loss(self):
+        for attempt in range(CONFIRM_ATTEMPTS):
+            if attempt:
+                time.sleep(CONFIRM_INTERVAL)
+            if self._running(timeout=CONFIRM_TIMEOUT)["status"] != "RUNNING":
+                return
 
     def _ready(self, directory: Path):
         deadline = time.monotonic() + BOOT_SECONDS
@@ -309,15 +343,17 @@ class Worker:
                 ]
                 try:
                     probe = _call([*self.ssh, "true"], timeout=15)
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
+                    if _ssh_identity_failure(exc.stderr):
+                        raise Unavailable("SSH host identity or authentication failed") from None
                     if self.spot:
                         self._running()  # raises Lost if VM disappeared/stopped during boot
                 else:
                     if not probe.returncode:
                         self.host_key = key
                         return
-                    if b"Host key verification failed" in probe.stderr:
-                        raise Unavailable("SSH host identity mismatch")
+                    if _ssh_identity_failure(probe.stderr):
+                        raise Unavailable("SSH host identity or authentication failed")
                     if self.spot and probe.returncode == 255:
                         self._running()
             remaining = deadline - time.monotonic()
@@ -372,7 +408,7 @@ class Worker:
         if not self.spot or self.zone not in ZONES[:2] or self.name != "omb-spot-" + self.token:
             raise Unavailable("refusing to delete a non-Spot worker")
         try:
-            self._describe()
+            vm = self._describe()
         except Lost:
             return  # GCE already removed our Spot VM during preemption.
         try:
@@ -382,6 +418,21 @@ class Worker:
             self._gcloud("delete", timeout=120)
         except Lost:
             pass  # Disappeared between describe and delete; confirmed gone.
+        except (Unavailable, subprocess.TimeoutExpired):
+            if (vm["status"] == "STOPPING"
+                    and vm["scheduling"].get("instanceTerminationAction") == "DELETE"):
+                # An automatic delete can already be in flight. A stopped VM
+                # is insufficient evidence to release its hold.
+                for attempt in range(CONFIRM_ATTEMPTS):
+                    if attempt:
+                        time.sleep(CONFIRM_INTERVAL)
+                    try:
+                        self._describe(timeout=CONFIRM_TIMEOUT)
+                    except Lost:
+                        return
+                    except (Unavailable, subprocess.TimeoutExpired):
+                        break
+            raise
 
     def check(self, command, snapshot, env, timeout, attempt_id):
         request = {"id": attempt_id, "command": command, "timeout": timeout, "env": env,
@@ -397,12 +448,12 @@ class Worker:
                 return _decode(self.batch.transfer(b"", deadline, count=size), request)
             remote = "python3 -I -c " + shlex.quote(_guest_program())
             proc = _call([*self.ssh, remote], data=payload, timeout=timeout + TRANSFER_SECONDS)
-        except subprocess.TimeoutExpired:
-            if self.spot:
-                self._running()  # raises Lost only on confirmed disappearance
+        except subprocess.TimeoutExpired as exc:
+            if self.spot and not _ssh_identity_failure(exc.stderr):
+                self._confirm_loss()
             raise Unavailable("remote check response timed out") from None
         if proc.returncode:
-            if self.spot and proc.returncode == 255:
-                self._running()
+            if self.spot and proc.returncode == 255 and not _ssh_identity_failure(proc.stderr):
+                self._confirm_loss()
             raise Unavailable(f"remote check transport failed in {self.zone}")
         return _decode(proc.stdout, request)
