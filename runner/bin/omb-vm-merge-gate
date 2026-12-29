@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Route coding or exact merge review to a pinned Linux host. Only the Mac publishes and merges."""
+import argparse
+from contextlib import redirect_stdout
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+
+ORIGIN = "https://github.com/kimpossible-TY/agent_machinery.git"
+
+
+def publisher(root):
+    return SimpleNamespace(**runpy.run_path(str(root / "runner/bin/omb-github-merge-gate")))
+
+
+def request_for(number, candidate, digest):
+    return dict(pr=number, base=candidate.base, head=candidate.head, merge=candidate.merge,
+                policy=digest, system="Linux", machine="x86_64")
+
+
+def review_or_resume(gate, runtime, root, checkout, candidate):
+    code, result = gate.run_review(runtime, root, checkout, candidate)
+    if code == 10 and result.get("state") == "PAUSED_QUOTA":
+        # Re-entry into review resolves the runner's own cached identity first.
+        if (result["current_sha"] != candidate.merge or result["base_sha"] != candidate.base
+                or Path(result["repo_root"]).resolve() != checkout.resolve()):
+            raise ValueError("paused run does not match this checkout")
+        if result.get("resume_after") is None or result["resume_after"] <= time.time():
+            return gate.run_runner(runtime, root, ["resume", "--run-id", result["run_id"]])
+    return code, result
+
+
+def trusted_runtime(job, base):
+    job.mkdir(mode=0o700, exist_ok=True)
+    runtime = job / "trusted"
+    if not runtime.exists():
+        with tempfile.TemporaryDirectory(dir=job) as tmp:
+            fresh = Path(tmp) / "main"
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--quiet",
+                            "--depth=1", "--branch=main", ORIGIN, str(fresh)], check=True, timeout=120)
+            fresh.rename(runtime)
+    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(runtime)]
+    revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=15).strip()
+    if (runtime.is_symlink() or revision != base or
+            subprocess.check_output([*git, "status", "--porcelain", "-uall"], timeout=15)):
+        raise ValueError("VM runtime must be clean at trusted main")
+    return runtime
+
+
+def execute(request, root):
+    """Only the trusted base supplies the runner. No GitHub API calls on this path."""
+    job = root / request["merge"]
+    runtime = trusted_runtime(job, request["base"])
+    gate = publisher(runtime)
+    candidate = gate.Candidate(request["base"], request["head"], request["merge"])
+    if gate.trusted_policy_digest(runtime, candidate) != request["policy"]:
+        raise ValueError("different policy on VM")
+    with gate.candidate_checkout(root, request["pr"], candidate, persistent=job / "checkout") as checkout:
+        code, result = review_or_resume(gate, runtime, root, checkout, candidate)
+    return {"request": request, "exit_code": code, "result": result}
+
+
+def once(root, request):
+    if (platform.system(), platform.machine()) != (request["system"], request["machine"]):
+        raise ValueError("unexpected VM platform")
+    if not re.fullmatch("[0-9a-f]{40}", request["merge"]):
+        raise ValueError("invalid merge identity")
+    # Re-enter the trusted runner on reconnect, so it can validate durable
+    # evidence against current policy. Its stable candidates.git identity
+    # deduplicates the run even if the SSH client died before receiving stdout.
+    with (root / (request["merge"] + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return execute(request, root)
+
+
+def worker():
+    os.umask(0o077)
+    root = Path.home() / ".local/state/omb-merge-review"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # Keep the VM's own model logins, host limits and shared readiness. Never take
+    # executable overrides, GitHub environment tokens or runner paths from SSH.
+    for key in list(os.environ):
+        if key.startswith(("GH_", "GITHUB_", "GIT_", "OMB_")) or key in (
+            "AGENT_MACHINERY_ROOT", "PYTHONPATH", "PYTHONHOME"
+        ):
+            del os.environ[key]
+    os.environ["PATH"] = str(Path.home() / ".local/bin") + os.pathsep + os.environ["PATH"]
+    os.environ["OMB_VM_CAPACITY"] = "1"
+    selector = Path.home() / "Developer/agent_machinery/model-selector/.state"
+    os.environ["OMB_DEFAULT_READINESS"] = str(
+        (selector if selector.is_dir() else root) / "readiness.local.json"
+    )
+    request = json.load(sys.stdin)
+    if "plan" in request:
+        root = Path.home() / ".local/state/omb-coding"
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        print(json.dumps(start_remote(root, request)))
+    else:
+        print(json.dumps(once(root, request)))
+
+
+def dispatch(host, config, request):
+    import shlex
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        raise ValueError("expected an SSH host alias")
+    argv = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=15",
+            "-oServerAliveInterval=30", "-oServerAliveCountMax=3"]
+    if config:
+        argv.extend(["-F", config])
+    # Only trusted launcher code goes in argv. Stream plans over SSH stdin.
+    argv.extend([host, shlex.join(["python3", "-I", "-B", "-c", Path(__file__).read_text()])])
+    proc = subprocess.run(argv, input=json.dumps(request), text=True,
+                          stdout=subprocess.PIPE, check=True)
+    return json.loads(proc.stdout)
+
+
+def accept(gate, request, candidate, preview, packet):
+    if packet["request"] != request or type(packet["exit_code"]) is not int:
+        raise ValueError("wrong VM receipt")
+    result = packet["result"]
+    if (not result.get("run_id") or result.get("current_sha") != candidate.merge
+            or result["merge_candidate"] != preview["merge_candidate"]
+            or result["verification_plan"] != preview["verification_plan"]):
+        raise ValueError("VM candidate or verification plan changed")
+    if ((packet["exit_code"], result["state"]) in
+            ((10, "PAUSED_QUOTA"), (11, "PAUSED_APPROVAL"))):
+        return result["state"], result["run_id"]
+    state, _ = gate.validate_evidence(packet["exit_code"], result, candidate, request["policy"])
+    if state == "success":
+        for spec in preview["verification_plan"]["verification_specs"]:
+            if not spec.get("required", True):
+                continue
+            proof = result["verification_results"][spec["role"]]
+            if (proof["checked_sha"] != candidate.merge or proof["verdict"] != "pass"
+                    or proof.get("unverified_items") or not proof.get("evidence")):
+                raise ValueError("incomplete required verification")
+            if spec["strategy"] == "code-review-deep" and (
+                proof.get("synthesizer_skipped") or
+                proof["merge_findings_version"] != preview["merge_candidate"]["merge_findings_version"]
+            ):
+                raise ValueError("missing current synthesis")
+    return state, result["run_id"]
+
+
+def require_strict_main(gate):
+    # The merge API pins the head only. A strict server-side ruleset must
+    # reject a stale base even if main advances after the final local read.
+    rules = gate.github(f"repos/{gate.REPOSITORY}/rules/branches/main")
+    for rule in rules:
+        params = rule.get("parameters") or {}
+        if (rule.get("type") != "required_status_checks"
+                or params.get("strict_required_status_checks_policy") is not True
+                or not any(c.get("context") == gate.CONTEXT
+                           for c in params.get("required_status_checks", []))):
+            continue
+        rule_id = rule.get("ruleset_id")
+        if type(rule_id) is not int:
+            continue
+        detail = gate.github(f"repos/{gate.REPOSITORY}/rulesets/{rule_id}")
+        if (detail.get("enforcement") == "active" and detail.get("target") == "branch"
+                and detail.get("bypass_actors") == []):
+            return
+    raise ValueError("merge requires strict main checks without bypass actors")
+
+
+def merge_verified(gate, root, number, candidate, run_id):
+    """Only called by the local owner while holding the repository publication lock."""
+    for sha in (candidate.merge, candidate.head):
+        statuses = gate.github(f"repos/{gate.REPOSITORY}/commits/{sha}/status")
+        check = next((row for row in statuses["statuses"] if row["context"] == gate.CONTEXT), None)
+        if (not check or check["state"] != "success"
+                or check.get("target_url") != f"https://github.com/{gate.REPOSITORY}/pull/{number}"):
+            raise ValueError("required status is no longer successful")
+    require_strict_main(gate)
+    if gate.resolve_candidate(number) != candidate:
+        raise ValueError("main advanced; sync the PR and verify its new candidate")
+    marker = root / (candidate.merge + ".merging")
+    with marker.open("x") as f:
+        f.write(f"pending {run_id}\n")
+    result = gate.github(f"{gate.PULL_ENDPOINT}/{number}/merge", "--method", "PUT",
+                         "-f", f"sha={candidate.head}", "-f", "merge_method=merge")
+    if result.get("merged") is not True:
+        raise ValueError("GitHub did not confirm merge; reconcile the PR before retrying")
+    marker.write_text(f"merged {result['sha']} {run_id}\n")
+    print(json.dumps(dict(pr=number, merged=True, sha=result["sha"], run_id=run_id)))
+
+
+def publish_once(gate, root, number, candidate, state, run_id, *, merge=False):
+    # Serialize only the local publication. On uncertain POST do not blindly retry.
+    with (root / "publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if gate.resolve_candidate(number) != candidate:
+            raise ValueError("candidate changed before publication")
+        marker = root / (candidate.merge + ".publication")
+        if marker.exists():
+            previous = marker.read_text().split()
+            if merge and state == "success" and previous == ["success", run_id]:
+                return merge_verified(gate, root, number, candidate, run_id)
+            # Only a distinct, validated retry may supersede a confirmed failure.
+            if not (len(previous) == 2 and previous[0] == "failure"
+                    and previous[1] != run_id and state == "success"):
+                raise FileExistsError(f"check existing publication before retrying: {marker}")
+        marker.write_text(f"pending {run_id}\n")
+        if merge and state == "success":
+            # Keep stdout a single machine-readable receipt. Preserve the
+            # publication receipt on stderr if the later merge is uncertain.
+            with redirect_stdout(sys.stderr):
+                gate.publish(number, candidate, state, run_id, root)
+        else:
+            gate.publish(number, candidate, state, run_id, root)
+        marker.write_text(f"{state} {run_id}\n")
+        if merge and state == "success":
+            merge_verified(gate, root, number, candidate, run_id)
+
+
+def target_for(plan, task_id):
+    matches = [t for t in plan["tasks"] if t["task_id"] == task_id]
+    if len(matches) != 1:
+        raise ValueError("expected one matching task")
+    task = matches[0]
+    scope = json.dumps(task, ensure_ascii=False).lower()
+    local_terms = ("macos", "darwin", "swiftc", "xcode", "flow:test", "osascript",
+                   "appkit", "맥 전용", "화면 제어", "mac-only", "cua-driver",
+                   "flow-app.py", "gui-", "gui_", "foreground-focus", ".app/", "/users/")
+    if re.search(r"(?<![a-z])gui(?![a-z])", scope) or any(term in scope for term in local_terms):
+        return "local"
+    return "vm"
+
+
+def coding_id(plan, task):
+    identity = [plan["plan_id"], task]
+    return "coding-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def check_saved_checkout(gate, checkout, result):
+    sha = result.get("current_sha")
+    if (not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha)
+            or checkout.is_symlink() or gate.git(checkout, "rev-parse", "HEAD") != sha
+            or gate.git(checkout, "status", "--porcelain", "-uall")):
+        raise ValueError("VM coding checkout changed; inspect it before proceeding")
+
+
+def start_remote(root, request):
+    if (request.get("authorize") is not True or (platform.system(), platform.machine()) != ("Linux", "x86_64")
+            or target_for(request["plan"], request["task"]) != "vm"):
+        raise ValueError("unauthorized or local-only task")
+    digest = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+    run_id = coding_id(request["plan"], request["task"])
+    job = root / run_id
+    with (root / (run_id + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        runtime = trusted_runtime(job, request["base"])
+        gate = publisher(runtime)
+        checkout, plan = job / "checkout", job / "plan.json"
+        expected_plan = dict(request["plan"], project_root=str(checkout))
+        issued = job / "issued"
+        if issued.exists():
+            if (issued.read_text() != digest or plan.is_symlink()
+                    or json.loads(plan.read_text()) != expected_plan):
+                raise ValueError("existing coding task has a different plan or base")
+            # Never reissue a write after a lost response or guess approval.
+            code, result = gate.run_runner(runtime, root, ["status", "--run-id", run_id])
+            if (code or result["run_id"] != run_id or result["task_id"] != request["task"]
+                    or result["base_sha"] != request["base"]
+                    or Path(result["repo_root"]) != checkout):
+                raise ValueError("unresolved previous coding dispatch")
+            state = result["state"]
+            if state == "PAUSED_QUOTA" and (result.get("resume_after") or 0) <= time.time():
+                # The trusted runner verifies its persisted checkpoint before
+                # resuming partial coding work. Legacy runs must be clean.
+                if not result.get("coding_checkpoint"):
+                    check_saved_checkout(gate, checkout, result)
+                code, result = gate.run_runner(runtime, root, ["resume", "--run-id", run_id])
+            else:
+                code = {"DONE": 0, "PAUSED_APPROVAL": 11, "PAUSED_QUOTA": 10}.get(state, 1)
+        else:
+            gate.git(job, "clone", "--quiet", "--no-local", str(runtime), str(checkout))
+            gate.git(checkout, "remote", "set-url", "origin", ORIGIN)
+            plan.write_text(json.dumps(expected_plan))
+            with issued.open("x") as marker:
+                marker.write(digest)
+            code, result = gate.run_runner(runtime, root, [
+                "start", "--plan", str(plan), "--task-id", request["task"], "--repo", str(checkout),
+                "--run-id", run_id, "--stage", "slice", "--authorize", "--require-clean-commit",
+                *(["--live-selector"] if request.get("live_selector") else []),
+            ])
+        if (result.get("run_id") != run_id or result.get("base_sha") != request["base"]
+                or result.get("task_id") != request["task"] or result.get("repo_root") != str(checkout)):
+            raise ValueError(f"verify coding receipt on VM for {run_id}")
+        if code == 0:
+            if result["state"] != "DONE" or (result.get("gate_summary") or {}).get("passed") is not True:
+                raise ValueError("missing successful coding gate")
+            check_saved_checkout(gate, checkout, result)
+        return {"exit_code": code, "result": result}
+
+
+def schedule(runtime, gate, args):
+    plan = json.loads(Path(args.plan).read_text())
+    repo = Path(plan["project_root"]).resolve(strict=True)
+    target = target_for(plan, args.task_id)
+    if args.local:
+        target = "local"
+    if not args.authorize:
+        print(json.dumps(dict(target=target, task_id=args.task_id, authorized=False)))
+        return 11
+    if target == "local":
+        return subprocess.call(["omb-runner", "start", "--plan", args.plan, "--task-id", args.task_id,
+                                "--authorize", *(["--live-selector"] if args.live_selector else [])])
+    base = gate.git(repo, "rev-parse", "HEAD")
+    if (gate.git(repo, "remote", "get-url", "origin") not in
+            (ORIGIN, "git@github.com:" + gate.REPOSITORY + ".git")
+            or gate.git(repo, "status", "--porcelain", "-uall")
+            or gate.git(runtime, "rev-parse", "HEAD") != base
+            or gate.git(runtime, "status", "--porcelain", "-uall")):
+        raise ValueError("VM coding requires a clean checkout of the trusted main revision")
+    packet = dispatch(args.host, args.ssh_config, dict(plan=plan, task=args.task_id,
+                                                        base=base, authorize=True, live_selector=args.live_selector))
+    result = packet["result"]
+    if (result.get("base_sha") != base or result.get("task_id") != args.task_id
+            or result.get("run_id") != coding_id(plan, args.task_id)
+            or type(packet["exit_code"]) is not int
+            or (packet["exit_code"] == 0) != (result.get("state") == "DONE")):
+        raise ValueError("unexpected coding receipt")
+    print(json.dumps(result))
+    return packet["exit_code"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("pr", type=int, nargs="?")
+    parser.add_argument("--plan")
+    parser.add_argument("--task-id")
+    parser.add_argument("--authorize", action="store_true")
+    parser.add_argument("--live-selector", action="store_true")
+    parser.add_argument("--local", action="store_true", help="keep a coding task on this host")
+    parser.add_argument("--host", required=True, help="trusted, pinned SSH host alias")
+    parser.add_argument("--ssh-config")
+    parser.add_argument("--publish", action="store_true", help="publish on this machine after validation")
+    parser.add_argument("--merge", action="store_true", help="serialize and merge a verified head locally")
+    args = parser.parse_args()
+    if args.merge and not args.publish:
+        parser.error("--merge requires explicit --publish")
+    runtime = Path(__file__).resolve().parents[2]
+    gate = publisher(runtime)
+    if args.plan or args.task_id or args.authorize or args.local or args.live_selector:
+        if args.pr is not None or args.publish or not args.plan or not args.task_id:
+            parser.error("coding requires --plan and --task-id without PR or publication options")
+        return schedule(runtime, gate, args)
+    if not args.pr or args.pr <= 0 or gate.github("user").get("login") != gate.OWNER:
+        parser.error("expected the repository owner and a positive PR number")
+    candidate = gate.resolve_candidate(args.pr)
+    digest = gate.trusted_policy_digest(runtime, candidate)
+    root = Path.home() / ".local/state/omb-merge-publisher"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with gate.candidate_checkout(root, args.pr, candidate) as checkout:
+        code, preview = gate.run_review(runtime, root, checkout, candidate, preview=True)
+    if code or preview["status"] != "preview" or any(
+        s["strategy"].startswith("gui-") for s in preview["verification_plan"]["verification_specs"]
+    ):
+        raise ValueError("cannot delegate this policy; use the local gate")
+    request = request_for(args.pr, candidate, digest)
+    packet = dispatch(args.host, args.ssh_config, request)
+    state, run_id = accept(gate, request, candidate, preview, packet)
+    if gate.resolve_candidate(args.pr) != candidate or gate.trusted_policy_digest(runtime, candidate) != digest:
+        raise ValueError("candidate or policy changed during review")
+    if state in ("PAUSED_QUOTA", "PAUSED_APPROVAL"):
+        print(json.dumps(dict(run_id=run_id, state=state, published=False,
+                              resume_after=packet["result"].get("resume_after"))))
+        return packet["exit_code"]
+    if args.publish:
+        publish_once(gate, root, args.pr, candidate, state, run_id, merge=args.merge)
+    else:
+        print(json.dumps(dict(request=request, state=state, run_id=run_id, published=False)))
+    return 0 if state == "success" else 1
+
+
+if __name__ == "__main__":
+    if sys.argv[0] == "-c":
+        worker()
+    else:
+        sys.exit(main())
