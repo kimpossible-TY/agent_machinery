@@ -201,7 +201,8 @@ class Adapters(unittest.TestCase):
                     self.assertEqual(result["counts"]["residual_anchors"], 3)
                     self.assertEqual(result["metrics"]["residual_auc"], dict.fromkeys(ORDERS, 0.5))
                     self.assertTrue(result["target_reached"])
-                    self.assertEqual(result["issues"], ["missing_plans"] if plan is None else [])
+                    self.assertEqual(result["counts"].get("disabled", 0), 1 if plan is None else 0)
+                    self.assertEqual(result["issues"], [])
 
     def test_missing_comparison_check_predecessor_and_repeated_heads(self):
         no_prior = self.row(2, previous_id=None)
@@ -231,57 +232,61 @@ class Adapters(unittest.TestCase):
                     self.assertEqual(result["counts"]["not_scored"], 1)
                     self.assertEqual(result["issues"], issues)
 
-    def test_export_repeats_exclude_other_version_omissions(self):
+    def test_repeated_heads_are_attributed_only_to_the_evaluated_version(self):
+        # An exporter comparison proves the exporter used another Shadow version.
         baseline = self.row(1)
+        omitted_evaluated = self.row(2, previous_id=1)
+        del omitted_evaluated["comparison"]
+        other_transition = self.row(3, previous_id=2, version="other")
+        other_repeat = self.row(4, previous_id=2, version="other")
+        del other_repeat["comparison"]
+        mismatch = self.report(
+            baseline,
+            omitted_evaluated,
+            other_transition,
+            other_repeat,
+            selection_notes={"repeated_heads": 1},
+        )
+        self.assertEqual(mismatch["counts"]["other_version"], 2)
+        self.assertEqual(mismatch["counts"]["export_repeated_heads"], 1)
+        self.assertEqual(mismatch["counts"]["not_scored"], 1)
+        self.assertIn("measurement_gap", mismatch["issues"])
+
+        # Without a comparison row, mixed versions leave the exporter version unconfirmed.
         old_ranked = self.row(2, previous_id=1, version="old")
         del old_ranked["comparison"]
         repeated_target = self.row(3, previous_id=1)
         del repeated_target["comparison"]
-        result = self.report(
+        ambiguous = self.report(
             baseline, old_ranked, repeated_target, selection_notes={"repeated_heads": 1}
         )
-        self.assertEqual(result["counts"]["other_version"], 1)
-        self.assertEqual(result["counts"]["export_repeated_heads"], 1)
-        self.assertEqual(result["counts"]["not_scored"], 1)
-        self.assertEqual(result["issues"], [])
-        self.assertFalse(result["target_reached"])
+        self.assertEqual(ambiguous["counts"]["export_repeated_heads"], 1)
+        self.assertEqual(ambiguous["counts"]["not_scored"], 1)
+        self.assertEqual(ambiguous["issues"], ["measurement_gap"])
 
-        # Same mixed-version export with a valid transition and an unbound old-version omission.
-        old_other_project = self.row(4, previous_id=None, version="old", project_key="other")
-        del old_other_project["comparison"]
-        transition = self.row(5, previous_id=1)
-        retry_after_transition = self.row(6, previous_id=5)
-        del retry_after_transition["comparison"]
-        mixed = self.report(
-            baseline,
-            old_ranked,
-            old_other_project,
-            transition,
-            retry_after_transition,
-            selection_notes={"repeated_heads": 1},
-        )
-        self.assertEqual(mixed["counts"]["transitions"], 1)
-        self.assertEqual(mixed["counts"]["other_version"], 1)
-        self.assertEqual(mixed["counts"]["unbound_rounds"], 1)
-        self.assertEqual(mixed["counts"]["export_repeated_heads"], 1)
-        self.assertEqual(mixed["counts"]["not_scored"], 1)
-        self.assertEqual(mixed["issues"], [])
-        self.assertTrue(mixed["target_reached"])
-
-        # A repeated_heads value that also counts the old-version omission does not match.
-        overcounted = self.report(
-            baseline, old_ranked, repeated_target, selection_notes={"repeated_heads": 2}
-        )
-        self.assertEqual(overcounted["issues"], ["measurement_gap"])
-
-        # Verify that assess() returns review_due instead of measurement_blocked.
+        # A current comparison confirms the exporter version, so only its omissions count.
+        valid_transition = self.row(3, previous_id=1)
+        repeated_after_transition = self.row(4, previous_id=1)
+        del repeated_after_transition["comparison"]
         payload = {
             "schema_version": 1,
-            "rounds": [baseline, old_ranked, transition, retry_after_transition],
+            "rounds": [baseline, old_ranked, valid_transition, repeated_after_transition],
             "projection_failures": 0,
             "unlinked_deep_attempts": 0,
             "selection_notes": {"repeated_heads": 1},
         }
+        confirmed = self.report(
+            baseline,
+            old_ranked,
+            valid_transition,
+            repeated_after_transition,
+            selection_notes={"repeated_heads": 1},
+        )
+        self.assertEqual(confirmed["counts"]["transitions"], 1)
+        self.assertEqual(confirmed["counts"]["other_version"], 1)
+        self.assertEqual(confirmed["counts"]["not_scored"], 1)
+        self.assertEqual(confirmed["issues"], [])
+        self.assertTrue(confirmed["target_reached"])
         evaluated = assess(
             self.finder,
             self.reg.policy,
@@ -291,6 +296,44 @@ class Adapters(unittest.TestCase):
         )
         self.assertEqual(evaluated["reasons"], ["review_due"])
         self.assertEqual(evaluated["priority"], "review_due")
+
+        # A repeated_heads value that also counts the old-version omission does not match.
+        overcounted = self.report(
+            baseline,
+            old_ranked,
+            valid_transition,
+            repeated_after_transition,
+            selection_notes={"repeated_heads": 2},
+        )
+        self.assertEqual(overcounted["issues"], ["measurement_gap"])
+
+    def test_disabled_predecessor_is_observed_and_not_a_missing_plan(self):
+        for status in ("complete", "synth_skipped"):
+            with self.subTest(status=status):
+                disabled = self.row(1, status=status, version=None, plan_status=None)
+                transition = self.row(2)
+                payload = {
+                    "schema_version": 1,
+                    "rounds": [disabled, transition],
+                    "projection_failures": 0,
+                    "unlinked_deep_attempts": 0,
+                }
+                result = self.report(disabled, transition)
+                self.assertEqual(result["counts"]["rounds"], 2)
+                self.assertEqual(result["counts"]["disabled"], 1)
+                self.assertNotIn("no_plan", result["counts"])
+                self.assertEqual(result["counts"]["transitions"], 1)
+                self.assertTrue(result["target_reached"])
+                self.assertEqual(result["issues"], [])
+                evaluated = assess(
+                    self.finder,
+                    self.reg.policy,
+                    payload,
+                    as_of="2026-12-26T00:00:00Z",
+                    started_at="2026-12-25T00:00:00Z",
+                )
+                self.assertEqual(evaluated["reasons"], ["review_due"])
+                self.assertEqual(evaluated["priority"], "review_due")
 
     def test_integral_report_numbers_are_normalized_consistently(self):
         row = self.row(1.0, id=1.0, pr=14.0)

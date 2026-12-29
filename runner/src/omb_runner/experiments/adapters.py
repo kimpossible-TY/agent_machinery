@@ -118,7 +118,17 @@ def _finder(entry, obj):
             raise ValueError("conflicting review round ids")
         index[key] = row
     areas = {name: [] for name in ORDERS}
-    export_omissions = 0
+    # The producer attaches comparisons only to complete ranked rounds of the
+    # exporter's Shadow version and counts repeated heads for that same version.
+    comparison_versions = set()
+    omissions = Counter()
+    for row in index.values():
+        version = row.get("version") if isinstance(row.get("version"), str) else None
+        if "comparison" in row:
+            comparison_versions.add(version)
+        if row.get("status") == "complete" and row.get("plan_status") == "ranked" and "comparison" not in row:
+            omissions[version] += 1
+    export_omissions = omissions[entry["version"]]
     for key, row in sorted(index.items()):
         status = row.get("status")
         plan = row.get("plan_status")
@@ -126,8 +136,6 @@ def _finder(entry, obj):
         missing_comparison = (
             current_version and status == "complete" and plan == "ranked" and "comparison" not in row
         )
-        # Selection notes count current-version complete ranked rounds across all projects.
-        export_omissions += int(missing_comparison)
         if row.get("project_key") != PROJECT_KEY or not positive(row.get("pr")):
             counts["unbound_rounds"] += 1
             continue
@@ -148,8 +156,13 @@ def _finder(entry, obj):
             counts[kind] += 1
             issues.add(kind)
         if plan is None:
-            counts["no_plan"] += 1
-            issues.add("missing_plans")
+            # Shadow disabled rounds have no plan row, hence no version either.
+            # They remain observed predecessors, distinct from a missing plan.
+            if row.get("version") is None:
+                counts["disabled"] += 1
+            else:
+                counts["no_plan"] += 1
+                issues.add("missing_plans")
             continue
         if not current_version:
             counts["other_version"] += 1
@@ -203,9 +216,18 @@ def _finder(entry, obj):
     notes = obj.get("selection_notes")
     if isinstance(notes, dict) and _count(notes.get("repeated_heads")):
         counts["export_repeated_heads"] = notes["repeated_heads"]
-    # A global count explains a target omission only when it accounts for every
-    # current-version omission across the export, including other projects.
-    if counts["not_scored"] and counts["export_repeated_heads"] != export_omissions:
+    repeated = counts.get("export_repeated_heads", 0)
+    # Attribute the repeated-head count to the evaluated version only when the
+    # export identifies the exporter's Shadow version as that same version.
+    if comparison_versions:
+        version_confirmed = comparison_versions == {entry["version"]}
+    else:
+        version_confirmed = {v for v, n in omissions.items() if n == repeated} == {entry["version"]}
+    # A global count explains a target omission only when it belongs to the
+    # evaluated version and accounts for every omission of that version.
+    if counts["not_scored"] and (
+        not version_confirmed or repeated != export_omissions
+    ):
         issues.add("measurement_gap")
     size = counts["residual_anchors"]
     auc = {name: math.fsum(totals) / size for name, totals in areas.items()} if size else None
