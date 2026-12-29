@@ -661,6 +661,140 @@ class LedgerTests(unittest.TestCase):
                               **{**base, "prior_policy_id": "policy v1"}),
             "invalid_closure_input")
 
+    def test_identical_candidate_recurrence_invalidates_cached_closure(self):
+        oa = make_obligation_id(REPO, PR, CA)
+        record_round(self.conn, rnd(observations=(obs(CA),)))
+        closed = record_round(self.conn, rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),)))
+        self.assertEqual(closed.verified_closed_ids, {oa})
+        snap3 = record_round(self.conn, rnd(
+            "r3", 3, head=H2, cand=C2, verdict=RoundVerdict.FAIL, prev="r2",
+            observations=(obs(CA, attempt=30, tag="recurrence"),)))
+        self.assertEqual(snap3.confirmed_open_ids, {oa})
+        self.assertEqual(snap3.verified_closed_ids, frozenset())
+        self.assertEqual(snap3.tracking_gaps, ())
+        self.assertTrue(snap3.decision_complete)
+        self.assertFalse(snap3.confirmed_open_ids & snap3.verified_closed_ids)
+        state3 = self.state()
+        self.assertEqual([o.cause_id for o in state3.confirmed_open], [CA])
+        self.assertEqual([o.cause_id for o in state3.reopened], [CA])
+        self.assertEqual(state3.reopened[0].reopen_count, 1)
+        snap4 = record_round(self.conn, rnd(
+            "r4", 4, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r3"))
+        self.assertEqual(snap4.confirmed_open_ids, frozenset())
+        self.assertEqual(snap4.verified_closed_ids, frozenset())
+        self.assertEqual(snap4.uncertain_ids, {oa})
+        self.assertIn("unexplained_disappearance", snap4.tracking_gaps)
+        state = self.state()
+        self.assertEqual([o.cause_id for o in state.confirmed_open], [])
+        self.assertEqual([o.cause_id for o in state.verified_closed], [])
+        self.assertEqual([o.cause_id for o in state.uncertain], [CA])
+        self.assertEqual(state.uncertain[0].reopen_count, 1)
+        self.assertEqual(state.rounds[1].verified_closed_ids, {oa})
+        self.assertEqual([(c.round_id, c.credited, c.rejection_reason) for c in state.closures],
+                         [("r2", True, None)])
+        for view in state.rounds:
+            kw = view.as_round_kwargs()
+            self.assertFalse(kw["open_ids"] & kw["verified_closed"])
+            converted = rd.Round(**kw)
+            self.assertFalse(converted.open_ids & converted.verified_closed)
+
+    def test_recurrence_multiple_ids_and_subsequent_scans(self):
+        oa, ob = make_obligation_id(REPO, PR, CA), make_obligation_id(REPO, PR, CB)
+        record_round(self.conn, rnd(observations=(
+            obs(CA, attempt=10), obs(CB, attempt=11, ref="synth.2", tag="b1"))))
+        closed = record_round(self.conn, rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),
+                      clo(CB, head=H2, cand=C2, round_id="r2", attempt=21,
+                          ref="synth.fix.2", tag="evidence-b"))))
+        self.assertEqual(closed.verified_closed_ids, {oa, ob})
+        snap3 = record_round(self.conn, rnd(
+            "r3", 3, head=H2, cand=C2, verdict=RoundVerdict.FAIL, prev="r2",
+            observations=(obs(CA, attempt=30, tag="a-recur"),)))
+        self.assertEqual(snap3.confirmed_open_ids, {oa})
+        self.assertEqual(snap3.verified_closed_ids, {ob})
+        self.assertFalse(snap3.confirmed_open_ids & snap3.verified_closed_ids)
+        snap4 = record_round(self.conn, rnd(
+            "r4", 4, head=H2, cand=C2, verdict=RoundVerdict.INCOMPLETE,
+            complete=False, prev="r3", reasons=("partial_scan",)))
+        self.assertEqual(snap4.confirmed_open_ids, frozenset())
+        self.assertEqual(snap4.verified_closed_ids, {ob})
+        self.assertEqual(snap4.uncertain_ids, {oa})
+        self.assertFalse(snap4.uncertain_ids & snap4.verified_closed_ids)
+        self.assertFalse(snap4.decision_complete)
+        snap5 = record_round(self.conn, rnd(
+            "r5", 5, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r4"))
+        self.assertEqual(snap5.confirmed_open_ids, frozenset())
+        self.assertEqual(snap5.verified_closed_ids, {ob})
+        self.assertEqual(snap5.uncertain_ids, {oa})
+        self.assertFalse(snap5.uncertain_ids & snap5.verified_closed_ids)
+        state = self.state()
+        self.assertEqual(([o.cause_id for o in state.confirmed_open],
+                          [o.cause_id for o in state.verified_closed],
+                          [o.cause_id for o in state.uncertain]),
+                         ([], [CB], [CA]))
+
+    def test_recurrence_requires_new_acceptable_evidence(self):
+        oa = make_obligation_id(REPO, PR, CA)
+        record_round(self.conn, rnd(observations=(obs(CA),)))
+        record_round(self.conn, rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),)))
+        snap3 = record_round(self.conn, rnd(
+            "r3", 3, head=H2, cand=C2, verdict=RoundVerdict.FAIL, prev="r2",
+            observations=(obs(CA, attempt=30, tag="new-finding"),)))
+        self.assertEqual((snap3.confirmed_open_ids, snap3.verified_closed_ids),
+                         ({oa}, frozenset()))
+        snap4 = record_round(self.conn, rnd(
+            "r4", 4, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r3",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r4", attempt=40,
+                          ref="synth.fix.2", tag="same-candidate"),)))
+        self.assertEqual(snap4.confirmed_open_ids, frozenset())
+        self.assertEqual(snap4.verified_closed_ids, frozenset())
+        self.assertIn("same_candidate_closure", snap4.tracking_gaps)
+        self.assertEqual([o.cause_id for o in self.state().verified_closed], [])
+        snap5 = record_round(self.conn, rnd(
+            "r5", 5, head=H3, cand=C3, verdict=RoundVerdict.PASS, prev="r4",
+            closures=(clo(CA, head=H3, cand=C3, round_id="r5", attempt=50,
+                          ref="synth.fix.3", tag="renewed-evidence"),)))
+        self.assertEqual(snap5.verified_closed_ids, {oa})
+        self.assertEqual(snap5.tracking_gaps, ())
+        state = self.state()
+        self.assertEqual([o.cause_id for o in state.verified_closed], [CA])
+        self.assertEqual(state.verified_closed[0].reopen_count, 1)
+        self.assertEqual([(c.round_id, c.credited, c.rejection_reason)
+                          for c in state.closures],
+                         [("r2", True, None), ("r4", False, "same_candidate"),
+                          ("r5", True, None)])
+        for kw in state.decision_rounds():
+            self.assertFalse(kw["open_ids"] & kw["verified_closed"])
+            converted = rd.Round(**kw)
+            self.assertFalse(converted.open_ids & converted.verified_closed)
+
+    def test_recurrence_direct_decision_conversion(self):
+        oa = make_obligation_id(REPO, PR, CA)
+        record_round(self.conn, rnd(observations=(obs(CA),)))
+        record_round(self.conn, rnd(
+            "r2", 2, head=H2, cand=C2, verdict=RoundVerdict.PASS, prev="r1",
+            closures=(clo(CA, head=H2, cand=C2, round_id="r2", attempt=20),)))
+        snap3 = record_round(self.conn, rnd(
+            "r3", 3, head=H3, cand=C3, verdict=RoundVerdict.FAIL, prev="r2",
+            observations=(obs(CA, attempt=30, tag="new-head-finding"),)))
+        self.assertEqual((snap3.confirmed_open_ids, snap3.verified_closed_ids),
+                         ({oa}, frozenset()))
+        snap4 = record_round(self.conn, rnd(
+            "r4", 4, head=H4, cand=C4, verdict=RoundVerdict.PASS, prev="r3",
+            closures=(clo(CA, head=H4, cand=C4, round_id="r4", attempt=40,
+                          ref="synth.fix.2", tag="new-head-evidence"),)))
+        self.assertEqual(snap4.verified_closed_ids, {oa})
+        state = self.state()
+        rows = tuple(rd.Round(**kw) for kw in state.decision_rounds())
+        for row in rows:
+            self.assertFalse(row.open_ids & row.verified_closed)
+        self.assertIs(rd.progress(rows), rd.Progress.ACTIVE)
+
 
 class HygieneTests(unittest.TestCase):
     def test_py311_stdlib_no_coupling_and_text(self):

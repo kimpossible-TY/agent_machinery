@@ -665,6 +665,9 @@ def _project(rounds: tuple[Round, ...], payloads: dict[str, str]):
                 uncertain.add(obl)
                 if rnd.complete and obl not in targets:
                     gaps.add("unexplained_disappearance")
+        live_closed = {obl for obl, st in states.items() if st.status == "verified_closed"}
+        for cached in candidate_closed.values():
+            cached.intersection_update(live_closed)
         views.append(RoundView(
             rnd.round_id, rnd.round_seq, rnd.run_id, rnd.source_id, rnd.repo, rnd.pr,
             rnd.scope, rnd.base_sha, rnd.head_sha, rnd.candidate_sha, rnd.policy_id,
