@@ -230,8 +230,27 @@ class Source(Example):
             source.binding(other, self.target, self.repo, scope_args("1:4", None, False))
 
     def test_compatibility_requires_exact_manifest(self):
-        self.assertEqual(plans.protocol()["code"], _compat.ISSUED)
+        members = plans._members()
+        current = plans.protocol()
+        self.assertEqual(current["code"], digest(members))
+        self.assertEqual(current["code"], _compat.CURRENT_ACTIVE)
+        self.assertNotEqual(current["code"], _compat.ISSUED)
+        self.assertEqual(_compat.active_protocol(members)["code"], current["code"])
         self.assertNotEqual(_compat.active_protocol([("active/plans.py", "unrecognized")])["code"], _compat.ISSUED)
+        historical = [(name, _compat._LEGACY_ACTIVE_FILES.get(name, sha)) for name, sha in members]
+        self.assertEqual(digest(historical), _compat.CONSOLIDATED)
+        self.assertEqual(_compat.active_protocol(historical), {"runner": "0.17.0", "code": _compat.ISSUED})
+        self.assertEqual(_compat.active_protocol(members, legacy=True),
+                         {"runner": "0.17.0", "code": _compat.ISSUED})
+        for name, _ in historical:
+            changed = [(n, "0"*64 if n == name else sha) for n, sha in historical]
+            self.assertNotEqual(_compat.active_protocol(changed)["code"], _compat.ISSUED)
+        for name, _ in members:
+            changed = [(n, "0"*64 if n == name else sha) for n, sha in members]
+            self.assertEqual(_compat.active_protocol(changed)["code"], digest(changed))
+            self.assertNotEqual(_compat.active_protocol(changed)["code"], _compat.ISSUED)
+            with self.assertRaises(ValueError):
+                _compat.active_protocol(changed, legacy=True)
         self.assertIn("local_transition", reader_policy.prompt())
         self.assertNotIn("posterior", reader_policy.prompt())
 

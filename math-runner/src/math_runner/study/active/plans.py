@@ -26,13 +26,31 @@ STATUS = {"call_count":0,"advisory_only":True,"automatic_promotion":False,
           "required_questions":0,"implicit_labels":False,"gaze_observed":False}
 
 
-def protocol():
+def _members():
     files = sorted([*HERE.glob("*.py"),*paths.HERE.glob("*.py"),paths.HERE/"reader.html",
                     HERE.parent/"behavior/collector.py",HERE.parent/"files.py",HERE.parent/"receipt_transport.py"])
-    members = [(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files]
-    return {**active_protocol(members),
+    return [(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files]
+
+
+def _protocol(*, legacy=False):
+    return {**active_protocol(_members(),legacy=legacy),
             "policy":model.POLICY,"unit":"one_presentation_per_family","behavior":"diagnostic_priority_only",
             "outcomes":"direct_optional_effort","budget":"seconds_and_attempts_per_family"}
+
+
+def protocol():
+    return _protocol()
+
+
+def _legacy_protocol():
+    return _protocol(legacy=True)
+
+
+def is_legacy(plan):
+    if plan.get("protocol") == protocol():
+        return False
+    require(plan.get("protocol") == _legacy_protocol(), "Unknown active study protocol")
+    return True
 
 
 def seal(body):
@@ -158,12 +176,14 @@ def design(entry,key,patch):
             "added_characters":extra,"seconds":entry["seconds"]+ceil(extra/8)}
 
 
-def build(spec,batch=None,*,generator="evidence",limit=3,seed=17):
+def build(spec,batch=None,*,generator="evidence",limit=3,seed=17,legacy=False):
     from . import proofs
     local.validate_pool(spec)
     require(type(seed) is int and 0<=seed<2**31,"Choose a 31-bit seed")
+    require(type(legacy) is bool,"Invalid active study version")
     ref,reports = evidence(batch)
-    config = {"format":PLAN,"protocol":protocol(),"spec":spec,"evidence":ref,
+    config = {"format":PLAN,"protocol":_legacy_protocol() if legacy else protocol(),
+              "spec":spec,"evidence":ref,
               "generator":generator,"limit":limit,"seed":seed,**STATUS}
     context = digest(config)
     docs,files = [],{}
@@ -198,9 +218,13 @@ def build(spec,batch=None,*,generator="evidence",limit=3,seed=17):
 def restore(run,expected):
     run = corpus._directory(run)
     p = decode(local_file(run,"plan.json",12<<20))
-    require(p["format"]==PLAN and p["fingerprint"]==expected and p["protocol"]==protocol(),
+    require(type(p) is dict and p.get("format")==PLAN and p.get("fingerprint")==expected,
             "Stale or incorrect run pin")
-    plan,files = build(p["spec"],_batch(p["evidence"]),generator=p["generator"],limit=p["limit"],seed=p["seed"])
+    legacy = p.get("protocol") != protocol()
+    if legacy:
+        require(p.get("protocol")==_legacy_protocol(),"Stale or incorrect run pin")
+    plan,files = build(p["spec"],_batch(p["evidence"]),generator=p["generator"],limit=p["limit"],
+                       seed=p["seed"],legacy=legacy)
     require(all(local_file(run,k,len(v))==v for k,v in files.items()),"Changed plan, source or variant")
     return plan
 

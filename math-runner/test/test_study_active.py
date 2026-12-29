@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from math_runner.cli import main
-from math_runner.study import corpus, paths
+from math_runner.study import _compat, corpus, paths
 from math_runner.study.active import benchmark, local, model, plans, proofs, trials
 from math_runner.study.files import decode, digest, read
 from math_runner._publish import json_bytes as _bytes, write as _write
@@ -517,11 +517,29 @@ class Session(unittest.TestCase):
         return record
 
     def _selected_variant(self,step):
-        ctx=trials.context(self.run,self.pin,self.audit)
+        return self._variant_for(self.run,self.pin,self.audit,step)
+
+    def _variant_for(self,run,pin,audit,step):
+        ctx=trials.context(run,pin,audit)
         family=step["draw"]["family"]
         variant=next(c for c in trials.groups(ctx[1],ctx[2])[family]
                      if c["id"]==step["draw"]["id"])
         return ctx,variant
+
+    def _fixture(self,name,legacy=False):
+        run=self.s/(name+"-run")
+        proof=self.s/(name+"-proofs")
+        audit=self.s/(name+"-audit.json")
+        plan,files=plans.build(spec(),limit=4,legacy=legacy)
+        plans.publish(run,files)
+        pin=plan["fingerprint"]
+        with patch.object(proofs,"_compile",side_effect=synthetic_compiler):
+            proofs.compile_all(run,plan,proof)
+        form=load(proof/"review-template.json")
+        for check in form["checks"].values():
+            check.update(results=dict.fromkeys(proofs.CHECKS,True),note="Synthetic fixture only")
+        _write(audit,_bytes(form))
+        return run,pin,audit,plan
 
     def test_no_transition_keeps_direct_effort_learning(self):
         step=self.select()
@@ -606,6 +624,191 @@ class Session(unittest.TestCase):
         self.session.write_bytes(_bytes(corrupted))
         with self.assertRaises(ValueError):
             trials.observe(ctx,step,self.session)
+
+    def test_legacy_plan_replays_original_scoring_and_rejects_cross_version(self):
+        lrun,lpin,laudit,lplan=self._fixture("legacy",True)
+        self.assertEqual(lplan["protocol"]["runner"],"0.17.0")
+        self.assertEqual(lplan["protocol"]["code"],_compat.ISSUED)
+        self.assertEqual(plans.restore(lrun,lpin),lplan)
+        self.assertNotEqual(self.plan["protocol"]["code"],_compat.ISSUED)
+        self.assertTrue(plans.is_legacy(lplan))
+        self.assertFalse(plans.is_legacy(self.plan))
+
+        lstep=trials.select(lrun,lpin,laudit,"rehearsal","information",120,17,None,None)
+        lview,_=trials.session(lplan,lstep)
+        lrecord=self._no_transition_record(lview,"low","low")
+        lsession=self.s/"legacy-session.json"
+        _write(lsession,_bytes(lrecord))
+        lctx,lvariant=self._variant_for(lrun,lpin,laudit,lstep)
+        lresult=trials.observe(lctx,lstep,lsession)
+        self.assertEqual(lresult["assessment"]["transitions"],[])
+        self.assertEqual(lresult["assessment"]["not_observed"],[])
+        self.assertIn("no_transition",lresult["assessment"]["exclusions_from_model"])
+        self.assertEqual(lresult["state"]["posterior"],model.PRIOR)
+        self.assertEqual(lresult["state"]["support"],{})
+        self.assertEqual(lresult["state"]["partial"],0)
+        self.assertEqual(lresult["complete_topics"],0)
+        self.assertEqual(lresult["status"],"descriptive_only")
+        self.assertEqual(lresult["state"]["history"][-1]["exclusions"],["no_transition"])
+        self.assertEqual(lresult["state"]["history"][-1]["axes_used"],0)
+        lpartial=self._no_transition_record(lview,"high",None)
+        lsession.write_bytes(_bytes(lpartial))
+        partial_result=trials.observe(lctx,lstep,lsession)
+        self.assertEqual(partial_result["state"]["posterior"],model.PRIOR)
+        self.assertEqual(partial_result["state"]["partial"],0)
+        self.assertEqual(partial_result["status"],"descriptive_only")
+        self.assertEqual(partial_result["state"]["history"][-1]["exclusions"],["no_transition"])
+        invalid=self._no_transition_record(lview,"low","low")
+        invalid["finish"]="toolbar"
+        lsession.write_bytes(_bytes(invalid))
+        blocked=trials.observe(lctx,lstep,lsession)
+        self.assertEqual(blocked["state"]["posterior"],model.PRIOR)
+        self.assertEqual(blocked["state"]["history"][-1]["axes_used"],0)
+        self.assertIn("early_stop",blocked["state"]["history"][-1]["exclusions"])
+        corrupted=self._no_transition_record(lview,"low","low")
+        corrupted["effort"]["visual"]="unknown"
+        lsession.write_bytes(_bytes(corrupted))
+        with self.assertRaises(ValueError):
+            trials.observe(lctx,lstep,lsession)
+
+        step=self.select()
+        view,_=trials.session(self.plan,step)
+        self.session.write_bytes(_bytes(self._no_transition_record(view,"low","low")))
+        ctx,variant=self._selected_variant(step)
+        current=trials.observe(ctx,step,self.session)
+        self.assertEqual(current["state"]["posterior"],
+                         model.update(model.PRIOR,variant,{"mental":"low","visual":"low"}))
+        self.assertEqual(current["state"]["support"],{variant["operation"]:1})
+        self.assertEqual(current["status"],"updated")
+        self.assertEqual(current["state"]["history"][-1]["exclusions"],[])
+        self.assertNotEqual(lresult["state"]["posterior"],current["state"]["posterior"])
+
+        lsession.write_bytes(_bytes(lrecord))
+        lupdate_path=self.s/"legacy-update.json"
+        _write(lupdate_path,_bytes(lresult))
+        lstep_path=self.s/"legacy-step.json"
+        _write(lstep_path,_bytes(lstep))
+        self.assertEqual(trials.replay(lstep_path,lstep["fingerprint"],trials.STEP,"rehearsal")[1],lstep)
+        self.assertEqual(trials.replay(lupdate_path,lresult["fingerprint"],trials.UPDATE,"rehearsal")[1],lresult)
+        lsession.write_bytes(_bytes({**lrecord,"theme":"light"}))
+        with self.assertRaises(ValueError):
+            trials.replay(lupdate_path,lresult["fingerprint"],trials.UPDATE,"rehearsal")
+        lsession.write_bytes(_bytes(lrecord))
+        cstep_path=self.s/"current-step.json"
+        cupdate_path=self.s/"current-update.json"
+        _write(cstep_path,_bytes(step))
+        _write(cupdate_path,_bytes(current))
+        self.assertEqual(trials.replay(cstep_path,step["fingerprint"],trials.STEP,"rehearsal")[1],step)
+        self.assertEqual(trials.replay(cupdate_path,current["fingerprint"],trials.UPDATE,"rehearsal")[1],current)
+        self.session.write_bytes(_bytes(self._no_transition_record(view,"high","high")))
+        with self.assertRaises(ValueError):
+            trials.replay(cupdate_path,current["fingerprint"],trials.UPDATE,"rehearsal")
+        self.session.write_bytes(_bytes(self._no_transition_record(view,"low","low")))
+
+        with patch.object(plans,"is_legacy",return_value=False):
+            crossed=trials.observe(lctx,lstep,lsession)
+        self.assertNotEqual(crossed["state"]["posterior"],model.PRIOR)
+        crossed_path=self.s/"legacy-crossed-update.json"
+        _write(crossed_path,_bytes(crossed))
+        with self.assertRaises(ValueError):
+            trials.replay(crossed_path,crossed["fingerprint"],trials.UPDATE,"rehearsal")
+        with patch.object(plans,"is_legacy",return_value=True):
+            old_scored=trials.observe(ctx,step,self.session)
+        self.assertEqual(old_scored["state"]["posterior"],model.PRIOR)
+        old_path=self.s/"current-crossed-update.json"
+        _write(old_path,_bytes(old_scored))
+        with self.assertRaises(ValueError):
+            trials.replay(old_path,old_scored["fingerprint"],trials.UPDATE,"rehearsal")
+
+        first_path=self.s/"legacy-first-update.json"
+        _write(first_path,_bytes(lresult))
+        nxt=trials.select(lrun,lpin,laudit,"rehearsal",None,None,None,first_path,lresult["fingerprint"])
+        nxt_view,_=trials.session(lplan,nxt)
+        nxt_session=self.s/"legacy-second-session.json"
+        _write(nxt_session,_bytes(self._no_transition_record(nxt_view,"low","low")))
+        nxt_ctx=trials.context(lrun,lpin,laudit)
+        with patch.object(plans,"is_legacy",return_value=False):
+            mixed=trials.observe(nxt_ctx,nxt,self.s/"legacy-second-session.json")
+        mixed_path=self.s/"legacy-mixed-update.json"
+        _write(mixed_path,_bytes(mixed))
+        with self.assertRaises(ValueError):
+            trials.replay(mixed_path,mixed["fingerprint"],trials.UPDATE,"rehearsal")
+
+    def test_versions_reject_changed_manifests_plans_and_events(self):
+        lrun,lpin,laudit,lplan=self._fixture("legacy",True)
+        for run,pin,plan in ((lrun,lpin,lplan),(self.run,self.pin,self.plan)):
+            with self.assertRaises(ValueError):
+                plans.restore(run,"0"*64)
+            path=run/"plan.json"
+            original=read(path)
+            try:
+                changed=decode(original)
+                changed["protocol"]={**changed["protocol"],"code":"0"*64}
+                changed.pop("fingerprint")
+                changed=plans.seal(changed)
+                path.write_bytes(_bytes(changed))
+                with self.assertRaises(ValueError):
+                    plans.restore(run,changed["fingerprint"])
+                path.write_bytes(original+b" ")
+                with self.assertRaises(ValueError):
+                    plans.restore(run,pin)
+            finally:
+                path.write_bytes(original)
+            page=run/"d01v01.html"
+            original_page=read(page)
+            try:
+                page.write_bytes(original_page+b" ")
+                with self.assertRaises(ValueError):
+                    plans.restore(run,pin)
+            finally:
+                page.write_bytes(original_page)
+            self.assertEqual(plans.restore(run,pin),plan)
+
+        for run,plan,other in ((lrun,lplan,self.plan),(self.run,self.plan,lplan)):
+            path=run/"plan.json"
+            original=read(path)
+            try:
+                changed=decode(original)
+                changed["protocol"]={**changed["protocol"],
+                                     "runner":other["protocol"]["runner"],
+                                     "code":other["protocol"]["code"]}
+                changed.pop("fingerprint")
+                changed=plans.seal(changed)
+                path.write_bytes(_bytes(changed))
+                with self.assertRaises(ValueError):
+                    plans.restore(run,changed["fingerprint"])
+            finally:
+                path.write_bytes(original)
+
+        source_plan,html=paths.materialize()
+        paths._publish(source_plan,html,self.s/"earlier-version")
+        record=sample(source_plan,"low","low")
+        record["origin"]="reader"
+        evidence_session=self.s/"evidence-session.json"
+        _write(evidence_session,_bytes(record))
+        batch=self.s/"versions.json"
+        row=dict(run="earlier-version",events=evidence_session.name,
+                 plan_sha256=source_plan["fingerprint"],events_sha256=digest(record))
+        _write(batch,_bytes(dict(format=paths.MANIFEST,sessions=[row])))
+        built=[]
+        for legacy,name in ((False,"current-evidence-run"),(True,"legacy-evidence-run")):
+            p,files=plans.build(spec(),batch,limit=1,legacy=legacy)
+            run=self.s/name
+            plans.publish(run,files)
+            plans.restore(run,p["fingerprint"])
+            built.append((run,p["fingerprint"]))
+        original_batch=read(batch)
+        try:
+            changed=decode(original_batch)
+            changed["sessions"][0]["events_sha256"]="0"*64
+            batch.write_bytes(_bytes(changed))
+            for run,pin in built:
+                with self.assertRaises(ValueError):
+                    plans.restore(run,pin)
+        finally:
+            batch.write_bytes(original_batch)
+        for run,pin in built:
+            plans.restore(run,pin)
 
 
 class ControlReserve(unittest.TestCase):
