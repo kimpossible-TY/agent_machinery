@@ -108,16 +108,28 @@ CREATE TABLE IF NOT EXISTS review_budget_amendments (
   FOREIGN KEY (repo_id, pr_number)
     REFERENCES review_budget_prs (repo_id, pr_number)
 );
+CREATE TABLE IF NOT EXISTS review_budget_deliveries (
+  seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo_id            TEXT NOT NULL,
+  pr_number          INTEGER NOT NULL,
+  request_id         TEXT NOT NULL,
+  pr_request_id      TEXT NOT NULL,
+  created_at         INTEGER NOT NULL,
+  UNIQUE (repo_id, pr_number, request_id),
+  FOREIGN KEY (repo_id, pr_number, pr_request_id)
+    REFERENCES review_budget_reservations (repo_id, pr_number, pr_request_id)
+);
 CREATE INDEX IF NOT EXISTS idx_review_budget_res_pr
   ON review_budget_reservations (repo_id, pr_number, seq);
 """
 
-_TABLES = (
+_CORE_TABLES = (
     "review_budget_prs",
     "review_budget_runs",
     "review_budget_reservations",
     "review_budget_amendments",
 )
+_TABLES = _CORE_TABLES + ("review_budget_deliveries",)
 
 
 class ReviewBudgetError(RuntimeError):
@@ -274,7 +286,9 @@ def _atomic(conn: sqlite3.Connection):
     and on error we roll back to the savepoint so no partial write remains
     even if the caller catches the error and continues.  Outside any
     transaction we BEGIN IMMEDIATE (serializing concurrent writers) and
-    COMMIT, or ROLLBACK leaving nothing behind.
+    COMMIT; a failed COMMIT (for example a deferred foreign-key error) is
+    included in the rollback path so neither partial writes nor an open
+    transaction survive the error.
     """
     if conn.in_transaction:
         conn.execute(f"SAVEPOINT {_SAVEPOINT}")
@@ -290,12 +304,30 @@ def _atomic(conn: sqlite3.Connection):
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
+        conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
-    else:
-        conn.execute("COMMIT")
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection):
+    """Read all rows from one consistent snapshot without taking a write lock.
+
+    Inside a caller transaction the caller's snapshot/transaction is used
+    untouched.  Otherwise a deferred read transaction is opened only for the
+    duration of the read and always closed, including on errors.
+    """
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def _create_schema(conn: sqlite3.Connection) -> None:
@@ -309,19 +341,26 @@ def _create_schema(conn: sqlite3.Connection) -> None:
 
 
 def _present_tables(conn: sqlite3.Connection) -> set:
+    placeholders = ",".join("?" for _ in _TABLES)
     rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?,?,?,?)",
+        f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})",
         _TABLES,
     ).fetchall()
     return {row[0] for row in rows}
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    # A partially present schema is corruption, not a fresh database:
+    # A partially present core schema is corruption, not a fresh database:
     # recreating a missing audit table empty would silently erase history
-    # and could double-charge.  Only the all-absent case is initialized.
+    # and could double-charge.  Only the all-absent core case is initialized.
+    # An existing four-table database is upgraded by adding the delivery
+    # alias table, so old databases stay readable and writable on reopen.
     present = _present_tables(conn)
-    if present and present != set(_TABLES):
+    core = set(_CORE_TABLES)
+    present_core = present & core
+    if present_core and present_core != core:
+        raise CorruptStateError("review budget schema is partially missing")
+    if not present_core and present:
         raise CorruptStateError("review budget schema is partially missing")
     _create_schema(conn)
 
@@ -336,11 +375,19 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 
 
 def _tables_present(conn: sqlite3.Connection) -> bool:
-    return _present_tables(conn) == set(_TABLES)
+    # The delivery alias table is an additive migration; readers stay
+    # backwards compatible with databases that only have the core tables.
+    return _present_tables(conn) >= set(_CORE_TABLES)
 
 
 def _db_int(value, name: str, *, minimum: int) -> int:
     if type(value) is not int or value < minimum or value > SQLITE_INT_MAX:
+        raise CorruptStateError(f"corrupt stored {name}")
+    return value
+
+
+def _db_identity(value, name: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
         raise CorruptStateError(f"corrupt stored {name}")
     return value
 
@@ -379,7 +426,7 @@ def _load_run(conn, repo_id: str, pr_number: int, run_id: str):
     if run_remaining > run_limit_initial:
         raise CorruptStateError("run_remaining exceeds its bound initial value")
     if row[5] is not None:
-        _identity(row[5], "stored policy_id")
+        _db_identity(row[5], "stored policy_id")
     bound_pr_version = _db_int(row[6], "bound_pr_version", minimum=1)
     run_version = _db_int(row[7], "state_version", minimum=1)
     _db_int(row[8], "created_at", minimum=0)
@@ -393,22 +440,143 @@ def _load_run(conn, repo_id: str, pr_number: int, run_id: str):
     }
 
 
+_RESERVATION_KEYS = (
+    "seq", "repo_id", "pr_number", "run_id", "request_id", "pr_request_id",
+    "base_sha", "head_sha", "policy_id", "run_remaining_after",
+    "pr_remaining_after", "run_version_after", "pr_version_after", "created_at",
+)
+
+_AMENDMENT_KEYS = (
+    "seq", "repo_id", "pr_number", "change_id", "pr_remaining_before",
+    "pr_remaining_after", "pr_version_before", "pr_version_after", "created_at",
+)
+
+_DELIVERY_KEYS = (
+    "seq", "repo_id", "pr_number", "request_id", "pr_request_id", "created_at",
+)
+
+
+def _load_reservations(conn, repo_id: str, pr_number: int) -> tuple[dict, ...]:
+    rows = conn.execute(
+        "SELECT seq, repo_id, pr_number, run_id, request_id, pr_request_id, base_sha, head_sha, "
+        "policy_id, run_remaining_after, pr_remaining_after, run_version_after, pr_version_after, created_at "
+        "FROM review_budget_reservations WHERE repo_id = ? AND pr_number = ? ORDER BY seq ASC",
+        (repo_id, pr_number),
+    ).fetchall()
+    loaded = []
+    for row in rows:
+        raw = dict(zip(_RESERVATION_KEYS, tuple(row)))
+        validated = {
+            "seq": _db_int(raw["seq"], "reservation seq", minimum=1),
+            "repo_id": _db_identity(raw["repo_id"], "reservation repo_id"),
+            "pr_number": _db_int(raw["pr_number"], "reservation pr_number", minimum=1),
+            "run_id": _db_identity(raw["run_id"], "reservation run_id"),
+            "request_id": _db_identity(raw["request_id"], "reservation request_id"),
+            "pr_request_id": _db_identity(raw["pr_request_id"], "reservation pr_request_id"),
+            "base_sha": _db_identity(raw["base_sha"], "reservation base_sha"),
+            "head_sha": _db_identity(raw["head_sha"], "reservation head_sha"),
+            "policy_id": _db_identity(raw["policy_id"], "reservation policy_id"),
+            "run_remaining_after": _db_int(
+                raw["run_remaining_after"], "reservation run_remaining_after", minimum=0
+            ),
+            "pr_remaining_after": _db_int(
+                raw["pr_remaining_after"], "reservation pr_remaining_after", minimum=0
+            ),
+            "run_version_after": _db_int(
+                raw["run_version_after"], "reservation run_version_after", minimum=1
+            ),
+            "pr_version_after": _db_int(
+                raw["pr_version_after"], "reservation pr_version_after", minimum=1
+            ),
+            "created_at": _db_int(raw["created_at"], "reservation created_at", minimum=0),
+        }
+        if validated["repo_id"] != repo_id or validated["pr_number"] != pr_number:
+            raise CorruptStateError("corrupt stored reservation scope")
+        loaded.append(validated)
+    return tuple(loaded)
+
+
+def _load_amendments(conn, repo_id: str, pr_number: int) -> tuple[dict, ...]:
+    rows = conn.execute(
+        "SELECT seq, repo_id, pr_number, change_id, pr_remaining_before, pr_remaining_after, "
+        "pr_version_before, pr_version_after, created_at "
+        "FROM review_budget_amendments WHERE repo_id = ? AND pr_number = ? ORDER BY seq ASC",
+        (repo_id, pr_number),
+    ).fetchall()
+    loaded = []
+    for row in rows:
+        raw = dict(zip(_AMENDMENT_KEYS, tuple(row)))
+        validated = {
+            "seq": _db_int(raw["seq"], "amendment seq", minimum=1),
+            "repo_id": _db_identity(raw["repo_id"], "amendment repo_id"),
+            "pr_number": _db_int(raw["pr_number"], "amendment pr_number", minimum=1),
+            "change_id": _db_identity(raw["change_id"], "amendment change_id"),
+            "pr_remaining_before": _db_int(
+                raw["pr_remaining_before"], "amendment pr_remaining_before", minimum=0
+            ),
+            "pr_remaining_after": _db_int(
+                raw["pr_remaining_after"], "amendment pr_remaining_after", minimum=0
+            ),
+            "pr_version_before": _db_int(
+                raw["pr_version_before"], "amendment pr_version_before", minimum=1
+            ),
+            "pr_version_after": _db_int(
+                raw["pr_version_after"], "amendment pr_version_after", minimum=1
+            ),
+            "created_at": _db_int(raw["created_at"], "amendment created_at", minimum=0),
+        }
+        if validated["repo_id"] != repo_id or validated["pr_number"] != pr_number:
+            raise CorruptStateError("corrupt stored amendment scope")
+        loaded.append(validated)
+    return tuple(loaded)
+
+
+def _load_deliveries(conn, repo_id: str, pr_number: int) -> tuple[dict, ...]:
+    rows = conn.execute(
+        "SELECT seq, repo_id, pr_number, request_id, pr_request_id, created_at "
+        "FROM review_budget_deliveries WHERE repo_id = ? AND pr_number = ? ORDER BY seq ASC",
+        (repo_id, pr_number),
+    ).fetchall()
+    loaded = []
+    for row in rows:
+        raw = dict(zip(_DELIVERY_KEYS, tuple(row)))
+        validated = {
+            "seq": _db_int(raw["seq"], "delivery seq", minimum=1),
+            "repo_id": _db_identity(raw["repo_id"], "delivery repo_id"),
+            "pr_number": _db_int(raw["pr_number"], "delivery pr_number", minimum=1),
+            "request_id": _db_identity(raw["request_id"], "delivery request_id"),
+            "pr_request_id": _db_identity(raw["pr_request_id"], "delivery pr_request_id"),
+            "created_at": _db_int(raw["created_at"], "delivery created_at", minimum=0),
+        }
+        if validated["repo_id"] != repo_id or validated["pr_number"] != pr_number:
+            raise CorruptStateError("corrupt stored delivery scope")
+        loaded.append(validated)
+    return tuple(loaded)
+
+
+def _delivery_owners(reservations: tuple[dict, ...], deliveries: tuple[dict, ...]) -> dict:
+    stable_ids = set()
+    owners = {}
+    for row in reservations:
+        stable_ids.add(row["pr_request_id"])
+        owners[row["request_id"]] = row["pr_request_id"]
+    for row in deliveries:
+        if row["pr_request_id"] not in stable_ids:
+            raise CorruptStateError("stored delivery alias references an unknown reservation")
+        prior = owners.get(row["request_id"])
+        if prior is not None and prior != row["pr_request_id"]:
+            raise CorruptStateError("conflicting stored delivery ownership")
+        owners[row["request_id"]] = row["pr_request_id"]
+    return owners
+
+
 def _history(conn, repo_id: str, pr_number: int) -> tuple[tuple[str, ...], tuple[tuple[str, int], ...]]:
     reservations = tuple(
-        row[0]
-        for row in conn.execute(
-            "SELECT pr_request_id FROM review_budget_reservations "
-            "WHERE repo_id = ? AND pr_number = ? ORDER BY seq ASC",
-            (repo_id, pr_number),
-        ).fetchall()
+        row["pr_request_id"] for row in _load_reservations(conn, repo_id, pr_number)
     )
     amendments = tuple(
-        (row[0], _db_int(row[1], "amendment pr_remaining_after", minimum=0))
-        for row in conn.execute(
-            "SELECT change_id, pr_remaining_after FROM review_budget_amendments "
-            "WHERE repo_id = ? AND pr_number = ? ORDER BY seq ASC",
-            (repo_id, pr_number),
-        ).fetchall()
+        (row["change_id"], row["pr_remaining_after"])
+        for row in _load_amendments(conn, repo_id, pr_number)
     )
     return reservations, amendments
 
@@ -546,11 +714,12 @@ def get_budget(
     repo, pr_no = _scope_parts(scope, repo_id, pr_number)
     run_key = _identity(run_id, "run_id")
     try:
-        if not _tables_present(conn):
-            raise BudgetNotInitializedError("PR repair budget is not initialized")
-        pr = _load_pr(conn, repo, pr_no)
-        run = _load_run(conn, repo, pr_no, run_key)
-        return _snapshot(conn, repo, pr_no, pr, run_key, run)
+        with _read_snapshot(conn):
+            if not _tables_present(conn):
+                raise BudgetNotInitializedError("PR repair budget is not initialized")
+            pr = _load_pr(conn, repo, pr_no)
+            run = _load_run(conn, repo, pr_no, run_key)
+            return _snapshot(conn, repo, pr_no, pr, run_key, run)
     except sqlite3.Error as exc:
         raise ReviewBudgetError(f"budget store unavailable: {exc}") from exc
 
@@ -565,21 +734,13 @@ def list_reservations(
     """Audit view of the append-only reservation history for one PR scope."""
     repo, pr_no = _scope_parts(scope, repo_id, pr_number)
     try:
-        if not _tables_present(conn):
-            raise BudgetNotInitializedError("PR repair budget is not initialized")
-        _load_pr(conn, repo, pr_no)
-        rows = conn.execute(
-            "SELECT seq, repo_id, pr_number, run_id, request_id, pr_request_id, base_sha, head_sha, "
-            "policy_id, run_remaining_after, pr_remaining_after, run_version_after, pr_version_after, created_at "
-            "FROM review_budget_reservations WHERE repo_id = ? AND pr_number = ? ORDER BY seq ASC",
-            (repo, pr_no),
-        ).fetchall()
-        keys = (
-            "seq", "repo_id", "pr_number", "run_id", "request_id", "pr_request_id",
-            "base_sha", "head_sha", "policy_id", "run_remaining_after",
-            "pr_remaining_after", "run_version_after", "pr_version_after", "created_at",
-        )
-        return [dict(zip(keys, tuple(row))) for row in rows]
+        with _read_snapshot(conn):
+            if not _tables_present(conn):
+                raise BudgetNotInitializedError("PR repair budget is not initialized")
+            _load_pr(conn, repo, pr_no)
+            reservations = _load_reservations(conn, repo, pr_no)
+            _load_amendments(conn, repo, pr_no)
+            return [dict(row) for row in reservations]
     except sqlite3.Error as exc:
         raise ReviewBudgetError(f"budget store unavailable: {exc}") from exc
 
@@ -637,23 +798,38 @@ def reserve(
             _ensure_schema(conn)
             pr = _load_pr(conn, repo, pr_no)
             run = _load_run(conn, repo, pr_no, run_key)
+            reservations = _load_reservations(conn, repo, pr_no)
+            _load_amendments(conn, repo, pr_no)
+            deliveries = _load_deliveries(conn, repo, pr_no)
+            owners = _delivery_owners(reservations, deliveries)
             if run["policy_id"] is not None and run["policy_id"] != policy:
                 raise ScopeConflictError("policy_id does not match the run binding")
 
-            existing = conn.execute(
-                "SELECT run_id, request_id, base_sha, head_sha, policy_id "
-                "FROM review_budget_reservations "
-                "WHERE repo_id = ? AND pr_number = ? AND pr_request_id = ?",
-                (repo, pr_no, stable),
-            ).fetchone()
+            existing = next(
+                (row for row in reservations if row["pr_request_id"] == stable),
+                None,
+            )
             if existing is not None:
                 # The originating run may differ: a retransmission in a
                 # restarted/new run is still the same PR-wide repair.
                 # Run/PR confusion is rejected instead by the scope and
                 # run-binding loads above (an unbound run never gets here).
-                if existing[2] != base or existing[3] != head or existing[4] != policy:
+                if existing["base_sha"] != base or existing["head_sha"] != head or existing["policy_id"] != policy:
                     raise ConflictError(
                         "pr_request_id already used with different verified inputs"
+                    )
+                owner = owners.get(delivery)
+                if owner is not None and owner != stable:
+                    raise ConflictError("request_id already used for a different repair in this PR")
+                if owner is None:
+                    # Preserve the freshly issued delivery -> repair binding
+                    # so reusing this delivery for another repair later is
+                    # rejected even after a restart/reopen.
+                    conn.execute(
+                        "INSERT INTO review_budget_deliveries "
+                        "(repo_id, pr_number, request_id, pr_request_id, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (repo, pr_no, delivery, stable, ts),
                     )
                 # Same repair retransmitted: no charge, no re-permission,
                 # regardless of exhaustion or version progress, and even
@@ -661,12 +837,7 @@ def reserve(
                 snap = _snapshot(conn, repo, pr_no, pr, run_key, run)
                 return ReservationResult(ReservationStatus.DUPLICATE, snap, delivery, stable)
 
-            clash = conn.execute(
-                "SELECT pr_request_id FROM review_budget_reservations "
-                "WHERE repo_id = ? AND pr_number = ? AND request_id = ?",
-                (repo, pr_no, delivery),
-            ).fetchone()
-            if clash is not None:
+            if delivery in owners:
                 raise ConflictError("request_id already used for a different repair in this PR")
 
             _require_authorized(authorized)

@@ -428,6 +428,349 @@ class ReviewBudgetStoreTests(unittest.TestCase):
         self.assertEqual(len(snap.reservations), 2)
         self.assertEqual(3 - snap.pr_remaining, len(snap.reservations))
 
+    # --- commit failure / rollback -------------------------------------------
+
+    def test_commit_failure_rolls_back_and_connection_is_reusable(self):
+        self.setup_budget(pr_limit=2, run_limit=2)
+        repo_literal = REPO.replace("'", "''")
+        self.conn.execute(
+            "CREATE TRIGGER inject_deferred_fk_failure "
+            "AFTER INSERT ON review_budget_reservations BEGIN "
+            "INSERT INTO review_budget_amendments "
+            "(repo_id, pr_number, change_id, pr_remaining_before, pr_remaining_after, "
+            "pr_version_before, pr_version_after, created_at) "
+            f"VALUES ('{repo_literal}', 999, 'orphan', 0, 0, 1, 1, 0); END"
+        )
+        self.conn.execute("PRAGMA defer_foreign_keys=ON")
+        self.assertEqual(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0], 1)
+        with self.assertRaises(rbs.ReviewBudgetError):
+            self.reserve()
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0], 0)
+        snap = self.snapshot()
+        self.assertEqual((snap.pr_remaining, snap.run_remaining), (2, 2))
+        self.assertEqual((snap.pr_version, snap.run_version), (1, 1))
+        self.assertEqual(snap.reservations, ())
+        self.assertEqual(snap.amendments, ())
+
+        self.conn.execute("DROP TRIGGER inject_deferred_fk_failure")
+        first = self.reserve()
+        self.assertEqual(first.status, rbs.ReservationStatus.RESERVED)
+        self.assertEqual((first.snapshot.pr_remaining, first.snapshot.run_remaining), (1, 1))
+        dup = self.reserve()
+        self.assertTrue(dup.duplicate)
+        self.assertEqual((dup.snapshot.pr_remaining, dup.snapshot.run_remaining), (1, 1))
+        self.assertEqual(len(rbs.list_reservations(self.conn, repo_id=REPO, pr_number=PR)), 1)
+
+    # --- delivery aliases / cross-owner collisions ---------------------------
+
+    def test_duplicate_delivery_ownership_and_reissued_alias_across_reopen(self):
+        self.setup_budget(pr_limit=4, run_limit=10)
+        self.reserve(request_id="d1", pr_request_id="A", head_sha="hA")
+        self.reserve(request_id="d2", pr_request_id="B", head_sha="hB")
+        with self.assertRaises(rbs.ConflictError):
+            self.reserve(request_id="d2", pr_request_id="A", head_sha="hA")
+        with self.assertRaises(rbs.ConflictError):
+            self.reserve(request_id="d1", pr_request_id="C", head_sha="hC")
+        snap = self.snapshot()
+        self.assertEqual((snap.pr_remaining, snap.run_remaining), (2, 8))
+        self.assertEqual(snap.reservations, ("A", "B"))
+
+        self.conn.close()
+        self.conn = store.connect(self.db_path)
+        self.addCleanup(self.conn.close)
+        dup = self.reserve(request_id="d3", pr_request_id="A", head_sha="hA")
+        self.assertTrue(dup.duplicate)
+        self.assertEqual((dup.snapshot.pr_remaining, dup.snapshot.run_remaining), (2, 8))
+
+        self.conn.close()
+        self.conn = store.connect(self.db_path)
+        self.addCleanup(self.conn.close)
+        with self.assertRaises(rbs.ConflictError):
+            self.reserve(request_id="d3", pr_request_id="C", head_sha="hC")
+        with self.assertRaises(rbs.ConflictError):
+            self.reserve(request_id="d2", pr_request_id="A", head_sha="hA")
+        dup_again = self.reserve(request_id="d3", pr_request_id="A", head_sha="hA")
+        self.assertTrue(dup_again.duplicate)
+        final = self.snapshot()
+        self.assertEqual((final.pr_remaining, final.run_remaining), (2, 8))
+        self.assertEqual(final.reservations, ("A", "B"))
+        self.assertEqual(len(rbs.list_reservations(self.conn, repo_id=REPO, pr_number=PR)), 2)
+
+    def test_four_table_database_reopens_and_adds_delivery_bindings(self):
+        self.setup_budget(pr_limit=3, run_limit=3)
+        self.reserve()
+        self.conn.execute("DROP TABLE review_budget_deliveries")
+        self.conn.close()
+        with closing(store.connect(self.db_path)) as reopened:
+            snap = rbs.get_budget(reopened, repo_id=REPO, pr_number=PR, run_id="run-1")
+            self.assertEqual((snap.pr_remaining, snap.run_remaining), (2, 2))
+            self.assertEqual(snap.reservations, ("repair-1",))
+            listing = rbs.list_reservations(reopened, repo_id=REPO, pr_number=PR)
+            self.assertEqual([row["request_id"] for row in listing], ["delivery-1"])
+            dup = rbs.reserve(reopened, **{**RESERVE, "request_id": "delivery-reissued"})
+            self.assertTrue(dup.duplicate)
+        with closing(store.connect(self.db_path)) as reopened_again:
+            with self.assertRaises(rbs.ConflictError):
+                rbs.reserve(
+                    reopened_again,
+                    **{
+                        **RESERVE,
+                        "request_id": "delivery-reissued",
+                        "pr_request_id": "repair-2",
+                        "head_sha": "head-2",
+                    },
+                )
+            snap = rbs.get_budget(reopened_again, repo_id=REPO, pr_number=PR, run_id="run-1")
+            self.assertEqual((snap.pr_remaining, snap.run_remaining), (2, 2))
+
+    # --- consistent reads ----------------------------------------------------
+
+    def test_get_budget_uses_single_wal_read_snapshot(self):
+        self.init_pr(limit=1)
+        self.bind(run_id="run-1", limit=2)
+        with closing(store.connect(self.db_path)) as other:
+            fired = []
+            outcomes = []
+
+            def interleave(sql):
+                if not fired and "FROM review_budget_runs" in sql:
+                    fired.append(sql)
+                    outcomes.append(
+                        rbs.reserve(
+                            other,
+                            repo_id=REPO,
+                            pr_number=PR,
+                            run_id="run-1",
+                            request_id="d-other",
+                            pr_request_id="repair-other",
+                            base_sha="base-1",
+                            head_sha="head-other",
+                            policy_id="policy-1",
+                            authorized=True,
+                        ).status
+                    )
+
+            self.conn.set_trace_callback(interleave)
+            try:
+                snap = self.snapshot()
+            finally:
+                self.conn.set_trace_callback(None)
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(outcomes, [rbs.ReservationStatus.RESERVED])
+        self.assertEqual(
+            (
+                snap.pr_remaining,
+                snap.pr_version,
+                snap.run_remaining,
+                snap.run_version,
+                snap.reservations,
+                snap.exhausted,
+            ),
+            (1, 1, 2, 1, (), False),
+        )
+        after = self.snapshot()
+        self.assertEqual(
+            (
+                after.pr_remaining,
+                after.pr_version,
+                after.run_remaining,
+                after.run_version,
+                after.reservations,
+                after.exhausted,
+            ),
+            (0, 2, 1, 2, ("repair-other",), True),
+        )
+
+    # --- persisted history corruption ----------------------------------------
+
+    def test_corrupt_pr_request_id_cannot_reopen_spent_repair(self):
+        self.setup_budget(pr_limit=3, run_limit=3)
+        self.reserve()
+        self.conn.execute(
+            "UPDATE review_budget_reservations SET pr_request_id = '' "
+            "WHERE repo_id = ? AND pr_number = ?",
+            (REPO, PR),
+        )
+        with self.assertRaises(rbs.CorruptStateError):
+            self.reserve(request_id="d2")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM review_budget_reservations").fetchone()[0], 1
+        )
+        pr_row = tuple(
+            self.conn.execute(
+                "SELECT pr_remaining, state_version FROM review_budget_prs "
+                "WHERE repo_id = ? AND pr_number = ?",
+                (REPO, PR),
+            ).fetchone()
+        )
+        run_row = tuple(
+            self.conn.execute(
+                "SELECT run_remaining, state_version FROM review_budget_runs "
+                "WHERE repo_id = ? AND pr_number = ? AND run_id = ?",
+                (REPO, PR, "run-1"),
+            ).fetchone()
+        )
+        self.assertEqual((pr_row, run_row), ((2, 2), (2, 2)))
+
+    def test_corrupt_reservation_history_rejected_before_charge_or_listing(self):
+        self.setup_budget(pr_limit=4, run_limit=4)
+        self.reserve()
+        columns = (
+            "seq", "repo_id", "pr_number", "run_id", "request_id", "pr_request_id",
+            "base_sha", "head_sha", "policy_id", "run_remaining_after",
+            "pr_remaining_after", "run_version_after", "pr_version_after", "created_at",
+        )
+        original = tuple(
+            self.conn.execute(
+                "SELECT seq, repo_id, pr_number, run_id, request_id, pr_request_id, base_sha, head_sha, "
+                "policy_id, run_remaining_after, pr_remaining_after, run_version_after, "
+                "pr_version_after, created_at FROM review_budget_reservations WHERE seq = 1"
+            ).fetchone()
+        )
+        corruptions = (
+            ("seq", -1),
+            ("run_id", ""),
+            ("request_id", ""),
+            ("pr_request_id", ""),
+            ("base_sha", ""),
+            ("head_sha", ""),
+            ("policy_id", ""),
+            ("run_remaining_after", "corrupt"),
+            ("pr_remaining_after", "corrupt"),
+            ("run_version_after", "corrupt"),
+            ("pr_version_after", "corrupt"),
+            ("created_at", "corrupt"),
+        )
+
+        def force_update(column, value):
+            self.conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                self.conn.execute(
+                    f"UPDATE review_budget_reservations SET {column} = ? "
+                    "WHERE repo_id = ? AND pr_number = ?",
+                    (value, REPO, PR),
+                )
+            finally:
+                self.conn.execute("PRAGMA foreign_keys=ON")
+
+        for index, (column, bad) in enumerate(corruptions):
+            with self.subTest(column=column):
+                force_update(column, bad)
+                try:
+                    with self.assertRaises(rbs.CorruptStateError):
+                        rbs.list_reservations(self.conn, repo_id=REPO, pr_number=PR)
+                    with self.assertRaises(rbs.CorruptStateError):
+                        self.snapshot()
+                    with self.assertRaises(rbs.CorruptStateError):
+                        self.reserve(
+                            request_id=f"d-new-{index}",
+                            pr_request_id=f"repair-new-{index}",
+                            head_sha=f"head-new-{index}",
+                        )
+                    self.assertEqual(
+                        self.conn.execute("SELECT COUNT(*) FROM review_budget_reservations").fetchone()[0],
+                        1,
+                    )
+                    pr_row = tuple(
+                        self.conn.execute(
+                            "SELECT pr_remaining, state_version FROM review_budget_prs "
+                            "WHERE repo_id = ? AND pr_number = ?",
+                            (REPO, PR),
+                        ).fetchone()
+                    )
+                    run_row = tuple(
+                        self.conn.execute(
+                            "SELECT run_remaining, state_version FROM review_budget_runs "
+                            "WHERE repo_id = ? AND pr_number = ? AND run_id = ?",
+                            (REPO, PR, "run-1"),
+                        ).fetchone()
+                    )
+                    self.assertEqual((pr_row, run_row), ((3, 2), (3, 2)))
+                finally:
+                    force_update(column, original[columns.index(column)])
+
+    def test_corrupt_amendment_history_rejected_before_charge_or_snapshot(self):
+        self.setup_budget(pr_limit=4, run_limit=4)
+        self.reserve()
+        applied = rbs.amend_pr_limit(
+            self.conn,
+            repo_id=REPO,
+            pr_number=PR,
+            change_id="c1",
+            pr_remaining=3,
+            authorized=True,
+            expected_pr_version=2,
+        )
+        self.assertEqual(applied.status, rbs.AmendmentStatus.APPLIED)
+        columns = (
+            "seq", "repo_id", "pr_number", "change_id", "pr_remaining_before",
+            "pr_remaining_after", "pr_version_before", "pr_version_after", "created_at",
+        )
+        original = tuple(
+            self.conn.execute(
+                "SELECT seq, repo_id, pr_number, change_id, pr_remaining_before, pr_remaining_after, "
+                "pr_version_before, pr_version_after, created_at "
+                "FROM review_budget_amendments WHERE seq = 1"
+            ).fetchone()
+        )
+        corruptions = (
+            ("seq", -1),
+            ("change_id", ""),
+            ("pr_remaining_before", "corrupt"),
+            ("pr_remaining_after", "corrupt"),
+            ("pr_version_before", "corrupt"),
+            ("pr_version_after", "corrupt"),
+            ("created_at", "corrupt"),
+        )
+        for index, (column, bad) in enumerate(corruptions):
+            with self.subTest(column=column):
+                self.conn.execute(
+                    f"UPDATE review_budget_amendments SET {column} = ? "
+                    "WHERE repo_id = ? AND pr_number = ?",
+                    (bad, REPO, PR),
+                )
+                try:
+                    with self.assertRaises(rbs.CorruptStateError):
+                        rbs.list_reservations(self.conn, repo_id=REPO, pr_number=PR)
+                    with self.assertRaises(rbs.CorruptStateError):
+                        self.snapshot()
+                    with self.assertRaises(rbs.CorruptStateError):
+                        self.reserve(
+                            request_id=f"d-new-{index}",
+                            pr_request_id=f"repair-new-{index}",
+                            head_sha=f"head-new-{index}",
+                        )
+                    self.assertEqual(
+                        self.conn.execute("SELECT COUNT(*) FROM review_budget_reservations").fetchone()[0],
+                        1,
+                    )
+                    self.assertEqual(
+                        self.conn.execute("SELECT COUNT(*) FROM review_budget_amendments").fetchone()[0],
+                        1,
+                    )
+                    pr_row = tuple(
+                        self.conn.execute(
+                            "SELECT pr_remaining, state_version FROM review_budget_prs "
+                            "WHERE repo_id = ? AND pr_number = ?",
+                            (REPO, PR),
+                        ).fetchone()
+                    )
+                    run_row = tuple(
+                        self.conn.execute(
+                            "SELECT run_remaining, state_version FROM review_budget_runs "
+                            "WHERE repo_id = ? AND pr_number = ? AND run_id = ?",
+                            (REPO, PR, "run-1"),
+                        ).fetchone()
+                    )
+                    self.assertEqual((pr_row, run_row), ((3, 3), (3, 2)))
+                finally:
+                    self.conn.execute(
+                        f"UPDATE review_budget_amendments SET {column} = ? "
+                        "WHERE repo_id = ? AND pr_number = ?",
+                        (original[columns.index(column)], REPO, PR),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
