@@ -274,46 +274,28 @@ def _bracket_prose_span(text: str, start: int) -> tuple[int | None, bool]:
     return None, has_object
 
 
-def _brace_prose_span(text: str, start: int) -> tuple[int | None, bool]:
-    """Scan a non-JSON brace span from ``start``.
+def _is_unquoted_key_colon_wrapper(text: str, idx: int) -> bool:
+    """Return True for the prefix of an unquoted key-colon brace wrapper.
 
-    Ordinary prose braces such as ``{path}`` are skipped as a whole, while
-    any JSON-shaped object nested in a malformed or unclosed brace wrapper
-    fails closed instead of being promoted as a top-level result.
+    The explicit grammar after a non-JSON ``{`` (with optional whitespace
+    already skipped to ``idx``) is: one or more key characters, optional
+    whitespace, then ``:``. A key character is any non-whitespace character
+    other than a JSON delimiter (``{}[]",:``). Wrappers such as ``{draft:``
+    and ``{ draft :`` are malformed structured wrappers and fail closed;
+    every other non-JSON ``{`` is ordinary prose punctuation.
     """
-    brace_depth = 0
-    quoted = False
-    escaped = -1
-    has_object = False
     n = len(text)
-    idx = start
+    start = idx
     while idx < n:
         char = text[idx]
-        if quoted:
-            if idx == escaped:
-                idx += 1
-                continue
-            if char == "\\":
-                escaped = idx + 1
-            elif char == '"':
-                quoted = False
-            idx += 1
-            continue
-        if char == '"':
-            quoted = True
-        elif char == "{":
-            brace_depth += 1
-            look = idx + 1
-            while look < n and text[look].isspace():
-                look += 1
-            if look < n and text[look] in '"}':
-                has_object = True
-        elif char == "}":
-            brace_depth -= 1
-            if brace_depth == 0:
-                return idx + 1, has_object
+        if char.isspace() or char in '{}[]",:':
+            break
         idx += 1
-    return None, has_object
+    if idx == start:
+        return False
+    while idx < n and text[idx].isspace():
+        idx += 1
+    return idx < n and text[idx] == ':'
 
 
 def extract_json_objects(text) -> list[dict] | None:
@@ -351,12 +333,12 @@ def extract_json_objects(text) -> list[dict] | None:
         elif first in "{[":
             return None
         elif first not in '"}':
-            end, has_object = _brace_prose_span(text, start)
-            if has_object:
+            # A bare key followed by a colon marks a malformed unquoted
+            # wrapper (open or closed) and fails closed so nested reports are
+            # never promoted. Otherwise the opening brace is standalone prose
+            # punctuation; skip only that character and keep scanning linearly.
+            if _is_unquoted_key_colon_wrapper(text, idx):
                 return None
-            if end is None:
-                return objects
-            pos = end
             continue
         end = _structured_end(text, start, array=array)
         if end is None:

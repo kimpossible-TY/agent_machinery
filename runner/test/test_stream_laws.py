@@ -134,6 +134,44 @@ class StreamLaws(IsolatedRunnerTestCase):
             raw = stream(event("step_start"), fragment(prose), stop())
             self.check_paths(kind, raw, payload)
 
+    def test_brace_grammar_separates_prose_literal_from_unquoted_wrappers(self):
+        from omb_runner.envelope import extract_json_objects
+        from omb_runner.opencode_stream import _assembled_text_error
+
+        for kind, payload in RESULTS.items():
+            report = json.dumps(payload)
+            literal_cases = (
+                "A literal { precedes the response. " + report,
+                "A literal { precedes the response. " + report + "\n}",
+                "Checked {foo}:\n" + report,
+                "Checked { path }:\n" + report,
+                "{a} A literal { opens the note. " + report,
+            )
+            wrapper_cases = (
+                "{draft: " + report,
+                "{ draft : " + report,
+                "{draft: " + report + "}",
+                "{ draft : " + report + "}",
+                "{draft: [" + report + "]}",
+                "{\n draft\n:\n" + report + "\n}",
+            )
+            for expected, cases in ((payload, literal_cases), (None, wrapper_cases)):
+                for text in cases:
+                    with self.subTest(kind=kind, case=text[:28], expected=expected is not None):
+                        self.assertEqual(extract_json_objects(text), [payload] if expected else None)
+                        assembled = _assembled_text_error(text)
+                        self.assertEqual(assembled is None, expected is not None)
+                        brace = text.index("{")
+                        report_start = text.index(report)
+                        cuts = sorted({0, len(text), brace, brace + 1,
+                                       report_start, report_start + 1, len(text) - 1})
+                        for cut in cuts:
+                            parts = [text[:cut], text[cut:]]
+                            raw = stream(event("step_start"),
+                                         *(fragment(part) for part in parts), stop())
+                            with self.subTest(kind=kind, cut=cut, case=text[:20]):
+                                self.check_paths(kind, raw, expected)
+
     def test_verifier_log_paths_distinguish_lone_surrogates(self):
         binary = self.root / "mock-verifier"
         binary.write_text(

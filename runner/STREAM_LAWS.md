@@ -68,6 +68,17 @@ Explicit error flags and conflicting envelope channels retain their
 fail-closed precedence. A matching completion can clear a retry-only
 diagnostic after new response content.
 
+Prose extraction classifies each non-JSON brace opener locally and linearly.
+After `{` and optional whitespace, a JSON delimiter (`"` or `}`) selects a
+strict object candidate, and a nested opener (`{` or `[`) is malformed and
+fails closed. An unquoted key-colon wrapper is `{`, optional whitespace, one
+or more key characters (non-whitespace characters other than `{}[]",:`,
+optional whitespace), then `:`; it fails closed whether it is closed,
+unclosed or contains a report/array wrapper so nested content is never
+promoted. Any other non-JSON `{` is a standalone literal opening brace in
+ordinary prose: only that character is skipped, so a later top-level report
+is still found. No brace span is rescanned or recursively nested.
+
 Response records carrying fragments are charged by original bytes. Identity
 history has a separate byte budget. Rejected and superseded identities stay
 blocked until a parent step boundary. Successful completion releases its
@@ -112,6 +123,7 @@ require the normal completion evidence for event streams.
 | The last session-key duplicate changes ownership | Bounded child attribution uses the winning value. |
 | Sessionless response fragments end at EOF or the stop names another message | The stream has no completed result. The same fragments followed by a matching stop can complete. |
 | Direct verifier reads sessionless text fragments with no stop | A schema-valid `fail` can provide a diagnostic across partitions. A `pass` supplies no result, including with missing message IDs or late superseded text. |
+| Literal prose `{` precedes a report vs. an unquoted `{ draft : <report` wrapper | The literal prose brace is skipped and the report is found under every fragment partition; unquoted key-colon wrappers fail closed whether closed, unclosed or array-wrapped. |
 
 ## Model and verification scope
 
