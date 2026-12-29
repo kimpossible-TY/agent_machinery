@@ -57,7 +57,7 @@ def main(argv=None):
         print(
             json.dumps(
                 payload,
-                ensure_ascii=False,
+                ensure_ascii=True,
                 allow_nan=False,
                 sort_keys=True,
             )

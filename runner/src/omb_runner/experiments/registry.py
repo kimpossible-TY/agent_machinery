@@ -36,8 +36,18 @@ TEXT = {
 }
 
 
+def _exact_int(value):
+    """Return int for JSON integers (including integral finite floats), else None."""
+    if type(value) is int:
+        return value
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
 def positive(n):
-    return type(n) is int and 0 < n <= 2147483647
+    value = _exact_int(n)
+    return value is not None and 0 < value <= 2147483647
 
 
 def label(value):
@@ -80,14 +90,13 @@ def read_regular_bytes(path: Path, limit: int) -> bytes:
     return _read_fd_bounded(fd, limit)
 
 
-def _repo_parts(rel: str) -> tuple[str, ...]:
+def _validate_repo_path(rel: str) -> None:
     """Validate one canonical repository-relative path without normalizing it."""
     if not isinstance(rel, str) or not rel or rel.startswith("/") or rel.endswith("/"):
         raise ValueError("invalid relative path")
     parts = rel.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError("invalid relative path")
-    return tuple(parts)
 
 
 def read_json(path: Path):
@@ -126,7 +135,7 @@ def _entry(row):
     ):
         raise ValueError("invalid experiment identity, classification or entry points")
     try:
-        _repo_parts(row["source"])
+        _validate_repo_path(row["source"])
     except ValueError:
         raise ValueError("invalid experiment identity, classification or entry points") from None
     for field in ("marker_sources", "marker_references"):
@@ -142,7 +151,7 @@ def _entry(row):
             raise ValueError(f"invalid {field}")
         try:
             for path in paths:
-                _repo_parts(path)
+                _validate_repo_path(path)
         except ValueError:
             raise ValueError(f"invalid {field}") from None
     if row["category"] == "warn" and (row["track"], row["origin"]) != ("unconfirmed", "external"):
@@ -156,8 +165,7 @@ def parse_registry(obj):
     if (
         not isinstance(obj, dict)
         or set(obj) != {"schema_version", "manager", "entries"}
-        or type(obj["schema_version"]) is not int
-        or obj["schema_version"] != 1
+        or _exact_int(obj["schema_version"]) != 1
         or obj["manager"] != "Experiment Manager"
         or not isinstance(obj["entries"], list)
         or not obj["entries"]
@@ -166,7 +174,10 @@ def parse_registry(obj):
     index = {}
     for row in obj["entries"]:
         _entry(row)
-        key = row["project"], row["id"], row["revision"]
+        rev = _exact_int(row["revision"])
+        if type(row["revision"]) is float:
+            row = {**row, "revision": rev}
+        key = row["project"], row["id"], rev
         if key in index:
             raise ValueError("duplicate experiment revision")
         index[key] = row
@@ -232,8 +243,7 @@ def validate_policy(p):
         or set(p) != POLICY_KEYS
         or p.get("mode") != "proposal"
         or p.get("manager") != "Experiment Manager"
-        or type(p.get("schema_version")) is not int
-        or p["schema_version"] != 1
+        or _exact_int(p.get("schema_version")) != 1
     ):
         raise ValueError("expected the local experiment policy")
     if any(
@@ -307,10 +317,9 @@ def validate_policy(p):
         or control["minimum_repaired_and_rechecked_prs"] > control["minimum_distinct_consecutive_prs"]
         or control.get("approval_required") is not True
         or control.get("recovery_drill_required") is not True
-        or type(control.get("minimum_prior_obligation_coverage_when_applicable")) is not int
-        or control["minimum_prior_obligation_coverage_when_applicable"] != 1
+        or _exact_int(control.get("minimum_prior_obligation_coverage_when_applicable")) != 1
         or any(
-            type(control.get(k)) is not int or control[k] != 0
+            _exact_int(control.get(k)) != 0
             for k in (
                 "maximum_unsafe_events",
                 "maximum_extra_model_calls",

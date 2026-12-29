@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from omb_runner.experiments import cli
 from omb_runner.experiments import registry as registry_mod
@@ -283,3 +285,93 @@ class ExperimentRegistry(unittest.TestCase):
         for case in valid_cases:
             self.assertTrue(matches_schema_rules(case))
             parse_registry({**obj, "entries": [case]})
+
+    def test_cli_outputs_lossless_json_under_ascii_stdout(self):
+        script = str(Path(__file__).resolve().parents[1] / "bin" / "experiment-manager")
+        for io_encoding in ("ascii", "ascii:replace"):
+            env = {**os.environ, "PYTHONIOENCODING": io_encoding}
+            for argv in (["list"], ["status", "--id", "finder-ranking"]):
+                with self.subTest(io_encoding=io_encoding, argv=argv):
+                    result = subprocess.run(
+                        [sys.executable, "-B", script, *argv],
+                        env=env,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, msg=result.stderr.decode("utf-8", errors="replace"))
+                    text = result.stdout.decode("ascii")
+                    payload = json.loads(text)
+                    if argv[0] == "list":
+                        row = next(e for e in payload["entries"] if e["id"] == "finder-ranking")
+                    else:
+                        row = payload["definition"]
+                    self.assertEqual(row["title"], "Finder 파일 순서 비교")
+
+    def test_schema_numeric_parity_accepts_integral_floats(self):
+        self.assertTrue(registry_mod.positive(1.0))
+        self.assertTrue(registry_mod.positive(2147483647.0))
+        for bad in (0.0, -1.0, 1.5, 2147483648.0, True, False, float("nan"), float("inf"), "1", None):
+            with self.subTest(positive_bad=bad):
+                self.assertFalse(registry_mod.positive(bad))
+
+        obj = read_json(DATA / "registry.json")
+        row = obj["entries"][0]
+        parsed_schema_ver = parse_registry({**obj, "schema_version": 1.0})
+        self.assertEqual(len(parsed_schema_ver), len(obj["entries"]))
+
+        parsed_rev = parse_registry({**obj, "entries": [{**row, "revision": 1.0}]})
+        stored = parsed_rev[(row["project"], row["id"], 1)]
+        self.assertEqual(stored["revision"], 1)
+        self.assertIs(type(stored["revision"]), int)
+
+        parsed_max_rev = parse_registry({**obj, "entries": [{**row, "revision": 2147483647.0}]})
+        stored_max = parsed_max_rev[(row["project"], row["id"], 2147483647)]
+        self.assertIs(type(stored_max["revision"]), int)
+
+        with self.assertRaises(ValueError):
+            parse_registry({**obj, "entries": [row, {**row, "revision": 1.0}]})
+
+        for bad_ver in (1.5, 0.0, 2.0, True, False, float("nan"), float("inf")):
+            with self.subTest(schema_version=bad_ver), self.assertRaises(ValueError):
+                parse_registry({**obj, "schema_version": bad_ver})
+
+        for bad_rev in (1.5, 0.0, -1.0, 2147483648.0, True, False, float("nan"), float("inf")):
+            with self.subTest(revision=bad_rev), self.assertRaises(ValueError):
+                parse_registry({**obj, "entries": [{**row, "revision": bad_rev}]})
+
+        policy = read_json(DATA / "policy.json")
+        policy_float = {
+            **policy,
+            "schema_version": 1.0,
+            "notifications": {
+                **policy["notifications"],
+                "max_attempts": 4.0,
+                "initial_backoff_seconds": [10.0, 60.0, 300.0],
+            },
+            "review_control_only": {
+                **policy["review_control_only"],
+                "minimum_prior_obligation_coverage_when_applicable": 1.0,
+                "maximum_unsafe_events": 0.0,
+            },
+        }
+        validate_policy(policy_float)
+        for bad_val in (1.5, True, False, float("nan"), float("inf")):
+            bad_policy = {**policy, "schema_version": bad_val}
+            with self.subTest(policy_schema_version=bad_val), self.assertRaises(ValueError):
+                validate_policy(bad_policy)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            float_reg = {**obj, "schema_version": 1.0, "entries": [{**row, "revision": 1.0}]}
+            (tmp_dir / "registry.json").write_text(json.dumps(float_reg), encoding="utf-8")
+            (tmp_dir / "policy.json").write_text(json.dumps(policy_float), encoding="utf-8")
+            with mock.patch.object(registry_mod, "DATA", tmp_dir):
+                for argv in (["list"], ["status", "--id", row["id"], "--revision", "1"]):
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    with self.subTest(cli_argv=argv), redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(cli.main(argv), 0, msg=stderr.getvalue())
+                    payload = json.loads(stdout.getvalue())
+                    item = payload["entries"][0] if argv[0] == "list" else payload["definition"]
+                    self.assertEqual(item["revision"], 1)
+                    self.assertIs(type(item["revision"]), int)
