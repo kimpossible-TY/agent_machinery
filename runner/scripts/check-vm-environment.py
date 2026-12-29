@@ -412,6 +412,18 @@ def _probe_abort_detail(rc):
     return rc if rc in ("timeout", "output_overflow") else None
 
 
+# Shared complete-version token rule for tool banners. The numeric X.Y.Z
+# release must be followed by its entire attached suffix (pre-release, build
+# metadata, Ruby patchlevel, typst-lint rules) and must end at a permitted
+# separator, so suffixes are compared instead of silently truncated.
+_VERSION_TOKEN = r"\d+\.\d+\.\d+[0-9A-Za-z.+_-]*"
+_VERSION_END = r"(?=$|[\s,)])"
+
+
+def _release_version_pattern(prefix):
+    return rf"{prefix} ({_VERSION_TOKEN}){_VERSION_END}"
+
+
 def _version_of(text, pattern):
     m = re.search(pattern, text or "")
     return m.group(1) if m else None
@@ -450,14 +462,14 @@ def check_python(runner, which, tc):
         return _check("python", "failed", abort, exp, None, unverified=["version"])
     if rc != 0:
         return _check("python", "failed", "exec_failed", exp, None, unverified=["version"])
-    got = _version_of(out + err, r"Python (\d+\.\d+\.\d+)")
+    got = _version_of(out + err, _release_version_pattern("Python"))
     if got is None:
         return _check("python", "failed", "version_unparseable", exp, None)
     if got != exp:
         return _check("python", "version_mismatch", "version_mismatch", exp, got,
                       checked=["exists"])
-    snippet = ("import json,sysconfig;"
-               "print(json.dumps({'user_site': bool(sysconfig.get_config_var('ENABLE_USER_SITE'))}))")
+    snippet = ("import json,site;"
+               "print(json.dumps({'user_site': site.ENABLE_USER_SITE}))")
     rc, out, err = _run(runner, [exe, "-I", "-B", "-c", snippet])
     abort = _probe_abort_detail(rc)
     if abort is not None:
@@ -466,11 +478,15 @@ def check_python(runner, which, tc):
         info = json.loads(out)
     except (ValueError, TypeError):
         info = None
-    if rc != 0 or not isinstance(info, dict) or "user_site" not in info:
+    if rc != 0 or not isinstance(info, dict) or set(info) != {"user_site"}:
         return _check("python", "failed", "user_site_unverifiable", exp, got,
                       checked=["version"], unverified=["user_site_isolation"])
-    if info["user_site"]:
+    user_site = info["user_site"]
+    if user_site is True:
         return _check("python", "failed", "user_site_enabled", exp, got,
+                      checked=["version"], unverified=["user_site_isolation"])
+    if user_site is not False:
+        return _check("python", "failed", "user_site_unverifiable", exp, got,
                       checked=["version"], unverified=["user_site_isolation"])
     return _check("python", "ok", "ok", exp, got,
                   checked=["exists", "version", "user_site_isolation"])
@@ -487,8 +503,9 @@ _RUBY_PREFIX_RUBYLIB = (
     Path("lib") / "x86_64-linux-gnu" / "ruby" / "3.2.0",
     Path("lib") / "ruby" / "vendor_ruby",
 )
-_RUBY_PREFIX_REQUIRED = (
-    _RUBY_PREFIX_EXE, _RUBY_PREFIX_LIBRARY, *_RUBY_PREFIX_RUBYLIB)
+_RUBY_PREFIX_FILES = (_RUBY_PREFIX_EXE, _RUBY_PREFIX_LIBRARY)
+_RUBY_PREFIX_DIRS = (_RUBY_PREFIX_LIBDIR, *_RUBY_PREFIX_RUBYLIB)
+_RUBY_PREFIX_REQUIRED = (*_RUBY_PREFIX_FILES, *_RUBY_PREFIX_DIRS)
 
 
 def _validate_ruby_prefix(value):
@@ -511,6 +528,8 @@ def _validate_ruby_prefix(value):
         raise ValueError("ruby_prefix_invalid") from None
     if not root.is_dir():
         raise ValueError("ruby_prefix_missing")
+    if ":" in str(root):
+        raise ValueError("ruby_prefix_separator")
     for rel in _RUBY_PREFIX_REQUIRED:
         candidate = root / rel
         if not candidate.exists():
@@ -518,9 +537,12 @@ def _validate_ruby_prefix(value):
         resolved = candidate.resolve()
         if resolved != root and root not in resolved.parents:
             raise ValueError("ruby_prefix_escapes")
-    if not (root / _RUBY_PREFIX_EXE).is_file() \
-            or not (root / _RUBY_PREFIX_LIBRARY).is_file():
-        raise ValueError("ruby_prefix_missing")
+    for rel in _RUBY_PREFIX_DIRS:
+        if not (root / rel).is_dir():
+            raise ValueError("ruby_prefix_missing")
+    for rel in _RUBY_PREFIX_FILES:
+        if not (root / rel).is_file():
+            raise ValueError("ruby_prefix_missing")
     env_override = {
         "LD_LIBRARY_PATH": str(root / _RUBY_PREFIX_LIBDIR),
         "RUBYLIB": ":".join(str(root / rel) for rel in _RUBY_PREFIX_RUBYLIB),
@@ -551,7 +573,11 @@ def check_ruby(runner, which, tc, ruby_prefix=None):
         return _check("ruby", "failed", abort, exp, None, unverified=["version"])
     if rc != 0:
         return _check("ruby", "failed", "exec_failed", exp, None, unverified=["version"])
-    got = _version_of(out + err, r"ruby (\d+\.\d+\.\d+)")
+    got = _version_of(out + err, _release_version_pattern("ruby"))
+    if got is not None:
+        patchlevel = re.fullmatch(r"(\d+\.\d+\.\d+)p\d+", got)
+        if patchlevel:
+            got = patchlevel.group(1)
     if got is None:
         return _check("ruby", "failed", "version_unparseable", exp, None)
     if got != exp:
@@ -664,7 +690,8 @@ def check_typst_lint(runner, which, tc):
     exe = which("typst-lint")
     exp = tc["tools"]["typst-lint"]["version"]
     base = _simple_version_check("typst-lint", "typst-lint",
-                                 r"(\d+\.\d+\.\d+(?:-[A-Za-z0-9]+)?)", exp, runner, which)
+                                 _release_version_pattern("typst-lint"), exp,
+                                 runner, which)
     if base["status"] != "ok":
         base["unverified"] = sorted(set(base["unverified"]) |
                                     {"check_authoring", "json_contract"})
@@ -966,11 +993,13 @@ def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
         elif name == "lean":
             checks.append(_simple_version_check(
                 "lean", "lean",
-                r"Lean \(version (\d+\.\d+\.\d+[0-9A-Za-z.+_-]*)(?=[,\s)])",
+                _release_version_pattern(r"Lean \(version"),
                 PINNED["lean"], runner, which))
         elif name == "typst":
             checks.append(_simple_version_check(
-                "typst", "typst", r"typst (\d+\.\d+\.\d+)", PINNED["typst"], runner, which))
+                "typst", "typst",
+                _release_version_pattern("typst"),
+                PINNED["typst"], runner, which))
         elif name == "typst-lint":
             checks.append(check_typst_lint(runner, which, tc))
         elif name == "math-agent-linter":

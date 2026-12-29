@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -288,6 +289,191 @@ class VersionProbesTest(unittest.TestCase):
                          ("failed", "version_unparseable"))
         self.assertNotIn("evil", json.dumps(checks))
 
+    def _python_check(self, version_banner, probe_payload=None):
+        def h(argv):
+            if Path(argv[0]).name == "python3" and "--version" in argv:
+                return 0, version_banner, ""
+            if Path(argv[0]).name == "python3":
+                if probe_payload is not None:
+                    return 0, json.dumps(probe_payload), ""
+                return 0, json.dumps({"user_site": False}), ""
+            return ok_handler()(argv)
+        checks, runner = run_profiles(["core"], handler=h,
+                                      present={"python3", "ruby"})
+        return [c for c in checks if c["name"] == "python"][0], runner
+
+    def test_python_compares_whole_version_token(self):
+        py, _ = self._python_check(
+            "Python 3.12.3 (main, Apr 9 2024, 12:00:00) [GCC]\n")
+        self.assertEqual((py["status"], py["observed"]), ("ok", "3.12.3"))
+        for token in ("3.12.3rc1", "3.12.3.1", "3.12.3.dev0"):
+            with self.subTest(token=token):
+                py, runner = self._python_check(f"Python {token}\n")
+                self.assertEqual((py["status"], py["detail"]), ("version_mismatch", "version_mismatch"))
+                self.assertEqual(py["observed"], token)
+                # A mismatched version never runs the user-site probe.
+                self.assertFalse(any("-c" in a for a in runner.calls))
+        py, _ = self._python_check("Python 3.12.3/evil\n")
+        self.assertEqual((py["status"], py["detail"]),
+                         ("failed", "version_unparseable"))
+        self.assertIsNone(py["observed"])
+        self.assertNotIn("evil", json.dumps(py))
+
+    def _typst_check(self, version_banner):
+        def h(argv):
+            if Path(argv[0]).name == "typst" and "--version" in argv:
+                return 0, version_banner, ""
+            return ok_handler()(argv)
+        checks, _ = run_profiles(["math"], handler=h)
+        return [c for c in checks if c["name"] == "typst"][0]
+
+    def test_typst_compares_whole_version_token(self):
+        typst = self._typst_check("typst 0.15.1 (9dfd3a08)\n")
+        self.assertEqual((typst["status"], typst["observed"]), ("ok", "0.15.1"))
+        for token in ("0.15.1-rc1", "0.15.1.1", "0.15.1+build"):
+            with self.subTest(token=token):
+                typst = self._typst_check(f"typst {token} (abc)\n")
+                self.assertEqual((typst["status"], typst["detail"]),
+                                 ("version_mismatch", "version_mismatch"))
+                self.assertEqual(typst["observed"], token)
+        typst = self._typst_check("typst 0.15.1/evil\n")
+        self.assertEqual((typst["status"], typst["detail"]),
+                         ("failed", "version_unparseable"))
+        self.assertIsNone(typst["observed"])
+        self.assertNotIn("evil", json.dumps(typst))
+
+    def _ruby_check(self, version_banner):
+        def h(argv):
+            if Path(argv[0]).name == "ruby" and "--version" in argv:
+                return 0, version_banner, ""
+            return ok_handler()(argv)
+        checks, runner = run_profiles(["core"], handler=h,
+                                      present={"python3", "ruby"})
+        return [c for c in checks if c["name"] == "ruby"][0], runner
+
+    def test_ruby_whole_token_preserves_patchlevel_and_rejects_suffixes(self):
+        for banner, want in (
+                ("ruby 3.2.3p270 (2023-12-25) [x86_64-linux]\n", "3.2.3"),
+                ("ruby 3.2.3 (2024-01-18 revision 52bb2ac0a6) [x86_64-linux]\n", "3.2.3")):
+            with self.subTest(banner=banner):
+                ruby, _ = self._ruby_check(banner)
+                self.assertEqual((ruby["status"], ruby["observed"]), ("ok", want))
+        for token in ("3.2.3rc1", "3.2.3.1"):
+            with self.subTest(token=token):
+                ruby, runner = self._ruby_check(f"ruby {token} (2024-01-18) [x86_64-linux]\n")
+                self.assertEqual((ruby["status"], ruby["detail"]),
+                                 ("version_mismatch", "version_mismatch"))
+                self.assertEqual(ruby["observed"], token)
+                self.assertFalse(any("-rjson" in a for a in runner.calls))
+        ruby, _ = self._ruby_check("ruby 3.2.3/evil (2024-01-18)\n")
+        self.assertEqual((ruby["status"], ruby["detail"]),
+                         ("failed", "version_unparseable"))
+        self.assertIsNone(ruby["observed"])
+        self.assertNotIn("evil", json.dumps(ruby))
+
+    def test_typst_lint_compares_whole_version_token(self):
+        for token in ("0.4.0-rules", "0.4.0-rules-extra", "0.4.0-rules.1", "0.4.0"):
+            with self.subTest(token=token):
+                def h(argv, token=token):
+                    if Path(argv[0]).name == "typst-lint" and "--version" in argv:
+                        return 0, f"typst-lint {token}\n", ""
+                    return ok_handler()(argv)
+                checks, runner = run_profiles(["math"], handler=h)
+                lint = [c for c in checks if c["name"] == "typst-lint"][0]
+                if token == "0.4.0-rules":
+                    self.assertEqual((lint["status"], lint["observed"]), ("ok", token))
+                else:
+                    self.assertEqual((lint["status"], lint["detail"]),
+                                     ("version_mismatch", "version_mismatch"))
+                    self.assertEqual(lint["observed"], token)
+                    self.assertFalse(any("check-authoring" in a for a in runner.calls))
+
+        def h_bad(argv):
+            if Path(argv[0]).name == "typst-lint" and "--version" in argv:
+                return 0, "typst-lint 0.4.0-rules/evil\n", ""
+            return ok_handler()(argv)
+        checks, _ = run_profiles(["math"], handler=h_bad)
+        lint = [c for c in checks if c["name"] == "typst-lint"][0]
+        self.assertEqual((lint["status"], lint["detail"]),
+                         ("failed", "version_unparseable"))
+        self.assertIsNone(lint["observed"])
+        self.assertNotIn("evil", json.dumps(lint))
+
+    def test_math_linter_cli_release_token_stays_exact(self):
+        for token in ("0.1.0-rc1", "0.1.0.1"):
+            with self.subTest(token=token):
+                def h(argv, token=token):
+                    name = Path(argv[0]).name
+                    if name == "math-agent-linter" and "--help" in argv:
+                        return 0, "section-check document-check\n", ""
+                    if name == "math-agent-linter" and "--version" in argv:
+                        return 0, f"math-agent-linter {token}\n", ""
+                    return ok_handler()(argv)
+                checks, _ = run_profiles(["math"], handler=h)
+                lint = [c for c in checks if c["name"] == "math-agent-linter"][0]
+                self.assertEqual((lint["status"], lint["detail"]),
+                                 ("failed", "package_version_unverified"))
+                self.assertIsNone(lint["observed"])
+                self.assertNotIn(token, json.dumps(lint))
+
+    def test_lean_whole_token_valid_and_longer_version(self):
+        checks, _ = run_profiles(["lean"])
+        self.assertEqual((checks[0]["status"], checks[0]["observed"]), ("ok", "4.24.0"))
+        def h(argv):
+            if Path(argv[0]).name == "lean":
+                return 0, "Lean (version 4.24.0.1, x86_64-unknown-linux-gnu)\n", ""
+            return ok_handler()(argv)
+        checks, _ = run_profiles(["lean"], handler=h)
+        self.assertEqual((checks[0]["status"], checks[0]["observed"]),
+                         ("version_mismatch", "4.24.0.1"))
+
+    def test_python_user_site_probe_uses_real_runtime_state(self):
+        def h(argv):
+            return ok_handler()(argv)
+        runner = FakeRunner(h)
+        py = M.check_python(runner, which_from({"python3"}), TC)
+        self.assertEqual((py["status"], py["observed"]), ("ok", "3.12.3"))
+        probes = [a for a in runner.calls
+                  if Path(a[0]).name == "python3" and "-c" in a]
+        self.assertEqual(len(probes), 1)
+        argv = probes[0]
+        self.assertIn("-I", argv)
+        self.assertIn("-B", argv)
+        self.assertIsNone(runner.env_overrides[[i for i, a in enumerate(runner.calls)
+                                               if a == argv][0]])
+        snippet = argv[argv.index("-c") + 1]
+        self.assertIn("site.ENABLE_USER_SITE", snippet)
+        self.assertNotIn("sysconfig", snippet)
+        with tempfile.TemporaryDirectory() as td:
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": td}
+            enabled = subprocess.run(
+                [sys.executable, "-B", "-c", snippet],
+                capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(enabled.returncode, 0, enabled.stderr)
+            self.assertEqual(json.loads(enabled.stdout), {"user_site": True})
+            isolated = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", snippet],
+                capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(isolated.returncode, 0, isolated.stderr)
+            self.assertEqual(json.loads(isolated.stdout), {"user_site": False})
+            env_no_site = dict(env, PYTHONNOUSERSITE="1")
+            no_site = subprocess.run(
+                [sys.executable, "-B", "-c", snippet],
+                capture_output=True, text=True, env=env_no_site, timeout=10)
+            self.assertEqual(no_site.returncode, 0, no_site.stderr)
+            self.assertEqual(json.loads(no_site.stdout), {"user_site": False})
+
+    def test_python_user_site_probe_rejects_indeterminate_state(self):
+        for payload in ({"user_site": None}, {}, {"user_site": 0},
+                        {"user_site": "false"},
+                        {"user_site": False, "extra": True}):
+            with self.subTest(payload=payload):
+                py, _ = self._python_check("Python 3.12.3\n", payload)
+                self.assertEqual((py["status"], py["detail"]),
+                                 ("failed", "user_site_unverifiable"))
+                self.assertIn("user_site_isolation", py["unverified"])
+                self.assertNotIn("user_site_isolation", py["checked"])
+
 
 def _process_gone(pid, timeout=3.0):
     deadline = time.monotonic() + timeout
@@ -464,6 +650,64 @@ class RubyPrefixTest(unittest.TestCase):
         checks, runner = run_profiles(["lean"], ruby_prefix="relative/bad")
         self.assertEqual(checks[0]["status"], "ok")
         self.assertTrue(all(o is None for o in runner.env_overrides))
+
+    def test_colon_in_effective_resolved_prefix_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            colon_prefix = _make_ruby_prefix(base / "colon:prefix-sentinel")
+            symlink_to_colon = base / "link-to-colon-prefix"
+            symlink_to_colon.symlink_to(colon_prefix, target_is_directory=True)
+            for name, prefix in (("direct", str(colon_prefix)),
+                                 ("resolved_symlink", str(symlink_to_colon))):
+                with self.subTest(case=name):
+                    checks, runner = run_profiles(
+                        ["core"], present={"python3", "ruby"},
+                        environ={"PYTHONNOUSERSITE": "1"}, ruby_prefix=prefix)
+                    ruby = [c for c in checks if c["name"] == "ruby"][0]
+                    self.assertEqual(ruby["status"], "failed")
+                    self.assertEqual(ruby["detail"], "ruby_prefix_separator")
+                    self.assertFalse(any(Path(a[0]).name in ("ruby", "ruby3.2")
+                                         for a in runner.calls))
+                    self.assertTrue(all(o is None for o in runner.env_overrides))
+                    blob = json.dumps(checks)
+                    self.assertNotIn("sentinel", blob)
+                    self.assertNotIn("colon:prefix", blob)
+
+    def test_required_prefix_directories_reject_regular_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cases = []
+            for i, rel in enumerate((
+                    Path("lib") / "x86_64-linux-gnu",
+                    Path("lib") / "ruby" / "3.2.0",
+                    Path("lib") / "x86_64-linux-gnu" / "ruby" / "3.2.0",
+                    Path("lib") / "ruby" / "vendor_ruby")):
+                root = _make_ruby_prefix(base / f"dir-as-file-{i}")
+                target = root / rel
+                shutil.rmtree(target)
+                target.write_text("not-a-directory", encoding="utf-8")
+                cases.append((f"dir-as-file:{rel}", root))
+            for i, rel in enumerate((
+                    Path("bin") / "ruby3.2",
+                    Path("lib") / "x86_64-linux-gnu" / "libruby-3.2.so.3.2")):
+                root = _make_ruby_prefix(base / f"file-as-dir-{i}")
+                target = root / rel
+                target.unlink()
+                target.mkdir()
+                cases.append((f"file-as-dir:{rel}", root))
+            for name, root in cases:
+                with self.subTest(case=name):
+                    checks, runner = run_profiles(
+                        ["core"], present={"python3", "ruby"},
+                        environ={"PYTHONNOUSERSITE": "1"},
+                        ruby_prefix=str(root))
+                    ruby = [c for c in checks if c["name"] == "ruby"][0]
+                    self.assertEqual((ruby["status"], ruby["detail"]),
+                                     ("failed", "ruby_prefix_missing"))
+                    self.assertFalse(any(Path(a[0]).name in ("ruby", "ruby3.2")
+                                         for a in runner.calls))
+                    self.assertTrue(all(o is None for o in runner.env_overrides))
+                    self.assertNotIn(str(root), json.dumps(checks))
 
     def test_real_runner_injects_override_only_when_wrapped(self):
         runner = M._Runner({"PATH": os.environ.get("PATH", ""),
