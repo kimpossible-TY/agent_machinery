@@ -9,7 +9,9 @@ from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
 from ..review_scope import (
     MALFORMED_ACCEPTANCE_PREFIX,
+    MALFORMED_VERIFICATION_PREFIX,
     candidate_task,
+    split_malformed_checkpoint_errors,
 )
 from .. import store
 from ..utf8_safe import sanitize_utf8_value
@@ -243,7 +245,21 @@ def _run_code_review_deep(
     if ctx.get("merge_candidate"):
         task, malformed_errors = candidate_task(ctx)
     if malformed_errors:
-        reason = MALFORMED_ACCEPTANCE_PREFIX
+        acceptance_errors, verification_errors = split_malformed_checkpoint_errors(
+            malformed_errors,
+        )
+        if acceptance_errors:
+            reason = MALFORMED_ACCEPTANCE_PREFIX
+            if verification_errors:
+                next_action = (
+                    "repair the stored merge checkpoint acceptance and "
+                    "task_snapshot.verification fields and re-run review"
+                )
+            else:
+                next_action = "repair the stored merge checkpoint acceptance and re-run review"
+        else:
+            reason = MALFORMED_VERIFICATION_PREFIX
+            next_action = "repair the stored task_snapshot.verification field and re-run review"
         detail = ", ".join(malformed_errors)
         # Preserve any Finder findings already recorded on a resumed
         # checkpoint before this structural early exit, like every other
@@ -262,7 +278,7 @@ def _run_code_review_deep(
             failure_reasons=[f"BLOCKER: {detail}"],
             failed_unverified=[detail],
             status_lines=[detail, reason],
-            next_action="repair the stored merge checkpoint acceptance and re-run review",
+            next_action=next_action,
             incomplete_reason=reason,
         )
         return [], "done", None

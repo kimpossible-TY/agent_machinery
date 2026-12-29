@@ -28,10 +28,12 @@ from .review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
     BRANCH_REVIEW_TASK_ID,
     MALFORMED_ACCEPTANCE_PREFIX,
+    MALFORMED_EVIDENCE_PREFIX,
     MALFORMED_LEASE_PREFIX,
     MALFORMED_VERIFICATION_PREFIX,
     checkpoint_acceptance_errors,
     checkpoint_dict,
+    checkpoint_evidence_errors,
     lease_errors,
     lease_lists,
     verification_commands,
@@ -3083,11 +3085,36 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
+def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int):
+    """Reject malformed stored review evidence before GATING consumes it.
+
+    Omitted optional fields remain valid legacy/unset data; any explicitly
+    stored mapping/list field with a shape GATING cannot safely consume is a
+    structured BLOCKED transition that preserves the original evidence and
+    performs no gate work, commands, or model calls.
+    """
+    errors = checkpoint_evidence_errors(ctx)
+    if not errors:
+        return None
+    ctx["checkpoint_evidence_errors"] = errors
+    ctx["pending_approval_step"] = None
+    ctx["pending_spec_approval"] = None
+    ctx["question"] = None
+    ctx["paused_from_state"] = None
+    return store.commit_step(
+        conn, run["run_id"], next_state="BLOCKED", reason=MALFORMED_EVIDENCE_PREFIX,
+        context=ctx, pause_reason=None, resume_after=None, now=now,
+    )
+
+
 def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
+    blocked = _block_malformed_gating_evidence(conn, run, ctx, now)
     if blocked is not None:
         return blocked
     task = ctx.get("task_snapshot")
@@ -3137,7 +3164,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         gate_checks["verifying"] = v_summary
     if merge:
         checks = merge_gui.check(conn, config, run["repo_root"], merge,
-                                 ctx["verification_repo_profile"], specs)
+                                 ctx.get("verification_repo_profile") or {}, specs)
         if checks or ctx.get("merge_gui"):
             gate_checks["merge_gui"] = checks
             if checks != ctx.get("merge_gui") or any(c.get("verdict") != "pass" for c in checks.values()):

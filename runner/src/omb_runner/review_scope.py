@@ -37,6 +37,7 @@ VERIFIER_SCOPE_ACCEPTANCE = (
 MALFORMED_ACCEPTANCE_PREFIX = "malformed_merge_checkpoint_acceptance"
 MALFORMED_VERIFICATION_PREFIX = "malformed_verification"
 MALFORMED_LEASE_PREFIX = "malformed_lease_inputs"
+MALFORMED_EVIDENCE_PREFIX = "malformed_checkpoint_evidence"
 
 
 def _prefixed_error(error):
@@ -48,6 +49,8 @@ def _prefixed_error(error):
         or text.startswith(f"{MALFORMED_VERIFICATION_PREFIX}:")
         or text == MALFORMED_LEASE_PREFIX
         or text.startswith(f"{MALFORMED_LEASE_PREFIX}:")
+        or text == MALFORMED_EVIDENCE_PREFIX
+        or text.startswith(f"{MALFORMED_EVIDENCE_PREFIX}:")
     ):
         return text
     return f"{MALFORMED_ACCEPTANCE_PREFIX}:{text}"
@@ -112,6 +115,119 @@ def checkpoint_dict(value) -> dict:
     or used to skip required verification.
     """
     return dict(value) if isinstance(value, dict) else {}
+
+
+def _is_nonempty_string(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def checkpoint_evidence_errors(ctx) -> list[str]:
+    """Validate stored review evidence consumed directly by GATING.
+
+    These optional fields may be omitted (legacy/unset).  When explicitly
+    present, each field and the nested containers GATING reads must have the
+    expected shape: a non-mapping is malformed rather than an absent empty
+    mapping, so a corrupted checkpoint can never crash GATING or silently drop
+    mandatory results or recorded defects.  ``verification_results={}`` stays
+    valid (required-role gaps are still reported by the gate itself), while a
+    supplied ``verification_preflight`` must carry the fields GATING indexes.
+    """
+    if not isinstance(ctx, dict):
+        return [f"{MALFORMED_EVIDENCE_PREFIX}:checkpoint_not_object"]
+
+    errors: list[str] = []
+
+    def add(detail: str) -> None:
+        errors.append(f"{MALFORMED_EVIDENCE_PREFIX}:{detail}")
+
+    if "merge_candidate" in ctx:
+        merge = ctx["merge_candidate"]
+        if not isinstance(merge, dict):
+            add("merge_candidate:not_a_mapping")
+        else:
+            for field in ("base_sha", "candidate_sha"):
+                if field not in merge:
+                    add(f"merge_candidate:{field}:missing")
+                elif not _is_nonempty_string(merge[field]):
+                    add(f"merge_candidate:{field}:not_a_string")
+
+    if "verification_specs" in ctx and ctx["verification_specs"] is not None:
+        specs = ctx["verification_specs"]
+        if not isinstance(specs, list):
+            add("verification_specs:not_a_list")
+        else:
+            for index, spec in enumerate(specs):
+                if not isinstance(spec, dict):
+                    add(f"verification_specs:item[{index}]:not_a_mapping")
+                elif not _is_nonempty_string(spec.get("role")):
+                    add(f"verification_specs:item[{index}]:role:invalid")
+
+    if "verification_results" in ctx:
+        results = ctx["verification_results"]
+        if not isinstance(results, dict):
+            add("verification_results:not_a_mapping")
+        else:
+            for role, result in results.items():
+                if not _is_nonempty_string(role):
+                    add(f"verification_results:{role!r}:role:invalid")
+                    continue
+                if not isinstance(result, dict):
+                    add(f"verification_results:{role}:not_a_mapping")
+                    continue
+                for field in ("findings", "evidence", "unverified_items"):
+                    if field in result and not isinstance(result[field], list):
+                        add(f"verification_results:{role}:{field}:not_a_list")
+
+    if "verification_preflight" in ctx:
+        preflight = ctx["verification_preflight"]
+        if not isinstance(preflight, dict):
+            add("verification_preflight:not_a_mapping")
+        else:
+            for field in ("results", "failures", "invariant_results", "warnings"):
+                if field not in preflight:
+                    add(f"verification_preflight:{field}:missing")
+                    continue
+                value = preflight[field]
+                if not isinstance(value, list):
+                    add(f"verification_preflight:{field}:not_a_list")
+                    continue
+                for index, item in enumerate(value):
+                    if not isinstance(item, dict):
+                        add(f"verification_preflight:{field}:item[{index}]:not_a_mapping")
+            for field in ("candidate_sha", "fingerprint", "base_sha"):
+                if field not in preflight:
+                    add(f"verification_preflight:{field}:missing")
+            for field in ("candidate_sha", "base_sha"):
+                if field in preflight and not isinstance(preflight[field], str):
+                    add(f"verification_preflight:{field}:not_a_string")
+            if (
+                "fingerprint" in preflight
+                and preflight["fingerprint"] is not None
+                and not isinstance(preflight["fingerprint"], str)
+            ):
+                add("verification_preflight:fingerprint:not_a_string")
+            if "invariant_rules" in preflight and not isinstance(preflight["invariant_rules"], list):
+                add("verification_preflight:invariant_rules:not_a_list")
+            if "missing_ledger" in preflight and not isinstance(preflight["missing_ledger"], str):
+                add("verification_preflight:missing_ledger:not_a_string")
+
+    return errors
+
+
+def split_malformed_checkpoint_errors(errors) -> tuple[list[str], list[str]]:
+    """Split structured malformed-checkpoint errors into acceptance/verification."""
+    acceptance: list[str] = []
+    verification: list[str] = []
+    for error in errors:
+        text = str(error)
+        if (
+            text == MALFORMED_VERIFICATION_PREFIX
+            or text.startswith(f"{MALFORMED_VERIFICATION_PREFIX}:")
+        ):
+            verification.append(text)
+        else:
+            acceptance.append(text)
+    return acceptance, verification
 
 
 def acceptance_errors(task_snapshot) -> list[str]:
