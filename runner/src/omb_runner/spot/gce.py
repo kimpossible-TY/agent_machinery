@@ -1,20 +1,20 @@
 """GCE lifecycle for disposable Spot instances and one pinned, shared fallback."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
-from .policy import Policy, Unavailable, WARM_SECONDS, ZONES
+from .policy import WARM_SECONDS, ZONES, Policy, Unavailable
 
 BOOT_SECONDS = 180
 TRANSFER_SECONDS = 120

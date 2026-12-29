@@ -1,23 +1,33 @@
 """Opt-in Linux checks controlled by the local Runner."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import sqlite3
 import subprocess
 import time
-from typing import Callable
 import uuid
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
 from . import gce, pool, snapshot
-from .policy import ApprovalRequired, IDLE_SECONDS, Policy, USD, Unavailable, charge, preview_cost, quote, reserve
+from .policy import (
+    IDLE_SECONDS,
+    USD,
+    ApprovalRequired,
+    Policy,
+    Unavailable,
+    charge,
+    preview_cost,
+    quote,
+    reserve,
+)
 
 
 @contextmanager
@@ -60,7 +70,7 @@ def preview(repo, mode, stage, commands, timeout):
         policy = Policy.read(repo)
         routing = ["spot" if cmd in policy.commands else
                    "local" if cmd in policy.local_commands else "blocked" for cmd in commands]
-        report["commands"] = [{"command": cmd, "target": target} for cmd, target in zip(commands, routing)]
+        report["commands"] = [{"command": cmd, "target": target} for cmd, target in zip(commands, routing, strict=True)]
         if "blocked" in routing:
             report["status"] = "command_not_allowed"
         elif "spot" not in routing:
@@ -109,7 +119,7 @@ def _execute(plan, policy, ticket, data, duration, report, completed):
     if len(completed) == len(commands):
         return
     plan.check_owner()
-    warm = pool.claim(policy, duration) if len(ticket.zones) > 1 else None
+    warm = pool.claim(policy, duration, ticket) if len(ticket.zones) > 1 else None
     routes = list(ticket.zones)
     if warm:
         routes.remove(warm.zone)
@@ -176,6 +186,7 @@ def _batch(run, ctx, plan):
             or ("OMB_DIFF_BASE" in env and not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", env["OMB_DIFF_BASE"]))):
         raise Unavailable("unsupported remote environment")
     plan.check_owner()
+    policy.validate_identity()
     data = snapshot.package(repo, run["current_sha"])
     digest = hashlib.sha256(data).hexdigest()
     batch = hashlib.sha256(json.dumps([

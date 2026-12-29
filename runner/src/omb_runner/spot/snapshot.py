@@ -4,11 +4,11 @@ from __future__ import annotations
 import hashlib
 import io
 import os
-from pathlib import Path
 import re
 import stat
 import subprocess
 import zipfile
+from pathlib import Path
 
 from ..repo_profile import clean_git_env
 from .policy import Unavailable

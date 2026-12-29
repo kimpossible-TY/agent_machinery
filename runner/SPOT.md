@@ -134,8 +134,8 @@ omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
 | 월 비용 예상치 | 동작 |
 | --- | --- |
 | $40 이상 | `credit_warning` 표시 |
-| 일반 VM까지 포함하면 $50 초과 | `normal`은 c·a만 시도하고 둘 다 소진되면 b 사용 승인 요청. `urgent`는 b까지 허용 |
-| 허용된 경로의 예약으로 $60 초과 | 새 유료 묶음을 시작하기 전에 `PAUSED_APPROVAL`과 종료 코드 11 반환. 이미 실행 중인 묶음은 계속 진행 |
+| 일반 VM까지 포함하면 $50 이상 | `normal`은 c·a만 시도하고 둘 다 소진되면 b 사용 승인 요청. `urgent`는 b까지 허용 |
+| 허용된 경로의 예약으로 $60 이상 | 새 유료 묶음을 시작하기 전에 `PAUSED_APPROVAL`과 종료 코드 11 반환. 이미 실행 중인 묶음은 계속 진행 |
 
 `--authorize`는 예산 초과 동의를 대신하지 않습니다. 다음 명령으로 `question`, `spot_report`의
 예약액·시도 내역을 확인하고 해당 묶음만 승인할 수 있습니다.

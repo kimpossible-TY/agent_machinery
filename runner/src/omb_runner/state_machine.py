@@ -2153,7 +2153,7 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
     remote = None
     if commands and ctx.get("spot_checks"):
         task = ctx["task_snapshot"]
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        keys = store.build_resource_keys(run["repo_root"], task.get("write_paths", []), task.get("resources", []))
 
         def guard(duration):
             return store.renew_run_leases(

@@ -1,17 +1,17 @@
 """Host-owned admission for a batch of replayable checks. Money is integer micro-USD."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import stat
 import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 
 USD = 1_000_000
 IDLE_SECONDS = 45 * 60
@@ -75,7 +75,7 @@ class Policy:
         if cfg.keys() != cls.__annotations__.keys():
             raise ValueError("invalid spot configuration keys")
         policy = cls(**cfg)
-        for field, pattern in (
+        for name, pattern in (
             ("project", r"[a-z][a-z0-9-]{4,28}[a-z0-9]"),
             ("image", r"projects/[a-z][a-z0-9-]+/global/images/[a-z][a-z0-9-]{0,62}"),
             ("user", r"[a-z_][a-z0-9_-]{0,30}"),
@@ -83,9 +83,9 @@ class Policy:
             ("standard_id", r"[0-9]{1,20}"),
             ("standard_key", r"ssh-ed25519 [a-zA-Z0-9+/]+=*"),
         ):
-            value = getattr(policy, field)
+            value = getattr(policy, name)
             if not isinstance(value, str) or not re.fullmatch(pattern, value):
-                raise ValueError(f"invalid spot field: {field}")
+                raise ValueError(f"invalid spot field: {name}")
         if not isinstance(policy.key, str) or not Path(policy.key).is_absolute():
             raise ValueError("absolute SSH identity path required")
         for key_path in (Path(policy.key), Path(policy.key + ".pub")):
@@ -105,6 +105,15 @@ class Policy:
             if type(rate) is not int or not 0 < rate <= 100 * USD:
                 raise ValueError("positive integer micro-USD hourly rate required")
         return policy
+
+    def validate_identity(self):
+        """Detect missing or non-private SSH files before buying compute. Never read the private key."""
+        key = Path(self.key).lstat()
+        public = Path(self.key + ".pub").lstat()
+        if (not stat.S_ISREG(key.st_mode) or key.st_uid != os.getuid() or key.st_mode & 0o077
+                or not stat.S_ISREG(public.st_mode) or public.st_uid != os.getuid()
+                or public.st_mode & 0o022 or public.st_size > 8192):
+            raise Unavailable("invalid SSH identity file or permissions")
 
     def fingerprint(self) -> str:
         return hashlib.sha256(json.dumps(vars(self), sort_keys=True).encode()).hexdigest()
@@ -127,6 +136,7 @@ class Reservation:
     used: int = 0
     receipt: int | None = None
     idle: dict | None = None
+    refund: tuple[int, int] | None = None
 
     def summary(self) -> dict:
         return {
@@ -141,7 +151,7 @@ class Reservation:
 
 
 def _budget(policy):
-    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    month = datetime.now(UTC).strftime("%Y-%m")
     budget = _private_json(Path.home() / ".config/omb-runner/spot-budget.json")
     other = budget.get("other_micro_usd")
     if (budget.get("month") != month or budget.get("project") != policy.project
@@ -161,9 +171,9 @@ def quote(policy, duration, *, urgent, estimate, approved=False, standard_only=F
     spot = 0 if standard_only else 2 * charge(policy.spot_rate, lifetime)
     # b is shared. Its operator's idle timer, not this client, owns shutdown.
     standard = charge(policy.standard_rate, duration + IDLE_SECONDS)
-    allow_standard = approved or urgent or estimate + spot + standard <= 50 * USD
+    allow_standard = approved or urgent or estimate + spot + standard < 50 * USD
     pause = not approved and (standard_only or (
-        estimate + spot + (standard if allow_standard else 0) > 60 * USD
+        estimate + spot + (standard if allow_standard else 0) >= 60 * USD
     ))
     # An override enables the full route. Show the operator the full cost before asking.
     routes = ZONES if allow_standard or pause else ZONES[:2]
@@ -209,6 +219,8 @@ def reserve(policy: Policy, duration: int, *, urgent: bool, approval: str | None
         yield ticket
         # Leave the full reservation in place on crash, interruption or uncertain cleanup.
         db.execute("BEGIN IMMEDIATE")
+        if ticket.refund:
+            db.execute("UPDATE charges SET amount=amount-? WHERE rowid=?", ticket.refund)
         if ticket.idle:
             item = ticket.idle
             db.execute("INSERT INTO idle(receipt,policy,parked,deadline,data) VALUES(?,?,?,?,?)",

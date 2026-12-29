@@ -1,15 +1,15 @@
 """Exercise the Runner and the actual guest process without a GCP account."""
-from contextlib import closing, redirect_stdout
-from datetime import datetime, timezone
 import io
 import json
 import os
-from pathlib import Path
 import shlex
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing, redirect_stdout
+from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import patch
 
 from omb_runner import cli, spot, state_machine, store
@@ -116,6 +116,7 @@ class SpotTests(IsolatedRunnerTestCase):
         self.sha = self.git("rev-parse", "HEAD")
         self.directory = self.home / ".config/omb-runner"
         self.directory.mkdir(parents=True)
+        (self.home / "id").touch(mode=0o600)
         (self.home / "id.pub").write_text("ssh-ed25519 YWJj test\n")
         self.settings = dict(
             project="test-01", repo=str(self.repo), image="projects/test-01/global/images/linux-1",
@@ -143,7 +144,7 @@ class SpotTests(IsolatedRunnerTestCase):
 
     def budget(self, usd):
         self.write("spot-budget.json", {
-            "project": "test-01", "month": datetime.now(timezone.utc).strftime("%Y-%m"),
+            "project": "test-01", "month": datetime.now(UTC).strftime("%Y-%m"),
             "other_micro_usd": int(usd * policy.USD),
         })
 
@@ -284,9 +285,8 @@ class SpotTests(IsolatedRunnerTestCase):
         with policy.reserve(cfg, 3600, urgent=False) as first:
             self.assertEqual(first.zones, (C, A))
             self.assertTrue(first.summary()["credit_warning"])
-            with self.assertRaises(spot.ApprovalRequired):
-                with policy.reserve(cfg, 3600, urgent=False):
-                    self.fail("overcommitted a concurrent hold")
+            with self.assertRaises(spot.ApprovalRequired), policy.reserve(cfg, 3600, urgent=False):
+                self.fail("overcommitted a concurrent hold")
         with policy.reserve(cfg, 3600, urgent=False) as later:
             self.assertEqual(later.estimate, 59_500_000)
 
@@ -504,15 +504,17 @@ class SpotTests(IsolatedRunnerTestCase):
         self.batch(OTHER)
         self.assertEqual(self.cloud.actions.count((C, "create")), 1)
         self.assertTrue(self.ctx["spot_report"]["attempts"][0]["reused"])
-        self.assertEqual(spot.pool.claim(cfg, 60).zone, A)
-        self.assertIsNone(spot.pool.claim(cfg, 60))
+        with policy.reserve(cfg, 60, urgent=False) as ticket:
+            self.assertEqual(spot.pool.claim(cfg, 60, ticket).zone, A)
+            self.assertIsNone(spot.pool.claim(cfg, 60, ticket))
         self.assertEqual(spot.pool.release_due(), {})
 
     def test_warm_worker_cannot_accept_work_beyond_its_deadline(self):
         cfg = self.enable_reuse()
         self.batch(CHECK)
-        self.assertIsNone(spot.pool.claim(cfg, 10000))
-        self.assertIsNotNone(spot.pool.claim(cfg, 60))
+        with policy.reserve(cfg, 60, urgent=False) as ticket:
+            self.assertIsNone(spot.pool.claim(cfg, 10000, ticket))
+            self.assertIsNotNone(spot.pool.claim(cfg, 60, ticket))
 
     def test_failed_cleanup_is_retried_and_never_claimed(self):
         cfg = self.enable_reuse()
@@ -521,7 +523,8 @@ class SpotTests(IsolatedRunnerTestCase):
         self.cloud.fail[C, "delete"] = "unexpected provider failure"
         with patch("time.time", return_value=1601):
             self.assertEqual(spot.pool.release_due()["spot_cleanup"]["failed"], [1])
-        self.assertIsNone(spot.pool.claim(cfg, 60))
+        with policy.reserve(cfg, 60, urgent=False) as ticket:
+            self.assertIsNone(spot.pool.claim(cfg, 60, ticket))
         self.cloud.fail.clear()
         self.assertEqual(spot.pool.release_due()["spot_cleanup"]["released"], [1])
 
@@ -548,3 +551,78 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(rc, 0, tick)
         self.assertEqual(tick["resumed_count"], 0)
         self.assertEqual(tick["spot_cleanup"]["released"], [1])
+
+    def test_start_runs_coder_once_even_when_a_zone_is_reclaimed(self):
+        from omb_runner.adapters import CliResult
+        from test_state_machine import _seed_readiness
+
+        # The normal planner and selector fixture run locally. Only the model call is stubbed.
+        task = dict(task_id="T1", title="Add file", goal="Create the marker",
+                    acceptance=["Marker exists"], write_paths=["marker"], read_paths=[],
+                    resources=[], required_tools=["repository", "shell"], environment="local",
+                    role="worker", requested_profile="agy-neon-high",
+                    depends_on=[], verification=[CHECK, OTHER])
+        plan = self.home / "plan.json"
+        plan.write_text(json.dumps(dict(schema_version=1, plan_id="spot-test", project_root=str(self.repo),
+                                        goal="Test worker recovery", tasks=[task])))
+        readiness = _seed_readiness(self.home, ["agy-neon-high"], now=1000)
+        self.cloud.fail[C, OTHER] = "lost"
+
+        def coder(request, config):
+            self.assertEqual(request.step_name, "exec")
+            (self.repo / "marker").write_text("ok")
+            self.git("add", "marker")
+            self.git("commit", "-qm", "Create marker")
+            return CliResult(status="ok", exit_code=0, session_id=None,
+                             stdout_log_path="", stderr_log_path="", error_detail=None,
+                             retry_after_sec=None, structured_output={
+                                 "status": "completed", "changed_files": ["marker"],
+                                 "commit_sha": self.git("rev-parse", "HEAD"), "test_summary": "",
+                                 "remaining_issues": [], "question": None,
+                             })
+
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(state_machine, "run_cli", side_effect=coder) as model:
+            rc = cli.main([
+                "--state-dir", str(self.state), "start", "--plan", str(plan), "--task-id", "T1",
+                "--readiness", str(readiness), "--selector-state", str(self.home / "selector.sqlite3"),
+                "--authorize", "--spot-checks", "normal", "--run-id", "codertest",
+            ], now_fn=lambda: 1000)
+        done = json.loads(output.getvalue())
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        model.assert_called_once()
+        self.assertEqual(done["spot_report"]["revision"], self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, OTHER), (A, OTHER)])
+
+    def test_ssh_file_preflight_happens_before_reserving_money(self):
+        (self.home / "id").chmod(0o644)
+        with self.assertRaisesRegex(spot.Unavailable, "permissions"):
+            self.batch(CHECK)
+        self.assertFalse(self.cloud.actions)
+        self.assertFalse(policy.Policy.read(str(self.repo)).ledger.exists())
+
+    def test_exact_fifty_and_sixty_dollar_reservation_boundaries(self):
+        cfg = policy.Policy.read(str(self.repo))
+        full = policy.quote(cfg, 1800, urgent=True, estimate=0)
+        restricted = policy.quote(cfg, 1800, urgent=False, estimate=50 * policy.USD - full.hold)
+        self.assertEqual(restricted.zones, (C, A))
+        limit = policy.quote(cfg, 1800, urgent=True, estimate=60 * policy.USD - full.hold)
+        self.assertTrue(limit.needs_approval)
+
+    def test_host_configuration_cannot_route_a_merge_through_spot(self):
+        with self.assertRaisesRegex(ValueError, "merge"):
+            spot.bind(self.ctx, str(self.repo), "normal", "merge")
+        self.assertFalse(self.cloud.actions)
+
+    def test_controller_loss_while_reusing_preserves_previous_vm_lifetime_hold(self):
+        cfg = self.enable_reuse()
+        self.batch(CHECK, timeout=3600)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            before, = db.execute("SELECT amount FROM charges WHERE rowid=1").fetchone()
+            with self.assertRaises(InterruptedError), policy.reserve(cfg, 600, urgent=False) as ticket:
+                self.assertIsNotNone(spot.pool.claim(cfg, 600, ticket))
+                raise InterruptedError
+            after, = db.execute("SELECT amount FROM charges WHERE rowid=1").fetchone()
+            self.assertEqual(before, after)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)

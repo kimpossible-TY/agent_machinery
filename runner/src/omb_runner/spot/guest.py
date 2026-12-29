@@ -1,16 +1,16 @@
 """One-shot guest program. Shipped over SSH with process_groups.py, no Runner DB."""
-from contextlib import contextmanager
 import fcntl
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+from contextlib import contextmanager
+from pathlib import Path
 
 
 @contextmanager
