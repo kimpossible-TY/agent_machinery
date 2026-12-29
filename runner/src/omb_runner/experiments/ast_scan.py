@@ -110,9 +110,10 @@ def _class_header(node):
 class _ScopeWrites(ast.NodeVisitor):
     """Collect lexical bindings and write sites, with child bodies visited separately."""
 
-    def __init__(self, parent=None, parameters=()):
+    def __init__(self, parent=None, parameters=(), *, class_body=False):
         self.parent = parent
         self.module = parent.module if parent else self
+        self.class_body = class_body
         self.parameters = set(parameters)
         self.names = self.parameters.copy()
         self.globals = set()
@@ -150,6 +151,12 @@ class _ScopeWrites(ast.NodeVisitor):
 
     def unstable(self, key):
         return len(self.writes.get(key, ())) + (key in self.parameters) > 1
+
+    def class_local(self, name):
+        return (
+            self.class_body and name in self.names
+            and name not in self.globals and name not in self.nonlocals
+        )
 
     def visit_Name(self, node):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -248,12 +255,16 @@ def _collect_scopes(tree):
     scopes = {}
 
     def collect(node, body, parent, parameters=(), module_statement=None):
-        scope = scopes[node] = _ScopeWrites(parent, parameters)
+        scope = scopes[node] = _ScopeWrites(parent, parameters, class_body=isinstance(node, ast.ClassDef))
         scope.collect(body)
         for key in scope.writes:
             owner = scope.write_owner(key)
             if owner is not scope or key in scope.iteration_attributes:
                 owner.external[key].add(module_statement)
+            if isinstance(key, tuple) and scope.class_local(_binding_root(key)):
+                # Before a class local is initialized, a receiver with that
+                # name can resolve to the module namespace instead.
+                scope.module.external[key].add(module_statement)
         # A class body sees its own namespace. Its children that introduce
         # scopes close over the enclosing function or module instead.
         enclosing = parent if isinstance(node, ast.ClassDef) else scope
@@ -357,6 +368,8 @@ class _ShadowChoices(ast.NodeVisitor):
             value = None
         mapping = frame.values
         self._charge(len(mapping))
+        # Deferred readers can still have used a parser or mutable choices
+        # before this assignment hid the object from the current namespace.
         for existing in [item for item in mapping if item == key or key in _binding_parents(item)]:
             old = mapping.pop(existing)
             if isinstance(old, (*ESCAPING_DECLARATIONS, list)):
@@ -374,6 +387,9 @@ class _ShadowChoices(ast.NodeVisitor):
             scope = frame.scope
             if frame is not self.module_bindings and root in scope.globals:
                 deferred |= frame.deferred
+                frame = self.module_bindings
+                continue
+            if scope.class_local(root) and root not in frame.values:
                 frame = self.module_bindings
                 continue
             value = frame.values.get(key)
@@ -905,6 +921,8 @@ class _ShadowChoices(ast.NodeVisitor):
                 self._escape(arg)
 
     def _register_parser(self, node, receiver):
+        # Detect a name lost through scope invalidation without treating every
+        # unrelated dynamic parser name as a potential Shadow declaration.
         previous_reads = self.uncertain_reads
         name = self._resolve(node.args[0] if node.args else _keyword(node, "name"))
         name_uncertain = previous_reads != self.uncertain_reads

@@ -819,6 +819,14 @@ class ExperimentInventory(unittest.TestCase):
             review.add_argument("domain", choices=cfg.domains)
             ''',
             '''
+            cfg = SimpleNamespace()
+            cfg.domains = ("acceptance", "egm", "math")
+            class Registrar:
+                cfg.domains = ("extra",)
+                cfg = SimpleNamespace()
+            review.add_argument("domain", choices=cfg.domains)
+            ''',
+            '''
             def outer():
                 cfg = SimpleNamespace()
                 cfg.domains = ("acceptance", "egm", "math")
