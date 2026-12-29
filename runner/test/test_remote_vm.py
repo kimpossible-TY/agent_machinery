@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -3424,6 +3425,249 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(reason, "macOS --test-cmd requires a local host", cmd)
         for portable in ("python3 -m unittest", "/usr/bin/python3 -m unittest"):
             self.assertFalse(vm._looks_macos_specific(portable), portable)
+
+    def test_filemode_false_hidden_mode_changes_refused_before_vm_transfer(self):
+        for label, name, committed_mode, actual_mode in (
+            ("executable-to-plain", "release check.sh", 0o755, 0o644),
+            ("plain-to-executable", "실행 검사.sh", 0o644, 0o755),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                repo, git = self._make_git_repo(root)
+                git("config", "core.fileMode", "true")
+                script = repo / name
+                script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                script.chmod(committed_mode)
+                git("add", ".")
+                git("commit", "-qm", "add tracked script")
+                head = git("rev-parse", "HEAD").decode().strip()
+                before = vm.integrations.policy_snapshot(str(repo), head)
+                self.assertIsNotNone(before)
+                git("config", "core.fileMode", "false")
+                script.chmod(actual_mode)
+                # Git's diff and policy snapshot hide the executable-bit drift.
+                self.assertEqual(git("diff", "--binary", "HEAD", "--"), b"")
+                self.assertEqual(vm.integrations.policy_snapshot(str(repo), head), before)
+
+                reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
+                self.assertIsNotNone(reason)
+                self.assertIn("core.fileMode=false", reason)
+                self.assertEqual(self._dispatch(
+                    ["review", "--repo", str(repo)], root / "db"), "local")
+
+                cfg = RemoteVmConfig(
+                    enabled=True, project="test",
+                    remote_worktrees_root=str(root / "remote"),
+                    remote_machinery_root=str(root / "tools"),
+                )
+                with (patch.object(vm, "load_remote_config", return_value=cfg),
+                      patch.object(vm, "ensure_vm_running") as start,
+                      patch.object(vm, "_remote_checked") as transfer):
+                    with self.assertRaisesRegex(ValueError, "core.fileMode=false.*use --local"):
+                        vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+                    start.assert_not_called()
+                    transfer.assert_not_called()
+                with (patch.object(vm, "load_remote_config", return_value=cfg),
+                      patch.object(vm, "ensure_vm_running") as start):
+                    with self.assertRaisesRegex(ValueError, "core.fileMode=false.*use --local"):
+                        vm.main(["sync-repo", str(repo)])
+                    start.assert_not_called()
+                with (patch.object(vm, "_ssh_exec",
+                                   side_effect=AssertionError("no VM transfer")),
+                      patch.object(vm, "_untracked_archive",
+                                   side_effect=AssertionError("no archive build"))):
+                    with self.assertRaisesRegex(ValueError, "core.fileMode=false.*use --local"):
+                        vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo))
+
+    def test_filemode_false_preserves_supported_dirty_and_untracked_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            git("config", "core.fileMode", "true")
+            (repo / ".gitignore").write_text("ignored/\n")
+            script = repo / "bin run.sh"
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+            plain = repo / "plain file.txt"
+            plain.write_text("plain\n")
+            plain.chmod(0o644)
+            (repo / "doc link").symlink_to("plain file.txt")
+            (repo / "deleted.txt").write_text("remove\n")
+            (repo / "both.txt").write_text("base\n")
+            git("add", ".")
+            git("commit", "-qm", "mode fixtures")
+            git("config", "core.fileMode", "false")
+            (repo / "deleted.txt").unlink()
+            (repo / "both.txt").write_text("index\n")
+            git("add", "both.txt")
+            (repo / "both.txt").write_text("working\n")
+            (repo / "ignored").mkdir()
+            (repo / "ignored" / "private.db").write_text("ignored\n")
+            (repo / "untracked note.txt").write_text("upload me\n")
+            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
+
+            cfg = RemoteVmConfig(
+                enabled=True, project="test",
+                remote_worktrees_root=str(root / "remote"),
+                remote_machinery_root=str(root / "tools"),
+            )
+            _install_offline_runner_source(root / "tools")
+            origin = "https://example.invalid/team/project.git"
+
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                           GIT_CONFIG_COUNT="1",
+                           GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+                           GIT_CONFIG_VALUE_0=origin)
+                command = command.replace("remote get-url origin", "config remote.origin.url")
+                return subprocess.run(["/bin/sh", "-ec", command],
+                                      input=kwargs.get("stdin_data"),
+                                      env=env, capture_output=True)
+
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                dst = Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo)))
+            self.assertTrue(dst.joinpath("bin run.sh").stat().st_mode & stat.S_IXUSR)
+            self.assertFalse(dst.joinpath("plain file.txt").stat().st_mode & stat.S_IXUSR)
+            self.assertTrue(dst.joinpath("doc link").is_symlink())
+            self.assertEqual(os.readlink(dst / "doc link"), "plain file.txt")
+            self.assertFalse(dst.joinpath("deleted.txt").exists())
+            self.assertFalse(dst.joinpath("ignored").exists())
+            self.assertEqual(dst.joinpath("untracked note.txt").read_text(), "upload me\n")
+            self.assertEqual(dst.joinpath("both.txt").read_text(), "working\n")
+            self.assertEqual(subprocess.check_output(
+                ["git", "-C", str(dst), "show", ":both.txt"],
+                env=vm.repo_profile.clean_git_env()), b"index\n")
+
+    def test_filemode_true_preserves_representable_mode_patches_and_staged_distinction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            git("config", "core.fileMode", "true")
+            off = repo / "toggle off.sh"
+            off.write_text("#!/bin/sh\nexit 0\n")
+            off.chmod(0o755)
+            on = repo / "toggle on.sh"
+            on.write_text("#!/bin/sh\nexit 0\n")
+            on.chmod(0o644)
+            staged = repo / "staged override.sh"
+            staged.write_text("#!/bin/sh\nexit 0\n")
+            staged.chmod(0o644)
+            git("add", ".")
+            git("commit", "-qm", "mode toggles")
+            git("config", "core.fileMode", "true")
+            off.chmod(0o644)
+            on.chmod(0o755)
+            git("update-index", "--chmod=+x", "staged override.sh")
+            # Index 100755 with worktree 100644 is still representable when
+            # core.fileMode=true: the working patch restores the actual bit.
+            self.assertIn(b"100755 ",
+                          git("ls-files", "--stage", "--", "staged override.sh"))
+            self.assertFalse(staged.stat().st_mode & stat.S_IXUSR)
+            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
+
+            cfg = RemoteVmConfig(
+                enabled=True, project="test",
+                remote_worktrees_root=str(root / "remote"),
+                remote_machinery_root=str(root / "tools"),
+            )
+            _install_offline_runner_source(root / "tools")
+            origin = "https://example.invalid/team/project.git"
+
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                           GIT_CONFIG_COUNT="1",
+                           GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+                           GIT_CONFIG_VALUE_0=origin)
+                command = command.replace("remote get-url origin", "config remote.origin.url")
+                return subprocess.run(["/bin/sh", "-ec", command],
+                                      input=kwargs.get("stdin_data"),
+                                      env=env, capture_output=True)
+
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                dst = Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo)))
+            self.assertFalse(dst.joinpath("toggle off.sh").stat().st_mode & stat.S_IXUSR)
+            self.assertTrue(dst.joinpath("toggle on.sh").stat().st_mode & stat.S_IXUSR)
+            self.assertFalse(
+                dst.joinpath("staged override.sh").stat().st_mode & stat.S_IXUSR)
+            self.assertIn(
+                b"100755 ", subprocess.check_output(
+                    ["git", "-C", str(dst), "ls-files", "--stage", "--",
+                     "staged override.sh"],
+                    env=vm.repo_profile.clean_git_env(),
+                ))
+
+    def test_filemode_false_change_after_screening_rejected_before_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            git("config", "core.fileMode", "true")
+            script = repo / "check script.sh"
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+            git("add", ".")
+            git("commit", "-qm", "add executable")
+            head = git("rev-parse", "HEAD").decode().strip()
+            git("config", "core.fileMode", "false")
+            before = vm.integrations.policy_snapshot(str(repo), head)
+
+            def startup(_cfg):
+                script.chmod(0o644)
+                return "192.0.2.1"
+
+            with (patch.object(vm, "ensure_vm_running", side_effect=startup) as start,
+                  patch.object(vm, "_remote_checked",
+                               side_effect=AssertionError("no transfer")) as transfer):
+                with self.assertRaisesRegex(ValueError, "core.fileMode=false.*use --local"):
+                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+            start.assert_called_once_with(self.cfg)
+            transfer.assert_not_called()
+            self.assertEqual(vm.integrations.policy_snapshot(str(repo), head), before)
+
+    def test_filemode_false_change_during_sync_rejected_before_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            git("config", "core.fileMode", "true")
+            script = repo / "check script.sh"
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+            git("add", ".")
+            git("commit", "-qm", "add executable")
+            head = git("rev-parse", "HEAD").decode().strip()
+            git("config", "core.fileMode", "false")
+            before = vm.integrations.policy_snapshot(str(repo), head)
+
+            cfg = RemoteVmConfig(
+                enabled=True, project="test",
+                remote_worktrees_root=str(root / "remote"),
+                remote_machinery_root=str(root / "tools"),
+            )
+            _install_offline_runner_source(root / "tools")
+            origin = "https://example.invalid/team/project.git"
+            triggered = []
+
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                           GIT_CONFIG_COUNT="1",
+                           GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+                           GIT_CONFIG_VALUE_0=origin)
+                command = command.replace("remote get-url origin", "config remote.origin.url")
+                result = subprocess.run(["/bin/sh", "-ec", command],
+                                        input=kwargs.get("stdin_data"),
+                                        env=env, capture_output=True)
+                if (result.returncode == 0 and "policy_snapshot" in command
+                        and not triggered):
+                    triggered.append(True)
+                    script.chmod(0o644)
+                return result
+
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                with self.assertRaisesRegex(ValueError, "core.fileMode=false.*use --local"):
+                    vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo))
+            self.assertTrue(triggered)
+            self.assertFalse(script.stat().st_mode & stat.S_IXUSR)
+            self.assertEqual(vm.integrations.policy_snapshot(str(repo), head), before)
+            self.assertTrue(list((root / "remote").glob("task-*")))
 
     def test_verify_spec_and_profile_specs_share_remap_verifier_spec(self):
         from omb_runner import path_remap

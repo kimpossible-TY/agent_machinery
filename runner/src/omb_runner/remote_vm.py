@@ -1363,6 +1363,12 @@ def _dispatch_blocker_reason(
             return "cannot inspect sparse checkout for VM transfer"
         if sparse_omitted:
             return "sparse checkout omits tracked files that cannot be reproduced on the VM"
+        try:
+            filemode_reason = _worktree_filemode_blocker(repo)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return "cannot inspect tracked file modes for VM transfer"
+        if filemode_reason:
+            return filemode_reason
     head = _resolve_ref_sha(repo, "HEAD") if repo is not None and (repo / ".git").exists() else None
     if head and prepared is not None:
         prepared["git_snapshot"] = integrations.policy_snapshot(str(repo), head)
@@ -1712,6 +1718,88 @@ def _repo_has_submodules(local_dir: Path, *, strict: bool = False) -> bool:
     return False
 
 
+def _worktree_filemode_blocker(repo: Path) -> str | None:
+    """Reject tracked executable-bit drift hidden by core.fileMode=false.
+
+    Git's index-to-worktree diff omits executable-bit changes when
+    core.fileMode=false, so VM transfer cannot reproduce them even though the
+    checkout looks clean to policy_snapshot. Only ordinary tracked regular
+    files with a stage-0 100644/100755 index entry are checked against their
+    actual lstat executable bit; absent/omitted paths, symlinks, gitlinks,
+    nonregular paths, and unmerged stages keep existing Git semantics. With
+    core.fileMode=true these differences are representable in the working
+    patch, so they remain allowed.
+    """
+    env = integrations.review_patch_env(repo_profile.clean_git_env())
+    git_cmd = ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(repo)]
+    try:
+        proc = subprocess.run(
+            [*git_cmd, "config", "--bool", "--get", "core.fileMode"],
+            env=env, capture_output=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot inspect core.fileMode for VM transfer") from exc
+    if proc.returncode == 1:
+        return None  # default is true
+    if proc.returncode != 0:
+        raise ValueError("cannot inspect core.fileMode for VM transfer")
+    if proc.stdout.strip() != b"false":
+        return None
+    try:
+        entries = subprocess.check_output(
+            [*git_cmd, "ls-files", "--stage", "-z"], env=env, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot inspect tracked file modes for VM transfer") from exc
+    root = os.fsencode(repo)
+    verified_dirs: set[bytes] = set()
+
+    def parents_are_directories(path: bytes) -> bool:
+        prefix = b""
+        for part in path.split(b"/")[:-1]:
+            prefix = prefix + b"/" + part if prefix else part
+            if prefix in verified_dirs:
+                continue
+            try:
+                parent = os.lstat(os.path.join(root, prefix))
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise ValueError("cannot inspect tracked file modes for VM transfer") from exc
+            if not stat.S_ISDIR(parent.st_mode):
+                return False
+            verified_dirs.add(prefix)
+        return True
+
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, path = entry.partition(b"\t")
+        fields = meta.split()
+        if not sep or not path or len(fields) != 3:
+            raise ValueError("cannot inspect tracked file modes for VM transfer")
+        mode, _oid, stage = fields
+        if stage != b"0" or mode not in (b"100644", b"100755"):
+            continue
+        if not parents_are_directories(path):
+            continue
+        try:
+            info = os.lstat(os.path.join(root, path))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError("cannot inspect tracked file modes for VM transfer") from exc
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+            return (
+                "tracked executable mode differs from the index while "
+                "core.fileMode=false and cannot be reproduced on the VM: "
+                f"{os.fsdecode(path)}"
+            )
+    return None
+
+
 def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
     """Single local-repo validation owner shared by pre-start and sync.
 
@@ -1739,6 +1827,12 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
         raise ValueError("cannot inspect sparse checkout for VM transfer; use --local") from exc
     if sparse_omitted:
         raise ValueError("sparse checkout omits tracked files that cannot be reproduced on the VM; use --local")
+    try:
+        filemode_reason = _worktree_filemode_blocker(local_dir)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot inspect tracked file modes for VM transfer; use --local") from exc
+    if filemode_reason:
+        raise ValueError(f"{filemode_reason}; use --local")
     others = _local_git(local_dir, "ls-files", "--others", "--exclude-standard", "-z")
     if others:
         _validate_untracked_paths(local_dir, others)
@@ -1952,6 +2046,14 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     ).strip()
     if remote_sparse != "0":
         raise ValueError("sparse checkout on the VM omits tracked files that cannot be reproduced after transfer; use --local")
+    try:
+        filemode_reason = _worktree_filemode_blocker(local_dir)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot inspect tracked file modes for VM transfer; use --local") from exc
+    if filemode_reason:
+        raise ValueError(f"{filemode_reason}; use --local")
+    if integrations.policy_snapshot(str(local_dir), head) != snapshot:
+        raise RuntimeError("VM checkout does not match local inputs")
     return target
 
 
