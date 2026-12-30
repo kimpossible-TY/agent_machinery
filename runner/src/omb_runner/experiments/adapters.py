@@ -215,18 +215,26 @@ def _finder(entry, obj):
                 areas[name].append(n * float(auc))
     if not (counts["baselines"] or counts["transitions"]):
         issues.add("no_current_measurement")
-    repeated = 0
-    if "selection_notes" in obj:
-        notes = obj["selection_notes"]
-        if not isinstance(notes, dict):
-            issues.add("measurement_gap")
-        elif "repeated_heads" in notes:
-            value = notes["repeated_heads"]
+    notes = obj.get("selection_notes", {})
+    unresolved = 0
+    if not isinstance(notes, dict):
+        issues.add("measurement_gap")
+    else:
+        for key in ("repeated_heads", "unresolved"):
+            if key not in notes:
+                continue
+            value = notes[key]
             if _count(value):
-                counts["export_repeated_heads"] = value
-                repeated = value
+                counts[f"export_{key}"] = value
             else:
                 issues.add("measurement_gap")
+        # Missing representative files are excluded from AUC by the exporter.
+        # The count is export-wide, so it cannot be assigned to specific rounds.
+        if "unresolved" in notes:
+            unresolved = counts.get("export_unresolved")
+            if unresolved:
+                issues.add("unresolved_anchors")
+    repeated = counts["export_repeated_heads"]
     # Validate the whole export even when every in-scope round was scored.
     if comparison_versions:
         possible_versions = comparison_versions
@@ -247,7 +255,11 @@ def _finder(entry, obj):
     size = counts["residual_anchors"]
     auc = {name: math.fsum(totals) / size for name, totals in areas.items()} if size else None
     return _result(
-        "reviews_v1", counts, issues=issues, target=counts["transitions"] > 0, metrics={"residual_auc": auc}
+        "reviews_v1",
+        counts,
+        issues=issues,
+        target=counts["transitions"] > 0 and unresolved == 0,
+        metrics={"residual_auc": auc},
     )
 
 

@@ -82,6 +82,50 @@ class Adapters(unittest.TestCase):
         self.assertEqual(result["metrics"]["residual_auc"]["ppr"], 0.625)
         self.assertEqual(result["promotion_samples"], 0)
 
+    def test_export_unresolved_anchors_distinguish_an_empty_comparison_from_a_gap(self):
+        # The v1 exporter can emit the same empty comparison whether no finding
+        # was reported or a finding had no representative file.
+        rows = (self.row(), self.row(2, comparison=self.comparison(0, None)))
+        dates = {"as_of": "2026-12-26T00:00:00Z", "started_at": "2026-12-25T00:00:00Z"}
+        for notes, issues, priority in (
+            ({}, [], "review_due"),
+            ({"unresolved": 0}, [], "review_due"),
+            ({"external_anchor": 1}, [], "review_due"),
+            ({"unresolved": 1}, ["unresolved_anchors"], "measurement_blocked"),
+        ):
+            with self.subTest(notes=notes):
+                evaluated = assess(self.finder, self.reg.policy, self.payload(*rows, selection_notes=notes), **dates)
+                result = evaluated["observation"]
+                self.assertEqual(result["counts"].get("export_unresolved"), notes.get("unresolved"))
+                self.assertEqual(result["counts"]["transitions"], 1)
+                self.assertEqual(result["counts"]["residual_anchors"], 0)
+                self.assertIsNone(result["metrics"]["residual_auc"])
+                self.assertEqual(result["issues"], issues)
+                self.assertEqual(result["target_reached"], not issues)
+                self.assertEqual(evaluated["reasons"], [priority])
+                self.assertEqual(evaluated["priority"], priority)
+
+    def test_export_unresolved_anchors_preserve_measured_auc_and_validate_the_count(self):
+        rows = (self.row(), self.row(2), self.row(3, comparison=self.comparison(1, 1)))
+        for value, expected_count, issue in (
+            (Decimal("2.0"), 2, "unresolved_anchors"),
+            (2147483647, 2147483647, "unresolved_anchors"),
+            (2147483648, None, "measurement_gap"),
+            (Decimal("1.000000000000000001"), None, "measurement_gap"),
+            (-1, None, "measurement_gap"),
+            (False, None, "measurement_gap"),
+            ("0", None, "measurement_gap"),
+            (None, None, "measurement_gap"),
+        ):
+            with self.subTest(value=value):
+                result = self.report(*rows, selection_notes={"unresolved": value})
+                self.assertEqual(result["counts"].get("export_unresolved"), expected_count)
+                self.assertEqual(result["counts"]["transitions"], 2)
+                self.assertEqual(result["counts"]["residual_anchors"], 4)
+                self.assertEqual(result["metrics"]["residual_auc"], dict.fromkeys(ORDERS, 0.625))
+                self.assertEqual(result["issues"], [issue])
+                self.assertFalse(result["target_reached"])
+
     def test_do_not_bridge_gaps_or_use_top_level_scores(self):
         for first, second, issue in (
             ([], self.row(2), "unverified_predecessor"),
