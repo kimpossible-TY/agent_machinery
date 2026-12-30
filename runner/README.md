@@ -374,6 +374,8 @@ omb-runner egm-search --repo /path/to/repo --revision COMMIT_SHA \
 
 #### 보호된 `main` 병합 후보
 
+검수 정책을 바꾸는 PR은 [참조 커밋을 사용한 대조 실험](MERGE_COMPARISON.md)을 검수자에게 별도로 전달할 수 있습니다. 후보 자체의 필수 검사는 기준 커밋이 지정합니다.
+
 저장소가 신뢰하는 CI에서 정확한 기준 SHA와 깨끗하게 체크아웃한 후보 SHA를 넘깁니다.
 GitHub merge queue를 쓰는 경우 `merge_group.checks_requested` 이벤트의
 `merge_group.base_sha`와 `merge_group.head_sha`입니다.

@@ -45,7 +45,7 @@ from .prompts import (
     _build_worker_prompt,
     _review_gate_summary,
 )
-from . import spec_successors
+from . import merge_comparison, spec_successors
 from .push_gate import (
     RunnerError,
     _compute_spec_change_fingerprint,
@@ -683,6 +683,7 @@ def start_review_run(
             {**spec, "profile": spec.get("profile") or requested_profile}
             for spec in verification_specs
         ]
+    comparison = None
     verification_plan = None
     paths = None
     if policy is not None:
@@ -698,6 +699,10 @@ def start_review_run(
         verification_plan = _verification_plan(
             policy, stage or "pr", paths, verification_specs, review_base_sha,
         )
+        if merge_candidate:
+            comparison = merge_comparison.load(config, target_repo, merge_candidate, verification_plan)
+            if comparison:
+                merge_candidate["comparison_sha256"] = integrations.canonical_digest(comparison)
         if preview_policy:
             return {
                 "status": "preview", "verification_plan": verification_plan,
@@ -797,6 +802,8 @@ def start_review_run(
             context["merge_gui"] = checks
             merge_candidate["gui_sha256"] = integrations.canonical_digest(checks)
         context["merge_candidate"] = merge_candidate
+        if comparison:
+            context["merge_comparison"] = comparison
         key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
         run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
         # Preserve each failed audit. Concurrent retries converge on the same
@@ -849,6 +856,7 @@ def start_review_run(
         if existing["state"] == "DONE" and _is_stale_merge_run(existing["context"], completed=True):
             raise RunnerError("stale_merge_review")
         spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
+        merge_comparison.recheck(config, existing)
         if work_item_id is not None:
             with store.transaction(conn):
                 work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
@@ -2511,6 +2519,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
     if blocked is not None:
         return blocked
+    merge_comparison.recheck(config, run)
     if "verification_results" in ctx and not isinstance(ctx.get("verification_results"), dict):
         ctx["verification_results"] = {}
     if _is_stale_merge_run(ctx):
@@ -3128,6 +3137,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     warnings = []
     advisory_unverified = {}
 
+    # Supplemental controls never become official verification commands or failures.
+    merge_comparison.recheck(config, run)
+    if "merge_comparison" in ctx:
+        gate_checks["merge_comparison"] = ctx["merge_comparison"]
+
     # 0. Check merge review version & independent verifier results when configured
     merge = ctx.get("merge_candidate")
     if merge and merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
@@ -3705,6 +3719,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] == "DONE" and _is_stale_merge_run(run["context"], completed=True):
         raise RunnerError("stale_merge_review")
     if run["state"] in store.TERMINAL_OR_PAUSED:
+        merge_comparison.recheck(config, run)
         return build_summary(conn, run_id)
     pid = os.getpid()
     vm = os.environ.get("OMB_VM_CAPACITY") == "1"
