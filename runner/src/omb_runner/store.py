@@ -544,6 +544,167 @@ def _serialize_result_json(result: dict | None) -> str | None:
 _UNSET = object()
 
 
+def _commit_step_in_tx(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    next_state: str,
+    reason: str,
+    context: dict,
+    spec_grant: dict | None = None,
+    attempt_record: AttemptRecord | None = None,
+    attempt_records: list[AttemptRecord] | None = None,
+    selector_task_id=_UNSET,
+    bead_id=_UNSET,
+    base_sha=_UNSET,
+    current_sha=_UNSET,
+    expected_run: dict | None = None,
+    resolved_catalog_sha=_UNSET,
+    retry_count=_UNSET,
+    pause_reason=_UNSET,
+    resume_after=_UNSET,
+    authorized=_UNSET,
+    now: int | None = None,
+) -> tuple[dict, bool]:
+    ts = int(time.time()) if now is None else now
+    safe_run_id = sanitize_utf8_text(run_id)
+    safe_next_state = sanitize_utf8_text(next_state)
+    safe_reason = sanitize_utf8_text(reason)
+    safe_context = sanitize_utf8_value(context)
+    encoded_ctx = json.dumps(safe_context, ensure_ascii=False)
+    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
+    if row is None:
+        raise RunNotFoundError(f"unknown run_id: {safe_run_id}")
+    # Compare under the same BEGIN IMMEDIATE as the transition and release.
+    # Another drive may have claimed the run while this caller was queued.
+    if expected_run is not None and _row_to_run(row) != expected_run:
+        return _row_to_run(row), False
+    from_state = row["state"]
+    allowed = ALLOWED_TRANSITIONS.get(from_state, set())
+    if safe_next_state not in allowed:
+        raise InvalidTransitionError(f"transition {from_state} -> {safe_next_state} is not allowed")
+
+    records: list[AttemptRecord] = []
+    if attempt_record is not None:
+        records.append(_sanitize_attempt_record(attempt_record))
+    if attempt_records:
+        records.extend(_sanitize_attempt_record(r) for r in attempt_records)
+
+    attempt_id = None
+    for rec in records:
+        cur = conn.execute(
+            """
+            INSERT INTO step_attempts (
+              run_id, step_name, attempt, executor, profile_id, model, quota_group,
+              cli_session_id, exit_code, status, stdout_log_path, stderr_log_path,
+              result_json, evidence_sha256, started_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                safe_run_id,
+                rec.step_name,
+                rec.attempt,
+                rec.executor,
+                rec.profile_id,
+                rec.model,
+                rec.quota_group,
+                rec.cli_session_id,
+                rec.exit_code,
+                rec.status,
+                rec.stdout_log_path,
+                rec.stderr_log_path,
+                _serialize_result_json(rec.result_json),
+                rec.evidence_sha256,
+                rec.started_at,
+                rec.finished_at,
+            ),
+        )
+        attempt_id = cur.lastrowid
+
+    event = conn.execute(
+        """
+        INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (safe_run_id, ts, from_state, safe_next_state, safe_reason, attempt_id),
+    )
+
+    if spec_grant is not None:
+        conn.execute(
+            "INSERT INTO spec_successor_grants(event_seq,payload) VALUES (?,?)",
+            (event.lastrowid, _safe_json(spec_grant)),
+        )
+    new_selector_task_id = _safe_str(row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id)
+    new_bead_id = _safe_str(row["bead_id"] if bead_id is _UNSET else bead_id)
+    new_base_sha = _safe_str(row["base_sha"] if base_sha is _UNSET else base_sha)
+    new_current_sha = _safe_str(row["current_sha"] if current_sha is _UNSET else current_sha)
+    new_resolved_sha = _safe_str(row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha)
+    new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
+    new_pause_reason = _safe_str(
+        (None if safe_next_state not in PAUSED_STATES else row["pause_reason"])
+        if pause_reason is _UNSET
+        else pause_reason
+    )
+    new_resume_after = (None if safe_next_state not in PAUSED_STATES else row["resume_after"]) if resume_after is _UNSET else resume_after
+    new_authorized = row["authorized"] if authorized is _UNSET else int(bool(authorized))
+    clear_owner = safe_next_state in TERMINAL_OR_PAUSED
+    new_owner_pid = None if clear_owner else row["owner_pid"]
+    new_heartbeat_at = None if clear_owner else row["heartbeat_at"]
+
+    conn.execute(
+        """
+        UPDATE runs SET
+          selector_task_id = ?,
+          bead_id = ?,
+          base_sha = ?,
+          current_sha = ?,
+          resolved_catalog_sha = ?,
+          state = ?,
+          retry_count = ?,
+          authorized = ?,
+          pause_reason = ?,
+          resume_after = ?,
+          owner_pid = ?,
+          heartbeat_at = ?,
+          context_json = ?,
+          updated_at = ?
+        WHERE run_id = ?
+        """,
+        (
+            new_selector_task_id,
+            new_bead_id,
+            new_base_sha,
+            new_current_sha,
+            new_resolved_sha,
+            safe_next_state,
+            new_retry_count,
+            new_authorized,
+            new_pause_reason,
+            new_resume_after,
+            new_owner_pid,
+            new_heartbeat_at,
+            encoded_ctx,
+            ts,
+            safe_run_id,
+        ),
+    )
+
+    if from_state == "VERIFYING" and safe_context.get("verification_results"):
+        results = work_items.eligible_results(safe_context, new_current_sha)
+        if results:
+            prior_context = json.loads(row["context_json"])
+            previous = (
+                prior_context.get("verification_results", {})
+                if isinstance(prior_context, dict) else {}
+            )
+            if not isinstance(previous, dict):
+                previous = {}
+            work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
+    if safe_next_state in TERMINAL_OR_PAUSED:
+        conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))
+    return load_run(conn, safe_run_id), True
+
+
 def commit_step(
     conn: sqlite3.Connection,
     run_id: str,
@@ -566,145 +727,29 @@ def commit_step(
     authorized=_UNSET,
     now: int | None = None,
 ) -> dict:
-    ts = int(time.time()) if now is None else now
-    safe_run_id = sanitize_utf8_text(run_id)
-    safe_next_state = sanitize_utf8_text(next_state)
-    safe_reason = sanitize_utf8_text(reason)
-    safe_context = sanitize_utf8_value(context)
-    encoded_ctx = json.dumps(safe_context, ensure_ascii=False)
     with transaction(conn):
-        row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
-        if row is None:
-            raise RunNotFoundError(f"unknown run_id: {safe_run_id}")
-        # Compare under the same BEGIN IMMEDIATE as the transition and release.
-        # Another drive may have claimed the run while this caller was queued.
-        if expected_run is not None and _row_to_run(row) != expected_run:
-            return _row_to_run(row)
-        from_state = row["state"]
-        allowed = ALLOWED_TRANSITIONS.get(from_state, set())
-        if safe_next_state not in allowed:
-            raise InvalidTransitionError(f"transition {from_state} -> {safe_next_state} is not allowed")
-
-        records: list[AttemptRecord] = []
-        if attempt_record is not None:
-            records.append(_sanitize_attempt_record(attempt_record))
-        if attempt_records:
-            records.extend(_sanitize_attempt_record(r) for r in attempt_records)
-
-        attempt_id = None
-        for rec in records:
-            cur = conn.execute(
-                """
-                INSERT INTO step_attempts (
-                  run_id, step_name, attempt, executor, profile_id, model, quota_group,
-                  cli_session_id, exit_code, status, stdout_log_path, stderr_log_path,
-                  result_json, evidence_sha256, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    safe_run_id,
-                    rec.step_name,
-                    rec.attempt,
-                    rec.executor,
-                    rec.profile_id,
-                    rec.model,
-                    rec.quota_group,
-                    rec.cli_session_id,
-                    rec.exit_code,
-                    rec.status,
-                    rec.stdout_log_path,
-                    rec.stderr_log_path,
-                    _serialize_result_json(rec.result_json),
-                    rec.evidence_sha256,
-                    rec.started_at,
-                    rec.finished_at,
-                ),
-            )
-            attempt_id = cur.lastrowid
-
-        event = conn.execute(
-            """
-            INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (safe_run_id, ts, from_state, safe_next_state, safe_reason, attempt_id),
+        updated, _did_transition = _commit_step_in_tx(
+            conn,
+            run_id,
+            next_state=next_state,
+            reason=reason,
+            context=context,
+            spec_grant=spec_grant,
+            attempt_record=attempt_record,
+            attempt_records=attempt_records,
+            selector_task_id=selector_task_id,
+            bead_id=bead_id,
+            base_sha=base_sha,
+            current_sha=current_sha,
+            expected_run=expected_run,
+            resolved_catalog_sha=resolved_catalog_sha,
+            retry_count=retry_count,
+            pause_reason=pause_reason,
+            resume_after=resume_after,
+            authorized=authorized,
+            now=now,
         )
-
-        if spec_grant is not None:
-            conn.execute(
-                "INSERT INTO spec_successor_grants(event_seq,payload) VALUES (?,?)",
-                (event.lastrowid, _safe_json(spec_grant)),
-            )
-        new_selector_task_id = _safe_str(row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id)
-        new_bead_id = _safe_str(row["bead_id"] if bead_id is _UNSET else bead_id)
-        new_base_sha = _safe_str(row["base_sha"] if base_sha is _UNSET else base_sha)
-        new_current_sha = _safe_str(row["current_sha"] if current_sha is _UNSET else current_sha)
-        new_resolved_sha = _safe_str(row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha)
-        new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
-        new_pause_reason = _safe_str(
-            (None if safe_next_state not in PAUSED_STATES else row["pause_reason"])
-            if pause_reason is _UNSET
-            else pause_reason
-        )
-        new_resume_after = (None if safe_next_state not in PAUSED_STATES else row["resume_after"]) if resume_after is _UNSET else resume_after
-        new_authorized = row["authorized"] if authorized is _UNSET else int(bool(authorized))
-        clear_owner = safe_next_state in TERMINAL_OR_PAUSED
-        new_owner_pid = None if clear_owner else row["owner_pid"]
-        new_heartbeat_at = None if clear_owner else row["heartbeat_at"]
-
-        conn.execute(
-            """
-            UPDATE runs SET
-              selector_task_id = ?,
-              bead_id = ?,
-              base_sha = ?,
-              current_sha = ?,
-              resolved_catalog_sha = ?,
-              state = ?,
-              retry_count = ?,
-              authorized = ?,
-              pause_reason = ?,
-              resume_after = ?,
-              owner_pid = ?,
-              heartbeat_at = ?,
-              context_json = ?,
-              updated_at = ?
-            WHERE run_id = ?
-            """,
-            (
-                new_selector_task_id,
-                new_bead_id,
-                new_base_sha,
-                new_current_sha,
-                new_resolved_sha,
-                safe_next_state,
-                new_retry_count,
-                new_authorized,
-                new_pause_reason,
-                new_resume_after,
-                new_owner_pid,
-                new_heartbeat_at,
-                encoded_ctx,
-                ts,
-                safe_run_id,
-            ),
-        )
-
-        if from_state == "VERIFYING" and safe_context.get("verification_results"):
-            results = work_items.eligible_results(safe_context, new_current_sha)
-            if results:
-                prior_context = json.loads(row["context_json"])
-                previous = (
-                    prior_context.get("verification_results", {})
-                    if isinstance(prior_context, dict) else {}
-                )
-                if not isinstance(previous, dict):
-                    previous = {}
-                work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
-        if safe_next_state in TERMINAL_OR_PAUSED:
-            conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))
-
-    return load_run(conn, safe_run_id)
+    return updated
 
 
 def claim_waiting_run(conn, snapshot, *, pid, now, lease_horizon=0):
@@ -813,6 +858,40 @@ def build_resource_keys(repo_root: str, write_paths: list[str], resources: list[
     return sorted(keys)
 
 
+def _acquire_leases_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    owner_step: str,
+    resource_keys: list[str],
+    now: int,
+    ttl_sec: int,
+) -> tuple[bool, list[dict]]:
+    if not resource_keys:
+        return True, []
+    expires_at = now + ttl_sec
+    safe_run_id = sanitize_utf8_text(run_id)
+    safe_owner_step = sanitize_utf8_text(owner_step)
+    ordered_keys = sorted({sanitize_utf8_text(k) for k in resource_keys})
+    placeholders = ",".join("?" for _ in ordered_keys)
+    conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (now,))
+    conflicts = conn.execute(
+        f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
+        (*ordered_keys, safe_run_id),
+    ).fetchall()
+    if conflicts:
+        return False, [dict(c) for c in conflicts]
+    for key in ordered_keys:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (key, safe_run_id, safe_owner_step, now, expires_at),
+        )
+    return True, []
+
+
 def acquire_leases(
     conn: sqlite3.Connection,
     *,
@@ -825,28 +904,82 @@ def acquire_leases(
     if not resource_keys:
         return True, []
     ts = int(time.time()) if now is None else now
-    expires_at = ts + ttl_sec
-    safe_run_id = sanitize_utf8_text(run_id)
-    safe_owner_step = sanitize_utf8_text(owner_step)
-    ordered_keys = sorted({sanitize_utf8_text(k) for k in resource_keys})
-    placeholders = ",".join("?" for _ in ordered_keys)
     with transaction(conn):
-        conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
-        conflicts = conn.execute(
-            f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
-            (*ordered_keys, safe_run_id),
-        ).fetchall()
-        if conflicts:
-            return False, [dict(c) for c in conflicts]
-        for key in ordered_keys:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (key, safe_run_id, safe_owner_step, ts, expires_at),
+        return _acquire_leases_in_tx(
+            conn,
+            run_id=run_id,
+            owner_step=owner_step,
+            resource_keys=resource_keys,
+            now=ts,
+            ttl_sec=ttl_sec,
+        )
+
+
+def resume_with_leases(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    expected_run: dict,
+    next_state: str,
+    reason: str,
+    context: dict,
+    resource_keys: list[str],
+    ttl_sec: int,
+    conflict_state: str = "PAUSED_APPROVAL",
+    conflict_reason: str = "resource_lease_conflict_on_quota_resume",
+    conflict_pause_reason: str = "resource_conflict",
+    conflict_pending_step: str | None = None,
+    now: int | None = None,
+) -> tuple[dict, bool, list[dict]]:
+    """Atomically check expected_run, acquire all leases, and transition.
+
+    Returns (run_after, resumed_by_caller, conflicts). Any exception rolls back
+    both lease writes and the state transition.
+    """
+    ts = int(time.time()) if now is None else now
+    safe_run_id = sanitize_utf8_text(run_id)
+    with transaction(conn):
+        row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
+        if row is None:
+            raise RunNotFoundError(f"unknown run_id: {safe_run_id}")
+        current = _row_to_run(row)
+        if current != expected_run:
+            return current, False, []
+        ok, conflicts = _acquire_leases_in_tx(
+            conn,
+            run_id=safe_run_id,
+            owner_step=next_state,
+            resource_keys=resource_keys,
+            now=ts,
+            ttl_sec=ttl_sec,
+        )
+        if not ok:
+            conflict_ctx = dict(context)
+            conflict_ctx["pending_approval_step"] = conflict_pending_step
+            conflict_ctx["lease_conflicts"] = conflicts
+            paused, _did = _commit_step_in_tx(
+                conn,
+                safe_run_id,
+                next_state=conflict_state,
+                reason=conflict_reason,
+                context=conflict_ctx,
+                pause_reason=conflict_pause_reason,
+                expected_run=expected_run,
+                now=ts,
             )
-    return True, []
+            return paused, False, conflicts
+        resumed, did_transition = _commit_step_in_tx(
+            conn,
+            safe_run_id,
+            next_state=next_state,
+            reason=reason,
+            context=context,
+            pause_reason=None,
+            resume_after=None,
+            expected_run=expected_run,
+            now=ts,
+        )
+        return resumed, did_transition, []
 
 
 def renew_run_leases(conn, run_id, keys, *, now, ttl_sec, state="EXECUTING"):

@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import tempfile
+import threading
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
 
@@ -137,6 +138,128 @@ class StoreTests(IsolatedRunnerTestCase):
                 # Expired lease (1030 + 50 = 1080) is garbage-collected on next acquire at now=1080.
                 ok_a_after_exp, _ = store.acquire_leases(conn, run_id="run-a", owner_step="EXECUTING", resource_keys=keys, now=1080, ttl_sec=100)
                 self.assertTrue(ok_a_after_exp)
+
+    def _create_paused_quota(self, conn, directory, run_id, *, now=1000):
+        ctx = {"paused_from_state": "EXECUTING", "task_snapshot": {"write_paths": ["a.py", "b.py"], "resources": []}}
+        store.create_run(
+            conn, run_id=run_id, plan_id="p", task_id=run_id,
+            repo_root=directory, base_sha="sha", context=ctx, authorized=True, now=now,
+        )
+        return store.commit_step(
+            conn, run_id, next_state="PAUSED_QUOTA", reason="429",
+            context=ctx, pause_reason="quota_exhausted", resume_after=now, now=now,
+        )
+
+    def test_resume_with_leases_atomic_rollback_conflict_and_single_winner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "runner.sqlite3"
+            with closing(store.connect(db_path)) as conn:
+                # 1. Injected EXECUTING transition failure rolls back all acquired leases.
+                snap = self._create_paused_quota(conn, directory, "rollback-run", now=1000)
+                keys = store.build_resource_keys(directory, ["a.py", "b.py"], [])
+                conn.execute(
+                    """
+                    CREATE TRIGGER fail_executing BEFORE UPDATE ON runs
+                    WHEN NEW.run_id = 'rollback-run' AND NEW.state = 'EXECUTING'
+                    BEGIN
+                      SELECT RAISE(ABORT, 'injected_transition_failure');
+                    END
+                    """
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    store.resume_with_leases(
+                        conn, "rollback-run", expected_run=snap, next_state="EXECUTING",
+                        reason="resume", context=dict(snap["context"]), resource_keys=keys,
+                        ttl_sec=100, now=1010,
+                    )
+                conn.execute("DROP TRIGGER fail_executing")
+                self.assertEqual(store.load_run(conn, "rollback-run")["state"], "PAUSED_QUOTA")
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM resource_leases").fetchone()[0], 0)
+
+                # 2. Normal resume transitions and acquires all leases atomically.
+                resumed, did_transition, conflicts = store.resume_with_leases(
+                    conn, "rollback-run", expected_run=snap, next_state="EXECUTING",
+                    reason="resume", context=dict(snap["context"]), resource_keys=keys,
+                    ttl_sec=100, now=1010,
+                )
+                self.assertTrue(did_transition)
+                self.assertEqual(conflicts, [])
+                self.assertEqual(resumed["state"], "EXECUTING")
+                leases = conn.execute(
+                    "SELECT resource_key, run_id FROM resource_leases ORDER BY resource_key"
+                ).fetchall()
+                self.assertEqual([(r["resource_key"], r["run_id"]) for r in leases], [(k, "rollback-run") for k in keys])
+
+                # 3. Conflict leaves other owner's lease untouched and acquires no partial leases.
+                other_snap = self._create_paused_quota(conn, directory, "conflict-run", now=1000)
+                other_keys = store.build_resource_keys(directory, ["b.py", "c.py"], [])
+                paused, other_did, other_conflicts = store.resume_with_leases(
+                    conn, "conflict-run", expected_run=other_snap, next_state="EXECUTING",
+                    reason="resume", context=dict(other_snap["context"]), resource_keys=other_keys,
+                    ttl_sec=100, conflict_pending_step="MODEL_SELECTED", now=1020,
+                )
+                self.assertFalse(other_did)
+                self.assertEqual(len(other_conflicts), 1)
+                self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM resource_leases WHERE run_id='conflict-run'").fetchone()[0], 0
+                )
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM resource_leases WHERE run_id='rollback-run'").fetchone()[0], 2
+                )
+
+                # 4. Cancelled before resume writes zero leases and returns CANCELLED.
+                cancel_snap = self._create_paused_quota(conn, directory, "cancel-run", now=1000)
+                cancel_keys = store.build_resource_keys(directory, ["x.py", "y.py"], [])
+                with closing(store.connect(db_path)) as other:
+                    store.commit_step(
+                        other, "cancel-run", next_state="CANCELLED", reason="operator_cancel",
+                        context=dict(cancel_snap["context"]), pause_reason=None, resume_after=None, now=1030,
+                    )
+                after_cancel, cancel_did, cancel_conflicts = store.resume_with_leases(
+                    conn, "cancel-run", expected_run=cancel_snap, next_state="EXECUTING",
+                    reason="resume", context=dict(cancel_snap["context"]), resource_keys=cancel_keys,
+                    ttl_sec=100, now=1031,
+                )
+                self.assertFalse(cancel_did)
+                self.assertEqual(cancel_conflicts, [])
+                self.assertEqual(after_cancel["state"], "CANCELLED")
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM resource_leases WHERE run_id='cancel-run'").fetchone()[0], 0
+                )
+
+                # 5. Concurrent resume from two separate connections grants exactly one winner.
+                race_snap = self._create_paused_quota(conn, directory, "race-run", now=1000)
+                race_keys = store.build_resource_keys(directory, ["r1.py", "r2.py"], [])
+
+            barrier = threading.Barrier(2)
+            outcomes = []
+
+            def worker():
+                with closing(store.connect(db_path)) as wconn:
+                    barrier.wait()
+                    res = store.resume_with_leases(
+                        wconn, "race-run", expected_run=race_snap, next_state="EXECUTING",
+                        reason="resume", context=dict(race_snap["context"]), resource_keys=race_keys,
+                        ttl_sec=100, now=1040,
+                    )
+                    outcomes.append(res)
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual(len(outcomes), 2)
+            self.assertEqual(sum(1 for _r, won, _c in outcomes if won), 1)
+            self.assertTrue(all(r["state"] == "EXECUTING" for r, _won, _c in outcomes))
+            with closing(store.connect(db_path)) as conn:
+                events = store.list_transition_events(conn, "race-run")
+                self.assertEqual([e["to_state"] for e in events], ["PAUSED_QUOTA", "EXECUTING"])
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM resource_leases WHERE run_id='race-run'").fetchone()[0], 2
+                )
 
 
 if __name__ == "__main__":

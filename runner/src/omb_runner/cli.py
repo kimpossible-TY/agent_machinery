@@ -342,7 +342,10 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     return 0
                 with closing(store.connect(config.db_path)) as conn:
                     due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                    results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
+                    results = [
+                        sm.resume_run(conn, config, r["run_id"], expected_run=r, now_fn=now_fn)
+                        for r in due_runs
+                    ]
                     _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results})
                     return 0
             finally:

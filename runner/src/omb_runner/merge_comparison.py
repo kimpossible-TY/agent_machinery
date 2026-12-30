@@ -511,6 +511,61 @@ def load(config, repo, identity, plan):
         raise RunnerError("invalid_merge_comparison") from exc
 
 
+_TEST_LOG_BAD_COUNT_KEYS = (
+    "failures",
+    "errors",
+    "unexpected successes",
+    "fail",
+    "failed",
+    "cancelled",
+)
+
+
+def _valid_test_log(row, expected_format, log_path, fail):
+    test_log = row.get("test_log")
+    if not isinstance(test_log, dict) or test_log.get("status") != "ok":
+        fail()
+    result = test_log.get("result")
+    if not isinstance(result, dict):
+        fail()
+    if result.get("format") != expected_format or result.get("test_status") != "passed":
+        fail()
+    exit_code = result.get("exit_code")
+    if type(exit_code) is not int or exit_code != 0:
+        fail()
+    tests = result.get("tests")
+    if type(tests) is not int or tests <= 0:
+        fail()
+    if "file" in result and result["file"] is not None:
+        log_file = result["file"]
+        if (not isinstance(log_file, str)
+                or not log_file.strip()
+                or (log_file != log_path and os.path.realpath(log_file) != os.path.realpath(log_path))):
+            fail()
+    counts = result.get("counts")
+    if not isinstance(counts, dict):
+        fail()
+    for value in counts.values():
+        if type(value) is not int or value < 0:
+            fail()
+    for bad_key in _TEST_LOG_BAD_COUNT_KEYS:
+        if counts.get(bad_key, 0) > 0:
+            fail()
+    if expected_format == "unittest":
+        if counts.get("skipped", 0) >= tests:
+            fail()
+    elif expected_format == "vitest":
+        if counts.get("skipped", 0) >= tests:
+            fail()
+        if "passed" in counts and counts["passed"] <= 0:
+            fail()
+    elif expected_format == "node-test":
+        if counts.get("skipped", 0) + counts.get("todo", 0) >= tests:
+            fail()
+        if "pass" in counts and counts["pass"] <= 0:
+            fail()
+
+
 def _validate_done_completion(run, ctx):
     """One completion verdict policy for every merge review, comparison or not."""
     from .verifiers.merge_findings import MERGE_FINDINGS_VERSION, _classify_finding
@@ -555,6 +610,9 @@ def _validate_done_completion(run, ctx):
         fail()
     planned_commands = plan.get("test_commands")
     if not isinstance(planned_commands, list) or not all(isinstance(c, str) for c in planned_commands):
+        fail()
+    strict_unittest = ctx.get("strict_unittest_log", False)
+    if not isinstance(strict_unittest, bool):
         fail()
 
     specs = ctx.get("verification_specs")
@@ -601,15 +659,39 @@ def _validate_done_completion(run, ctx):
     if not isinstance(checks, dict):
         fail()
     repo_status = checks.get("repo_status")
-    if not isinstance(repo_status, dict) or repo_status.get("head") != candidate or repo_status.get("dirty") is not False:
+    if (not isinstance(repo_status, dict)
+            or repo_status.get("head") != candidate
+            or repo_status.get("dirty") is not False
+            or ("unexpected_paths" in repo_status and repo_status.get("unexpected_paths") != [])):
         fail()
     verification = checks.get("verification")
     if not isinstance(verification, list) or any(not isinstance(row, dict) for row in verification):
         fail()
     if [row.get("command") for row in verification] != planned_commands:
         fail()
-    if any(row.get("exit_code") != 0 or row.get("timed_out") is not False for row in verification):
-        fail()
+    for row in verification:
+        command = row.get("command")
+        exit_code = row.get("exit_code")
+        if type(exit_code) is not int or exit_code != 0 or row.get("timed_out") is not False:
+            fail()
+        log_path = row.get("log_path")
+        if not isinstance(log_path, str) or not log_path.strip():
+            fail()
+        log_format = integrations.detect_test_log_format(
+            command, strict_unittest_log=strict_unittest,
+        )
+        if log_format is not None:
+            _valid_test_log(row, log_format, log_path, fail)
+        elif row.get("test_log") is not None:
+            raw_tl = row.get("test_log")
+            declared_fmt = (
+                raw_tl.get("result", {}).get("format")
+                if isinstance(raw_tl, dict) and isinstance(raw_tl.get("result"), dict)
+                else None
+            )
+            if not isinstance(declared_fmt, str) or not declared_fmt:
+                fail()
+            _valid_test_log(row, declared_fmt, log_path, fail)
     if specs:
         verifying = checks.get("verifying")
         if not isinstance(verifying, dict):
@@ -621,6 +703,8 @@ def _validate_done_completion(run, ctx):
             or preflight.get("base_sha") != base
             or preflight.get("candidate_sha") != candidate
             or preflight.get("dirty") is not False
+            or not isinstance(preflight.get("fingerprint"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", preflight["fingerprint"]) is None
             or preflight.get("failures") != []
             or preflight.get("results") != verification):
         fail()
@@ -660,6 +744,26 @@ def recheck(config, run, repo_root=None):
             and bool(gate["failures"])
             and all(isinstance(f, dict) and f.get("gate") == "merge_gui" for f in gate["failures"])
         )
+        comp_error = gate["checks"].get("merge_comparison_error") if isinstance(gate, dict) else None
+        preflight = ctx.get("verification_preflight")
+        preflight_failed_comparison_block = (
+            state == "BLOCKED"
+            and isinstance(gate, dict)
+            and gate.get("passed") is False
+            and "merge_comparison" not in gate["checks"]
+            and isinstance(comp_error, str)
+            and comp_error in ("invalid_merge_comparison", "stale_merge_comparison")
+            and isinstance(gate.get("failures"), list)
+            and any(
+                isinstance(f, dict)
+                and f.get("gate") == "merge_comparison"
+                and f.get("reason") == comp_error
+                for f in gate["failures"]
+            )
+            and isinstance(preflight, dict)
+            and isinstance(preflight.get("failures"), list)
+            and bool(preflight["failures"])
+        )
         allowed_shas = {summary["candidate_sha"]} if summary else set()
         if summary and (state == "INIT" or (state == "BLOCKED" and (gate is None or init_gui_block))):
             allowed_shas.add(summary["base_sha"])
@@ -674,6 +778,7 @@ def recheck(config, run, repo_root=None):
             gate_ok = (
                 gate is None
                 or init_gui_block
+                or preflight_failed_comparison_block
                 or (summary is not None and isinstance(gate, dict)
                     and isinstance(gate.get("checks"), dict)
                     and gate["checks"].get("merge_comparison") == summary)
