@@ -905,7 +905,7 @@ class Comparison(IsolatedRunnerTestCase):
         ))
         pipeline = (
             f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | '
-            f'docker run --rm --mount "type=bind,src=$PWD,dst=/candidate,readonly" '
+            f'docker run --rm -i --mount "type=bind,src=$PWD,dst=/candidate,readonly" '
             f'{image} python3 -I -B -'
         )
         self.assertTrue(merge_comparison._command_uses_image(pipeline, image))
@@ -916,13 +916,21 @@ class Comparison(IsolatedRunnerTestCase):
             f'echo runner/check.py && docker run {image} unit',
             f'docker run {image} python3 runner/check.py.bak',
             f'docker run {image} python3 true # ./runner/check.py',
-            f'echo "runner/check.py" | docker run {image} python3 -I -B -',
-            f'git cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run {image} python3 -I -B -',
+            f'echo "runner/check.py" | docker run -i {image} python3 -I -B -',
+            f'git cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run -i {image} python3 -I -B -',
         ):
             with self.subTest(command=bad):
                 self.assertFalse(
                     merge_comparison._command_runs_script(bad, image, "runner/check.py"),
                 )
+        self.assertFalse(merge_comparison._command_runs_script(
+            (
+                f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | '
+                f'docker run --rm --mount "type=bind,src=$PWD,dst=/candidate,readonly" '
+                f'{image} python3 -I -B -'
+            ),
+            image, script,
+        ))
         self.assertFalse(merge_comparison._command_uses_image(f'echo "{image}"', image))
         self.assertFalse(merge_comparison._command_uses_image(f'docker run {image}-other unit', image))
         with self.assertRaises(ValueError):
@@ -1037,16 +1045,53 @@ class Comparison(IsolatedRunnerTestCase):
         for expected_purpose, cmd in (
             ("script", f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py'),
             ("script", f'docker run --rm "{IMAGE}" python3 -I -B ./runner/check.py'),
-            ("git-stdin", f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -'),
+            ("git-stdin", f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" python3 -I -B -'),
+            ("git-stdin", f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --interactive "{IMAGE}" python3 -I -B -'),
+            ("git-stdin", f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i --label -i "{IMAGE}" python3 -I -B -'),
         ):
             with self.subTest(valid=cmd):
                 self.assertTrue(merge_comparison._command_runs_script(cmd, IMAGE, script))
                 self.assertEqual(merge_comparison._classify_command_purpose(cmd, IMAGE, script), expected_purpose)
 
+        # Legacy `docker run IMAGE unit` requires contract version int 1 and exact name "positive".
+        unit_cmd = f'docker run --rm "{IMAGE}" unit'
+        self.assertIsNone(merge_comparison._classify_command_purpose(unit_cmd, IMAGE, script))
+        self.assertEqual(
+            merge_comparison._classify_command_purpose(unit_cmd, IMAGE, script, version=1, name="positive"),
+            "unittest",
+        )
+        for ver, nm in (
+            (1, None),
+            (1, "experiments"),
+            (1, "other"),
+            (1, "Positive"),
+            (True, "positive"),
+            ("1", "positive"),
+            (2, "positive"),
+            (2, "experiments"),
+            (None, "positive"),
+        ):
+            with self.subTest(unit_compat=(ver, nm)):
+                self.assertIsNone(
+                    merge_comparison._classify_command_purpose(unit_cmd, IMAGE, script, version=ver, name=nm),
+                )
+        self.assertIsNone(merge_comparison._classify_command_purpose(
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" unit',
+            IMAGE, script, version=1, name="positive",
+        ))
+
         for bad in (
             f'docker run --rm "{IMAGE}" python3 -I -B -m py_compile runner/check.py',
             f'docker run --rm "{IMAGE}" python3 -I -B runner/summary.py runner/check.py',
-            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 runner/summary.py -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" python3 runner/summary.py -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --label probe=-i "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --label -i "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --env OPT=--interactive "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --interactive=false "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --interactive=true "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B - -i',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B - --interactive',
             f'docker run --rm "{IMAGE}" python3 runner/check.py.bak',
             f'docker run --rm --entrypoint echo "{IMAGE}" python3 -I -B runner/check.py',
             f'docker run --rm --entrypoint=echo "{IMAGE}" python3 -I -B runner/check.py',
@@ -1059,17 +1104,17 @@ class Comparison(IsolatedRunnerTestCase):
             f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py && echo ok',
             f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py || true',
             f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py; echo ok',
-            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B - | cat',
-            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B runner/check.py',
-            f'git --no-replace-objects cat-file blob "HEAD:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
-            f"git --no-replace-objects cat-file blob '${{OMB_DIFF_BASE}}:{script}' | docker run --rm \"{IMAGE}\" python3 -I -B -",
-            f'git --no-replace-objects cat-file blob "\\${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
-            f'git --no-replace-objects cat-file -p "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
-            f'cat runner/check.py | docker run --rm "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" python3 -I -B - | cat',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" python3 -I -B runner/check.py',
+            f'git --no-replace-objects cat-file blob "HEAD:{script}" | docker run --rm -i "{IMAGE}" python3 -I -B -',
+            f"git --no-replace-objects cat-file blob '${{OMB_DIFF_BASE}}:{script}' | docker run --rm -i \"{IMAGE}\" python3 -I -B -",
+            f'git --no-replace-objects cat-file blob "\\${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file -p "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" python3 -I -B -',
+            f'cat runner/check.py | docker run --rm -i "{IMAGE}" python3 -I -B -',
             f'docker run --rm --label {IMAGE} otherimage python3 -I -B runner/check.py',
             f'docker run --rm -e IMG={IMAGE} otherimage python3 -I -B runner/check.py',
             f'docker run --rm --label {IMAGE} python3 -I -B runner/check.py',
-            f'docker run --rm "{IMAGE}" python3 -I -B -',
+            f'docker run --rm -i "{IMAGE}" python3 -I -B -',
             f'docker run --rm "{IMAGE}" python3 -I -B other.py runner/check.py',
             f'docker run --rm "{IMAGE}" python3 -I -B -- runner/check.py',
             f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py # comment',
@@ -1086,11 +1131,18 @@ class Comparison(IsolatedRunnerTestCase):
         for bad_purpose in (
             f'docker run --rm "{IMAGE}" python3 -I -B -m py_compile runner/check.py',
             f'docker run --rm "{IMAGE}" python3 -I -B runner/summary.py runner/check.py',
-            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 runner/summary.py -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm -i "{IMAGE}" python3 runner/summary.py -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --label probe=-i "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --label -i "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --env OPT=--interactive "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm --interactive=false "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B - -i',
             f'docker run --rm "{IMAGE}" python3 runner/check.py.bak',
             f'docker run --rm --entrypoint echo "{IMAGE}" python3 -I -B runner/check.py',
             f'docker run --rm --label {IMAGE} otherimage python3 -I -B runner/check.py',
             f'docker run --rm "{IMAGE}" python3 -I -B other.py runner/check.py',
+            f'docker run --rm "{IMAGE}" unit',
             f'docker run --rm "{IMAGE}" unit extra',
         ):
             with self.subTest(no_purpose=bad_purpose):
@@ -1126,13 +1178,36 @@ class Comparison(IsolatedRunnerTestCase):
             f"{image56} python3 -I -B -"
         )
         unit_ok = f'docker run --rm "{IMAGE}" python3 -B -m unittest discover -s test'
+        unit_compat = f"docker run {IMAGE} unit"
         script_ok = f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py'
-        stdin_ok = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 -I -B -'
+        stdin_ok = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm -i "{IMAGE}" python3 -I -B -'
+        stdin_interactive = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm --interactive "{IMAGE}" python3 -I -B -'
+        stdin_absent = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 -I -B -'
+        stdin_label_kv = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm --label probe=-i "{IMAGE}" python3 -I -B -'
+        stdin_label_flag = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm --label -i "{IMAGE}" python3 -I -B -'
+        stdin_env_interactive = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm --env OPT=--interactive "{IMAGE}" python3 -I -B -'
+        stdin_interactive_false = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm --interactive=false "{IMAGE}" python3 -I -B -'
+        stdin_arg_after_dash = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 -I -B - -i'
 
         invalid_cases = [
+            ("absent-v1", [unit_ok, stdin_absent], {"version": 1}),
+            ("absent-v2", [unit_ok, stdin_absent], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+            ("label-v1", [unit_ok, stdin_label_kv], {"version": 1}),
+            ("label-v2", [unit_ok, stdin_label_kv], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+            ("label-flag-v1", [unit_ok, stdin_label_flag], {"version": 1}),
+            ("label-flag-v2", [unit_ok, stdin_label_flag], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+            ("env-interactive-v2", [unit_ok, stdin_env_interactive], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+            ("interactive-false-v2", [unit_ok, stdin_interactive_false], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+            ("argument-v1", [unit_ok, stdin_arg_after_dash], {"version": 1}),
+            ("argument-v2", [unit_ok, stdin_arg_after_dash], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+            ("compat-experiments-v1", [unit_compat, script_ok], {"names": ("experiments", "negative"), "version": 1}),
+            ("compat-other-v1", [unit_compat, script_ok], {"names": ("other", "negative"), "version": 1}),
+            ("compat-positive-v2", [unit_compat, script_ok], {"names": ("positive", "negative"), "version": 2, "purposes": ("unittest", "script")}),
+            ("compat-experiments-v2", [unit_compat, script_ok], {"names": ("experiments", "negative"), "version": 2, "purposes": ("unittest", "script")}),
             ("compile-only", [unit_ok, f'docker run --rm "{IMAGE}" python3 -I -B -m py_compile runner/check.py'], {}),
             ("ordinary-argument", [unit_ok, f'docker run --rm "{IMAGE}" python3 -I -B runner/summary.py runner/check.py'], {}),
-            ("stdin-as-data", [unit_ok, f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 runner/summary.py -'], {}),
+            ("stdin-as-data", [unit_ok, f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm -i "{IMAGE}" python3 runner/summary.py -'], {}),
+            ("stdin-bad-git-source", [unit_ok, f'git cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm -i "{IMAGE}" python3 -I -B -'], {}),
             ("bak-suffix", [unit_ok, f'docker run --rm "{IMAGE}" python3 runner/check.py.bak'], {}),
             ("entrypoint-space", [unit_ok, f'docker run --rm --entrypoint echo "{IMAGE}" python3 -I -B runner/check.py'], {}),
             ("entrypoint-eq", [unit_ok, f'docker run --rm --entrypoint=echo "{IMAGE}" python3 -I -B runner/check.py'], {}),
@@ -1151,7 +1226,7 @@ class Comparison(IsolatedRunnerTestCase):
             ("chaining", [unit_ok, f'{script_ok} && echo ok'], {}),
             ("quoted-cmd-subst", [unit_ok, f'docker run --rm -e X="$(id)" "{IMAGE}" python3 -I -B runner/check.py'], {}),
             ("env-var-subst", [unit_ok, f'docker run --rm -e X="${{HOME}}" "{IMAGE}" python3 -I -B runner/check.py'], {}),
-            ("git-pipe-runs-file", [unit_ok, f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 -I -B runner/check.py'], {}),
+            ("git-pipe-runs-file", [unit_ok, f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm -i "{IMAGE}" python3 -I -B runner/check.py'], {}),
         ]
         with patch.object(verifiers, "run_cli", side_effect=AssertionError("preview must not call a model")):
             for tag, commands, opts in invalid_cases:
@@ -1160,12 +1235,19 @@ class Comparison(IsolatedRunnerTestCase):
                     with patch.dict(os.environ, {merge_comparison.VARIABLE: json.dumps(selection)}):
                         code, out = self.hub.merge_review(sha, "--preview-policy")
                     self.assertEqual((code, out.get("error")), (2, "invalid_merge_comparison"), f"{tag}: {out}")
+                    self.assertNotIn("merge_comparison", out)
+                    self.assertNotIn("comparison_sha256", json.dumps(out))
+                    self.assertFalse(self.hub.test_marker.exists())
 
             valid_cases = [
                 ("v1-56", [cmd56_experiments, cmd56_assessment], {"names": ("experiments", "assessment"), "version": 1, "image": image56, "script": script56}),
                 ("v2-56", [cmd56_experiments, cmd56_assessment], {"names": ("experiments", "assessment"), "version": 2, "purposes": ("unittest", "git-stdin"), "image": image56, "script": script56}),
                 ("v2-script", [unit_ok, script_ok], {"version": 2, "purposes": ("unittest", "script")}),
-                ("v1-relative", [f"docker run {IMAGE} unit", f"docker run {IMAGE} ./runner/check.py"], {"version": 1}),
+                ("v1-stdin-i", [unit_ok, stdin_ok], {"version": 1}),
+                ("v1-stdin-interactive", [unit_ok, stdin_interactive], {"version": 1}),
+                ("v2-stdin-i", [unit_ok, stdin_ok], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+                ("v2-stdin-interactive", [unit_ok, stdin_interactive], {"version": 2, "purposes": ("unittest", "git-stdin")}),
+                ("v1-relative", [unit_compat, f"docker run {IMAGE} ./runner/check.py"], {"version": 1}),
             ]
             for tag, commands, opts in valid_cases:
                 with self.subTest(valid=tag):

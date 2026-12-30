@@ -20,16 +20,21 @@
    - 단일 명령 `docker run [허용 옵션...] IMAGE <실행 대상>` 또는 단일 파이프 `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:<script>" | docker run [허용 옵션...] IMAGE python3 [허용 옵션...] -`만 허용합니다.
    - `docker run` 뒤에는 허용된 값 없는 플래그(`--rm`, `--init`, `-i`, `--interactive`, `--read-only`)와 허용된 값 옵션(`--pull`, `--network`, `--cap-drop`, `--security-opt`, `--tmpfs`, `--mount`, `-w`, `--workdir`, `-e`, `--env`, `--label`, `-l`)만 정확히 소비하며, 그 직후의 실제 위치 인수 한 곳에서만 고정 `image`와 일치시킵니다. 인용한 이미지와 `./`가 붙은 상대 스크립트 경로는 정적 토큰 일치로 유지합니다.
    - `--entrypoint` 교체, 미지원 옵션, 래퍼(`env`, `sh -c`, `timeout` 등), 명령 연결(`&&`, `||`, `;`, 다중 파이프), 주석(`#`), 다른 데이터 공급(`echo`/`cat` 등), 잘못된 Git 소스(`--no-replace-objects` 누락, `HEAD:` 등), 단일 인용·이스케이프된 `${OMB_DIFF_BASE}`, 치환(`$(...)`, 백틱, 임의 `$VAR`/`${VAR}`)과 셸 모호성은 거부합니다. `--mount`의 `src=$PWD`와 `git cat-file blob`의 `${OMB_DIFF_BASE}:<script>` 외의 치환은 허용하지 않습니다. 이미지가 옵션 값으로만 등장해도 거부합니다.
-   - Python은 `-I`, `-B`, `-E`, `-O`, `-OO`, `-S`, `-s`, `-u`, `-v`, `-q`, `-P` 등 허용된 인터프리터 옵션만 건너뛴 뒤 **첫 번째 실행 대상**에서 역할을 확정합니다. `-m unittest`는 `unittest`, 파이프 없이 지정 스크립트(`runner/check.py` 또는 `./runner/check.py`)를 실행하면 `script`, 위 지정 Git blob 파이프와 함께 `-`를 실행하면 `git-stdin`입니다. 기존 고정 형식 `docker run IMAGE unit`(`unittest`)과 `docker run IMAGE runner/check.py`(`script`)도 유지합니다. 뒤따르는 프로그램 인수는 실행 대상이 될 수 없습니다.
+   - Python은 `-I`, `-B`, `-E`, `-O`, `-OO`, `-S`, `-s`, `-u`, `-v`, `-q`, `-P` 등 허용된 인터프리터 옵션만 건너뛴 뒤 **첫 번째 실행 대상**에서 역할을 확정합니다. `-m unittest`는 `unittest`, 파이프 없이 지정 스크립트(`runner/check.py` 또는 `./runner/check.py`)를 실행하면 `script`, 위 지정 Git blob 파이프와 함께 `-`를 실행하면 `git-stdin`입니다.
+   - `git-stdin`은 `docker run` 옵션 중 `IMAGE` 앞의 **독립된 `-i` 또는 `--interactive` 플래그**가 있어 표준 입력이 연결될 때만 인정합니다. 두 플래그가 모두 없으면 Python이 빈 입력만 읽고 종료 `0`이 됩니다. `--label probe=-i`, `--label -i`, `--env OPT=--interactive` 등 옵션 값, `--interactive=false`, `IMAGE` 뒤 인수(`python3 -I -B - -i`)는 연결로 인정하지 않습니다. `-i`가 있어도 Git 출처 오류나 `python3 runner/summary.py -`처럼 표준 입력이 Python 소스가 아닌 경우는 거부합니다.
+   - 구형 `docker run IMAGE unit` 약칭은 계약 `version` 정수 `1`의 정확한 이름 `positive`인 대조에서만 `unittest`로 허용합니다. `v1`의 `experiments`나 다른 이름, 계약 `version` `2`의 모든 대조에서는 거부하며 기본 판정 도우미도 계약 `version`·이름 없이 이를 `unittest`로 확정하지 않습니다. `version` `2`에서는 실제 Python `-m unittest` 실행만 `unittest`로 인정합니다. `docker run IMAGE runner/check.py` 직접 실행은 유지합니다. 뒤따르는 프로그램 인수는 실행 대상이 될 수 없습니다.
    - 유효한 예:
-     - `docker run IMAGE unit` → `unittest`
+     - `docker run IMAGE unit` (계약 `version` `1`, 이름 `positive` 전용) → `unittest`
      - `docker run IMAGE runner/check.py` / `docker run --rm "IMAGE" python3 -I -B ./runner/check.py` → `script`
      - `docker run --rm --init --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m --mount "type=bind,src=$PWD,dst=/candidate,readonly" -w /candidate/runner -e HOME=/tmp --label omb-runner.unittest=experiments -e PYTHONPATH=src:test -e PYTHONDONTWRITEBYTECODE=1 IMAGE python3 -B -m unittest discover -s test -p 'test_experiment*.py' -v` → `unittest`
-     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm "IMAGE" python3 -I -B -` → `git-stdin`
+     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm -i "IMAGE" python3 -I -B -` (`--interactive`도 허용) → `git-stdin`
    - 불명확하거나 거부되는 예:
+     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm "IMAGE" python3 -I -B -` (`-i`/`--interactive` 누락)
+     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm --label probe=-i "IMAGE" python3 -I -B -` / `--label -i` / `--env OPT=--interactive` / `--interactive=false` / `docker run --rm "IMAGE" python3 -I -B - -i` (독립된 이미지 앞 표준 입력 플래그 아님)
+     - 계약 `version` `1`의 `experiments` 또는 다른 이름, 계약 `version` `2`의 `docker run IMAGE unit` (`v1` `positive` 외 허용 안 됨)
      - `docker run IMAGE python3 -I -B -m py_compile runner/check.py` (컴파일 전용, 실행 아님)
      - `docker run IMAGE python3 -I -B runner/summary.py runner/check.py` (스크립트가 일반 인수로만 전달됨)
-     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm "IMAGE" python3 runner/summary.py -` (표준 입력을 Python 소스가 아니라 데이터 인수로 받음)
+     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm -i "IMAGE" python3 runner/summary.py -` (표준 입력을 Python 소스가 아니라 데이터 인수로 받음)
      - `docker run IMAGE python3 runner/check.py.bak` (파일명 변형)
      - `docker run --entrypoint echo IMAGE python3 -I -B runner/check.py` (엔트리포인트 교체)
      - `docker run --label IMAGE other python3 -I -B runner/check.py` (이미지가 옵션 값으로만 등장)

@@ -272,16 +272,19 @@ def _valid_mount_value(value, expansions):
     return expansions == ("$PWD",) and "src=$PWD" in value.split(",")
 
 
-def _docker_run_args(tokens, image):
+def _parse_docker_run(tokens, image):
     if (len(tokens) < 3 or tokens[0].value != "docker" or tokens[1].value != "run"
             or tokens[0].expansions or tokens[1].expansions):
         return None
+    stdin_attached = False
     i = 2
     while i < len(tokens):
         tok = tokens[i]
         if tok.value in _DOCKER_BOOL_FLAGS:
             if tok.expansions:
                 return None
+            if tok.value in ("-i", "--interactive"):
+                stdin_attached = True
             i += 1
             continue
         if tok.value in _DOCKER_VALUE_OPTIONS:
@@ -312,8 +315,13 @@ def _docker_run_args(tokens, image):
             return None
         if tok.expansions or tok.value != image:
             return None
-        return tokens[i + 1:]
+        return tokens[i + 1:], stdin_attached
     return None
+
+
+def _docker_run_args(tokens, image):
+    parsed = _parse_docker_run(tokens, image)
+    return None if parsed is None else parsed[0]
 
 
 def _git_blob_script(tokens, script):
@@ -347,7 +355,7 @@ def _classify_python_target(args, script, has_git_stdin):
     return "script" if target in (script, "./" + script) else None
 
 
-def _classify_command_purpose(command, image, script):
+def _classify_command_purpose(command, image, script, *, version=None, name=None):
     segments, operators, has_comment = _parse_command_info(command)
     if has_comment:
         return None
@@ -361,8 +369,13 @@ def _classify_command_purpose(command, image, script):
         has_git_stdin = True
     else:
         return None
-    args = _docker_run_args(docker_tokens, image)
+    parsed = _parse_docker_run(docker_tokens, image)
+    if parsed is None:
+        return None
+    args, stdin_attached = parsed
     if not args or any(tok.expansions for tok in args):
+        return None
+    if has_git_stdin and not stdin_attached:
         return None
     interpreter = args[0].value.rsplit("/", 1)[-1]
     if interpreter in ("python", "python3"):
@@ -371,7 +384,11 @@ def _classify_command_purpose(command, image, script):
         return None
     values = [tok.value for tok in args]
     if values == ["unit"]:
-        return "unittest"
+        return (
+            "unittest"
+            if type(version) is int and version == 1 and type(name) is str and name == "positive"
+            else None
+        )
     if values[0] in (script, "./" + script):
         return "script"
     return None
@@ -397,7 +414,9 @@ def _control(config, tmp, commands, image, script, version, expected, row):
     _require(isinstance(label, str) and re.fullmatch("[a-z][a-z0-9_-]{0,39}", label))
     command = expected["command_sha256"]
     _require(isinstance(command, str) and command == row["command_sha256"] and command in commands)
-    purpose = _classify_command_purpose(commands[command], image, script)
+    purpose = _classify_command_purpose(
+        commands[command], image, script, version=version, name=label,
+    )
     _require(purpose in _PURPOSES)
     if version == 2:
         _require("purpose" in expected)
