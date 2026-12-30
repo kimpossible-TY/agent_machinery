@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from . import __version__, merge_gui, selection_policy
+from . import __version__, merge_gui, merge_tests, selection_policy
 from .selection_policy import next_candidate as _pick_next_candidate
 from .adapters import CliRequest
 from .cli_runner import run_cli
@@ -846,6 +846,9 @@ def start_review_run(
         existing = store.load_run(conn, run_id)
         if existing["context"].get("merge_candidate") != merge_candidate:
             raise
+        if existing["state"] in ("DONE", "BLOCKED") and not merge_tests.matches(
+                config, existing, existing["context"], cached=True):
+            raise RunnerError("stale_merge_test_evidence")
         if existing["state"] == "DONE" and _is_stale_merge_run(existing["context"], completed=True):
             raise RunnerError("stale_merge_review")
         spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
@@ -2453,6 +2456,13 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         evidence["invariant_rules"] = invariant_rules
         evidence["missing_ledger"] = (profile or {}).get("missing_ledger", "warn")
     ctx["verification_preflight"] = evidence
+    try:
+        report = merge_tests.capture(config, run, ctx, evidence)
+    except (IndexError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        failures.append({"gate": "verification", "reason": "incomplete_merge_test_evidence"})
+    else:
+        if report:
+            evidence["merge_tests"] = report
     return store.commit_step(
         conn, run_id, next_state="GATING" if failures else "VERIFYING",
         reason="policy_preflight_failed" if failures else "policy_preflight_passed",
@@ -2535,6 +2545,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if "verification_preflight" in ctx:
                 ctx.pop("verification_preflight", None)
             preflight = None
+    if not merge_tests.matches(config, run, ctx):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_test_evidence",
+                                 context=ctx, now=now)
     if preflight and preflight.get("fingerprint") != _policy_snapshot(run["repo_root"], run["current_sha"]):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
@@ -3262,7 +3275,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
+    if not merge_tests.matches(config, run, ctx):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_test_evidence",
+                                 context=ctx, now=now)
     if preflight:
+        if preflight.get("merge_tests"):
+            gate_checks["merge_tests"] = preflight["merge_tests"]
         verify_results = preflight["results"]
         failures.extend(preflight["failures"])
         if (preflight["candidate_sha"] != cur_sha

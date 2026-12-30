@@ -64,6 +64,34 @@
         ],
         "test_commands": [
           "docker run --rm --init --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,exec,nosuid,nodev --tmpfs /opt/homebrew/bin:rw,exec,nosuid,nodev --mount \"type=bind,src=$PWD,dst=/candidate,readonly\" -w /candidate/runner -e PYTHONPATH=src -e PYTHONDONTWRITEBYTECODE=1 python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149 /bin/sh -ec 'ln -s /usr/local/bin/python3 /opt/homebrew/bin/python3 && exec python3 -B -c '\"'\"'import unittest as u; patterns = ['\"'\"'\"'\"'\"'\"'\"'\"'test_*policy*.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_branch_review_and_hardening.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_egm_lens_profiles.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_github_merge_gate.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_quota_queue_and_transient.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_store.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_verifier_speedups.py'\"'\"'\"'\"'\"'\"'\"'\"']; suite = u.TestSuite(u.TestLoader().discover(\"test\", pattern=p) for p in patterns); result = u.TextTestRunner().run(suite); raise SystemExit(not result.wasSuccessful() or result.testsRun == len(result.skipped))'\"'\"''"
+        ],
+        "rules": [
+          {
+            "name": "experiment unit tests",
+            "when_paths": [
+              "runner/src/omb_runner/experiments/**",
+              "runner/bin/experiment-manager",
+              "runner/experiments/**",
+              "runner/test/test_experiment*.py",
+              "runner/test/fixtures/experiments/**"
+            ],
+            "test_commands": [
+              "docker run --rm --init --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m --mount \"type=bind,src=$PWD,dst=/candidate,readonly\" -w /candidate/runner -e HOME=/tmp --label omb-runner.unittest=experiments -e PYTHONPATH=src:test -e PYTHONDONTWRITEBYTECODE=1 python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149 python3 -B -m unittest discover -s test -p 'test_experiment*.py' -v"
+            ]
+          },
+          {
+            "name": "assessment behavior",
+            "when_paths": [
+              "runner/src/omb_runner/experiments/adapters.py",
+              "runner/src/omb_runner/experiments/assessment.py",
+              "runner/test/test_experiment_adapters.py",
+              "runner/test/test_experiment_assessment.py",
+              "runner/test/test_experiment_cli.py"
+            ],
+            "test_commands": [
+              "git --no-replace-objects cat-file blob \"${OMB_DIFF_BASE}:runner/scripts/assessment_unittest.py\" | docker run --rm --init --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m --mount \"type=bind,src=$PWD,dst=/candidate,readonly\" -w /candidate/runner -e HOME=/tmp -i --label omb-runner.unittest=assessment python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149 python3 -I -B -"
+            ]
+          }
         ]
       }
     }

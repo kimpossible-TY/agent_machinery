@@ -11,6 +11,8 @@ MERGE_FINDINGS_VERSION = 2
 MERGE_RULES = """병합 검수: 전체 diff와 기존 호출자·의존성·공유 정책·테스트의 상호작용을 모두 확인하라.
 checked_sha는 후보 전체 SHA, evidence에는 changed_files의 각 변경 파일마다 별도 항목으로 해당 상대경로를 공백·문장부호·백틱으로 구분해 적고 실제 확인한 호출·검증 근거를 기록한다(한 항목당 최대 1개 변경 파일만 인정; 여러 변경 파일 경로를 함께 언급하면 항목 맨 앞의 대상 파일만 인정, 경로 제외 설명 10자 이상·서로 다른 문자 5개 이상).
 읽기 전용 샌드박스 제약이나 선택 도구 부재 등 참고 사항은 evidence에만 적는다.
+필수 검증을 모두 확인한 뒤 추가 탐색에서만 생긴 환경 제약은 별도 evidence 항목에 EXPLORATORY: 접두사로 표시한다.
+필수 여부가 불분명하거나 결함 가설을 검증하는 데 필요한 근거가 없으면 unverified_items에 남긴다.
 필수 검증 누락만 unverified_items에 기록하며, 하나라도 있으면 통과할 수 없다.
 신규·회귀·악화·노출·상호작용 결함, 보안·권한·비용·데이터 무결성·필수 계약 위반, 관련성 불명은
 항상 BLOCKER 또는 SHOULD_FIX로 보고하고 fail로 판정한다. 차단 항목마다 발생 원인과 영향 경로를 명시한다.
@@ -237,7 +239,7 @@ def _missing_evidence_paths(
         spaced_matchers = _compile_spaced_path_matchers(target_paths)
     covered: set[str] = set()
     for ev in evidence_items:
-        if not isinstance(ev, str) or not ev.strip():
+        if not isinstance(ev, str) or not ev.strip() or ev.lstrip().startswith("EXPLORATORY:"):
             continue
         spans, remainder = _extract_cited_paths(ev, target_paths, spaced_matchers)
         hit = _covered_path_for_entry(ev, spans, remainder)
@@ -480,6 +482,16 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
         msg = f"{key}: missing independent confirmation: {pending[key]['finding']}"
         errors.append(msg)
         _preserve(f"BLOCKER: {msg}")
+    # Keep voluntary exploration separate. Never downgrade an unverified item.
+    limits = {}
+    for role, record in (("finder1", finders.get("finder1")), ("finder2", finders.get("finder2")), ("synth", synth)):
+        items = record.get("evidence") if isinstance(record, dict) else None
+        if isinstance(items, list):
+            notes = [v for v in items if isinstance(v, str) and v.lstrip().startswith("EXPLORATORY:")]
+            if notes:
+                limits[role] = notes
+    if limits:
+        synth["exploratory_limits"] = limits
     propagated_unverified = collect_unverified_items((
         ("synth", synth),
         ("finder1", finders.get("finder1")),
