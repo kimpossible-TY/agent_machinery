@@ -210,7 +210,7 @@ def _execute(plan, policy, ticket, data, duration, report, completed, finish):
                     rate = policy.spot_rate if worker.spot else policy.standard_rate
                     ticket.used += charge(rate, elapsed)
                     settle_if_clean = True
-                elif not worker.reused and not worker.contacted_gce:
+                elif not worker.reused and not worker.may_have_cost:
                     settle_if_clean = True
             if len(completed) == len(commands):
                 break

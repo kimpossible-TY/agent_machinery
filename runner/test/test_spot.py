@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -66,6 +67,10 @@ class Cloud:
                 return reply(code=1, error=self.fail[zone, action])
             if zone in self.lost:
                 return reply(code=1, error=f"The resource '{resource}' was not found")
+            if action in ("start", "delete") and name.isdigit() and name != self.ids.get(
+                zone, {C: "101", A: "102", B: self.standard_id}[zone],
+            ):
+                return reply(code=1, error=f"The resource 'projects/test-01/zones/{zone}/instances/{name}' was not found")
             if action == "delete" and zone in self.delete_conflicts:
                 return reply(code=1, error=f"An operation is already in progress for '{resource}'")
             if action == "describe":
@@ -84,6 +89,8 @@ class Cloud:
             if action == "get-guest-attributes":
                 return reply([{"namespace": "hostkeys", "key": "ssh-ed25519", "value": "YWJj"}])
             if action == "start":
+                if name.isdigit() and zone == B and name != self.standard_id:
+                    return reply(code=1, error=f"The resource 'projects/test-01/zones/{zone}/instances/{name}' was not found")
                 self.stopped = False
             if action not in ("create", "start", "delete"):
                 raise AssertionError(action)
@@ -1322,6 +1329,59 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertIn("verify_files", [f["gate"] for f in result["gate_summary"]["failures"]])
         self.assert_no_spot_spend()
 
+    def test_directory_scope_keeps_removed_links_and_submodules_for_verify_files(self):
+        base = self.git("rev-parse", "HEAD")
+        scope = self.repo / "scope"
+        scope.mkdir()
+        link = scope / "link"
+        link.symlink_to("../check")
+        self.git("add", "scope/link")
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{base},scope/mod")
+        self.git("commit", "-qm", "Add symlink and submodule")
+        verify_rev = self.git("rev-parse", "HEAD")
+        link.unlink()
+        status = [{"status": "D", "path": "scope/link"}]
+
+        paths, error = state_machine._resolve_verify_files_paths(
+            str(self.repo), base, verify_rev, ["scope"], status,
+        )
+        self.assertIsNone(error)
+        self.assertEqual(paths, ["scope/link", "scope/mod"])
+        direct, error = state_machine._resolve_verify_files_paths(
+            str(self.repo), base, verify_rev, ["scope/link", "scope/mod"], status,
+        )
+        self.assertIsNone(error)
+        self.assertEqual(direct, ["scope/link", "scope/mod"])
+
+    def test_directory_scope_keeps_deleted_path_below_symlink_parent_for_verify_files(self):
+        parent = self.repo / "pkg/real/sub"
+        parent.mkdir(parents=True)
+        (parent / "file").write_text("tracked\n")
+        self.git("add", "pkg")
+        self.git("commit", "-qm", "Seed nested file")
+        base = self.git("rev-parse", "HEAD")
+        self.git("rm", "-q", "pkg/real/sub/file")
+        self.git("commit", "-qm", "Delete nested file")
+        verify_rev = self.git("rev-parse", "HEAD")
+        target = self.home / "gone"
+        target.mkdir()
+        nested = self.repo / "pkg/real/sub"
+        if nested.exists():
+            shutil.rmtree(nested)
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.symlink_to(target)
+
+        paths, error = state_machine._resolve_verify_files_paths(
+            str(self.repo), base, verify_rev, ["pkg"], [],
+        )
+        self.assertIsNone(error)
+        self.assertEqual(paths, ["pkg/real/sub/file"])
+        direct, error = state_machine._resolve_verify_files_paths(
+            str(self.repo), base, verify_rev, ["pkg/real/sub/file"], [],
+        )
+        self.assertIsNone(error)
+        self.assertEqual(direct, ["pkg/real/sub/file"])
+
     def test_directory_write_scope_verifies_new_files_when_a_file_becomes_a_directory(self):
         original = self.repo / "scope" / "entry"
         original.parent.mkdir()
@@ -1893,6 +1953,99 @@ class SpotTests(IsolatedRunnerTestCase):
         with closing(sqlite3.connect(cfg.ledger)) as db:
             cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
         self.assertEqual((cost, settled), (0, 1))
+
+    def test_post_mutation_instance_get_permission_errors_keep_hold(self):
+        cfg = policy.Policy.read(str(self.repo))
+        self.cloud.fail[C, "create"] = (
+            "ERROR: (gcloud.compute.instances.create) Could not fetch resource: "
+            f"- Required 'compute.instances.get' permission for "
+            f"'projects/test-01/zones/{C}/instances/omb-spot-{'a' * 32}'"
+        )
+        with self.assertRaises(spot.Unavailable) as create_error:
+            self.batch(CHECK)
+        self.assertNotIsInstance(create_error.exception, gce.CreateRejected)
+        self.assertEqual(self.cloud.actions, [(C, "create")])
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 0)
+
+        cfg.ledger.unlink()
+        self.cloud.actions.clear()
+        self.cloud.checks.clear()
+        self.cloud.fail = {
+            (C, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED",
+            (A, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED",
+            (B, "start"): (
+                "ERROR: (gcloud.compute.instances.start) Could not fetch resource: "
+                f"- Required 'compute.instances.get' permission for "
+                f"'projects/test-01/zones/{B}/instances/fallback'"
+            ),
+        }
+        self.cloud.stopped = True
+        with self.assertRaises(spot.Unavailable) as start_error:
+            self.batch(CHECK)
+        self.assertNotIsInstance(start_error.exception, gce.CreateRejected)
+        self.assertIn((B, "start"), self.cloud.actions)
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            cost, settled = db.execute("SELECT amount, settled FROM charges").fetchone()
+        self.assertGreater(cost, 0)
+        self.assertEqual(settled, 0)
+
+    def test_wrong_fallback_id_before_start_settles_unused_reservation(self):
+        self.cloud.fail = {(z, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED" for z in (C, A)}
+        self.cloud.standard_id = "999999"
+        with self.assertRaisesRegex(spot.Unavailable, "identity"):
+            self.batch(CHECK)
+        self.assertEqual(self.cloud.actions, [(C, "create"), (A, "create"), (B, "describe")])
+        with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges").fetchall(), [(0, 1)])
+
+    def test_fallback_start_targets_pinned_id_not_replacement_name(self):
+        self.cloud.fail = {(z, "create"): "ZONE_RESOURCE_POOL_EXHAUSTED" for z in (C, A)}
+        self.cloud.stopped = True
+        base_call = self.cloud
+        replaced = False
+
+        def swap_after_describe(argv, *, timeout, data=b""):
+            nonlocal replaced
+            result = base_call(argv, timeout=timeout, data=data)
+            if argv[0] == "gcloud" and argv[3] == "describe" and argv[4] == "fallback" and not replaced:
+                replaced = True
+                self.cloud.standard_id = "999999"
+            return result
+
+        with patch.object(gce, "_call", side_effect=swap_after_describe):
+            with self.assertRaises(spot.Unavailable):
+                self.batch(CHECK)
+        starts = [r for r in self.cloud.requests if r[0] == "gcloud" and r[3] == "start"]
+        self.assertTrue(starts)
+        self.assertEqual(starts[0][4], "103")
+        self.assertTrue(self.cloud.stopped)
+        self.assertEqual(self.cloud.checks, [])
+        with closing(sqlite3.connect(policy.Policy.read(str(self.repo)).ledger)) as db:
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges").fetchall(), [(0, 1)])
+
+    def test_spot_delete_targets_pinned_id_when_same_name_vm_replaced(self):
+        base_call = self.cloud
+        replaced = False
+
+        def swap_before_cleanup_delete(argv, *, timeout, data=b""):
+            nonlocal replaced
+            result = base_call(argv, timeout=timeout, data=data)
+            if (argv[0] == "gcloud" and argv[3] == "describe" and argv[4].startswith("omb-spot-")
+                    and self.cloud.checks and not replaced):
+                replaced = True
+                self.cloud.ids[C] = "202"
+            return result
+
+        with patch.object(gce, "_call", side_effect=swap_before_cleanup_delete):
+            results = self.batch(CHECK)
+        self.assertEqual(results[0]["zone"], C)
+        deletes = [r for r in self.cloud.requests if r[0] == "gcloud" and r[3] == "delete"]
+        self.assertTrue(deletes)
+        self.assertEqual(deletes[0][4], "101")
+        self.assertEqual(self.cloud.ids[C], "202")
 
     def test_explicit_create_rejection_records_order_and_zero_cost(self):
         cfg = self.enable_reuse()

@@ -287,6 +287,39 @@ def _check_write_scope(
     return [], None
 
 
+def _verify_files_path_kind(
+    repo_root: str, base_sha: str, verify_rev: str, rel_path: str, *, direct: bool,
+) -> str:
+    """Classify one path as a directory scope, a verify-files target, or an ignored deletion."""
+    root = Path(repo_root)
+    path = root / rel_path
+    info = _git_ls_tree_entry(repo_root, verify_rev, rel_path)
+    base_info = _git_ls_tree_entry(repo_root, base_sha, rel_path) if base_sha and base_sha != verify_rev else b""
+    if direct and (
+        info.startswith(b"040000 tree ") or base_info.startswith(b"040000 tree ")
+        or (not (info or base_info) and path.is_dir() and not path.is_symlink())
+    ):
+        return "directory"
+    if not direct and info.startswith(b"040000 tree "):
+        # A file replaced by a directory appears in the diff alongside its new files.
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            return "include"
+        return "skip"
+    if not info and base_info:
+        # A committed deletion has no file bytes to verify. Keep paths that
+        # still exist, are present as links, or traverse a symlink parent.
+        try:
+            path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if not any(parent.is_symlink() for parent in path.parents if root in parent.parents):
+                return "skip"
+    if info or base_info or path.exists() or path.is_symlink() or any(
+        parent.is_symlink() for parent in path.parents if root in parent.parents
+    ):
+        return "include"
+    return "include" if direct else "skip"
+
+
 def _resolve_verify_files_paths(
     repo_root: str,
     base_sha: str,
@@ -295,7 +328,6 @@ def _resolve_verify_files_paths(
     status_changes: list[dict],
 ) -> tuple[list[str], str | None]:
     """Resolve file-only paths for verify-files, expanding directory write_paths to changed files."""
-    root = Path(repo_root)
     dir_scopes: list[str] = []
     resolved: list[str] = []
     seen: set[str] = set()
@@ -304,28 +336,17 @@ def _resolve_verify_files_paths(
         if wp == ".":
             dir_scopes.append(wp)
             continue
-        path = root / wp
         try:
-            info = _git_ls_tree_entry(repo_root, verify_rev, wp)
-            if info.startswith(b"040000 tree "):
-                dir_scopes.append(wp)
-                continue
-            base_info = _git_ls_tree_entry(repo_root, base_sha, wp) if base_sha and base_sha != verify_rev else b""
-            if base_info.startswith(b"040000 tree ") or (
-                not (info or base_info) and path.is_dir() and not path.is_symlink()
-            ):
-                dir_scopes.append(wp)
-                continue
-            # A committed deletion has no file bytes to verify. Keep paths
-            # that still exist or traverse a symlink in the checkout.
-            if not info and base_info:
-                try:
-                    path.lstat()
-                except (FileNotFoundError, NotADirectoryError):
-                    if not any(parent.is_symlink() for parent in path.parents if root in parent.parents):
-                        continue
+            kind = _verify_files_path_kind(
+                repo_root, base_sha, verify_rev, wp, direct=True,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             return [], str(exc)[:300]
+        if kind == "directory":
+            dir_scopes.append(wp)
+            continue
+        if kind == "skip":
+            continue
         if wp not in seen:
             seen.add(wp)
             resolved.append(wp)
@@ -346,15 +367,12 @@ def _resolve_verify_files_paths(
         if p in seen or not _path_in_allowed_writes(p, dir_scopes):
             continue
         try:
-            info = _git_ls_tree_entry(repo_root, verify_rev, p)
+            kind = _verify_files_path_kind(
+                repo_root, base_sha, verify_rev, p, direct=False,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             return [], str(exc)[:300]
-        mode = info.split(b" ", 1)[0]
-        path = root / p
-        if mode == b"040000" and not path.is_symlink() and path.is_dir():
-            # A file replaced by a directory appears in the diff alongside its new files.
-            continue
-        if mode in (b"100644", b"100755") or path.exists() or path.is_symlink():
+        if kind == "include":
             # Keep unexpected entries so verify-files rejects them.
             seen.add(p)
             resolved.append(p)

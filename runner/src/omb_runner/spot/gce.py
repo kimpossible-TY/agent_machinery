@@ -169,7 +169,7 @@ _UNCERTAIN_CREATE_RE = re.compile(
     # the operation (for example on compute.zoneOperations.get). The VM may
     # already exist and be billed, so never settle those attempts as zero.
     r"zone[_ ]?operations?|global[_ ]?operations?|operations?\.get|/operations(?:/|\b)|"
-    r"\boperations?\b",
+    r"\boperations?\b|instances\.(?:get|list)\b|disks\.get\b",
     re.IGNORECASE,
 )
 
@@ -271,7 +271,7 @@ class Worker:
         self.instance_id = None if self.spot else policy.standard_id
         self.reused = self.retained = False
         self.deleted = False
-        self.contacted_gce = False
+        self.may_have_cost = False
         self.host_key = None
         self.deadline = 0
         self._batch_deadline = None
@@ -293,10 +293,10 @@ class Worker:
         worker.reused = True
         return worker
 
-    def _gcloud(self, action, *options, timeout=30):
-        self.contacted_gce = True
+    def _gcloud(self, action, *options, timeout=30, target=None):
+        resource = self.name if target is None else target
         result = _call([
-            "gcloud", "compute", "instances", action, self.name,
+            "gcloud", "compute", "instances", action, resource,
             "--project=" + self.policy.project, "--zone=" + self.zone,
             "--quiet", "--format=json", *options,
         ], timeout=timeout)
@@ -312,7 +312,8 @@ class Worker:
             if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
                 return []
             if (action in ("describe", "delete", "get-guest-attributes") and self.spot
-                    and f"'{zone}/instances/{self.name}' was not found" in normalized):
+                    and any(f"'{zone}/instances/{value}' was not found" in normalized
+                            for value in (self.name, resource))):
                 raise Lost("Spot instance no longer exists")
             # Never persist SDK diagnostics that could contain operator data.
             raise Unavailable(f"gcloud {action} failed in {self.zone} (exit {result.returncode})")
@@ -349,6 +350,8 @@ class Worker:
         metadata = directory / "keys"
         metadata.write_text(f"{self.policy.user}:ssh-ed25519 {pubkey} {self.policy.user}\n")
         _, project, _, _, image = self.policy.image.split("/")
+        create_timeout = _remaining_timeout(120, deadline)
+        self.may_have_cost = True
         created = self._gcloud(
             "create", "--machine-type=" + MACHINE_TYPE, "--image=" + image, "--image-project=" + project,
             "--provisioning-model=SPOT", "--maintenance-policy=TERMINATE", "--no-restart-on-failure",
@@ -357,7 +360,7 @@ class Worker:
             "--no-service-account", "--no-scopes", "--labels=omb-attempt=" + self.token,
             "--metadata=block-project-ssh-keys=TRUE,enable-guest-attributes=TRUE",
             "--metadata-from-file=ssh-keys=" + str(metadata),
-            timeout=_remaining_timeout(120, deadline),
+            timeout=create_timeout,
         )
 
         if isinstance(created, list) and len(created) == 1 and created[0].get("id"):
@@ -451,7 +454,11 @@ class Worker:
                 elif not self.spot:
                     status = self._describe(timeout=_remaining_timeout(30, batch_deadline))["status"]
                     if status == "TERMINATED":
-                        self._gcloud("start", timeout=_remaining_timeout(120, batch_deadline))
+                        # Address the verified instance by its pinned numeric ID so a
+                        # same-name replacement cannot receive our start request.
+                        start_timeout = _remaining_timeout(120, batch_deadline)
+                        self.may_have_cost = True
+                        self._gcloud("start", timeout=start_timeout, target=self.instance_id)
                     elif status != "RUNNING":
                         raise Unavailable("standard worker unavailable")
                 self._ready(directory, deadline=batch_deadline)
@@ -468,6 +475,7 @@ class Worker:
                     )
                     remote = "python3 -I -c " + shlex.quote(_guest_program(entrypoint))
                     with _connect([*self.ssh, remote]) as transport:
+                        self.may_have_cost = True
                         self.batch = transport
                         try:
                             handshake_deadline = time.monotonic() + _remaining_timeout(TRANSFER_SECONDS, batch_deadline)
@@ -495,9 +503,11 @@ class Worker:
         except Lost:
             return  # GCE already removed our Spot VM during preemption.
         try:
-            # gcloud delete waits for the operation. Only a completed delete or
-            # a confirmed "not found" proves the VM and boot disk are gone.
-            self._gcloud("delete", timeout=120)
+            # gcloud delete waits for the operation. Address the verified
+            # instance by its pinned numeric ID so a same-name replacement
+            # cannot be deleted. Only a completed delete or a confirmed
+            # "not found" proves the VM and boot disk are gone.
+            self._gcloud("delete", timeout=120, target=self.instance_id)
         except Lost:
             pass  # Disappeared between describe and delete; confirmed gone.
         except (Unavailable, subprocess.TimeoutExpired):
