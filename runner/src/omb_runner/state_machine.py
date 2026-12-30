@@ -128,6 +128,64 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
     return True
 
 
+def _is_retryable_comparison_merge(conn, previous: dict) -> bool:
+    """Only a transient inability to confirm comparison evidence is retryable."""
+    if previous.get("state") != "BLOCKED":
+        return False
+    prior_ctx = previous.get("context")
+    if not isinstance(prior_ctx, dict):
+        return False
+    marker = prior_ctx.get("merge_comparison_block")
+    if not isinstance(marker, dict):
+        return False
+    reason = marker.get("reason")
+    if reason not in ("invalid_merge_comparison", "stale_merge_comparison"):
+        return False
+    events = store.list_transition_events(conn, previous["run_id"])
+    if not events or events[-1].get("to_state") != "BLOCKED" or events[-1].get("reason") != reason:
+        return False
+    gate = prior_ctx.get("gate_summary")
+    if gate is not None:
+        if (not isinstance(gate, dict) or gate.get("passed") is False
+                or gate.get("failures") not in (None, [])):
+            return False
+    results = prior_ctx.get("verification_results")
+    if isinstance(results, dict):
+        for result in results.values():
+            if not isinstance(result, dict):
+                return False
+            verdict = result.get("verdict")
+            if verdict not in (None, "pass"):
+                return False
+            findings = result.get("findings")
+            if findings:
+                if not isinstance(findings, list):
+                    return False
+                for item in findings:
+                    if not isinstance(item, str):
+                        return False
+                    if _BLOCKER_FINDING_RE.match(item) or _SHOULD_FIX_FINDING_RE.match(item):
+                        return False
+    substeps = prior_ctx.get("verifier_substeps")
+    merge = prior_ctx.get("merge_candidate") or {}
+    expected_sha = merge.get("candidate_sha") or previous.get("current_sha")
+    changed_paths = (prior_ctx.get("verification_plan") or {}).get("changed_paths")
+    if isinstance(substeps, dict):
+        for role_sub in substeps.values():
+            finders = role_sub.get("finders") if isinstance(role_sub, dict) else None
+            if not isinstance(finders, dict) or not finders:
+                continue
+            if collect_blocking_findings(finders, expected_sha=expected_sha):
+                return False
+            if isinstance(changed_paths, list) and changed_paths:
+                defect_findings, defect_unverified = collect_merge_finder_defects(
+                    finders, expected_sha=expected_sha, changed_files=changed_paths,
+                )
+                if defect_findings or defect_unverified:
+                    return False
+    return True
+
+
 def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
     merge = ctx.get("merge_candidate")
     if not merge:
@@ -542,11 +600,10 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
     profile = repo_profile.load_merge_policy_profile(Path(repo), policy_commit)
     if "verification_policy" not in profile:
         raise RunnerError("merge_policy_required_at_base")
-    profile_bytes = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
     identity = {
         "base_sha": base_sha,
         "candidate_sha": candidate_sha,
-        "policy_sha256": hashlib.sha256(profile_bytes).hexdigest(),
+        "policy_sha256": merge_comparison.policy_digest(profile),
         "policy_version": profile["verification_policy"]["version"],
         "merge_findings_version": MERGE_FINDINGS_VERSION,
     }
@@ -820,6 +877,10 @@ def start_review_run(
                 spec_successors.validate_cached_merge(conn, config, Path(target_repo), previous, work_item_id)
             except ValueError:
                 context["retry_of_spec_run"] = run_id
+                run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+                continue
+            if _is_retryable_comparison_merge(conn, previous):
+                context["retry_of_comparison_run"] = run_id
                 run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
                 continue
             if _is_retryable_diff_incomplete_merge(previous):
@@ -1277,6 +1338,23 @@ def _task_lease_keys(run: dict, task: dict) -> list[str]:
     return store.build_resource_keys(run["repo_root"], write_paths, resources)
 
 
+_RUN_POSITION_KEYS = (
+    "repo_root", "plan_id", "task_id", "base_sha", "current_sha", "state",
+    "retry_count", "authorized", "pause_reason", "resume_after", "context",
+)
+
+
+def _commit_block_once(conn, run: dict, *, reason: str, ctx: dict, now: int):
+    """Commit a terminal block without overwriting a concurrent transition."""
+    current = store.load_run(conn, run["run_id"])
+    if any(current.get(key) != run.get(key) for key in _RUN_POSITION_KEYS):
+        return current
+    return store.commit_step(
+        conn, run["run_id"], next_state="BLOCKED", reason=reason, context=ctx,
+        expected_run=current, pause_reason=None, resume_after=None, now=now,
+    )
+
+
 def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
     """Structured BLOCKED rejection for a malformed checkpoint, or None.
 
@@ -1289,7 +1367,6 @@ def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict
     reason = _malformed_checkpoint_reason(ctx)
     if reason is None:
         return None
-    run_id = run["run_id"]
     if reason == MALFORMED_LEASE_PREFIX:
         ctx["lease_input_errors"] = lease_errors(ctx.get("task_snapshot"))
     specs = ctx.get("verification_specs")
@@ -1300,10 +1377,7 @@ def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict
     ctx["pending_spec_approval"] = None
     ctx["question"] = None
     ctx["paused_from_state"] = None
-    return store.commit_step(
-        conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
-        pause_reason=None, resume_after=None, now=now,
-    )
+    return _commit_block_once(conn, run, reason=reason, ctx=ctx, now=now)
 
 
 def _block_invalid_merge_comparison(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
@@ -1315,14 +1389,18 @@ def _block_invalid_merge_comparison(conn, config: RunnerConfig, run: dict, ctx: 
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(specs) if isinstance(specs, list) else [], reason=reason,
         )
+        merge = ctx.get("merge_candidate") if isinstance(ctx.get("merge_candidate"), dict) else {}
+        ctx["merge_comparison_block"] = {
+            "reason": reason,
+            "from_state": run.get("state"),
+            "base_sha": merge.get("base_sha"),
+            "candidate_sha": merge.get("candidate_sha"),
+        }
         ctx["pending_approval_step"] = None
         ctx["pending_spec_approval"] = None
         ctx["question"] = None
         ctx["paused_from_state"] = None
-        return store.commit_step(
-            conn, run["run_id"], next_state="BLOCKED", reason=reason,
-            context=ctx, pause_reason=None, resume_after=None, now=now,
-        )
+        return _commit_block_once(conn, run, reason=reason, ctx=ctx, now=now)
     return None
 
 
@@ -3135,10 +3213,7 @@ def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int):
     ctx["pending_spec_approval"] = None
     ctx["question"] = None
     ctx["paused_from_state"] = None
-    return store.commit_step(
-        conn, run["run_id"], next_state="BLOCKED", reason=MALFORMED_EVIDENCE_PREFIX,
-        context=ctx, pause_reason=None, resume_after=None, now=now,
-    )
+    return _commit_block_once(conn, run, reason=MALFORMED_EVIDENCE_PREFIX, ctx=ctx, now=now)
 
 
 def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
@@ -3533,6 +3608,31 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=finished_at,
         )
 
+    if not failures and merge:
+        proposed_run = dict(run)
+        proposed_run["state"] = "DONE"
+        proposed_run["current_sha"] = cur_sha
+        proposed_run["context"] = ctx
+        try:
+            merge_comparison.recheck(config, proposed_run, repo_root=run["repo_root"])
+        except RunnerError as exc:
+            reason = str(exc)
+            # Keep the previous checkpoint summary; never persist a passing
+            # summary alongside a rejected completion.
+            ctx["gate_summary"] = (run.get("context") or {}).get("gate_summary")
+            if reason in ("invalid_merge_comparison", "stale_merge_comparison"):
+                blocked = _block_invalid_merge_comparison(conn, config, run, ctx, now)
+                if blocked is not None:
+                    return blocked
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason=reason,
+            )
+            ctx["pending_approval_step"] = None
+            ctx["pending_spec_approval"] = None
+            ctx["question"] = None
+            ctx["paused_from_state"] = None
+            return _commit_block_once(conn, run, reason=reason, ctx=ctx, now=now)
+
     if not failures:
         ctx["pending_spec_approval"] = None
         return store.commit_step(
@@ -3837,8 +3937,13 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
                 raise RunnerError("coding_checkout_changed_during_quota_pause")
         if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
             ctx["paused_from_state"] = None
-            store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
-                              context=ctx, pause_reason=None, resume_after=None, now=now)
+            resumed = store.commit_step(
+                conn, run_id, next_state="INIT", reason="vm_capacity_retry",
+                context=ctx, pause_reason=None, resume_after=None, now=now,
+                expected_run=run,
+            )
+            if resumed["state"] != "INIT":
+                return build_summary(conn, run_id)
             return drive(conn, config, run_id, now_fn=now_fn)
         task = ctx.get("task_snapshot")
         _quota_groups = task.get("blocked_quota_groups", [])
@@ -3868,10 +3973,11 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
                 context=ctx,
                 pause_reason="resource_conflict",
                 now=now,
+                expected_run=run,
             )
             return build_summary(conn, run_id)
 
-        store.commit_step(
+        resumed = store.commit_step(
             conn,
             run_id,
             next_state=target_state,
@@ -3880,7 +3986,10 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
             pause_reason=None,
             resume_after=None,
             now=now,
+            expected_run=run,
         )
+        if resumed["state"] != target_state:
+            return build_summary(conn, run_id)
     return drive(conn, config, run_id, now_fn=now_fn)
 
 

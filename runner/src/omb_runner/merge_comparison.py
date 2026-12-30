@@ -26,6 +26,10 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def policy_digest(profile):
+    return _digest(json.dumps(profile, sort_keys=True, separators=(",", ":")).encode())
+
+
 def _read(root, repo, head):
     # The operator owns both the directory and its contents. No PR-relative lookup.
     _require(root.is_absolute() and root.resolve(strict=True) == root and not root.is_relative_to(repo))
@@ -73,11 +77,172 @@ def _combined(repo, scratch, head, reference):
     return tree, paths.decode().rstrip("\0").split("\0")
 
 
+def _parse_command(command):
+    """Statically tokenize the small shell command forms used by pinned controls.
+
+    No expansion, substitution or execution is performed. Unsupported syntax is
+    rejected rather than approximated.
+    """
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("invalid command")
+    if any(ch in command for ch in ("\0", "\n", "\r", "`", "$(")):
+        raise ValueError("invalid command")
+    tokens = []
+    word = []
+    have_word = False
+
+    def flush():
+        nonlocal have_word
+        if have_word:
+            tokens.append("".join(word))
+            word.clear()
+            have_word = False
+
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch in " \t":
+            flush()
+            i += 1
+        elif ch == "'":
+            i += 1
+            while i < n and command[i] != "'":
+                word.append(command[i])
+                i += 1
+            if i >= n:
+                raise ValueError("invalid command")
+            have_word = True
+            i += 1
+        elif ch == '"':
+            i += 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\":
+                    if i + 1 >= n:
+                        raise ValueError("invalid command")
+                    escaped = command[i + 1]
+                    if escaped in '$`"\\':
+                        word.append(escaped)
+                    else:
+                        word.append("\\")
+                        word.append(escaped)
+                    i += 2
+                else:
+                    word.append(command[i])
+                    i += 1
+            if i >= n:
+                raise ValueError("invalid command")
+            have_word = True
+            i += 1
+        elif ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("invalid command")
+            word.append(command[i + 1])
+            have_word = True
+            i += 2
+        elif ch == "|":
+            flush()
+            i += 1
+            if i < n and command[i] == "|":
+                tokens.append("||")
+                i += 1
+            else:
+                tokens.append("|")
+        elif ch == "&":
+            flush()
+            i += 1
+            if i < n and command[i] == "&":
+                tokens.append("&&")
+                i += 1
+            else:
+                raise ValueError("invalid command")
+        elif ch == ";":
+            flush()
+            tokens.append(";")
+            i += 1
+        elif ch == "#" and not have_word:
+            break
+        elif ch in "()<>":
+            raise ValueError("invalid command")
+        else:
+            word.append(ch)
+            have_word = True
+            i += 1
+    flush()
+    if not tokens:
+        raise ValueError("invalid command")
+    segments = []
+    current = []
+    pipe_from_prev = False
+    for token in tokens:
+        if token in ("|", "&&", "||", ";"):
+            if not current:
+                raise ValueError("invalid command")
+            segments.append((current, pipe_from_prev))
+            current = []
+            pipe_from_prev = token == "|"
+        else:
+            current.append(token)
+    if not current:
+        raise ValueError("invalid command")
+    segments.append((current, pipe_from_prev))
+    return segments
+
+
+def _docker_run_args(words, image):
+    if len(words) < 3 or words[0] != "docker" or words[1] != "run":
+        return None
+    for index in range(2, len(words)):
+        if words[index] == image:
+            return words[index + 1:]
+    return None
+
+
+def _git_blob_script(words, script):
+    if not words or words[0] != "git":
+        return False
+    try:
+        index = words.index("cat-file")
+    except ValueError:
+        return False
+    if (words[1:index] != ["--no-replace-objects"]):
+        return False
+    return words[index + 1:] == ["blob", "${OMB_DIFF_BASE}:" + script]
+
+
+def _command_uses_image(command, image):
+    for words, _ in _parse_command(command):
+        if _docker_run_args(words, image) is not None:
+            return True
+    return False
+
+
+def _command_runs_script(command, image, script):
+    segments = _parse_command(command)
+    allowed = {script, "./" + script}
+    for index, (words, pipe_from_prev) in enumerate(segments):
+        args = _docker_run_args(words, image)
+        if args is None:
+            continue
+        if args and args[0] in allowed:
+            return True
+        interpreter = args[0].rsplit("/", 1)[-1] if args else ""
+        if interpreter in ("python", "python3"):
+            rest = args[1:]
+            if "-c" in rest:
+                rest = rest[:rest.index("-c")]
+            if any(token in allowed for token in rest):
+                return True
+            if (pipe_from_prev and "-" in rest and index > 0
+                    and _git_blob_script(segments[index - 1][0], script)):
+                return True
+    return False
+
+
 def _control(config, tmp, commands, image, expected, row):
     label = expected["name"]
     _require(re.fullmatch("[a-z][a-z0-9_-]{0,39}", label))
     command = expected["command_sha256"]
-    _require(command == row["command_sha256"] and image in commands[command].split())
+    _require(command == row["command_sha256"] and _command_uses_image(commands[command], image))
     log = row["log"]
     digest = _digest(log.encode())
     _require(row["log_sha256"] == digest and row["timed_out"] is False)
@@ -134,8 +299,7 @@ def _load(config, repo, identity, plan, root, pin):
         _require(isinstance(expected, list) and isinstance(rows, list) and 2 <= len(rows) == len(expected) <= 8)
         controls = [_control(config, Path(scratch)/"control.log", commands, image, spec, row)
                     for spec, row in zip(expected, rows)]
-    script_arg = re.compile(r"""(?:^|[\s:"'])""" + re.escape(script) + r"""(?=$|[\s"'])""")
-    _require(any(script_arg.search(commands[s["command_sha256"]]) for s in controls)
+    _require(any(_command_runs_script(commands[s["command_sha256"]], image, script) for s in controls)
              and {s["exit_code"] for s in controls} == {0, 1}
              and len({s["name"] for s in controls}) == len({s["command_sha256"] for s in controls}) == len(controls))
     return dict(base_sha=base, head_sha=head, candidate_sha=candidate, candidate_tree=tree,
@@ -158,9 +322,126 @@ def load(config, repo, identity, plan):
             return None
         entry = selected[str(repo)]
         return _load(config, repo, identity, plan, entry["directory"], entry["contract_sha256"])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
-            subprocess.SubprocessError, integrations.IntegrationError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+            RecursionError, subprocess.SubprocessError, integrations.IntegrationError) as exc:
         raise RunnerError("invalid_merge_comparison") from exc
+
+
+def _validate_done_completion(run, ctx):
+    """One completion verdict policy for every merge review, comparison or not."""
+    from .verifiers.merge_findings import MERGE_FINDINGS_VERSION, _classify_finding
+
+    def fail():
+        raise RunnerError("stale_merge_review")
+
+    merge = ctx.get("merge_candidate")
+    if not isinstance(merge, dict) or not merge:
+        fail()
+    if merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        fail()
+    base, candidate = merge.get("base_sha"), merge.get("candidate_sha")
+    if not isinstance(base, str) or not isinstance(candidate, str):
+        fail()
+    if run.get("base_sha") != base or run.get("current_sha") != candidate:
+        fail()
+    review_base = ctx.get("review_base_sha")
+    if review_base is not None and review_base != base:
+        fail()
+    profile = ctx.get("verification_repo_profile")
+    if not isinstance(profile, dict):
+        fail()
+    policy = profile.get("verification_policy")
+    if not isinstance(policy, dict) or ctx.get("verification_policy") != policy:
+        fail()
+    if merge.get("policy_sha256") != policy_digest(profile) or merge.get("policy_version") != policy.get("version"):
+        fail()
+    plan = ctx.get("verification_plan")
+    if not isinstance(plan, dict) or plan.get("stage") != "merge":
+        fail()
+    changed_paths = plan.get("changed_paths")
+    if not isinstance(changed_paths, list) or not all(isinstance(p, str) for p in changed_paths):
+        fail()
+    try:
+        expected_plan = verification_policy.build_plan(
+            policy, stage="merge", changed_paths=changed_paths, review_base=base,
+        )
+    except (ValueError, RunnerError):
+        fail()
+    if expected_plan != plan:
+        fail()
+    planned_commands = plan.get("test_commands")
+    if not isinstance(planned_commands, list) or not all(isinstance(c, str) for c in planned_commands):
+        fail()
+
+    specs = ctx.get("verification_specs")
+    results = ctx.get("verification_results")
+    if not isinstance(specs, list) or not isinstance(results, dict):
+        fail()
+    if "verification_specs" in plan and plan["verification_specs"] != specs:
+        fail()
+    for spec in specs:
+        if not isinstance(spec, dict) or not isinstance(spec.get("role"), str):
+            fail()
+        if not spec.get("required", True):
+            continue
+        role = spec["role"]
+        result = results.get(role)
+        if not isinstance(result, dict) or result.get("verdict") != "pass":
+            fail()
+        if result.get("checked_sha") != candidate or result.get("unverified_items"):
+            fail()
+        evidence = result.get("evidence")
+        if not isinstance(evidence, list) or not evidence:
+            fail()
+        findings = result.get("findings", [])
+        if not isinstance(findings, list):
+            fail()
+        if spec.get("strategy") == "code-review-deep":
+            for item in findings:
+                kind, _ = _classify_finding(item, role="synth")
+                if kind not in ("nit", "follow_up"):
+                    fail()
+            if (result.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+                    or result.get("synthesizer_skipped")
+                    or result.get("review_base_sha") != base):
+                fail()
+
+    gate = ctx.get("gate_summary")
+    if not isinstance(gate, dict):
+        fail()
+    if "passed" not in gate or gate.get("passed") is not True:
+        fail()
+    if "failures" not in gate or gate.get("failures") != []:
+        fail()
+    checks = gate.get("checks")
+    if not isinstance(checks, dict):
+        fail()
+    repo_status = checks.get("repo_status")
+    if not isinstance(repo_status, dict) or repo_status.get("head") != candidate or repo_status.get("dirty") is not False:
+        fail()
+    verification = checks.get("verification")
+    if not isinstance(verification, list) or any(not isinstance(row, dict) for row in verification):
+        fail()
+    if [row.get("command") for row in verification] != planned_commands:
+        fail()
+    if any(row.get("exit_code") != 0 or row.get("timed_out") is not False for row in verification):
+        fail()
+    if specs:
+        verifying = checks.get("verifying")
+        if not isinstance(verifying, dict):
+            fail()
+        if verifying != {spec["role"]: results.get(spec["role"]) for spec in specs}:
+            fail()
+    preflight = ctx.get("verification_preflight")
+    if (not isinstance(preflight, dict)
+            or preflight.get("base_sha") != base
+            or preflight.get("candidate_sha") != candidate
+            or preflight.get("dirty") is not False
+            or preflight.get("failures") != []
+            or preflight.get("results") != verification):
+        fail()
+    if "merge_comparison" not in ctx and "comparison_sha256" not in merge and "merge_comparison" in checks:
+        fail()
 
 
 def recheck(config, run, repo_root=None):
@@ -172,6 +453,12 @@ def recheck(config, run, repo_root=None):
         # The normal checkpoint validator owns malformed merge identities.
         if "merge_comparison" in ctx:
             raise RunnerError("stale_merge_comparison")
+        plan = ctx.get("verification_plan")
+        if (run.get("state") == "DONE"
+                and ("merge_candidate" in ctx
+                     or str(run.get("run_id") or "").startswith("merge-")
+                     or (isinstance(plan, dict) and plan.get("stage") == "merge"))):
+            raise RunnerError("stale_merge_review")
         return
     if "comparison_sha256" in identity or "merge_comparison" in ctx:
         repo = run["repo_root"] if repo_root is None else repo_root
@@ -192,9 +479,25 @@ def recheck(config, run, repo_root=None):
         allowed_shas = {summary["candidate_sha"]} if summary else set()
         if summary and (state == "INIT" or (state == "BLOCKED" and (gate is None or init_gui_block))):
             allowed_shas.add(summary["base_sha"])
-        gate_ok = gate is None or init_gui_block or (summary and gate["checks"].get("merge_comparison") == summary)
+        if state == "DONE":
+            gate_ok = (
+                summary is not None
+                and isinstance(gate, dict)
+                and isinstance(gate.get("checks"), dict)
+                and gate["checks"].get("merge_comparison") == summary
+            )
+        else:
+            gate_ok = (
+                gate is None
+                or init_gui_block
+                or (summary is not None and isinstance(gate, dict)
+                    and isinstance(gate.get("checks"), dict)
+                    and gate["checks"].get("merge_comparison") == summary)
+            )
         if (not summary or summary != ctx.get("merge_comparison")
                 or run["base_sha"] != summary["base_sha"] or run["current_sha"] not in allowed_shas
                 or not gate_ok
                 or integrations.canonical_digest(summary) != identity.get("comparison_sha256")):
             raise RunnerError("stale_merge_comparison")
+    if run.get("state") == "DONE":
+        _validate_done_completion(run, ctx)

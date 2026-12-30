@@ -475,3 +475,454 @@ class Comparison(IsolatedRunnerTestCase):
         self.assertEqual(len(artifacts), 1)
         data = json.loads(artifacts[0].read_text())
         self.assertIn("후보 자체의 필수 시험이나 참조 PR의 병합 판정을 대신할 수 없다", data["usage_restrictions"])
+
+    def _make_due_quota(self, run_id):
+        cfg = self._config()
+        now = int(time.time())
+        with closing(store.connect(cfg.db_path)) as conn:
+            run = store.load_run(conn, run_id)
+            ctx = deepcopy(run["context"])
+            ctx["gate_summary"] = None
+            ctx["paused_from_state"] = "VERIFYING"
+            with store.transaction(conn):
+                conn.execute(
+                    "UPDATE runs SET state='PAUSED_QUOTA', pause_reason='quota_429', resume_after=?,"
+                    " context_json=?, updated_at=? WHERE run_id=?",
+                    (now - 10, json.dumps(ctx, ensure_ascii=False), now - 10, run_id),
+                )
+
+    def _add_malformed_due_run(self, name):
+        cfg = self._config()
+        now = int(time.time())
+        with closing(store.connect(cfg.db_path)) as conn:
+            ctx = {"task_snapshot": None}
+            store.create_run(
+                conn, run_id=name, plan_id="p", task_id="t",
+                repo_root=str(self.hub.repo), base_sha=self.hub.base_sha,
+                context=ctx, authorized=True, max_retries=0, now=now - 10,
+            )
+            store.commit_step(
+                conn, name, next_state="PAUSED_QUOTA", reason="quota_429",
+                context=ctx, pause_reason="quota_429", resume_after=now - 1,
+                current_sha=self.sha, now=now - 10,
+            )
+
+    def test_done_completion_verdict_rejects_corrupt_records_for_bound_and_default_runs(self):
+        cfg = self._config()
+        code, bound = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, bound)
+        with patch.dict(os.environ, {merge_comparison.VARIABLE: '{"other": {}}'}):
+            code, plain = self.hub.run_deep_review(self.sha, check_reuse=False)
+        self.assertEqual(code, 0, plain)
+        self.assertNotIn("comparison_sha256", plain["merge_candidate"])
+        self.assertNotEqual(bound["run_id"], plain["run_id"])
+
+        def pop_summary(ctx):
+            ctx.pop("gate_summary", None)
+
+        def set_null_summary(ctx):
+            ctx["gate_summary"] = None
+
+        def set_failed(ctx):
+            ctx["gate_summary"]["passed"] = False
+
+        def pop_checks(ctx):
+            ctx["gate_summary"].pop("checks", None)
+
+        def pop_failures(ctx):
+            ctx["gate_summary"].pop("failures", None)
+
+        def nonempty_failures(ctx):
+            ctx["gate_summary"]["failures"].append({"gate": "verification"})
+
+        def bad_base(ctx):
+            ctx["review_base_sha"] = "0" * 40
+
+        def bad_policy(ctx):
+            ctx["merge_candidate"]["policy_sha256"] = "0" * 64
+
+        def bad_version(ctx):
+            ctx["merge_candidate"]["merge_findings_version"] = 0
+
+        def failed_role(ctx):
+            ctx["verification_results"]["code-reviewer"]["verdict"] = "fail"
+
+        def missing_role(ctx):
+            ctx["verification_results"].pop("code-reviewer", None)
+
+        def bad_checked_sha(ctx):
+            ctx["verification_results"]["code-reviewer"]["checked_sha"] = "0" * 40
+
+        def empty_evidence(ctx):
+            ctx["verification_results"]["code-reviewer"]["evidence"] = []
+
+        def missing_gate_role(ctx):
+            ctx["gate_summary"]["checks"].pop("verifying", None)
+
+        def failed_gate_test(ctx):
+            ctx["gate_summary"]["checks"]["verification"][0]["exit_code"] = 1
+
+        def bad_preflight(ctx):
+            ctx["verification_preflight"]["candidate_sha"] = "0" * 40
+
+        mutations = [
+            ("missing_summary", pop_summary), ("null_summary", set_null_summary),
+            ("passed_false", set_failed), ("missing_checks", pop_checks),
+            ("missing_failures", pop_failures), ("nonempty_failures", nonempty_failures),
+            ("wrong_base", bad_base), ("wrong_policy", bad_policy),
+            ("wrong_version", bad_version), ("failed_role", failed_role),
+            ("missing_role", missing_role), ("wrong_checked_sha", bad_checked_sha),
+            ("empty_evidence", empty_evidence), ("missing_gate_role", missing_gate_role),
+            ("failed_gate_test", failed_gate_test), ("bad_preflight", bad_preflight),
+        ]
+        for bound_run, env, label in (
+            (bound, self.selection, "bound"),
+            (plain, {"other": {}}, "default"),
+        ):
+            for name, mutate in mutations:
+                with self.subTest(mode=label, mutation=name):
+                    run_id = bound_run["run_id"]
+                    with closing(store.connect(cfg.db_path)) as conn:
+                        original = store.load_run(conn, run_id)
+                    corrupted = deepcopy(original)
+                    mutate(corrupted["context"])
+                    with closing(store.connect(cfg.db_path)) as conn:
+                        with store.transaction(conn):
+                            conn.execute(
+                                "UPDATE runs SET context_json=? WHERE run_id=?",
+                                (json.dumps(corrupted["context"], ensure_ascii=False), run_id),
+                            )
+                        before = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+                    try:
+                        with patch.dict(
+                            os.environ, {merge_comparison.VARIABLE: json.dumps(env)},
+                        ), patch.object(
+                            verifiers, "run_cli",
+                            side_effect=AssertionError("corrupt completion must not call a model"),
+                        ):
+                            resume_code, resumed = self.hub.runner("resume", "--run-id", run_id)
+                            review_code, reviewed = self.hub.merge_review(self.sha)
+                        self.assertEqual(resume_code, 2, resumed)
+                        self.assertTrue(resumed.get("error"))
+                        self.assertEqual(review_code, 2, reviewed)
+                        self.assertTrue(reviewed.get("error"))
+                        with closing(store.connect(cfg.db_path)) as conn:
+                            after_row = store.load_run(conn, run_id)
+                            after = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+                        self.assertEqual(after_row["context"], corrupted["context"])
+                        self.assertEqual(after_row["state"], "DONE")
+                        self.assertEqual(after, before)
+                    finally:
+                        with closing(store.connect(cfg.db_path)) as conn:
+                            with store.transaction(conn):
+                                conn.execute(
+                                    "UPDATE runs SET context_json=? WHERE run_id=?",
+                                    (json.dumps(original["context"], ensure_ascii=False), run_id),
+                                )
+
+    def test_gating_revalidates_comparison_material_before_commit(self):
+        original_gating = state_machine.HANDLERS["GATING"]
+        armed = {"on": False, "tripped": False}
+        real_repo_status = state_machine.integrations.repo_status
+
+        def withdrawing_status(config, repo):
+            result = real_repo_status(config, repo)
+            if armed["on"] and not armed["tripped"] and self.path.exists():
+                self.path.unlink()
+                armed["tripped"] = True
+            return result
+
+        def gating(conn, config, run, now_fn):
+            armed["on"] = True
+            return original_gating(conn, config, run, now_fn)
+
+        saved = self.path.read_bytes()
+        try:
+            with patch.dict(state_machine.HANDLERS, GATING=gating), patch.object(
+                state_machine.integrations, "repo_status", side_effect=withdrawing_status,
+            ):
+                code, result = self.hub.run_deep_review(self.sha, check_reuse=False)
+        finally:
+            self.path.write_bytes(saved)
+            self.path.chmod(0o600)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertTrue(armed["tripped"])
+        self.assertFalse((result.get("gate_summary") or {}).get("passed"))
+        cfg = self._config()
+        with closing(store.connect(cfg.db_path)) as conn:
+            events = store.list_transition_events(conn, result["run_id"])
+            self.assertEqual(events[-1]["reason"], "invalid_merge_comparison")
+            run = store.load_run(conn, result["run_id"])
+            self.assertEqual(run["context"]["merge_comparison_block"]["reason"], "invalid_merge_comparison")
+
+    def test_restored_comparison_evidence_converges_to_one_new_review_and_preserves_history(self):
+        cfg = self._config()
+        code, first = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, first)
+        old_id = first["run_id"]
+        self._make_due_quota(old_id)
+        self.path.unlink()
+        code, due = self.hub.runner("resume", "--due")
+        self.assertEqual(code, 0, due)
+        by_id = {row["run_id"]: row for row in due["runs"]}
+        self.assertEqual(by_id[old_id]["state"], "BLOCKED")
+        with closing(store.connect(cfg.db_path)) as conn:
+            events = store.list_transition_events(conn, old_id)
+            self.assertEqual(events[-1]["reason"], "invalid_merge_comparison")
+            run = store.load_run(conn, old_id)
+            self.assertEqual(run["context"]["merge_comparison_block"]["reason"], "invalid_merge_comparison")
+
+        # Evidence must be valid before a model call or new review is allowed.
+        with patch.object(
+            verifiers, "run_cli", side_effect=AssertionError("missing evidence must not call a model"),
+        ):
+            before_code, before = self.hub.merge_review(self.sha)
+        self.assertEqual(before_code, 2, before)
+        self.assertEqual(before.get("error"), "invalid_merge_comparison")
+
+        self.write(self.packet)
+        code, preview = self.preview()
+        self.assertEqual(code, 0, preview)
+        code, restored = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, restored)
+        self.assertEqual(restored["state"], "DONE")
+        self.assertNotEqual(restored["run_id"], old_id)
+        with closing(store.connect(cfg.db_path)) as conn:
+            old_row = store.load_run(conn, old_id)
+            new_row = store.load_run(conn, restored["run_id"])
+            events = store.list_transition_events(conn, old_id)
+            count = conn.execute("SELECT COUNT(*) FROM runs WHERE run_id LIKE 'merge-%'").fetchone()[0]
+        self.assertEqual(old_row["state"], "BLOCKED")
+        self.assertEqual(events[-1]["reason"], "invalid_merge_comparison")
+        self.assertEqual(new_row["context"].get("retry_of_comparison_run"), old_id)
+        self.assertEqual(count, 2)
+
+        catalog = self.hub.state.parent / "catalog.json"
+        with patch.object(
+            verifiers, "run_cli", side_effect=AssertionError("completed retry must be reused"),
+        ):
+            code, again = self.hub.runner(
+                "review", "--repo", str(self.hub.repo), "--stage", "merge",
+                "--base", self.hub.base_sha, "--candidate-sha", self.sha,
+                "--catalog", str(catalog),
+            )
+        self.assertEqual(code, 0, again)
+        self.assertEqual(again["run_id"], restored["run_id"])
+        self.assertEqual(again["state"], "DONE")
+        with closing(store.connect(cfg.db_path)) as conn:
+            after = conn.execute("SELECT COUNT(*) FROM runs WHERE run_id LIKE 'merge-%'").fetchone()[0]
+        self.assertEqual(after, 2)
+
+    def test_missing_selection_block_records_cause_and_recovers_after_restore(self):
+        cfg = self._config()
+        code, first = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, first)
+        old_id = first["run_id"]
+        self._make_due_quota(old_id)
+        clean_env = {k: v for k, v in os.environ.items() if k != merge_comparison.VARIABLE}
+        with patch.dict(os.environ, clean_env, clear=True):
+            code, due = self.hub.runner("resume", "--due")
+        self.assertEqual(code, 0, due)
+        by_id = {row["run_id"]: row for row in due["runs"]}
+        self.assertEqual(by_id[old_id]["state"], "BLOCKED")
+        with closing(store.connect(cfg.db_path)) as conn:
+            events = store.list_transition_events(conn, old_id)
+            self.assertEqual(events[-1]["reason"], "stale_merge_comparison")
+            run = store.load_run(conn, old_id)
+            self.assertEqual(run["context"]["merge_comparison_block"]["reason"], "stale_merge_comparison")
+        self.assertEqual(self.preview()[0], 0)
+        code, restored = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, restored)
+        self.assertNotEqual(restored["run_id"], old_id)
+        with closing(store.connect(cfg.db_path)) as conn:
+            old_row = store.load_run(conn, old_id)
+            new_row = store.load_run(conn, restored["run_id"])
+        self.assertEqual(old_row["state"], "BLOCKED")
+        self.assertEqual(new_row["context"].get("retry_of_comparison_run"), old_id)
+
+    def test_comparison_recovery_does_not_bypass_confirmed_findings_or_other_blocks(self):
+        cfg = self._config()
+        code, first = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, first)
+        old_id = first["run_id"]
+        self._make_due_quota(old_id)
+        self.path.unlink()
+        self.assertEqual(self.hub.runner("resume", "--due")[0], 0)
+        self.write(self.packet)
+
+        for label in ("confirmed_fail", "blocker_finding", "no_comparison_marker"):
+            with self.subTest(case=label):
+                with closing(store.connect(cfg.db_path)) as conn:
+                    original = store.load_run(conn, old_id)
+                changed = deepcopy(original["context"])
+                if label == "confirmed_fail":
+                    changed["verification_results"]["code-reviewer"]["verdict"] = "fail"
+                    changed["verification_results"]["code-reviewer"]["findings"] = ["BLOCKER: confirmed"]
+                elif label == "blocker_finding":
+                    changed["verification_results"]["code-reviewer"]["findings"] = ["SHOULD_FIX: kept"]
+                else:
+                    changed.pop("merge_comparison_block", None)
+                with closing(store.connect(cfg.db_path)) as conn:
+                    with store.transaction(conn):
+                        conn.execute(
+                            "UPDATE runs SET context_json=? WHERE run_id=?",
+                            (json.dumps(changed, ensure_ascii=False), old_id),
+                        )
+                    before = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+                try:
+                    with patch.object(
+                        verifiers, "run_cli",
+                        side_effect=AssertionError("non-transient block must not launch a new review"),
+                    ):
+                        code, reused = self.hub.merge_review(self.sha)
+                    self.assertEqual(code, 1, reused)
+                    self.assertEqual(reused["run_id"], old_id)
+                    self.assertEqual(reused["state"], "BLOCKED")
+                    with closing(store.connect(cfg.db_path)) as conn:
+                        after = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+                    self.assertEqual(after, before)
+                finally:
+                    with closing(store.connect(cfg.db_path)) as conn:
+                        with store.transaction(conn):
+                            conn.execute(
+                                "UPDATE runs SET context_json=? WHERE run_id=?",
+                                (json.dumps(original["context"], ensure_ascii=False), old_id),
+                            )
+
+    def test_concurrent_resume_block_race_keeps_due_batch_and_latest_state(self):
+        cfg = self._config()
+        code, first = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, first)
+        old_id = first["run_id"]
+        self._make_due_quota(old_id)
+        self._add_malformed_due_run("due-second")
+        self.path.unlink()
+        now = int(time.time())
+        real_recheck = merge_comparison.recheck
+        raced = {"done": False}
+
+        def racing_recheck(config, run, repo_root=None):
+            if run["run_id"] == old_id and not raced["done"]:
+                raced["done"] = True
+                with closing(store.connect(cfg.db_path)) as other:
+                    other_run = store.load_run(other, old_id)
+                    other_ctx = deepcopy(other_run["context"])
+                    store.commit_step(
+                        other, old_id, next_state="BLOCKED", reason="invalid_merge_comparison",
+                        context=other_ctx, pause_reason=None, resume_after=None, now=now,
+                    )
+            return real_recheck(config, run, repo_root=repo_root)
+
+        with patch.object(merge_comparison, "recheck", side_effect=racing_recheck):
+            code, due = self.hub.runner("resume", "--due")
+        self.assertEqual(code, 0, due)
+        by_id = {row["run_id"]: row for row in due["runs"]}
+        self.assertEqual(by_id[old_id]["state"], "BLOCKED")
+        self.assertEqual(by_id["due-second"]["state"], "BLOCKED")
+        with closing(store.connect(cfg.db_path)) as conn:
+            events = store.list_transition_events(conn, old_id)
+            blocked_events = [e for e in events if e["to_state"] == "BLOCKED" and e["from_state"] == "PAUSED_QUOTA"]
+            self.assertEqual(len(blocked_events), 1)
+
+        # Race after a successful recheck but before the resume transition commit.
+        with closing(store.connect(cfg.db_path)) as conn:
+            ctx = {"task_snapshot": {"task_id": "T", "write_paths": [], "resources": []},
+                   "paused_from_state": "EXECUTING"}
+            store.create_run(
+                conn, run_id="race-success", plan_id="p", task_id="t",
+                repo_root=str(self.hub.repo), base_sha=self.hub.base_sha,
+                context=ctx, authorized=True, max_retries=0, now=now - 10,
+            )
+            store.commit_step(
+                conn, "race-success", next_state="PAUSED_QUOTA", reason="quota_429",
+                context=ctx, pause_reason="quota_429", resume_after=now - 1,
+                current_sha=self.sha, now=now - 10,
+            )
+        raced2 = {"done": False}
+
+        def race_success(config, run, repo_root=None):
+            if run["run_id"] == "race-success" and not raced2["done"]:
+                raced2["done"] = True
+                with closing(store.connect(cfg.db_path)) as other:
+                    other_run = store.load_run(other, "race-success")
+                    other_ctx = deepcopy(other_run["context"])
+                    store.commit_step(
+                        other, "race-success", next_state="BLOCKED", reason="invalid_merge_comparison",
+                        context=other_ctx, pause_reason=None, resume_after=None, now=now,
+                    )
+            return real_recheck(config, run, repo_root=repo_root)
+
+        with closing(store.connect(cfg.db_path)) as conn, patch.object(
+            merge_comparison, "recheck", side_effect=race_success,
+        ):
+            result = state_machine.resume_run(conn, cfg, "race-success", now_fn=lambda: now)
+        self.assertEqual(result["state"], "BLOCKED")
+        with closing(store.connect(cfg.db_path)) as conn:
+            events = store.list_transition_events(conn, "race-success")
+            blocked_events = [e for e in events if e["to_state"] == "BLOCKED" and e["from_state"] == "PAUSED_QUOTA"]
+            self.assertEqual(len(blocked_events), 1)
+
+    def test_symlink_loop_comparison_root_blocks_run_and_due_batch_continues(self):
+        cfg = self._config()
+        code, first = self.hub.run_deep_review(self.sha)
+        self.assertEqual(code, 0, first)
+        old_id = first["run_id"]
+        self._make_due_quota(old_id)
+        self._add_malformed_due_run("loop-second")
+        loop = self.path.parent / "loop"
+        os.symlink("loop2", loop)
+        os.symlink("loop", self.path.parent / "loop2")
+        selection = {
+            str(self.hub.repo.resolve()): dict(
+                directory=str(loop),
+                contract_sha256=integrations.canonical_digest(self.packet["contract"]),
+            )
+        }
+        with patch.dict(os.environ, {merge_comparison.VARIABLE: json.dumps(selection)}):
+            self.assertEqual(self.preview()[1].get("error"), "invalid_merge_comparison")
+            code, due = self.hub.runner("resume", "--due")
+        self.assertEqual(code, 0, due)
+        by_id = {row["run_id"]: row for row in due["runs"]}
+        self.assertEqual(by_id[old_id]["state"], "BLOCKED")
+        self.assertEqual(by_id["loop-second"]["state"], "BLOCKED")
+        with closing(store.connect(cfg.db_path)) as conn:
+            events = store.list_transition_events(conn, old_id)
+            self.assertEqual(events[-1]["reason"], "invalid_merge_comparison")
+
+    def test_command_tokens_match_quoted_image_relative_script_and_pinned_pipeline(self):
+        image = IMAGE
+        script = "runner/scripts/assessment_unittest.py"
+        self.assertTrue(merge_comparison._command_uses_image(
+            f'docker run "{image}" python3 ./runner/check.py', image,
+        ))
+        self.assertTrue(merge_comparison._command_uses_image(
+            f"docker run '{image}' python3 runner/check.py", image,
+        ))
+        self.assertTrue(merge_comparison._command_runs_script(
+            f'docker run "{image}" python3 -I -B ./runner/check.py', image, "runner/check.py",
+        ))
+        pipeline = (
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | '
+            f'docker run --rm --mount "type=bind,src=$PWD,dst=/candidate,readonly" '
+            f'{image} python3 -I -B -'
+        )
+        self.assertTrue(merge_comparison._command_uses_image(pipeline, image))
+        self.assertTrue(merge_comparison._command_runs_script(pipeline, image, script))
+        for bad in (
+            f'docker run {image} echo runner/check.py',
+            f'docker run {image} python3 -c "runner/check.py"',
+            f'echo runner/check.py && docker run {image} unit',
+            f'docker run {image} python3 runner/check.py.bak',
+            f'docker run {image} python3 true # ./runner/check.py',
+            f'echo "runner/check.py" | docker run {image} python3 -I -B -',
+            f'git cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run {image} python3 -I -B -',
+        ):
+            with self.subTest(command=bad):
+                self.assertFalse(
+                    merge_comparison._command_runs_script(bad, image, "runner/check.py"),
+                )
+        self.assertFalse(merge_comparison._command_uses_image(f'echo "{image}"', image))
+        self.assertFalse(merge_comparison._command_uses_image(f'docker run {image}-other unit', image))
+        with self.assertRaises(ValueError):
+            merge_comparison._command_uses_image(f'docker run {image} $(echo x) unit', image)
