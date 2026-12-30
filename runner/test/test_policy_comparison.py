@@ -148,6 +148,18 @@ class Comparison(IsolatedRunnerTestCase):
             row["command_sha256"] = "8"*64
         self.reject_pinned(packet)
 
+    def test_reference_cannot_replace_policy_or_pinned_test_script(self):
+        h = self.hub
+        for i, path in enumerate(("runner/check.py", ".omb-runner.json")):
+            with self.subTest(path=path):
+                h.git("switch", "-q", "-c", f"modified-{i}", self.head)
+                reference = h.commit(path, "{}")
+                h.git("switch", "-q", "main")
+                packet = deepcopy(self.packet)
+                packet["contract"]["reference_sha"] = reference
+                packet["combined_tree"] = h.git("merge-tree", "--write-tree", self.head, reference)
+                self.reject_pinned(packet)
+
     def reject_pinned(self, packet):
         self.write(packet)
         selection = deepcopy(self.selection)

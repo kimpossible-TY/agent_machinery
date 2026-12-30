@@ -114,7 +114,7 @@ def _load(config, repo, identity, plan, root, pin):
     _require(script_hash == contract["script_sha256"] and _digest(profile) == packet["profile_sha256"])
     with tempfile.TemporaryDirectory() as scratch:
         combined, paths = _combined(repo, scratch, head, reference)
-        _require(combined == packet["combined_tree"])
+        _require(combined == packet["combined_tree"] and script not in paths and ".omb-runner.json" not in paths)
         proposed = verification_policy.build_plan(json.loads(profile)["verification_policy"], stage="merge",
                                                   changed_paths=paths, review_base=head)
         commands = {_digest(c.encode()): c for c in proposed["test_commands"]}
@@ -122,7 +122,8 @@ def _load(config, repo, identity, plan, root, pin):
         _require(isinstance(expected, list) and isinstance(rows, list) and 2 <= len(rows) == len(expected) <= 8)
         controls = [_control(config, Path(scratch)/"control.log", commands, image, spec, row)
                     for spec, row in zip(expected, rows)]
-    _require(any(script in commands[s["command_sha256"]] for s in controls)
+    script_arg = re.compile(r"""(?:^|[\s:"'])""" + re.escape(script) + r"""(?=$|[\s"'])""")
+    _require(any(script_arg.search(commands[s["command_sha256"]]) for s in controls)
              and {s["exit_code"] for s in controls} == {0, 1}
              and len({s["name"] for s in controls}) == len({s["command_sha256"] for s in controls}) == len(controls))
     return dict(base_sha=base, head_sha=head, candidate_sha=candidate, candidate_tree=tree,
@@ -152,12 +153,21 @@ def load(config, repo, identity, plan):
 
 def recheck(config, run):
     ctx = run["context"]
-    identity = ctx.get("merge_candidate") or {}
+    if not isinstance(ctx, dict):
+        return
+    identity = ctx.get("merge_candidate")
+    if not isinstance(identity, dict):
+        # The normal checkpoint validator owns malformed merge identities.
+        if "merge_comparison" in ctx:
+            raise RunnerError("stale_merge_comparison")
+        return
     if "comparison_sha256" in identity or "merge_comparison" in ctx:
         summary = load(config, run["repo_root"], identity, ctx.get("verification_plan"))
         gate = ctx.get("gate_summary")
+        if gate is not None and (not isinstance(gate, dict) or not isinstance(gate.get("checks"), dict)):
+            raise RunnerError("stale_merge_comparison")
         if (not summary or summary != ctx.get("merge_comparison")
                 or run["base_sha"] != summary["base_sha"] or run["current_sha"] != summary["candidate_sha"]
-                or (gate is not None and (gate.get("checks") or {}).get("merge_comparison") != summary)
+                or (gate is not None and gate["checks"].get("merge_comparison") != summary)
                 or integrations.canonical_digest(summary) != identity.get("comparison_sha256")):
             raise RunnerError("stale_merge_comparison")
