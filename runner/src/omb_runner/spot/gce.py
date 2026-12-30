@@ -311,7 +311,7 @@ class Worker:
                 raise CreateRejected(f"gcloud {action} failed in {self.zone} (exit {result.returncode})")
             if action == "get-guest-attributes" and "'hostkeys/'" in error and "was not found" in error:
                 return []
-            if (action in ("describe", "delete", "get-guest-attributes") and self.spot
+            if (action in ("describe", "get-guest-attributes") and self.spot
                     and any(f"'{zone}/instances/{value}' was not found" in normalized
                             for value in (self.name, resource))):
                 raise Lost("Spot instance no longer exists")
@@ -508,13 +508,9 @@ class Worker:
             # cannot be deleted. Only a completed delete or a confirmed
             # "not found" proves the VM and boot disk are gone.
             self._gcloud("delete", timeout=120, target=self.instance_id)
-        except Lost:
-            pass  # Disappeared between describe and delete; confirmed gone.
         except (Unavailable, subprocess.TimeoutExpired):
-            # An automatic delete can start after the pre-delete describe even
-            # if it reported RUNNING, making our delete race with it. Re-query
-            # this exact instance before deciding cleanup failed; a stopped VM
-            # is insufficient evidence to release its hold.
+            # A failed numeric-ID delete (including "not found") can race GCE
+            # cleanup. Confirm absence by name before releasing the hold.
             for attempt in range(CONFIRM_ATTEMPTS):
                 if attempt:
                     time.sleep(CONFIRM_INTERVAL)

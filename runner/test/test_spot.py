@@ -1,9 +1,11 @@
 """Exercise the Runner and the actual guest process without a GCP account."""
 import fcntl
 import hashlib
+import importlib.util
 import io
 import json
 import os
+import selectors
 import shlex
 import shutil
 import signal
@@ -13,11 +15,13 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager, nullcontext, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from omb_runner import cli, integrations, spot, state_machine, store
+from omb_runner import cli, integrations, private_lock, spot, state_machine, store
 from omb_runner.config import RunnerConfig
 from omb_runner.spot import gce, guest, policy, snapshot
 from runner_test_case import IsolatedRunnerTestCase
@@ -534,6 +538,23 @@ class SpotTests(IsolatedRunnerTestCase):
         self.assertEqual(self.cloud.checks, [(C, CHECK)])
         self.assertEqual(done["gate_summary"]["checks"]["verification"][0]["spot"]["zone"], C)
 
+    def test_spot_preflight_does_not_accept_a_changed_paid_log(self):
+        commit_step = store.commit_step
+
+        def replace_log_after_preflight(*args, **kwargs):
+            run = commit_step(*args, **kwargs)
+            if kwargs.get("reason") == "policy_preflight_passed":
+                record, = run["context"]["verification_preflight"]["results"]
+                Path(record["log_path"]).write_text("replaced log\n")
+            return run
+
+        with patch.object(store, "commit_step", side_effect=replace_log_after_preflight):
+            rc, result = self.review([CHECK], "--spot-checks", "normal")
+        self.assertEqual(rc, 1, result)
+        self.assertIn({"gate": "verification", "reason": "spot_preflight_log_changed"},
+                      result["gate_summary"]["failures"])
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+
     def test_cli_after_partial_preemption_approve_only_remaining_work(self):
         self.budget(51)
         self.cloud.fail[C, OTHER] = "lost"
@@ -603,6 +624,70 @@ class SpotTests(IsolatedRunnerTestCase):
         lock = self.home / "Developer/agent_machinery/runner/state/locks/run-slot-0.lock"
         with lock.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_idle_timer_and_standard_guest_exclude_each_other_through_poweroff(self):
+        path = Path(__file__).resolve().parents[1] / "scripts/vm-idle-autostop.py"
+        spec = importlib.util.spec_from_file_location("idle_autostop", path)
+        idle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(idle)
+        self.assertEqual(idle.SHUTDOWN_PENDING, private_lock.SHUTDOWN_PENDING)
+        marker = self.home / "poweroff.pending"
+        self.enterContext(patch.object(idle, "SHUTDOWN_PENDING", marker))
+        self.enterContext(patch.object(idle, "_uptime_sec", return_value=3600))
+        self.enterContext(patch.object(idle.pwd, "getpwnam", return_value=SimpleNamespace(pw_dir=str(self.home))))
+        self.enterContext(patch.object(idle, "_recent_pty_activity", return_value=False))
+        poweroffs = []
+
+        def request_poweroff(argv, *, check):
+            poweroffs.append((argv, check))
+
+        self.enterContext(patch.object(idle, "subprocess", SimpleNamespace(run=request_poweroff)))
+
+        argv, _ = self.standard_guest_request("true")
+        with self.cloud.connect_batch(argv) as transport:
+            deadline = time.monotonic() + 10
+            self.assertEqual(transport.transfer(b"", deadline, count=len(guest.BATCH_READY)), guest.BATCH_READY)
+            self.assertEqual(idle.main([]), 0)
+            self.assertEqual(poweroffs, [])
+            self.assertEqual(transport.finish(deadline).returncode, 0)
+
+        entry = (
+            f"SHUTDOWN_PENDING = Path({str(marker)!r})\n"
+            "print('guest started', file=sys.stderr, flush=True)\n"
+            "execute_batch(wait_group, terminate_process_group, open_lock_file, 0, 10)"
+        )
+        argv = [sys.executable, "-I", "-c", gce._guest_program(entry)]
+        process = None
+
+        def check_database(*_args):
+            nonlocal process
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stderr, selectors.EVENT_READ)
+                self.assertTrue(selector.select(5), "guest process did not start")
+                self.assertEqual(process.stderr.readline(), b"guest started\n")
+                selector.unregister(process.stderr)
+                selector.register(process.stdout, selectors.EVENT_READ)
+                self.assertFalse(selector.select(0.25), "guest admitted during the idle decision")
+            return False
+
+        try:
+            with patch.object(idle, "_db_has_active_or_due_work", side_effect=check_database):
+                self.assertEqual(idle.main([]), 0)
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(stdout, b"")
+            self.assertIn(b"standard Runner VM is powering off", stderr)
+            self.assertNotEqual(process.returncode, 0)
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
+        self.assertEqual(poweroffs, [(["/sbin/poweroff"], True)])
+        with patch.object(private_lock, "SHUTDOWN_PENDING", marker), patch.dict(os.environ, OMB_VM_CAPACITY="1"):
+            with self.assertRaisesRegex(OSError, "powering off"):
+                with state_machine._acquire_run_slot_lock(RunnerConfig(state_dir=self.state, max_concurrent_runs=2)):
+                    self.fail("Runner admitted after poweroff was queued")
 
     def test_standard_guest_releases_slot_if_batch_input_stalls(self):
         entry = "execute_batch(wait_group, terminate_process_group, open_lock_file, 0, 2)"
@@ -2039,13 +2124,14 @@ class SpotTests(IsolatedRunnerTestCase):
                 self.cloud.ids[C] = "202"
             return result
 
-        with patch.object(gce, "_call", side_effect=swap_before_cleanup_delete):
-            results = self.batch(CHECK)
-        self.assertEqual(results[0]["zone"], C)
+        with patch.object(gce, "_call", side_effect=swap_before_cleanup_delete), self.assertRaises(spot.Unavailable):
+            self.batch(CHECK)
         deletes = [r for r in self.cloud.requests if r[0] == "gcloud" and r[3] == "delete"]
-        self.assertTrue(deletes)
-        self.assertEqual(deletes[0][4], "101")
+        self.assertEqual([r[4] for r in deletes], ["101"])
         self.assertEqual(self.cloud.ids[C], "202")
+        cfg = policy.Policy.read(str(self.repo))
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            self.assertEqual(db.execute("SELECT settled FROM charges").fetchall(), [(0,)])
 
     def test_explicit_create_rejection_records_order_and_zero_cost(self):
         cfg = self.enable_reuse()
@@ -2796,6 +2882,54 @@ class SpotTests(IsolatedRunnerTestCase):
             conn, "r-spec", keys, now=104, ttl_sec=1800, pid=os.getpid(), state="GATING",
         ))
 
+    def approve_after_paid_gate(self, *, mutate_log=False, mutate_timeout=False):
+        spec = self.repo / "spec.md"
+        spec.write_text("Old contract\n")
+        (self.repo / ".omb-runner.json").write_text(json.dumps({"protected_spec_paths": ["spec.md"]}))
+        self.git("add", "spec.md", ".omb-runner.json")
+        self.git("commit", "-qm", "Protect the existing spec")
+
+        def coder(_request, _config):
+            spec.write_text("Changed contract\n")
+            self.git("commit", "-qam", "Change the protected spec")
+            return self.worker_result(["spec.md"], self.git("rev-parse", "HEAD"))
+
+        rc, paused = self.start_worker(coder, [CHECK], "--spot-checks", "normal", write_paths=["spec.md"])
+        self.assertEqual(rc, 11, paused)
+        self.assertEqual(paused["pause_reason"], "spec_change_requires_approval", paused)
+        before, = paused["gate_summary"]["checks"]["verification"]
+        if mutate_log:
+            Path(before["log_path"]).write_text("replaced log\n")
+        cfg = RunnerConfig.from_env(state_dir=self.state)
+        if mutate_timeout:
+            cfg = replace(cfg, default_gate_timeout_sec=cfg.default_gate_timeout_sec + 1)
+        with closing(store.connect(cfg.db_path)) as conn:
+            done = state_machine.approve_run(conn, cfg, paused["run_id"], run_now=True, now_fn=lambda: 1001)
+            self.assertEqual(done["state"], "DONE", done)
+            after, = done["gate_summary"]["checks"]["verification"]
+        ledger = policy.Policy.read(str(self.repo)).ledger
+        with closing(sqlite3.connect(ledger)) as db:
+            receipts, = db.execute("SELECT COUNT(*) FROM charges").fetchone()
+        return before, after, receipts
+
+    def test_spec_approval_reuses_matching_paid_gate_evidence(self):
+        before, after, receipts = self.approve_after_paid_gate()
+        self.assertEqual(self.cloud.checks, [(C, CHECK)])
+        self.assertEqual(receipts, 1)
+        self.assertEqual(before, after)
+
+    def test_spec_approval_reruns_paid_gate_if_log_changed(self):
+        before, after, receipts = self.approve_after_paid_gate(mutate_log=True)
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, CHECK)])
+        self.assertEqual(receipts, 2)
+        self.assertNotEqual(before["log_path"], after["log_path"])
+
+    def test_spec_approval_reruns_paid_gate_if_inputs_changed(self):
+        before, after, receipts = self.approve_after_paid_gate(mutate_timeout=True)
+        self.assertEqual(self.cloud.checks, [(C, CHECK), (C, CHECK)])
+        self.assertEqual(receipts, 2)
+        self.assertNotEqual(before["log_path"], after["log_path"])
+
     def test_invalid_public_key_content_fails_before_reserving_money(self):
         pub = self.home / "id.pub"
         for content in (b"ssh-rsa YWJj test\n", b"not-a-key\n", b"\xff\xfe", b"ssh-ed25519 YWJj\nssh-ed25519 YWJj\n"):
@@ -3102,6 +3236,28 @@ class SpotTests(IsolatedRunnerTestCase):
         with closing(sqlite3.connect(cfg.ledger)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
 
+    def test_numeric_delete_not_found_keeps_hold_until_named_instance_disappears(self):
+        cfg = self.enable_reuse()
+        with patch("time.time", return_value=1000):
+            self.batch(CHECK)
+        self.cloud.fail[C, "delete"] = f"The resource 'projects/test-01/zones/{C}/instances/101' was not found"
+        with closing(sqlite3.connect(cfg.ledger)) as db:
+            before = db.execute("SELECT amount, settled FROM charges").fetchone()
+            with patch("time.time", return_value=1601):
+                result = spot.pool.release_due()
+            self.assertEqual(result["spot_cleanup"], {"released": [], "failed": [1]})
+            delete = self.cloud.actions.index((C, "delete"))
+            self.assertIn((C, "describe"), self.cloud.actions[delete + 1:])
+            self.assertEqual(db.execute("SELECT amount, settled FROM charges").fetchone(), before)
+            self.assertEqual(db.execute("SELECT draining FROM idle").fetchall(), [(1,)])
+
+            self.cloud.lost.add(C)
+            with patch("time.time", return_value=1602):
+                result = spot.pool.release_due()
+            self.assertEqual(result["spot_cleanup"], {"released": [1], "failed": []})
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM idle").fetchone()[0], 0)
+            self.assertLess(db.execute("SELECT amount FROM charges").fetchone()[0], before[0])
+
     def test_stale_budget_approval_requires_a_fresh_decision(self):
         self.budget(50)
         self.cloud.fail[C, "create"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
@@ -3396,6 +3552,45 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
                     argv = ["review", "--repo", "/repo with spaces", "--preview-policy", *flag]
                     self.assert_delegated(self.dispatch("--local", *argv, db=absent_db), "spot", argv)
         self.assertFalse(absent_db.exists())
+
+    def test_dispatch_spot_commands_reject_overrides_that_would_break_followups(self):
+        other_db = self.home / "other.sqlite3"
+        choices = (
+            (["--db", str(other_db)], {"OMB_RUNNER_DB": str(self.db)}),
+            ([f"--d={other_db}"], {}),
+            (["--state-dir", str(other_db.parent)], {}),
+            ([], {"OMB_RUNNER_DB": str(other_db)}),
+            ([], {"OMB_RUNNER_STATE_DIR": str(other_db.parent)}),
+        )
+        for prefix, env in choices:
+            with self.subTest(prefix=prefix, env=env):
+                result = self.dispatch(*prefix, "start", "--spot-checks=normal", env=env)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("Spot commands require the database configured by --spot-db", result.stderr)
+                self.assertEqual(result.stdout, "")
+        for argv in (["start", "--spot-checks=normal"],
+                     ["approve", "--run-id", "known-spot"],
+                     ["resume", "--run-id", "known-spot"]):
+            with self.subTest(argv=argv):
+                args = ["--db", str(self.db), *argv]
+                self.assert_delegated(self.dispatch(*args, env={"OMB_RUNNER_DB": str(other_db)}), "spot", args)
+        self.assertFalse(other_db.exists())
+
+    def test_dispatch_defaults_to_configured_database_for_start_and_followups(self):
+        self.spot_cli.write_text('#!/bin/sh\nprintf "%s\\n" "$OMB_RUNNER_DB"\n')
+        for argv in (["start", "--spot-checks=normal"], ["resume", "--run-id", "known-spot"]):
+            result = self.dispatch(*argv, env={"OMB_RUNNER_DB": "", "OMB_RUNNER_STATE_DIR": ""})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.rstrip(), str(self.db))
+
+    def test_dispatch_rejects_a_symlinked_configured_db_before_spot_start(self):
+        linked_db = self.home / "linked.sqlite3"
+        linked_db.symlink_to(self.db)
+        for argv in (["start", "--spot-checks=normal"], ["resume", "--run-id", "known-spot"]):
+            result = self.dispatch(*argv, db=linked_db)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("refusing symlink database", result.stderr)
+            self.assertEqual(result.stdout, "")
 
     def test_dispatch_known_run_followups_read_existing_db_without_writing(self):
         before = self.db.read_bytes()

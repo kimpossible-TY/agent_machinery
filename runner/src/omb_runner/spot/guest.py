@@ -14,6 +14,10 @@ import zipfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
+# The standalone SSH program concatenates private_lock.py before this module.
+if __package__:
+    from ..private_lock import idle_shutdown_admission
+
 MAX_LOG_BYTES = 16 * 1024 * 1024
 MAX_RESULT_HEADER_BYTES = 1024
 MAX_RESULT_BYTES = MAX_LOG_BYTES + MAX_RESULT_HEADER_BYTES + 1
@@ -29,6 +33,12 @@ def _slot(standard, open_lock_file):
     locks = Path.home() / "Developer/agent_machinery/runner/state/locks"
     if locks.is_symlink() or not locks.parent.is_dir() or locks.parent.is_symlink():
         raise ValueError("missing standard Runner state")
+    with idle_shutdown_admission(locks.parent), _run_slot(locks, open_lock_file):
+        yield
+
+
+@contextmanager
+def _run_slot(locks, open_lock_file):
     locks.mkdir(mode=0o700, exist_ok=True)
     try:
         fd = open_lock_file(locks / "run-slot-0.lock")

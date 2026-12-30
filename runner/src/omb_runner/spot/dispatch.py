@@ -181,11 +181,11 @@ def _known_run(db, run_id):
         ).fetchone() is not None
 
 
-def _resolve_effective_db(prefix, spot_db):
+def _resolve_effective_db(overrides, spot_db):
     # Match RunnerConfig.from_env precedence:
     # --db > OMB_RUNNER_DB > --state-dir/runner.sqlite3 > OMB_RUNNER_STATE_DIR/runner.sqlite3 > default.
-    explicit_db = _option_value(prefix, "--db")
-    explicit_state_dir = _option_value(prefix, "--state-dir")
+    explicit_db = overrides.get("--db")
+    explicit_state_dir = overrides.get("--state-dir")
     env_db = os.environ.get("OMB_RUNNER_DB") or None
     env_state_dir = os.environ.get("OMB_RUNNER_STATE_DIR") or None
     if explicit_db:
@@ -199,28 +199,22 @@ def _resolve_effective_db(prefix, spot_db):
     return spot_db
 
 
-def _is_spot_follow_up(args, spot_db):
-    # The CLI takes DB and state overrides before the subcommand.
-    overrides = {"--db", "--state-dir"}
-    skip_value = False
-    for index, arg in enumerate(args):
-        if skip_value:
-            skip_value = False
-        elif arg in overrides:
-            skip_value = True
-        elif not arg.startswith("-"):
-            if arg not in FOLLOW_UPS:
-                return False
-            break
-    else:
-        return False
-    run_id = _option_value(args[index + 1:], "--run-id")
-    if not run_id:
-        return False
-    effective_db = _resolve_effective_db(args[:index], spot_db)
-    if effective_db.resolve() != spot_db.resolve():
-        return False
-    return _known_run(spot_db, run_id)
+def _command_and_overrides(args):
+    # The CLI takes DB and state overrides before the subcommand, including
+    # unambiguous abbreviations accepted by its global argparse parser.
+    overrides = {}
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        flag, equals, value = args[index].partition("=")
+        index += 1
+        if flag.startswith("--") and flag != "--":
+            key = next((key for key in ("--db", "--state-dir") if key.startswith(flag)), None)
+            if key:
+                if not equals and index < len(args):
+                    value = args[index]
+                    index += 1
+                overrides[key] = value
+    return index, overrides
 
 
 def main(argv=None):
@@ -241,14 +235,26 @@ def main(argv=None):
     if explicit_spot and explicit_vm:
         parser.error("--spot-checks cannot be combined with --vm")
     try:
-        if explicit_vm:
-            executable = options.legacy_cli
-        elif explicit_spot or _is_spot_follow_up(flags, options.spot_db):
-            executable = options.spot_cli
-            forwarded = [arg for arg in flags if arg != "--local"] + forwarded[len(flags):]
-        else:
-            executable = options.legacy_cli
-        os.execv(executable, [str(executable), *forwarded])
-    except (OSError, sqlite3.Error) as exc:
+        if not explicit_vm:
+            index, overrides = _command_and_overrides(flags)
+            run_id = (
+                _option_value(flags[index + 1:], "--run-id")
+                if index < len(flags) and flags[index] in FOLLOW_UPS else None
+            )
+            if explicit_spot or run_id:
+                effective_db = _resolve_effective_db(overrides, options.spot_db)
+                same_db = effective_db.resolve() == options.spot_db.resolve()
+                if explicit_spot:
+                    if not same_db:
+                        parser.error("Spot commands require the database configured by --spot-db")
+                    _check_regular_file(options.spot_db, "database")
+                    _sidecars(options.spot_db)
+                if same_db and (explicit_spot or _known_run(options.spot_db, run_id)):
+                    forwarded = [arg for arg in flags if arg != "--local"] + forwarded[len(flags):]
+                    # Pin the default too, so lookup and execution use the same DB.
+                    os.execve(options.spot_cli, [str(options.spot_cli), *forwarded],
+                              {**os.environ, "OMB_RUNNER_DB": str(options.spot_db)})
+        os.execv(options.legacy_cli, [str(options.legacy_cli), *forwarded])
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
         print(f"omb-spot-dispatch: {exc}", file=sys.stderr)
         return 2

@@ -32,8 +32,15 @@
    부팅 시 새 Ed25519 호스트 키를 게시해야 합니다. 운영 비밀, 개인 계정, 기존 SSH 호스트 키가 포함된 이미지를 사용하지 마세요.
 4. b존에는 동일 사양의 일반 Runner가 필요합니다. 미리 전용 공개 키를 등록하고, 별도로 확인한
    인스턴스 숫자 ID와 SSH 호스트 공개 키를 고정합니다. 해당 사용자의
-   `~/Developer/agent_machinery/runner/state/locks/run-slot-0.lock` 잠금을 인식하는 기존 유휴 종료 정책이 필요합니다.
-   b존 SSH 세션은 첫 원격 검사부터 묶음이 끝날 때까지 이 잠금을 유지합니다. 원격 검사 사이에 맥에서 실행하는 검사도 포함합니다.
+   `~/Developer/agent_machinery/runner/state` 디렉터리를 사용하는 Runner와
+   [유휴 종료 스크립트](scripts/vm-idle-autostop.py)를 함께 갱신하세요. 스크립트를 루트 소유의
+   경로(예: `/usr/local/sbin/omb-vm-idle-autostop`)에 설치한 뒤 기존
+   `omb-idle-autostop.service`의 `ExecStart`가 그 경로를 사용하도록 수정하고 `systemctl daemon-reload`를 실행합니다.
+   기존 `--user`와 `--idle-minutes` 설정은 그대로 사용합니다.
+   b존 SSH 세션은 묶음 시작부터 연결 종료까지 상태 디렉터리의 공유 잠금과
+   `locks/run-slot-0.lock`의 배타 잠금을 유지합니다. 원격 검사 사이에 맥에서 실행하는 검사도 포함합니다.
+   유휴 종료 스크립트는 상태 디렉터리에 배타 잠금을 잡은 상태에서 종료 여부를 확인합니다.
+   종료가 예약되면 `/run/omb-runner-poweroff.pending`으로 다음 부팅까지 새 검사를 차단합니다.
    이미 켜져 있으면 그대로 사용하고, 정지 상태면 고정한 인스턴스 숫자 ID로 시작합니다. 이 경로는 공유 VM을 중지하거나 삭제하지 않습니다.
    조회 응답에서 `provisioningModel`을 생략한 일반 VM은 허용하지만 `preemptible=true`이거나 Spot VM이면 거부합니다.
 5. 맥의 저장소 바깥에 아래 두 파일을 만듭니다. 각 파일은 본인 소유의 일반 파일이어야 하며
@@ -135,11 +142,12 @@ OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json -
    맥에서 시도 ID, 소스와 로그의 해시, 종료 상태, 시간 초과 여부, 실행 후 커밋을 확인합니다.
    호스트는 SSH의 표준 출력과 표준 오류를 받는 동안 같은 로그 상한으로 메모리 사용을 제한합니다.
    기존 `omb-common test-log` 판정을 유지합니다.
+   보호 명세 승인 후에는 후보 SHA, 검사 입력과 로그 해시가 일치하는 검증 결과를 재사용합니다.
 4. 테스트 실패와 테스트 시간 초과는 기존 검증 실패로 기록합니다.
    인증 오류, 잘못된 호스트, 불확실한 SSH 단절, 불완전한 결과, 정리 실패는 `BLOCKED`로 끝납니다.
    SSH 연결이 끊기거나 응답 시간이 초과되면 같은 Spot 인스턴스를 짧은 간격으로 다시 조회합니다.
    GCE에서 `STOPPING`, `TERMINATED` 또는 해당 인스턴스의 소실을 확인해야 이어서 실행합니다.
-   GCE 자동 삭제와 정리 요청이 겹쳐 삭제 명령이 실패하면 해당 인스턴스가 사라졌는지 다시 확인합니다.
+   숫자 ID로 요청한 삭제가 `not found`를 포함한 오류를 반환하면 VM을 이름으로 다시 조회해 소실을 확인합니다.
    삭제 여부를 확인할 수 없으면 예약액을 유지합니다.
    b존 검사 중 컨트롤러 연결이 끊기거나 게스트가 `SIGTERM` 또는 `SIGHUP`을 받으면
    검사 프로세스 그룹을 종료한 뒤 슬롯 잠금을 풉니다.
@@ -177,8 +185,9 @@ exec /absolute/checkout/runner/bin/omb-spot-dispatch \
 
 `--spot-checks normal`과 `--spot-checks=normal` 형식 모두 미리보기를 포함해 맥 CLI로 보냅니다.
 Spot DB에 기록된 `--run-id`의 `status`, `approve`, `resume` 등 후속 명령도 맥 CLI로 보냅니다.
-`--spot-db`는 기존 DB의 읽기 전용 조회에 쓰입니다. 맥 CLI가 같은 DB를 사용하도록 설치 환경을
-설정하세요. 맥 CLI로 전달할 때 래퍼의 `--local` 플래그를 제거합니다.
+`--spot-db`는 후속 요청을 읽기 전용으로 조회할 DB이자 맥 CLI의 기본 DB입니다.
+별도 DB나 상태 디렉터리를 지정해 유효 DB가 달라지는 Spot 요청은 실행 전에 오류를 반환합니다.
+맥 CLI로 전달할 때 래퍼의 `--local` 플래그를 제거합니다.
 `--spot-checks`와 `--vm`을 함께 지정하면 실행 전에 오류를 반환합니다.
 일반 요청은 사용자 지정 `--db`나 `--state-dir`을 포함해 전체 인자를 종전 디스패처에 전달합니다.
 

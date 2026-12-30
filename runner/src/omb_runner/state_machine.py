@@ -23,7 +23,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import capacity, integrations, spot
-from .private_lock import open_lock_file
+from .private_lock import idle_shutdown_admission, open_lock_file
 from .preflight import review_evidence_lines
 from .review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
@@ -2015,6 +2015,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         cur_sha = st_out["result"]["head"] if (rc_st == 0 and st_out and st_out.get("status") == "ok") else run["current_sha"]
         ctx.pop("verification_preflight", None)
         ctx.pop("verification_preflight_invalidated", None)
+        ctx.pop("spot_gate_checks", None)
         next_state = "VERIFYING" if (
             "verification_policy" in ctx or ctx.get("verification_specs") or ctx.get("verification_roles")
         ) else "GATING"
@@ -2473,7 +2474,8 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
     return attempt_records, needs_retry
 
 
-def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, base_sha=None, env_overrides=None):
+def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, base_sha=None, env_overrides=None,
+                       reuse_spot_results=False):
     records = []
     failures = []
     rdir = _run_dir(config, run["run_id"])
@@ -2493,8 +2495,11 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
         command = commands[index]
         log_path = paths[index]
         record = {"command": command, "exit_code": code, "timed_out": timed_out, "log_path": str(log_path)}
-        if evidence is not None and evidence["zone"] != "local":
-            record["spot"] = {k: evidence[k] for k in ("zone", "attempt_id", "log_sha256")}
+        if evidence is not None:
+            if evidence["zone"] == "local":
+                record["log_sha256"] = evidence["log_sha256"]
+            else:
+                record["spot"] = {k: evidence[k] for k in ("zone", "attempt_id", "log_sha256")}
         if timed_out or code != 0:
             failures.append({"gate": "verification", "reason": "verification_command_failed", **record})
         else:
@@ -2517,6 +2522,24 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
                 ttl_sec=max(config.default_lease_ttl_sec, duration),
             )
 
+        evidence_key = None
+        if reuse_spot_results:
+            candidate = run["current_sha"]
+            fingerprint = _policy_snapshot(run["repo_root"], candidate)
+            if fingerprint is not None:
+                evidence_key = integrations.canonical_digest([
+                    candidate, fingerprint, commands, command_env, config.default_gate_timeout_sec,
+                    ctx["spot_checks"], bool(ctx.get("strict_unittest_log")),
+                ])
+            cached = ctx.pop("spot_gate_checks", None)
+            if (evidence_key and cached and cached["key"] == evidence_key
+                    and _spot_logs_match(cached["results"], require_hash=True)):
+                spot.requires_clean_candidate(run["repo_root"], ctx, commands)
+                if not guard(config.default_lease_ttl_sec):
+                    raise spot.Unavailable("Spot controller lost the run or its resource leases")
+                ctx["spot_gate_checks"] = cached
+                return cached["results"], []
+
         def validate_logs(completed, check_owner):
             for index, evidence in enumerate(completed):
                 check_owner()
@@ -2528,10 +2551,27 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
             local=local, guard=guard, validate_logs=validate_logs,
         )
         if remote is not None:
+            if evidence_key and not failures and fingerprint == _policy_snapshot(run["repo_root"], candidate):
+                ctx["spot_gate_checks"] = {"key": evidence_key, "results": records}
             return records, failures
     for index in range(len(commands)):
         record_result(index, *local(index))
     return records, failures
+
+
+def _spot_logs_match(results, *, require_hash=False):
+    """Check the log receipts from a paid batch, including any local commands in it."""
+    try:
+        for result in results:
+            digest = (result.get("spot") or result).get("log_sha256")
+            if digest is None:
+                if require_hash:
+                    return False
+            elif integrations.sha256_file(Path(result["log_path"]), no_follow=True) != digest:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _spot_interrupted(conn, run, ctx, exc, now_fn):
@@ -3649,6 +3689,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if (preflight["candidate_sha"] != cur_sha
                 or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+        elif ctx.get("spot_checks") and not _spot_logs_match(verify_results):
+            failures.append({"gate": "verification", "reason": "spot_preflight_log_changed"})
     elif ctx.get("spot_checks") and any(
         f["gate"] in {"repo_status", "write_scope", "clean_commit", "verify_files"} for f in failures
     ):
@@ -3657,6 +3699,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         try:
             verify_results, command_failures = _run_plan_commands(
                 conn, config, run, ctx, commands, f"gate-attempt-{attempt}-verify", now_fn=now_fn,
+                reuse_spot_results=True,
             )
         except spot.Unavailable as exc:
             return _spot_interrupted(conn, run, ctx, exc, now_fn)
@@ -4022,12 +4065,20 @@ def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
     if slots < 1:
         raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
     locks_dir = config.state_dir / "locks"
+    admission = nullcontext()
     if os.environ.get("OMB_VM_CAPACITY") == "1":
         # The dedicated VM's idle timer and local runners observe this flock
         # directory. Keep job databases and evidence in their own state dirs.
         host = Path.home() / "Developer/agent_machinery/runner/state"
         if host.is_dir() and not host.is_symlink():
             locks_dir = host / "locks"
+            admission = idle_shutdown_admission(host)
+    with admission, _run_slot_lock(locks_dir, slots, ticket):
+        yield
+
+
+@contextmanager
+def _run_slot_lock(locks_dir, slots, ticket):
     if locks_dir.is_symlink():
         raise OSError(f"refusing symlink locks directory: {locks_dir}")
     locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
