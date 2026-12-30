@@ -126,17 +126,21 @@ def _finder(entry, obj):
         status = row.get("status")
         plan = row.get("plan_status")
         version = row.get("version")
+        valid_version = label(version)
         has_error = "measurement_error" not in row or row["measurement_error"] is not None
         comparison = row.get("comparison")
         area = None
         # The export count includes rounds outside the evaluated PR scope.
         if status == "complete" and plan == "ranked":
             if comparison is None:
-                omissions[version if label(version) else None] += 1
+                omissions[version if valid_version else None] += 1
             else:
                 area = _area(comparison)
-                if area is not None and label(version) and not has_error:
-                    comparison_versions.add(version)
+                if area is not None and not has_error:
+                    if valid_version:
+                        comparison_versions.add(version)
+                    else:
+                        issues.add("measurement_gap")
         if row.get("project_key") != PROJECT_KEY or not positive(row.get("pr")):
             counts["unbound_rounds"] += 1
             continue
@@ -162,7 +166,7 @@ def _finder(entry, obj):
         if plan is None:
             counts["disabled"] += 1
             continue
-        if not label(version):
+        if not valid_version:
             issues.add("measurement_gap")
             continue
         if version != entry["version"]:
@@ -219,6 +223,7 @@ def _finder(entry, obj):
     unresolved = 0
     if not isinstance(notes, dict):
         issues.add("measurement_gap")
+        unresolved = None
     else:
         for key in ("repeated_heads", "unresolved"):
             if key not in notes:

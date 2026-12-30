@@ -434,6 +434,35 @@ class Adapters(unittest.TestCase):
                 self.assertEqual(observation["issues"], ["measurement_gap"])
                 self.assertEqual(evaluated["priority"], "measurement_blocked")
 
+    def test_unbound_comparison_requires_a_valid_exporter_version(self):
+        baseline = self.row()
+        scored = self.row(2)
+        omitted = self.row(2, comparison=None)
+        invalid_versions = (
+            {}, {"version": ""}, {"version": " "}, {"version": []},
+            {"version": 42}, {"version": True}, {"version": None},
+        )
+        for scope in ({"project_key": "other"}, {"pr": None}):
+            for version_fields in invalid_versions:
+                unbound = self.row(3, **scope)
+                del unbound["version"]
+                unbound.update(version_fields)
+                for target, repeated in ((scored, 0), (omitted, 1)):
+                    with self.subTest(scope=scope, version_fields=version_fields, repeated=repeated):
+                        export = self.payload(
+                            baseline, target, unbound, selection_notes={"repeated_heads": repeated}
+                        )
+                        evaluated = assess(
+                            self.finder, self.reg.policy, export,
+                            as_of="2026-12-26T00:00:00Z", started_at="2026-12-25T00:00:00Z",
+                        )
+                        observation = evaluated["observation"]
+                        self.assertEqual(observation["counts"]["unbound_rounds"], 1)
+                        self.assertEqual(observation["counts"]["transitions"], 1 - repeated)
+                        self.assertEqual(observation["counts"].get("not_scored", 0), repeated)
+                        self.assertEqual(observation["issues"], ["measurement_gap"])
+                        self.assertEqual(evaluated["priority"], "measurement_blocked")
+
     def test_export_repeat_count_is_checked_without_scoped_omissions(self):
         baseline, scored = self.row(), self.row(2)
         unbound_retry = self.row(3, project_key="other", comparison=None)
@@ -479,15 +508,6 @@ class Adapters(unittest.TestCase):
             ("tiny_decimal", ', "selection_notes": {"repeated_heads": 1e-400}', None, ["measurement_gap"], "measurement_blocked"),
             ("list", ', "selection_notes": {"repeated_heads": []}', None, ["measurement_gap"], "measurement_blocked"),
             ("dict", ', "selection_notes": {"repeated_heads": {}}', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_null", ', "selection_notes": null', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_str_empty", ', "selection_notes": ""', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_str", ', "selection_notes": "notes"', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_list", ', "selection_notes": []', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_true", ', "selection_notes": true', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_false", ', "selection_notes": false', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_zero", ', "selection_notes": 0', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_one", ', "selection_notes": 1', None, ["measurement_gap"], "measurement_blocked"),
-            ("notes_frac", ', "selection_notes": 0.1', None, ["measurement_gap"], "measurement_blocked"),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "finder.json"
@@ -518,6 +538,34 @@ class Adapters(unittest.TestCase):
                 obs = self.report(self.row(), self.row(2), selection_notes={"repeated_heads": bad})
                 self.assertNotIn("export_repeated_heads", obs["counts"])
                 self.assertEqual(obs["issues"], ["measurement_gap"])
+
+    def test_non_object_selection_notes_block_early_review_without_losing_measurement(self):
+        dates = {"as_of": "2026-12-26T00:00:00Z", "started_at": "2026-12-25T00:00:00Z"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "finder.json"
+            for notes in (None, "", "notes", [], True, False, 0, 1, 0.1):
+                for size, auc in ((0, None), (3, 0.5)):
+                    with self.subTest(notes=notes, size=size):
+                        export = self.payload(
+                            self.row(), self.row(2, comparison=self.comparison(size, auc)), selection_notes=notes
+                        )
+                        path.write_text(json.dumps(export), encoding="utf-8")
+                        report = read_json(path)
+                        evaluated = assess(self.finder, self.reg.policy, report, **dates)
+                        observation = evaluated["observation"]
+                        self.assertNotIn("export_repeated_heads", observation["counts"])
+                        self.assertNotIn("export_unresolved", observation["counts"])
+                        self.assertEqual(observation["counts"]["transitions"], 1)
+                        self.assertEqual(observation["counts"]["residual_anchors"], size)
+                        self.assertEqual(
+                            observation["metrics"]["residual_auc"], dict.fromkeys(ORDERS, auc) if size else None
+                        )
+                        self.assertFalse(observation["target_reached"])
+                        self.assertEqual(observation["issues"], ["measurement_gap"])
+                        self.assertEqual(evaluated["reasons"], ["measurement_blocked"])
+                        self.assertEqual(evaluated["priority"], "measurement_blocked")
+                        with self.assertRaisesRegex(ValueError, "decision deadline requires a preceding review"):
+                            assess(self.finder, self.reg.policy, report, decision_due_at=dates["as_of"], **dates)
 
     def test_only_complete_ranked_rounds_with_valid_comparisons_identify_exporter(self):
         target = self.row(2)
