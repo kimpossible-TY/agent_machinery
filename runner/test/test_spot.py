@@ -634,7 +634,9 @@ class SpotTests(IsolatedRunnerTestCase):
         marker = self.home / "poweroff.pending"
         self.enterContext(patch.object(idle, "SHUTDOWN_PENDING", marker))
         self.enterContext(patch.object(idle, "_uptime_sec", return_value=3600))
-        self.enterContext(patch.object(idle.pwd, "getpwnam", return_value=SimpleNamespace(pw_dir=str(self.home))))
+        getpwnam = self.enterContext(
+            patch.object(idle.pwd, "getpwnam", return_value=SimpleNamespace(pw_dir=str(self.home)))
+        )
         self.enterContext(patch.object(idle, "_recent_pty_activity", return_value=False))
         poweroffs = []
 
@@ -647,7 +649,7 @@ class SpotTests(IsolatedRunnerTestCase):
         with self.cloud.connect_batch(argv) as transport:
             deadline = time.monotonic() + 10
             self.assertEqual(transport.transfer(b"", deadline, count=len(guest.BATCH_READY)), guest.BATCH_READY)
-            self.assertEqual(idle.main([]), 0)
+            self.assertEqual(idle.main(["--user", "runner"]), 0)
             self.assertEqual(poweroffs, [])
             self.assertEqual(transport.finish(deadline).returncode, 0)
 
@@ -673,7 +675,7 @@ class SpotTests(IsolatedRunnerTestCase):
 
         try:
             with patch.object(idle, "_db_has_active_or_due_work", side_effect=check_database):
-                self.assertEqual(idle.main([]), 0)
+                self.assertEqual(idle.main(["--user", "runner"]), 0)
             stdout, stderr = process.communicate(timeout=10)
             self.assertEqual(stdout, b"")
             self.assertIn(b"standard Runner VM is powering off", stderr)
@@ -684,6 +686,8 @@ class SpotTests(IsolatedRunnerTestCase):
                     process.kill()
                 process.communicate()
         self.assertEqual(poweroffs, [(["/sbin/poweroff"], True)])
+        self.assertEqual(getpwnam.call_count, 2)
+        getpwnam.assert_called_with("runner")
         with patch.object(private_lock, "SHUTDOWN_PENDING", marker), patch.dict(os.environ, OMB_VM_CAPACITY="1"):
             with self.assertRaisesRegex(OSError, "powering off"):
                 with state_machine._acquire_run_slot_lock(RunnerConfig(state_dir=self.state, max_concurrent_runs=2)):

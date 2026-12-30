@@ -36,7 +36,7 @@
    [유휴 종료 스크립트](scripts/vm-idle-autostop.py)를 함께 갱신하세요. 스크립트를 루트 소유의
    경로(예: `/usr/local/sbin/omb-vm-idle-autostop`)에 설치한 뒤 기존
    `omb-idle-autostop.service`의 `ExecStart`가 그 경로를 사용하도록 수정하고 `systemctl daemon-reload`를 실행합니다.
-   기존 `--user`와 `--idle-minutes` 설정은 그대로 사용합니다.
+   `ExecStart`에 `--user`로 Runner의 Linux 계정을 지정하고 기존 `--idle-minutes` 설정을 유지합니다.
    b존 SSH 세션은 묶음 시작부터 연결 종료까지 상태 디렉터리의 공유 잠금과
    `locks/run-slot-0.lock`의 배타 잠금을 유지합니다. 원격 검사 사이에 맥에서 실행하는 검사도 포함합니다.
    유휴 종료 스크립트는 상태 디렉터리에 배타 잠금을 잡은 상태에서 종료 여부를 확인합니다.

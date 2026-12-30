@@ -39,6 +39,15 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
                     offenders.append(f"content:{path}")
         self.assertEqual(offenders, [], f"Personal identifier found: {offenders}")
 
+    def test_idle_autostop_requires_an_explicit_runner_user(self) -> None:
+        script = RUNNER_ROOT / "scripts" / "vm-idle-autostop.py"
+        result = subprocess.run(
+            [sys.executable, "-B", str(script), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("required: --user", result.stderr)
+
     def test_config_source_has_no_personal_or_users_literals(self) -> None:
         config_src = (RUNNER_ROOT / "src" / "omb_runner" / "config.py").read_text(encoding="utf-8")
         self.assertNotIn("taeyoung", config_src.lower())

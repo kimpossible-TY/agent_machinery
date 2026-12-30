@@ -126,7 +126,7 @@ def _shutdown_if_idle(state_dir, now, idle_sec, dry_run):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--user", default="taeyoung")
+    parser.add_argument("--user", required=True, help="Linux account running omb-runner")
     parser.add_argument("--idle-minutes", type=int, default=45)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
