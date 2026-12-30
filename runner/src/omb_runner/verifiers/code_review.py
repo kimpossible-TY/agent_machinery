@@ -452,11 +452,18 @@ def _run_code_review_deep(
     preflight_context = review_evidence_lines(
         _as_dict(ctx.get("verification_preflight")), effective_base_sha, run["current_sha"],
     )
-    comparison_entry = None
+    comparison_entries = []
     comparison = ctx.get("merge_comparison") if merge else None
     if comparison:
         summary_path = _artifact_path("comparison", "json")
-        summary_json = json.dumps(comparison, ensure_ascii=False, indent=2) + "\n"
+        comparison_rule = (
+            "정책 대조 실험 사용 제한: 대조 결과는 제안한 시험의 동작을 검토할 때만 사용한다. "
+            "후보 자체의 필수 시험이나 참조 PR의 병합 판정을 대신할 수 없다. "
+            "추가 근거가 필요하면 unverified_items에 남긴다."
+        )
+        summary_json = json.dumps(
+            {"usage_restrictions": comparison_rule, **comparison}, ensure_ascii=False, indent=2,
+        ) + "\n"
         _write_text_atomic(summary_path, summary_json)
         counts = ", ".join(
             f"{row['name']} {row['tests']}건 중 예상한 단언 실패 {row['expected_failures']}건"
@@ -466,13 +473,14 @@ def _run_code_review_deep(
         note = (
             f"정책 검출력에 대한 별도 대조 실험. 이 후보의 코드와 참조 커밋 {comparison['reference_sha']}을 "
             f"결합한 트리 {comparison['combined_tree']}에서 고정한 기대 결과와 일치했다. {counts}. "
-            f"검증 내역과 원본 위치는 {summary_path}에서 확인한다. "
-            "대조 결과는 제안한 시험의 동작을 검토할 때만 사용한다. 후보 자체의 필수 시험이나 참조 PR의 "
-            "병합 판정을 대신할 수 없다. 추가 근거가 필요하면 unverified_items에 남긴다."
+            f"검증 내역과 원본 위치는 {summary_path}에서 확인한다."
         )
         if topics:
             note += f" 운영자가 지정한 검토 항목은 독립적으로 확인한다. {topics}"
-        comparison_entry = (note, True, summary_path, summary_json)
+        comparison_entries = [
+            (comparison_rule, False, None, None),
+            (note, True, summary_path, summary_json),
+        ]
     preflight_context_path = _artifact_path("preflight", "txt")
     preflight_context_raw = "\n".join(preflight_context)
     preflight_context_block = None
@@ -554,9 +562,9 @@ def _run_code_review_deep(
             pf_entry = (preflight_context_block, True, preflight_context_path, preflight_context_raw)
             finder1_entries.append(pf_entry)
             finder2_entries.append(pf_entry)
-        if comparison_entry:
-            finder1_entries.append(comparison_entry)
-            finder2_entries.append(comparison_entry)
+        if comparison_entries:
+            finder1_entries.extend(comparison_entries)
+            finder2_entries.extend(comparison_entries)
         schema_entry = (
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
             False, None, None,
@@ -737,8 +745,8 @@ def _run_code_review_deep(
     synth_entries.extend((line, False, None, None) for line in synth_tail)
     if preflight_context_block:
         synth_entries.append((preflight_context_block, True, preflight_context_path, preflight_context_raw))
-    if comparison_entry:
-        synth_entries.append(comparison_entry)
+    if comparison_entries:
+        synth_entries.extend(comparison_entries)
     synth_entries.append((
         f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
         False, None, None,

@@ -856,7 +856,7 @@ def start_review_run(
         if existing["state"] == "DONE" and _is_stale_merge_run(existing["context"], completed=True):
             raise RunnerError("stale_merge_review")
         spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
-        merge_comparison.recheck(config, existing)
+        merge_comparison.recheck(config, existing, repo_root=target_repo)
         if work_item_id is not None:
             with store.transaction(conn):
                 work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
@@ -873,6 +873,9 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     run_id = run["run_id"]
     ctx = dict(run["context"])
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
+    blocked = _block_invalid_merge_comparison(conn, config, run, ctx, now)
     if blocked is not None:
         return blocked
     rdir = _run_dir(config, run_id)
@@ -1301,6 +1304,26 @@ def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict
         conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
         pause_reason=None, resume_after=None, now=now,
     )
+
+
+def _block_invalid_merge_comparison(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
+    try:
+        merge_comparison.recheck(config, run)
+    except RunnerError as exc:
+        reason = str(exc)
+        specs = ctx.get("verification_specs")
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(specs) if isinstance(specs, list) else [], reason=reason,
+        )
+        ctx["pending_approval_step"] = None
+        ctx["pending_spec_approval"] = None
+        ctx["question"] = None
+        ctx["paused_from_state"] = None
+        return store.commit_step(
+            conn, run["run_id"], next_state="BLOCKED", reason=reason,
+            context=ctx, pause_reason=None, resume_after=None, now=now,
+        )
+    return None
 
 
 def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
@@ -2519,7 +2542,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
     if blocked is not None:
         return blocked
-    merge_comparison.recheck(config, run)
+    blocked = _block_invalid_merge_comparison(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     if "verification_results" in ctx and not isinstance(ctx.get("verification_results"), dict):
         ctx["verification_results"] = {}
     if _is_stale_merge_run(ctx):
@@ -3138,7 +3163,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     advisory_unverified = {}
 
     # Supplemental controls never become official verification commands or failures.
-    merge_comparison.recheck(config, run)
+    blocked = _block_invalid_merge_comparison(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     if "merge_comparison" in ctx:
         gate_checks["merge_comparison"] = ctx["merge_comparison"]
 
@@ -3801,6 +3828,8 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
         if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
+            return build_summary(conn, run_id)
+        if _block_invalid_merge_comparison(conn, config, run, ctx, now) is not None:
             return build_summary(conn, run_id)
         if "coding_checkpoint" in ctx:
             saved = ctx["coding_checkpoint"]

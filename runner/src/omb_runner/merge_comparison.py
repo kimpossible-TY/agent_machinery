@@ -14,7 +14,7 @@ from .push_gate import RunnerError
 
 VARIABLE = "OMB_MERGE_COMPARISON"
 _LIMIT = 2 * 1024 * 1024
-_RAN = re.compile(r"^(Ran \d+ tests? in )\d+(?:\.\d+)?s$", re.M)
+_RAN = re.compile(r"^(Ran \d+ tests? in )\d+(?:\.\d+)?s(?=\r?$)", re.M)
 
 
 def _require(condition):
@@ -49,6 +49,16 @@ def _git(repo, *args, **extra):
                           capture_output=True, env=env, timeout=30, check=True).stdout
 
 
+def _regular_blob(repo, rev, rel):
+    entry = _git(repo, "ls-tree", "-z", rev, "--", rel)
+    _require(entry.endswith(b"\0") and entry.count(b"\0") == 1)
+    meta, sep, path = entry[:-1].partition(b"\t")
+    _require(sep and path.decode() == rel)
+    mode, kind, oid = meta.decode().split()
+    _require(mode in ("100644", "100755") and kind == "blob" and re.fullmatch("[0-9a-f]{40}", oid))
+    return _git(repo, "cat-file", "blob", oid)
+
+
 def _combined(repo, scratch, head, reference):
     # Keep the merge and all new objects in a scratch repository with no checkout or hooks.
     objects = repo_profile.resolve_git_common_dir(repo) / "objects"
@@ -57,7 +67,8 @@ def _combined(repo, scratch, head, reference):
     args = dict(GIT_ALTERNATE_OBJECT_DIRECTORIES=str(objects))
     tree = _git(scratch, "merge-tree", "--write-tree", head, reference, **args).strip().decode()
     _require(re.fullmatch("[0-9a-f]{40}", tree))
-    paths = _git(scratch, "diff", "--no-renames", "--name-only", "-z", head, tree, "--", **args)
+    paths = _git(scratch, "diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z",
+                 head, tree, "--", **args)
     _require(paths)
     return tree, paths.decode().rstrip("\0").split("\0")
 
@@ -105,12 +116,13 @@ def _load(config, repo, identity, plan, root, pin):
     script = contract["script"]
     image = contract["image"]
     _require(re.fullmatch("[0-9a-f]{40}", reference) and re.fullmatch(r"[\w./-]+@sha256:[0-9a-f]{64}", image)
-             and re.fullmatch(r"[\w./-]+", script) and not script.startswith("/") and ".." not in script.split("/"))
+             and re.fullmatch(r"[\w./-]+", script)
+             and not any(part in ("", ".", "..") for part in script.split("/")))
     topics = contract.get("review_topics", [])
     _require(isinstance(topics, list) and len(topics) <= 4
              and all(re.fullmatch(r"[\w ./·()-]{1,96}", item) for item in topics))
-    script_hash = _digest(_git(repo, "cat-file", "blob", head + ":" + script))
-    profile = _git(repo, "cat-file", "blob", head + ":.omb-runner.json")
+    script_hash = _digest(_regular_blob(repo, head, script))
+    profile = _regular_blob(repo, head, ".omb-runner.json")
     _require(script_hash == contract["script_sha256"] and _digest(profile) == packet["profile_sha256"])
     with tempfile.TemporaryDirectory() as scratch:
         combined, paths = _combined(repo, scratch, head, reference)
@@ -151,7 +163,7 @@ def load(config, repo, identity, plan):
         raise RunnerError("invalid_merge_comparison") from exc
 
 
-def recheck(config, run):
+def recheck(config, run, repo_root=None):
     ctx = run["context"]
     if not isinstance(ctx, dict):
         return
@@ -162,12 +174,27 @@ def recheck(config, run):
             raise RunnerError("stale_merge_comparison")
         return
     if "comparison_sha256" in identity or "merge_comparison" in ctx:
-        summary = load(config, run["repo_root"], identity, ctx.get("verification_plan"))
+        repo = run["repo_root"] if repo_root is None else repo_root
+        summary = load(config, repo, identity, ctx.get("verification_plan"))
         gate = ctx.get("gate_summary")
+        state = run.get("state")
         if gate is not None and (not isinstance(gate, dict) or not isinstance(gate.get("checks"), dict)):
             raise RunnerError("stale_merge_comparison")
+        init_gui_block = (
+            state == "BLOCKED"
+            and isinstance(gate, dict)
+            and gate.get("passed") is False
+            and set(gate["checks"]) == {"merge_gui"}
+            and isinstance(gate.get("failures"), list)
+            and bool(gate["failures"])
+            and all(isinstance(f, dict) and f.get("gate") == "merge_gui" for f in gate["failures"])
+        )
+        allowed_shas = {summary["candidate_sha"]} if summary else set()
+        if summary and (state == "INIT" or (state == "BLOCKED" and (gate is None or init_gui_block))):
+            allowed_shas.add(summary["base_sha"])
+        gate_ok = gate is None or init_gui_block or (summary and gate["checks"].get("merge_comparison") == summary)
         if (not summary or summary != ctx.get("merge_comparison")
-                or run["base_sha"] != summary["base_sha"] or run["current_sha"] != summary["candidate_sha"]
-                or (gate is not None and gate["checks"].get("merge_comparison") != summary)
+                or run["base_sha"] != summary["base_sha"] or run["current_sha"] not in allowed_shas
+                or not gate_ok
                 or integrations.canonical_digest(summary) != identity.get("comparison_sha256")):
             raise RunnerError("stale_merge_comparison")

@@ -12,9 +12,9 @@
 
 ## 계약과 결과
 
-1. 실행 전에 `contract`를 확정합니다. `version`은 정수 1입니다. `base_sha`, `reference_sha`, `script`(검수 대상 브랜치의 저장소 상대 경로), `script_sha256`, 해시로 고정한 `image`, 순서가 있는 `controls`를 포함합니다. 추가로 `review_topics`에 독립 확인이 필요한 주제를 최대 4개 지정할 수 있습니다. 각 주제는 96자 이내의 문자·숫자·밑줄·공백과 `./·()-`만 허용합니다.
+1. 실행 전에 `contract`를 확정합니다. `version`은 정수 1입니다. `base_sha`, `reference_sha`, `script`(정규화된 저장소 상대 일반 파일 경로; `.`·`..`·`//`·심볼릭 링크 불가), `script_sha256`, 해시로 고정한 `image`, 순서가 있는 `controls`를 포함합니다. `.omb-runner.json`도 일반 파일이어야 합니다. 추가로 `review_topics`에 독립 확인이 필요한 주제를 최대 4개 지정할 수 있습니다. 각 주제는 96자 이내의 문자·숫자·밑줄·공백과 `./·()-`만 허용합니다.
 2. `controls`에는 서로 다른 명령 2~8개의 기대값을 작성합니다. 각 항목은 `name`, `command_sha256`, `tests`, `failures`, `transcript_sha256`입니다. 이름은 영문 소문자로 시작하며 소문자·숫자·밑줄·붙임표로 최대 40자입니다. 명령은 제안한 병합 계획에서 참조 변경 경로에 실제로 선택되는 원문을 사용합니다. 정상적으로 전부 통과하는 대조와 지정한 단언만 실패하는 대조가 모두 필요합니다.
-3. 신뢰하는 기준 로그를 UTF-8로 읽어 `Ran N tests in 0.123s` 형식의 시간만 `0s`로 바꾸고 Python traceback의 파일 위치에 나타나는 `/tmp/tmp` 뒤의 무작위 소문자·숫자·밑줄 8자만 `*`로 바꿉니다. 이 텍스트의 SHA-256이 `transcript_sha256`입니다. 시험별 이름과 단언 내용은 보존합니다. 계약 자체의 해시는 `integrations.canonical_digest(contract)`로 계산합니다.
+3. 신뢰하는 기준 로그를 UTF-8로 읽어 `Ran N tests in 0.123s` 형식(LF·CRLF 줄 끝 모두 허용, 줄 끝 유지)의 시간만 `0s`로 바꾸고 Python traceback의 파일 위치에 나타나는 `/tmp/tmp` 뒤의 무작위 소문자·숫자·밑줄 8자만 `*`로 바꿉니다. 이 텍스트의 SHA-256이 `transcript_sha256`입니다. 시험별 이름과 단언 내용은 보존합니다. 계약 자체의 해시는 `integrations.canonical_digest(contract)`로 계산합니다.
 4. 검수 브랜치와 참조 커밋을 이 순서로 합친 트리에서 시험을 실행합니다. 각 결과는 `command_sha256`, `exit_code`, `timed_out`, `log`(원본 UTF-8), `log_sha256`(원본 바이트)을 기록합니다. Runner는 원본 해시와 기준 로그를 대조하고 `omb-common test-log`로 시험 수와 종료 상태를 검사합니다. 오류·누락·시간 초과·건너뜀·예상 밖 실패는 수용하지 않습니다.
 5. 최종 JSON에는 `contract`, `head_sha`, `combined_tree`, `profile_sha256`(검수 브랜치의 `.omb-runner.json` 원본), 계약 순서의 `results`를 담습니다. 후보 체크아웃 밖의 전용 디렉터리(0700)에 `<head_sha>.json` 일반 파일(0600, 최대 2 MiB)로 저장합니다. 수신부는 임시 Git 저장소에서 결합 트리를 다시 계산합니다.
 
@@ -31,7 +31,7 @@
 }
 ```
 
-지정하지 않은 체크아웃은 기존 절차로 검수합니다. 선택한 체크아웃에서 입력을 검증할 수 없으면 `invalid_merge_comparison`으로 중단합니다. 미리보기의 `merge_candidate.comparison_sha256`은 실제 후보·기준·브랜치·정책·계획과 실험 결과를 함께 식별하며 검수 캐시도 분리합니다. 종료된 실행의 재개와 결과 재사용 시에도 자료를 대조합니다. 동일 실행에서 자료가 달라지면 `stale_merge_comparison` 또는 `invalid_merge_comparison`이 발생합니다. 새 자료는 다시 미리보기부터 검수합니다.
+지정하지 않은 체크아웃은 기존 절차로 검수합니다. 선택한 체크아웃에서 입력을 검증할 수 없으면 `invalid_merge_comparison`으로 중단합니다. 미리보기의 `merge_candidate.comparison_sha256`은 실제 후보·기준·브랜치·정책·계획과 실험 결과를 함께 식별하며 검수 캐시도 분리합니다. 연결된 워크트리에서 캐시를 조회할 때도 현재 호출 워크트리의 선택을 기준으로 재검증합니다. 종료된 실행의 재개와 결과 재사용 시에도 자료를 대조하며, 초기 단계 차단 기록(`INIT` 기준 SHA, `merge_gui_required` 요약)은 원래 차단 사유를 보존합니다. 실행 중이나 만료된 `PAUSED_QUOTA` 재개 시점에 자료가 사라지거나 바뀌거나 선택이 빠지면 `BLOCKED`(`stale_merge_comparison` 또는 `invalid_merge_comparison`)로 전이하며 같은 `resume --due` 배치의 다른 실행을 막지 않습니다. 검수자 프롬프트가 축소돼도 사용 제한 문장은 고정 지시와 요약 참조 파일에 함께 보존됩니다. 새 자료는 다시 미리보기부터 검수합니다.
 
 반환된 `gate_summary.checks.merge_comparison`은 검수용 요약입니다. `gate_summary.checks.verification`에 기존 정책이 요구한 시험만 들어 있는지 함께 확인합니다. 대조 자료를 고정한 실행은 판정과 감사가 끝날 때까지 원본을 보존합니다.
 
