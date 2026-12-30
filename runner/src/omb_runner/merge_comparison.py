@@ -1,4 +1,5 @@
 """Read an operator-pinned control experiment. Never run proposed commands or grant a verdict."""
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -15,6 +16,36 @@ from .push_gate import RunnerError
 VARIABLE = "OMB_MERGE_COMPARISON"
 _LIMIT = 2 * 1024 * 1024
 _RAN = re.compile(r"^(Ran \d+ tests? in )\d+(?:\.\d+)?s(?=\r?$)", re.M)
+_PURPOSES = frozenset({"unittest", "script", "git-stdin"})
+_NAME_PURPOSES = {
+    "experiments": "unittest",
+    "assessment": "git-stdin",
+}
+_DOCKER_BOOL_FLAGS = frozenset({"--rm", "--init", "-i", "--interactive", "--read-only"})
+_DOCKER_VALUE_OPTIONS = frozenset({
+    "--pull",
+    "--network",
+    "--cap-drop",
+    "--security-opt",
+    "--tmpfs",
+    "--mount",
+    "-w",
+    "--workdir",
+    "-e",
+    "--env",
+    "--label",
+    "-l",
+})
+_PYTHON_BOOL_FLAGS = frozenset({"-B", "-E", "-I", "-O", "-OO", "-S", "-s", "-u", "-v", "-q", "-P"})
+_VAR_START = re.compile(r"[A-Za-z_]")
+_VAR_CHAR = re.compile(r"[A-Za-z0-9_]")
+_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class _Token:
+    value: str
+    expansions: tuple[str, ...] = ()
 
 
 def _require(condition):
@@ -77,7 +108,7 @@ def _combined(repo, scratch, head, reference):
     return tree, paths.decode().rstrip("\0").split("\0")
 
 
-def _parse_command(command):
+def _parse_command_info(command):
     """Statically tokenize the small shell command forms used by pinned controls.
 
     No expansion, substitution or execution is performed. Unsupported syntax is
@@ -85,18 +116,49 @@ def _parse_command(command):
     """
     if not isinstance(command, str) or not command.strip():
         raise ValueError("invalid command")
-    if any(ch in command for ch in ("\0", "\n", "\r", "`", "$(")):
+    if any(tok in command for tok in ("\0", "\n", "\r", "`", "$(")):
         raise ValueError("invalid command")
     tokens = []
     word = []
+    expansions = []
     have_word = False
+    has_comment = False
 
     def flush():
         nonlocal have_word
         if have_word:
-            tokens.append("".join(word))
+            tokens.append(_Token("".join(word), tuple(expansions)))
             word.clear()
+            expansions.clear()
             have_word = False
+
+    def consume_dollar(index):
+        nonlocal have_word
+        if index + 1 >= len(command):
+            raise ValueError("invalid command")
+        nxt = command[index + 1]
+        if nxt == "{":
+            end = command.find("}", index + 2)
+            if end == -1:
+                raise ValueError("invalid command")
+            name = command[index + 2:end]
+            if not _VAR_NAME.fullmatch(name):
+                raise ValueError("invalid command")
+            expr = "${" + name + "}"
+            word.append(expr)
+            expansions.append(expr)
+            have_word = True
+            return end + 1
+        if _VAR_START.match(nxt):
+            end = index + 2
+            while end < len(command) and _VAR_CHAR.match(command[end]):
+                end += 1
+            expr = command[index:end]
+            word.append(expr)
+            expansions.append(expr)
+            have_word = True
+            return end
+        raise ValueError("invalid command")
 
     i, n = 0, len(command)
     while i < n:
@@ -126,6 +188,8 @@ def _parse_command(command):
                         word.append("\\")
                         word.append(escaped)
                     i += 2
+                elif command[i] == "$":
+                    i = consume_dollar(i)
                 else:
                     word.append(command[i])
                     i += 1
@@ -139,6 +203,8 @@ def _parse_command(command):
             word.append(command[i + 1])
             have_word = True
             i += 2
+        elif ch == "$":
+            i = consume_dollar(i)
         elif ch == "|":
             flush()
             i += 1
@@ -160,6 +226,7 @@ def _parse_command(command):
             tokens.append(";")
             i += 1
         elif ch == "#" and not have_word:
+            has_comment = True
             break
         elif ch in "()<>":
             raise ValueError("invalid command")
@@ -171,78 +238,174 @@ def _parse_command(command):
     if not tokens:
         raise ValueError("invalid command")
     segments = []
+    operators = []
     current = []
-    pipe_from_prev = False
     for token in tokens:
-        if token in ("|", "&&", "||", ";"):
+        if isinstance(token, str):
             if not current:
                 raise ValueError("invalid command")
-            segments.append((current, pipe_from_prev))
+            segments.append(current)
+            operators.append(token)
             current = []
-            pipe_from_prev = token == "|"
         else:
             current.append(token)
     if not current:
         raise ValueError("invalid command")
-    segments.append((current, pipe_from_prev))
-    return segments
+    segments.append(current)
+    return segments, operators, has_comment
 
 
-def _docker_run_args(words, image):
-    if len(words) < 3 or words[0] != "docker" or words[1] != "run":
+def _parse_command(command):
+    segments, operators, _has_comment = _parse_command_info(command)
+    result = []
+    for idx, seg in enumerate(segments):
+        pipe_from_prev = idx > 0 and operators[idx - 1] == "|"
+        result.append(([tok.value for tok in seg], pipe_from_prev))
+    return result
+
+
+def _valid_mount_value(value, expansions):
+    if not value:
+        return False
+    if not expansions:
+        return "$PWD" not in value
+    return expansions == ("$PWD",) and "src=$PWD" in value.split(",")
+
+
+def _docker_run_args(tokens, image):
+    if (len(tokens) < 3 or tokens[0].value != "docker" or tokens[1].value != "run"
+            or tokens[0].expansions or tokens[1].expansions):
         return None
-    for index in range(2, len(words)):
-        if words[index] == image:
-            return words[index + 1:]
+    i = 2
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.value in _DOCKER_BOOL_FLAGS:
+            if tok.expansions:
+                return None
+            i += 1
+            continue
+        if tok.value in _DOCKER_VALUE_OPTIONS:
+            if tok.expansions or i + 1 >= len(tokens):
+                return None
+            val_tok = tokens[i + 1]
+            if not val_tok.value:
+                return None
+            if tok.value == "--mount":
+                if not _valid_mount_value(val_tok.value, val_tok.expansions):
+                    return None
+            elif val_tok.expansions:
+                return None
+            i += 2
+            continue
+        if tok.value.startswith("--") and "=" in tok.value:
+            opt, val = tok.value.split("=", 1)
+            if opt not in _DOCKER_VALUE_OPTIONS or not val:
+                return None
+            if opt == "--mount":
+                if not _valid_mount_value(val, tok.expansions):
+                    return None
+            elif tok.expansions:
+                return None
+            i += 1
+            continue
+        if tok.value.startswith("-"):
+            return None
+        if tok.expansions or tok.value != image:
+            return None
+        return tokens[i + 1:]
     return None
 
 
-def _git_blob_script(words, script):
-    if not words or words[0] != "git":
+def _git_blob_script(tokens, script):
+    if (len(tokens) != 5
+            or any(tok.expansions for tok in tokens[:4])
+            or [tok.value for tok in tokens] != [
+                "git", "--no-replace-objects", "cat-file", "blob", "${OMB_DIFF_BASE}:" + script,
+            ]):
         return False
-    try:
-        index = words.index("cat-file")
-    except ValueError:
-        return False
-    if (words[1:index] != ["--no-replace-objects"]):
-        return False
-    return words[index + 1:] == ["blob", "${OMB_DIFF_BASE}:" + script]
+    return tokens[4].expansions == ("${OMB_DIFF_BASE}",)
+
+
+def _classify_python_target(args, script, has_git_stdin):
+    if any(tok.expansions for tok in args):
+        return None
+    rest = [tok.value for tok in args[1:]]
+    idx = 0
+    while idx < len(rest) and rest[idx] in _PYTHON_BOOL_FLAGS:
+        idx += 1
+    if idx >= len(rest):
+        return None
+    target = rest[idx]
+    if target == "-m":
+        if has_git_stdin or idx + 1 >= len(rest):
+            return None
+        return "unittest" if rest[idx + 1] == "unittest" else None
+    if target == "-":
+        return "git-stdin" if has_git_stdin else None
+    if target.startswith("-") or has_git_stdin:
+        return None
+    return "script" if target in (script, "./" + script) else None
+
+
+def _classify_command_purpose(command, image, script):
+    segments, operators, has_comment = _parse_command_info(command)
+    if has_comment:
+        return None
+    if len(segments) == 1:
+        docker_tokens = segments[0]
+        has_git_stdin = False
+    elif len(segments) == 2 and operators == ["|"]:
+        if not _git_blob_script(segments[0], script):
+            return None
+        docker_tokens = segments[1]
+        has_git_stdin = True
+    else:
+        return None
+    args = _docker_run_args(docker_tokens, image)
+    if not args or any(tok.expansions for tok in args):
+        return None
+    interpreter = args[0].value.rsplit("/", 1)[-1]
+    if interpreter in ("python", "python3"):
+        return _classify_python_target(args, script, has_git_stdin)
+    if has_git_stdin:
+        return None
+    values = [tok.value for tok in args]
+    if values == ["unit"]:
+        return "unittest"
+    if values[0] in (script, "./" + script):
+        return "script"
+    return None
 
 
 def _command_uses_image(command, image):
-    for words, _ in _parse_command(command):
-        if _docker_run_args(words, image) is not None:
-            return True
+    segments, operators, has_comment = _parse_command_info(command)
+    if has_comment:
+        return False
+    if len(segments) == 1:
+        return _docker_run_args(segments[0], image) is not None
+    if len(segments) == 2 and operators == ["|"]:
+        return _docker_run_args(segments[1], image) is not None
     return False
 
 
 def _command_runs_script(command, image, script):
-    segments = _parse_command(command)
-    allowed = {script, "./" + script}
-    for index, (words, pipe_from_prev) in enumerate(segments):
-        args = _docker_run_args(words, image)
-        if args is None:
-            continue
-        if args and args[0] in allowed:
-            return True
-        interpreter = args[0].rsplit("/", 1)[-1] if args else ""
-        if interpreter in ("python", "python3"):
-            rest = args[1:]
-            if "-c" in rest:
-                rest = rest[:rest.index("-c")]
-            if any(token in allowed for token in rest):
-                return True
-            if (pipe_from_prev and "-" in rest and index > 0
-                    and _git_blob_script(segments[index - 1][0], script)):
-                return True
-    return False
+    return _classify_command_purpose(command, image, script) in ("script", "git-stdin")
 
 
-def _control(config, tmp, commands, image, expected, row):
+def _control(config, tmp, commands, image, script, version, expected, row):
     label = expected["name"]
-    _require(re.fullmatch("[a-z][a-z0-9_-]{0,39}", label))
+    _require(isinstance(label, str) and re.fullmatch("[a-z][a-z0-9_-]{0,39}", label))
     command = expected["command_sha256"]
-    _require(command == row["command_sha256"] and _command_uses_image(commands[command], image))
+    _require(isinstance(command, str) and command == row["command_sha256"] and command in commands)
+    purpose = _classify_command_purpose(commands[command], image, script)
+    _require(purpose in _PURPOSES)
+    if version == 2:
+        _require("purpose" in expected)
+    if "purpose" in expected:
+        declared = expected["purpose"]
+        _require(isinstance(declared, str) and declared in _PURPOSES and declared == purpose)
+    if label in _NAME_PURPOSES:
+        _require(purpose == _NAME_PURPOSES[label])
     log = row["log"]
     digest = _digest(log.encode())
     _require(row["log_sha256"] == digest and row["timed_out"] is False)
@@ -263,7 +426,7 @@ def _control(config, tmp, commands, image, expected, row):
                  and len(re.findall("^FAIL: ", log, re.M)) == failures)
     else:
         _require(rc == 0 and doc["status"] == "ok" and result["test_status"] == "passed" and not result["counts"])
-    return dict(name=label, command_sha256=command, tests=tests, expected_failures=failures,
+    return dict(name=label, purpose=purpose, command_sha256=command, tests=tests, expected_failures=failures,
                 exit_code=code, log_sha256=digest, transcript_sha256=expected["transcript_sha256"])
 
 
@@ -275,8 +438,9 @@ def _load(config, repo, identity, plan, root, pin):
     _require(tree == head_tree)
     packet, digest, path = _read(Path(root), repo, head)
     contract = packet["contract"]
-    _require(integrations.canonical_digest(contract) == pin and type(contract["version"]) is int
-             and contract["version"] == 1 and contract["base_sha"] == base and packet["head_sha"] == head)
+    version = contract["version"]
+    _require(integrations.canonical_digest(contract) == pin and type(version) is int
+             and version in (1, 2) and contract["base_sha"] == base and packet["head_sha"] == head)
     reference = contract["reference_sha"]
     script = contract["script"]
     image = contract["image"]
@@ -297,9 +461,10 @@ def _load(config, repo, identity, plan, root, pin):
         commands = {_digest(c.encode()): c for c in proposed["test_commands"]}
         expected, rows = contract["controls"], packet["results"]
         _require(isinstance(expected, list) and isinstance(rows, list) and 2 <= len(rows) == len(expected) <= 8)
-        controls = [_control(config, Path(scratch)/"control.log", commands, image, spec, row)
+        controls = [_control(config, Path(scratch)/"control.log", commands, image, script, version, spec, row)
                     for spec, row in zip(expected, rows)]
-    _require(any(_command_runs_script(commands[s["command_sha256"]], image, script) for s in controls)
+    _require(any(s["purpose"] == "unittest" and s["exit_code"] == 0 for s in controls)
+             and any(s["purpose"] in ("script", "git-stdin") for s in controls)
              and {s["exit_code"] for s in controls} == {0, 1}
              and len({s["name"] for s in controls}) == len({s["command_sha256"] for s in controls}) == len(controls))
     return dict(base_sha=base, head_sha=head, candidate_sha=candidate, candidate_tree=tree,

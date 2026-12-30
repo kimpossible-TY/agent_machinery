@@ -89,6 +89,7 @@ class Comparison(IsolatedRunnerTestCase):
         self.assertEqual(summary["candidate_sha"], self.sha)
         self.assertEqual(summary["head_sha"], self.head)
         self.assertEqual([c["exit_code"] for c in summary["controls"]], [0,1])
+        self.assertEqual([c["purpose"] for c in summary["controls"]], ["unittest", "script"])
         self.assertNotIn("AssertionError", json.dumps(summary))
         self.assertEqual(self.hub.git("status","--porcelain"), "")
         self.assertEqual(self.hub.runner("resume", "--run-id", result["run_id"])[1]["state"],"DONE")
@@ -926,3 +927,272 @@ class Comparison(IsolatedRunnerTestCase):
         self.assertFalse(merge_comparison._command_uses_image(f'docker run {image}-other unit', image))
         with self.assertRaises(ValueError):
             merge_comparison._command_uses_image(f'docker run {image} $(echo x) unit', image)
+
+    def _build_preview_case(
+        self,
+        tag,
+        commands,
+        *,
+        script="runner/check.py",
+        names=("positive", "negative"),
+        version=1,
+        purposes=None,
+        logs=(PASS, FAIL),
+        image=IMAGE,
+        reference=None,
+    ):
+        h = self.hub
+        if reference is None:
+            reference = self.packet["contract"]["reference_sha"]
+        h.git("switch", "-q", "-c", f"cmp-{tag}", h.base_sha)
+        h.commit(script, "raise ValueError('not for direct execution')")
+        profile = h.profile()
+        profile["verification_policy"]["stages"]["merge"]["test_commands"] = list(commands)
+        head = h.commit(".omb-runner.json", json.dumps(profile))
+        combined = h.git("merge-tree", "--write-tree", head, reference)
+        h.git("switch", "-q", "-c", f"cmp-main-{tag}", h.base_sha)
+        h.git("merge", "-q", "--no-ff", "--no-edit", head)
+        sha = h.git("rev-parse", "HEAD")
+        contract = dict(
+            version=version,
+            base_sha=h.base_sha,
+            reference_sha=reference,
+            image=image,
+            script=script,
+            script_sha256=digest((h.repo / script).read_text()),
+            controls=[],
+            review_topics=["stale logs"],
+        )
+        results = []
+        for idx, (command, log) in enumerate(zip(commands, logs)):
+            exit_code = 1 if "FAILED (failures=" in log else 0
+            failures = 1 if exit_code else 0
+            pinned = log.replace("0.4s", "0s").replace("0.2s", "0s")
+            spec = dict(
+                name=names[idx],
+                tests=1,
+                failures=failures,
+                command_sha256=digest(command),
+                transcript_sha256=digest(pinned),
+            )
+            if purposes is not None and purposes[idx] is not None:
+                spec["purpose"] = purposes[idx]
+            contract["controls"].append(spec)
+            results.append(dict(
+                log=log,
+                log_sha256=digest(log),
+                exit_code=exit_code,
+                command_sha256=digest(command),
+                timed_out=False,
+            ))
+        packet = dict(
+            contract=contract,
+            head_sha=head,
+            combined_tree=combined,
+            profile_sha256=digest(json.dumps(profile)),
+            results=results,
+        )
+        path = self.path.parent / (head + ".json")
+        path.write_text(json.dumps(packet))
+        path.chmod(0o600)
+        selection = {
+            str(h.repo.resolve()): dict(
+                directory=str(self.path.parent),
+                contract_sha256=integrations.canonical_digest(contract),
+            )
+        }
+        return sha, selection
+
+    def test_command_purpose_and_script_matching_api(self):
+        image56 = "python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149"
+        cmd56_experiments = (
+            "docker run --rm --init --pull never --network none --read-only --cap-drop ALL "
+            "--security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m "
+            '--mount "type=bind,src=$PWD,dst=/candidate,readonly" -w /candidate/runner -e HOME=/tmp '
+            "--label omb-runner.unittest=experiments -e PYTHONPATH=src:test -e PYTHONDONTWRITEBYTECODE=1 "
+            f"{image56} python3 -B -m unittest discover -s test -p 'test_experiment*.py' -v"
+        )
+        cmd56_assessment = (
+            'git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/scripts/assessment_unittest.py" | '
+            "docker run --rm --init --pull never --network none --read-only --cap-drop ALL "
+            "--security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m "
+            '--mount "type=bind,src=$PWD,dst=/candidate,readonly" -w /candidate/runner -e HOME=/tmp -i '
+            "--label omb-runner.unittest=assessment "
+            f"{image56} python3 -I -B -"
+        )
+        self.assertTrue(merge_comparison._command_uses_image(cmd56_experiments, image56))
+        self.assertFalse(merge_comparison._command_runs_script(cmd56_experiments, image56, "runner/scripts/assessment_unittest.py"))
+        self.assertEqual(
+            merge_comparison._classify_command_purpose(cmd56_experiments, image56, "runner/scripts/assessment_unittest.py"),
+            "unittest",
+        )
+        self.assertTrue(merge_comparison._command_uses_image(cmd56_assessment, image56))
+        self.assertTrue(merge_comparison._command_runs_script(cmd56_assessment, image56, "runner/scripts/assessment_unittest.py"))
+        self.assertEqual(
+            merge_comparison._classify_command_purpose(cmd56_assessment, image56, "runner/scripts/assessment_unittest.py"),
+            "git-stdin",
+        )
+
+        script = "runner/check.py"
+        for expected_purpose, cmd in (
+            ("script", f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py'),
+            ("script", f'docker run --rm "{IMAGE}" python3 -I -B ./runner/check.py'),
+            ("git-stdin", f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -'),
+        ):
+            with self.subTest(valid=cmd):
+                self.assertTrue(merge_comparison._command_runs_script(cmd, IMAGE, script))
+                self.assertEqual(merge_comparison._classify_command_purpose(cmd, IMAGE, script), expected_purpose)
+
+        for bad in (
+            f'docker run --rm "{IMAGE}" python3 -I -B -m py_compile runner/check.py',
+            f'docker run --rm "{IMAGE}" python3 -I -B runner/summary.py runner/check.py',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 runner/summary.py -',
+            f'docker run --rm "{IMAGE}" python3 runner/check.py.bak',
+            f'docker run --rm --entrypoint echo "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm --entrypoint=echo "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm --privileged "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm -v /tmp:/tmp "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm -u 0 "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm -- "{IMAGE}" python3 -I -B runner/check.py',
+            f'env docker run --rm "{IMAGE}" python3 -I -B runner/check.py',
+            f'sh -c "docker run --rm {IMAGE} python3 -I -B runner/check.py"',
+            f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py && echo ok',
+            f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py || true',
+            f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py; echo ok',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B - | cat',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B runner/check.py',
+            f'git --no-replace-objects cat-file blob "HEAD:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
+            f"git --no-replace-objects cat-file blob '${{OMB_DIFF_BASE}}:{script}' | docker run --rm \"{IMAGE}\" python3 -I -B -",
+            f'git --no-replace-objects cat-file blob "\\${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
+            f'git --no-replace-objects cat-file -p "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 -I -B -',
+            f'cat runner/check.py | docker run --rm "{IMAGE}" python3 -I -B -',
+            f'docker run --rm --label {IMAGE} otherimage python3 -I -B runner/check.py',
+            f'docker run --rm -e IMG={IMAGE} otherimage python3 -I -B runner/check.py',
+            f'docker run --rm --label {IMAGE} python3 -I -B runner/check.py',
+            f'docker run --rm "{IMAGE}" python3 -I -B -',
+            f'docker run --rm "{IMAGE}" python3 -I -B other.py runner/check.py',
+            f'docker run --rm "{IMAGE}" python3 -I -B -- runner/check.py',
+            f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py # comment',
+            f'docker run --rm "{IMAGE}" unit extra',
+            f'docker run --rm --mount "type=bind,src=$OTHER,dst=/candidate,readonly" "{IMAGE}" python3 -I -B runner/check.py',
+            f"docker run --rm --mount 'type=bind,src=$PWD,dst=/candidate,readonly' \"{IMAGE}\" python3 -I -B runner/check.py",
+            f'docker run --rm -e A="${{HOME}}" "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm -e A=$HOME "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm "{IMAGE}" python3 -B -m unittest discover -s test',
+        ):
+            with self.subTest(not_script=bad):
+                self.assertFalse(merge_comparison._command_runs_script(bad, IMAGE, script))
+
+        for bad_purpose in (
+            f'docker run --rm "{IMAGE}" python3 -I -B -m py_compile runner/check.py',
+            f'docker run --rm "{IMAGE}" python3 -I -B runner/summary.py runner/check.py',
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script}" | docker run --rm "{IMAGE}" python3 runner/summary.py -',
+            f'docker run --rm "{IMAGE}" python3 runner/check.py.bak',
+            f'docker run --rm --entrypoint echo "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm --label {IMAGE} otherimage python3 -I -B runner/check.py',
+            f'docker run --rm "{IMAGE}" python3 -I -B other.py runner/check.py',
+            f'docker run --rm "{IMAGE}" unit extra',
+        ):
+            with self.subTest(no_purpose=bad_purpose):
+                self.assertIsNone(merge_comparison._classify_command_purpose(bad_purpose, IMAGE, script))
+
+        for parse_err in (
+            f'docker run --rm -e A="$(id)" "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm -e A=`id` "{IMAGE}" python3 -I -B runner/check.py',
+            f"docker run --rm -e A=$'x' \"{IMAGE}\" python3 -I -B runner/check.py",
+            f'docker run --rm -e A=$"x" "{IMAGE}" python3 -I -B runner/check.py',
+            f'docker run --rm -e A="${{OMB_DIFF_BASE:-HEAD}}" "{IMAGE}" python3 -I -B runner/check.py',
+        ):
+            with self.subTest(parse_error=parse_err):
+                with self.assertRaises(ValueError):
+                    merge_comparison._command_runs_script(parse_err, IMAGE, script)
+
+    def test_preview_rejects_misclassified_and_ambiguous_controls(self):
+        image56 = "python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149"
+        script56 = "runner/scripts/assessment_unittest.py"
+        cmd56_experiments = (
+            "docker run --rm --init --pull never --network none --read-only --cap-drop ALL "
+            "--security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m "
+            '--mount "type=bind,src=$PWD,dst=/candidate,readonly" -w /candidate/runner -e HOME=/tmp '
+            "--label omb-runner.unittest=experiments -e PYTHONPATH=src:test -e PYTHONDONTWRITEBYTECODE=1 "
+            f"{image56} python3 -B -m unittest discover -s test -p 'test_experiment*.py' -v"
+        )
+        cmd56_assessment = (
+            f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:{script56}" | '
+            "docker run --rm --init --pull never --network none --read-only --cap-drop ALL "
+            "--security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m "
+            '--mount "type=bind,src=$PWD,dst=/candidate,readonly" -w /candidate/runner -e HOME=/tmp -i '
+            "--label omb-runner.unittest=assessment "
+            f"{image56} python3 -I -B -"
+        )
+        unit_ok = f'docker run --rm "{IMAGE}" python3 -B -m unittest discover -s test'
+        script_ok = f'docker run --rm "{IMAGE}" python3 -I -B runner/check.py'
+        stdin_ok = f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 -I -B -'
+
+        invalid_cases = [
+            ("compile-only", [unit_ok, f'docker run --rm "{IMAGE}" python3 -I -B -m py_compile runner/check.py'], {}),
+            ("ordinary-argument", [unit_ok, f'docker run --rm "{IMAGE}" python3 -I -B runner/summary.py runner/check.py'], {}),
+            ("stdin-as-data", [unit_ok, f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 runner/summary.py -'], {}),
+            ("bak-suffix", [unit_ok, f'docker run --rm "{IMAGE}" python3 runner/check.py.bak'], {}),
+            ("entrypoint-space", [unit_ok, f'docker run --rm --entrypoint echo "{IMAGE}" python3 -I -B runner/check.py'], {}),
+            ("entrypoint-eq", [unit_ok, f'docker run --rm --entrypoint=echo "{IMAGE}" python3 -I -B runner/check.py'], {}),
+            ("first-invalid-second-valid", [f'docker run --rm "{IMAGE}" python3 -I -B other.py runner/check.py', script_ok], {}),
+            ("image-only-in-option", [unit_ok, f'docker run --rm --label {IMAGE} otherimage python3 -I -B runner/check.py'], {}),
+            ("v2-missing-purpose", [unit_ok, script_ok], {"version": 2, "purposes": ("unittest", None)}),
+            ("v2-changed-purpose", [unit_ok, script_ok], {"version": 2, "purposes": ("unittest", "unittest")}),
+            ("v1-mismatched-purpose", [unit_ok, script_ok], {"version": 1, "purposes": ("script", "script")}),
+            ("swapped-roles-v1", [cmd56_assessment, cmd56_experiments], {"names": ("experiments", "assessment"), "version": 1, "image": image56, "script": script56}),
+            ("swapped-roles-v2", [cmd56_assessment, cmd56_experiments], {"names": ("experiments", "assessment"), "version": 2, "purposes": ("git-stdin", "unittest"), "image": image56, "script": script56}),
+            ("experiments-script", [script_ok, stdin_ok], {"names": ("experiments", "assessment"), "version": 2, "purposes": ("script", "git-stdin")}),
+            ("assessment-script", [unit_ok, script_ok], {"names": ("experiments", "assessment"), "version": 2, "purposes": ("unittest", "script")}),
+            ("only-unittest", [unit_ok, f'docker run --rm "{IMAGE}" python3 -B -m unittest discover -s other'], {"version": 2, "purposes": ("unittest", "unittest")}),
+            ("only-script", [f'docker run --rm "{IMAGE}" python3 -I -B ./runner/check.py', script_ok], {"version": 2, "purposes": ("script", "script")}),
+            ("failing-unittest-passing-script", [unit_ok, script_ok], {"version": 2, "purposes": ("unittest", "script"), "logs": (FAIL, PASS)}),
+            ("chaining", [unit_ok, f'{script_ok} && echo ok'], {}),
+            ("quoted-cmd-subst", [unit_ok, f'docker run --rm -e X="$(id)" "{IMAGE}" python3 -I -B runner/check.py'], {}),
+            ("env-var-subst", [unit_ok, f'docker run --rm -e X="${{HOME}}" "{IMAGE}" python3 -I -B runner/check.py'], {}),
+            ("git-pipe-runs-file", [unit_ok, f'git --no-replace-objects cat-file blob "${{OMB_DIFF_BASE}}:runner/check.py" | docker run --rm "{IMAGE}" python3 -I -B runner/check.py'], {}),
+        ]
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("preview must not call a model")):
+            for tag, commands, opts in invalid_cases:
+                with self.subTest(invalid=tag):
+                    sha, selection = self._build_preview_case(tag, commands, **opts)
+                    with patch.dict(os.environ, {merge_comparison.VARIABLE: json.dumps(selection)}):
+                        code, out = self.hub.merge_review(sha, "--preview-policy")
+                    self.assertEqual((code, out.get("error")), (2, "invalid_merge_comparison"), f"{tag}: {out}")
+
+            valid_cases = [
+                ("v1-56", [cmd56_experiments, cmd56_assessment], {"names": ("experiments", "assessment"), "version": 1, "image": image56, "script": script56}),
+                ("v2-56", [cmd56_experiments, cmd56_assessment], {"names": ("experiments", "assessment"), "version": 2, "purposes": ("unittest", "git-stdin"), "image": image56, "script": script56}),
+                ("v2-script", [unit_ok, script_ok], {"version": 2, "purposes": ("unittest", "script")}),
+                ("v1-relative", [f"docker run {IMAGE} unit", f"docker run {IMAGE} ./runner/check.py"], {"version": 1}),
+            ]
+            for tag, commands, opts in valid_cases:
+                with self.subTest(valid=tag):
+                    sha, selection = self._build_preview_case(tag, commands, **opts)
+                    with patch.dict(os.environ, {merge_comparison.VARIABLE: json.dumps(selection)}):
+                        code, out = self.hub.merge_review(sha, "--preview-policy")
+                    self.assertEqual(code, 0, f"{tag}: {out}")
+                    self.assertIn("comparison_sha256", out["merge_candidate"])
+
+        # Full run on #56 v2 preserves purpose in gate_summary and reviewer prompts.
+        sha56, sel56 = self._build_preview_case(
+            "v2-56-full", [cmd56_experiments, cmd56_assessment],
+            names=("experiments", "assessment"), version=2,
+            purposes=("unittest", "git-stdin"), image=image56, script=script56,
+        )
+        with patch.dict(os.environ, {merge_comparison.VARIABLE: json.dumps(sel56)}), \
+             patch.object(verifiers, "_run_fresh_verifier_cli", wraps=verifiers._run_fresh_verifier_cli) as cli:
+            code, result = self.hub.run_deep_review(sha56)
+        self.assertEqual(code, 0, result)
+        controls = result["gate_summary"]["checks"]["merge_comparison"]["controls"]
+        self.assertEqual([(c["name"], c["purpose"]) for c in controls], [
+            ("experiments", "unittest"),
+            ("assessment", "git-stdin"),
+        ])
+        self.assertEqual(len(cli.call_args_list), 3)
+        for call in cli.call_args_list:
+            prompt = call.args[4]
+            self.assertIn("공식 병합 시험(verification)과 별도로 실행한 대조 실험", prompt)
+            self.assertIn("experiments(목적=unittest)", prompt)
+            self.assertIn("assessment(목적=git-stdin)", prompt)

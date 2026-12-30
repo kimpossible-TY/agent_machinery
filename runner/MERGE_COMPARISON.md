@@ -12,11 +12,31 @@
 
 ## 계약과 결과
 
-1. 실행 전에 `contract`를 확정합니다. `version`은 정수 1입니다. `base_sha`, `reference_sha`, `script`(정규화된 저장소 상대 일반 파일 경로; `.`·`..`·`//`·심볼릭 링크 불가), `script_sha256`, 해시로 고정한 `image`, 순서가 있는 `controls`를 포함합니다. `.omb-runner.json`도 일반 파일이어야 합니다. 추가로 `review_topics`에 독립 확인이 필요한 주제를 최대 4개 지정할 수 있습니다. 각 주제는 96자 이내의 문자·숫자·밑줄·공백과 `./·()-`만 허용합니다.
-2. `controls`에는 서로 다른 명령 2~8개의 기대값을 작성합니다. 각 항목은 `name`, `command_sha256`, `tests`, `failures`, `transcript_sha256`입니다. 이름은 영문 소문자로 시작하며 소문자·숫자·밑줄·붙임표로 최대 40자입니다. 명령은 제안한 병합 계획에서 참조 변경 경로에 실제로 선택되는 원문을 사용합니다. 정상적으로 전부 통과하는 대조와 지정한 단언만 실패하는 대조가 모두 필요합니다. Runner는 고정한 이미지와 스크립트 인수를 정적 토큰으로 확인합니다. 인용한 이미지와 `./`가 붙은 스크립트 인수도 실제 토큰이 일치해야 하며, `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:스크립트" | docker run ... IMAGE python3 ... -` 형태의 파이프는 해당 스크립트를 표준 입력으로 실행하는 경우만 인정합니다. 임의의 셸 해석이나 부분 문자열 일치는 사용하지 않습니다.
-3. 신뢰하는 기준 로그를 UTF-8로 읽어 `Ran N tests in 0.123s` 형식(LF·CRLF 줄 끝 모두 허용, 줄 끝 유지)의 시간만 `0s`로 바꾸고 Python traceback의 파일 위치에 나타나는 `/tmp/tmp` 뒤의 무작위 소문자·숫자·밑줄 8자만 `*`로 바꿉니다. 이 텍스트의 SHA-256이 `transcript_sha256`입니다. 시험별 이름과 단언 내용은 보존합니다. 계약 자체의 해시는 `integrations.canonical_digest(contract)`로 계산합니다.
-4. 검수 브랜치와 참조 커밋을 이 순서로 합친 트리에서 시험을 실행합니다. 각 결과는 `command_sha256`, `exit_code`, `timed_out`, `log`(원본 UTF-8), `log_sha256`(원본 바이트)을 기록합니다. Runner는 원본 해시와 기준 로그를 대조하고 `omb-common test-log`로 시험 수와 종료 상태를 검사합니다. 오류·누락·시간 초과·건너뜀·예상 밖 실패는 수용하지 않습니다.
-5. 최종 JSON에는 `contract`, `head_sha`, `combined_tree`, `profile_sha256`(검수 브랜치의 `.omb-runner.json` 원본), 계약 순서의 `results`를 담습니다. 후보 체크아웃 밖의 전용 디렉터리(0700)에 `<head_sha>.json` 일반 파일(0600, 최대 2 MiB)로 저장합니다. 수신부는 임시 Git 저장소에서 결합 트리를 다시 계산합니다.
+1. 실행 전에 `contract`를 확정합니다. `version`은 정수 `1` 또는 `2`입니다. `base_sha`, `reference_sha`, `script`(정규화된 저장소 상대 일반 파일 경로; `.`·`..`·`//`·심볼릭 링크 불가), `script_sha256`, 해시로 고정한 `image`, 순서가 있는 `controls`를 포함합니다. `.omb-runner.json`도 일반 파일이어야 합니다. 추가로 `review_topics`에 독립 확인이 필요한 주제를 최대 4개 지정할 수 있습니다. 각 주제는 96자 이내의 문자·숫자·밑줄·공백과 `./·()-`만 허용합니다.
+2. `controls`에는 서로 다른 명령 2~8개의 기대값을 작성합니다. 각 항목은 `name`, `command_sha256`, `tests`, `failures`, `transcript_sha256`을 포함합니다. 계약 `version`이 `2`이면 각 항목에 `purpose`(`unittest`, `script`, `git-stdin` 중 하나)를 필수로 적어야 합니다. 기존 `version` `1`은 명령 자체의 실행 목적이 명확한 경우에만 생략을 허용하며, `purpose`를 적은 경우에는 판정한 목적과 정확히 일치해야 합니다. 이름은 영문 소문자로 시작하며 소문자·숫자·밑줄·붙임표로 최대 40자입니다. 이름 `experiments`는 `unittest` 전용, `assessment`는 `git-stdin` 전용입니다. 명령은 제안한 병합 계획에서 참조 변경 경로에 실제로 선택되는 원문을 사용합니다.
+   - 전체 대조 목록에는 정상 통과하는 `unittest` 대조(`exit_code == 0`)와 스크립트 대조(`script` 또는 `git-stdin`)가 각각 필요하며, 통과(`exit_code == 0`)와 예상한 단언 실패(`exit_code == 1`)가 모두 있어야 합니다. 기대 실패 횟수만으로 실행 목적을 추론하지 않으며, 다른 대조가 스크립트 대조 조건을 대신 충족할 수 없습니다.
+   - 검증에 성공하면 `gate_summary.checks.merge_comparison.controls`의 각 행에도 판정한 `purpose`가 보존되며, 두 독립 검수자와 종합 검수자에게 공식 병합 시험(`verification`)과 분리된 별도 대조의 역할로 전달됩니다.
+3. Runner는 후보 명령을 절대 실행하지 않고 허용된 소수의 형태만 정적으로 파싱해 역할을 확정합니다.
+   - 단일 명령 `docker run [허용 옵션...] IMAGE <실행 대상>` 또는 단일 파이프 `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:<script>" | docker run [허용 옵션...] IMAGE python3 [허용 옵션...] -`만 허용합니다.
+   - `docker run` 뒤에는 허용된 값 없는 플래그(`--rm`, `--init`, `-i`, `--interactive`, `--read-only`)와 허용된 값 옵션(`--pull`, `--network`, `--cap-drop`, `--security-opt`, `--tmpfs`, `--mount`, `-w`, `--workdir`, `-e`, `--env`, `--label`, `-l`)만 정확히 소비하며, 그 직후의 실제 위치 인수 한 곳에서만 고정 `image`와 일치시킵니다. 인용한 이미지와 `./`가 붙은 상대 스크립트 경로는 정적 토큰 일치로 유지합니다.
+   - `--entrypoint` 교체, 미지원 옵션, 래퍼(`env`, `sh -c`, `timeout` 등), 명령 연결(`&&`, `||`, `;`, 다중 파이프), 주석(`#`), 다른 데이터 공급(`echo`/`cat` 등), 잘못된 Git 소스(`--no-replace-objects` 누락, `HEAD:` 등), 단일 인용·이스케이프된 `${OMB_DIFF_BASE}`, 치환(`$(...)`, 백틱, 임의 `$VAR`/`${VAR}`)과 셸 모호성은 거부합니다. `--mount`의 `src=$PWD`와 `git cat-file blob`의 `${OMB_DIFF_BASE}:<script>` 외의 치환은 허용하지 않습니다. 이미지가 옵션 값으로만 등장해도 거부합니다.
+   - Python은 `-I`, `-B`, `-E`, `-O`, `-OO`, `-S`, `-s`, `-u`, `-v`, `-q`, `-P` 등 허용된 인터프리터 옵션만 건너뛴 뒤 **첫 번째 실행 대상**에서 역할을 확정합니다. `-m unittest`는 `unittest`, 파이프 없이 지정 스크립트(`runner/check.py` 또는 `./runner/check.py`)를 실행하면 `script`, 위 지정 Git blob 파이프와 함께 `-`를 실행하면 `git-stdin`입니다. 기존 고정 형식 `docker run IMAGE unit`(`unittest`)과 `docker run IMAGE runner/check.py`(`script`)도 유지합니다. 뒤따르는 프로그램 인수는 실행 대상이 될 수 없습니다.
+   - 유효한 예:
+     - `docker run IMAGE unit` → `unittest`
+     - `docker run IMAGE runner/check.py` / `docker run --rm "IMAGE" python3 -I -B ./runner/check.py` → `script`
+     - `docker run --rm --init --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m --mount "type=bind,src=$PWD,dst=/candidate,readonly" -w /candidate/runner -e HOME=/tmp --label omb-runner.unittest=experiments -e PYTHONPATH=src:test -e PYTHONDONTWRITEBYTECODE=1 IMAGE python3 -B -m unittest discover -s test -p 'test_experiment*.py' -v` → `unittest`
+     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm "IMAGE" python3 -I -B -` → `git-stdin`
+   - 불명확하거나 거부되는 예:
+     - `docker run IMAGE python3 -I -B -m py_compile runner/check.py` (컴파일 전용, 실행 아님)
+     - `docker run IMAGE python3 -I -B runner/summary.py runner/check.py` (스크립트가 일반 인수로만 전달됨)
+     - `git --no-replace-objects cat-file blob "${OMB_DIFF_BASE}:runner/check.py" | docker run --rm "IMAGE" python3 runner/summary.py -` (표준 입력을 Python 소스가 아니라 데이터 인수로 받음)
+     - `docker run IMAGE python3 runner/check.py.bak` (파일명 변형)
+     - `docker run --entrypoint echo IMAGE python3 -I -B runner/check.py` (엔트리포인트 교체)
+     - `docker run --label IMAGE other python3 -I -B runner/check.py` (이미지가 옵션 값으로만 등장)
+     - `docker run IMAGE python3 -c "runner/check.py"` / `docker run IMAGE python3 -I -B other.py runner/check.py`
+4. 신뢰하는 기준 로그를 UTF-8로 읽어 `Ran N tests in 0.123s` 형식(LF·CRLF 줄 끝 모두 허용, 줄 끝 유지)의 시간만 `0s`로 바꾸고 Python traceback의 파일 위치에 나타나는 `/tmp/tmp` 뒤의 무작위 소문자·숫자·밑줄 8자만 `*`로 바꿉니다. 이 텍스트의 SHA-256이 `transcript_sha256`입니다. 시험별 이름과 단언 내용은 보존합니다. 계약 자체의 해시는 `integrations.canonical_digest(contract)`로 계산합니다.
+5. 검수 브랜치와 참조 커밋을 이 순서로 합친 트리에서 시험을 실행합니다. 각 결과는 `command_sha256`, `exit_code`, `timed_out`, `log`(원본 UTF-8), `log_sha256`(원본 바이트)을 기록합니다. Runner는 원본 해시와 기준 로그를 대조하고 `omb-common test-log`로 시험 수와 종료 상태를 검사합니다. 오류·누락·시간 초과·건너뜀·예상 밖 실패는 수용하지 않습니다.
+6. 최종 JSON에는 `contract`, `head_sha`, `combined_tree`, `profile_sha256`(검수 브랜치의 `.omb-runner.json` 원본), 계약 순서의 `results`를 담습니다. 후보 체크아웃 밖의 전용 디렉터리(0700)에 `<head_sha>.json` 일반 파일(0600, 최대 2 MiB)로 저장합니다. 수신부는 임시 Git 저장소에서 결합 트리를 다시 계산합니다.
 
 ## 선택과 대조
 
