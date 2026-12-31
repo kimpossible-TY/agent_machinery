@@ -5,6 +5,7 @@ from pathlib import Path
 import stat
 import tempfile
 
+from .selection_policy import preference_key
 from .json_policy import (
     InvalidInput, MAX_JSON_DEPTH, canonical_json_bytes, check_json_depth,
     json_digest, json_loads_bounded, json_text,
@@ -45,6 +46,20 @@ VERIFIER_STEPS = VERIFIER_STRATEGIES | {
 
 def supports_step(profile, substep, required_jobs):
     return not (required_jobs and substep == "codebase-details") or profile.get("executor") == "opencode"
+
+
+def normalize_legacy_ranks(catalog):
+    """Only older, unranked catalogs may omit sorting metadata."""
+    profiles = catalog["profiles"]
+    if (catalog.get("require_verified_math_profiles") or catalog.get("verifier_routes")
+            or not isinstance(profiles, list)
+            or any(not isinstance(p, dict) or {"priority", "usage_rank", "latency_rank"}.intersection(p)
+                   for p in profiles)):
+        return catalog
+    return {**catalog, "profiles": [
+        {"capability_tier": 0, "priority": index, "usage_rank": 0, "latency_rank": 0, **p}
+        for index, p in enumerate(profiles)
+    ]}
 
 
 def validate_catalog(catalog):
@@ -101,6 +116,18 @@ def validate_catalog(catalog):
                     or any(not isinstance(v, str) or not routing_prefs or v not in routing_prefs
                            for v in choices.values())):
                 raise InvalidInput("verifier_routes must reference existing routing preferences")
+
+
+def sort_profiles(candidates, preferred_order, preference):
+    rank = {}
+    for idx, pid in enumerate(preferred_order):
+        rank.setdefault(pid, idx)
+    default_rank = len(preferred_order)
+    candidates.sort(key=lambda p: (
+        bool(p.get("fallback_only", False)),
+        rank.get(p["id"], default_rank),
+        preference_key(p, preference),
+    ))
 
 
 def escape_id_text(text: str) -> str:
@@ -444,14 +471,17 @@ def dispatch_order(candidates, profiles, pin, preferred):
     return sorted(candidates, key=lambda c: (c["id"] != pin, c["id"] in paid, c["id"] != preferred))
 
 
-def reviewer_order(candidates, same_family):
-    """Keep billing and the selected tier floor ahead of family independence."""
+def reviewer_order(candidates, same_family, prior=None):
+    """Keep billing and the selected tier floor ahead of continuity."""
     if not candidates:
         return []
+    reuse = prior in candidates and not prior.get("fallback_only") if isinstance(prior, dict) else False
     floor = candidates[0]["capability_tier"]
+    if reuse:
+        floor = max(floor, prior["capability_tier"])
     return sorted(candidates, key=lambda p: (
         bool(p.get("fallback_only")), p["capability_tier"] < floor,
-        p["id"] in same_family,
+        p["id"] in same_family, reuse and p != prior,
     ))
 
 
