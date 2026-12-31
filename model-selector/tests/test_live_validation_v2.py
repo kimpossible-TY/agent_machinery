@@ -241,6 +241,31 @@ class LiveValidationV2Tests(unittest.TestCase):
             self.assertIs(manifested_report["cases_manifest_verified"], True)
             self.assertFalse((target / ".state").exists())
 
+    def test_policy_mismatch_keeps_verified_inputs_without_routing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = self._create_temp_target(root)
+            path = target / "examples/live-validation-v2/cases.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["policy_version"] = "3"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            manifest = write_manifest_for_target(target)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = runner.main(["--target", str(target), "--manifest", str(manifest)])
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(rc, 2)
+            self.assertEqual(report["run_status"], "blocked")
+            self.assertEqual(report.get("block_reason"), "policy_version_mismatch", report)
+            self.assertTrue(report["cases_manifest_verified"])
+            self.assertTrue(report["imported_modules"])
+            self.assertEqual(report["policy_version"], "3")
+            self.assertEqual(report["cases_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(report["unverified_case_count"], len(data["cases"]))
+            self.assertEqual(len(report["cases"]), len(data["cases"]))
+            self.assertTrue(all(case["request_body_sha256"] is None for case in report["cases"]))
+            self.assertEqual((report["verified_case_count"], report["actual_call_count"]), (0, 0))
+
     def test_external_sha256_mismatch_blocks_before_any_call(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)

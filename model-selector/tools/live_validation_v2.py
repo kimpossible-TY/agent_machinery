@@ -1263,11 +1263,13 @@ def run_validation(
         verified_bytes=manifest_pre["verified_module_bytes"],
     )
     core_mod = modules["core"]
-    if core_mod.POLICY_VERSION != report["policy_version"]:
-        raise _err("policy_version_mismatch")
+    report["imported_modules"] = modules["imported_paths"]
+    if getattr(core_mod, "POLICY_VERSION", None) != report["policy_version"]:
+        report["cases"] = [build_case_identity(entry, None) for entry in resolved_cases]
+        report["block_reason"] = "policy_version_mismatch"
+        return report, 2
     decision_mod = modules["decision"]
     credentials_mod = modules["credentials"]
-    report["imported_modules"] = modules["imported_paths"]
 
     # Offline preflight check via core.route(task, catalog, None)
     preflight_rows: list[dict[str, object]] = []
