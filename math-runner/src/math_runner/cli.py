@@ -18,11 +18,15 @@ from . import __version__
 from .config import MathRunnerConfig
 from .gate import GateInputError, GateQuotaError, format_gate_human, run_gate
 from . import state_machine as sm
-from . import store, wiki
+from . import personalize, store, study, wiki
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
     review_prefix: tuple[str, ...] | None = None
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
 
     def parse_known_args(self, args=None, namespace=None):
         # Only the selected leaf delegates its remaining argv, including --help.
@@ -64,6 +68,7 @@ def _add_shared_state_flags(p: argparse.ArgumentParser) -> None:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = _CliArgumentParser(
         prog="math-runner",
+        allow_abbrev=False,
         description=(
             "Standalone pure-Python + SQLite WAL state machine for 4-stage mathematical "
             "Typst gating, authoring, and context-isolated scoped repair."
@@ -78,6 +83,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
+    study.register(sub)
+    personalize.register(sub, _add_shared_state_flags)
 
     review = sub.add_parser("review", help="Preview math advice or evaluate explicitly. See review --help.")
     review.review_prefix = ()
@@ -175,6 +182,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_prompt = p_run.add_mutually_exclusive_group()
     g_prompt.add_argument("--prompt", default=None, help="Inline authoring prompt (runs AUTHORING before GATING).")
     g_prompt.add_argument("--prompt-file", default=None, help="Path to authoring prompt file.")
+    g_prompt.add_argument("--personalized", type=Path, help="A reviewed personalized decision for this file.")
+    p_run.add_argument("--expect-personalized-sha256", help="Pin from personalize decide.")
     p_run.add_argument("--repo-root", default=None, help="Typst project root (auto-inferred if omitted).")
     p_run.add_argument("--replace-in-repo", default=None, help="Relative path inside --repo-root.")
     p_run.add_argument(
@@ -263,6 +272,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _json_by_default(raw_argv: list[str]) -> bool:
+    """personalize and study always emit JSON, on success and on failure."""
+    if "--json" in raw_argv:
+        return True
+    index = 0
+    while index < len(raw_argv):
+        arg = raw_argv[index]
+        if arg in ("--db", "--state-dir"):
+            index += 2
+            continue
+        if arg.startswith("--db=") or arg.startswith("--state-dir="):
+            index += 1
+            continue
+        return arg in ("study", "personalize")
+    return False
+
+
 def _emit(payload: dict, *, as_json: bool, human_text: str | None = None) -> None:
     if as_json or human_text is None:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -295,7 +321,7 @@ def _review(args):
 
 def main(argv=None, *, now_fn=time.time) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    json_requested = "--json" in raw_argv
+    json_requested = _json_by_default(raw_argv)
     parser = build_arg_parser()
     try:
         args = parser.parse_args(raw_argv)
@@ -323,6 +349,14 @@ def main(argv=None, *, now_fn=time.time) -> int:
     )
 
     try:
+        if args.command == "personalize":
+            result = personalize.run(args, config)
+            _emit(result, as_json=True)
+            return 1 if result.get("status") == "recovery_conflict" else 0
+        if args.command == "study":
+            result = study.run(args, config)
+            _emit(result, as_json=True)
+            return 2 if result["status"] == "incomplete" else 0
         if args.command == "wiki":
             root = args.repo_root.resolve()
             if args.wiki_command == "propose":
@@ -445,6 +479,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     document_flag=args.document,
                     prompt_text=args.prompt,
                     prompt_file=args.prompt_file,
+                    personalized=args.personalized,
+                    expect_personalized_sha256=args.expect_personalized_sha256,
                     repo_root=args.repo_root,
                     replace_in_repo=args.replace_in_repo,
                     cli=args.cli,

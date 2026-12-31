@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import bisect
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import tempfile
 from typing import Any
 
 from . import __version__
+from . import reader_policy
+from ._book_render import standalone_book
 from .config import MathRunnerConfig
 from .typst_scope import ResolvedScope, extract_structure, infer_repo_root, resolve_scope
 from .workspace_guard import sha256_file
@@ -149,6 +152,24 @@ def _run_json_command(
         except ValueError:
             parsed = None
     return proc.returncode, parsed, stdout, stderr
+
+
+def _cache_stats(payload: dict[str, Any] | None) -> dict[str, int]:
+    raw = payload.get("cache_stats") if isinstance(payload, dict) else None
+    if not isinstance(raw, dict):
+        return {"hits": 0, "misses": 0, "total": 0}
+    return {key: int(raw.get(key) or 0) for key in ("hits", "misses", "total")}
+
+
+def _payload_api_called(payload: dict[str, Any], *, dry_run: bool) -> bool:
+    if dry_run:
+        return False
+    if "api_called" in payload:
+        return bool(payload["api_called"])
+    stats = payload.get("cache_stats")
+    if isinstance(stats, dict) and int(stats.get("total") or 0) > 0:
+        return int(stats.get("misses") or 0) > 0
+    return bool(payload.get("raw_answers"))
 
 
 def run_stage1_typst_lint(
@@ -478,6 +499,8 @@ def run_scoped_compile(
     scope: ResolvedScope,
     replace_in_repo: str | None,
     compile_mode: str | None,
+    *,
+    verify_single_include: bool = False,
 ) -> list[dict[str, Any]]:
     """Compile the actual candidate, routing only diagnostics owned by the requested scope."""
     main = repo_root / "main.typ"
@@ -493,6 +516,8 @@ def run_scoped_compile(
                 argv.extend(["--replace-in-repo", replace_in_repo])
             if compile_mode:
                 argv.extend(["--compile-mode", compile_mode])
+            if verify_single_include and compile_mode == "book":
+                argv.append("--verify-single-include")
         else:
             argv = ["typst", "compile", "--root", str(repo_root), str(target), str(pdf)]
         rc, payload, stdout, stderr = _run_json_command(
@@ -888,6 +913,8 @@ def run_stage2_section_check(
     glossary: str | None = None,
     lexicon: str | None = None,
     dry_run: bool = False,
+    logical_target: Path | None = None,
+    no_cache: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Run Engine 2 Stage 1 (`math-agent-linter section-check`)."""
     argv = [
@@ -905,6 +932,10 @@ def run_stage2_section_check(
         argv.extend(["--glossary", glossary])
     if lexicon is not None:
         argv.extend(["--lexicon", lexicon])
+    if logical_target is not None:
+        argv.extend(["--logical-target", str(logical_target)])
+    if no_cache:
+        argv.append("--no-cache")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -914,7 +945,7 @@ def run_stage2_section_check(
         _classify_linter_failure(rc, stdout, stderr, "section-check")
     assert payload is not None
 
-    api_called = (not dry_run) and bool(payload.get("raw_answers"))
+    api_called = _payload_api_called(payload, dry_run=dry_run)
     gate_verdict = payload.get("gate_verdict")
     local_conc_ok, concentrated_blocks = _extract_local_concentration_verdict(
         gate_verdict,
@@ -1050,6 +1081,8 @@ def run_stage2_section_check(
         "tier1_math_gate_passed": tier1_ok,
         "gate_verdict": gate_verdict,
         "defect_count": len(defects),
+        "api_called": api_called,
+        "cache_stats": _cache_stats(payload),
         "raw": payload,
     }
     return summary, defects, api_called
@@ -1067,6 +1100,8 @@ def run_stage3_reader_check(
     lexicon: str | None = None,
     all_proof_paragraphs: bool = False,
     dry_run: bool = False,
+    logical_target: Path | None = None,
+    no_cache: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Run Engine 3 (`math-agent-linter reader-check`); clean skip if 0 proof paragraphs exist."""
     argv = [
@@ -1086,6 +1121,10 @@ def run_stage3_reader_check(
         argv.extend(["--glossary", glossary])
     if lexicon is not None:
         argv.extend(["--lexicon", lexicon])
+    if logical_target is not None:
+        argv.extend(["--logical-target", str(logical_target)])
+    if no_cache:
+        argv.append("--no-cache")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -1121,13 +1160,15 @@ def run_stage3_reader_check(
                 "gate_verdict": payload.get("gate_verdict"),
                 "defect_count": 0,
                 "reader_paragraphs": [],
+                "api_called": advisory_called,
+                "cache_stats": _cache_stats(payload),
                 "raw": payload,
             },
             [],
             advisory_called,
         )
 
-    api_called = advisory_called or ((not dry_run) and bool(payload.get("raw_answers")))
+    api_called = advisory_called or _payload_api_called(payload, dry_run=dry_run)
     if line_range is not None and payload.get("scoped_passed") is not None:
         raw_defects = payload.get("scoped_defects") or []
         passed = bool(payload["scoped_passed"])
@@ -1275,6 +1316,8 @@ def run_stage3_reader_check(
         "gate_verdict": payload.get("gate_verdict"),
         "defect_count": len(defects),
         "reader_paragraphs": reader_paragraphs,
+        "api_called": api_called,
+        "cache_stats": _cache_stats(payload),
         "raw": payload,
     }
     return summary, defects, api_called
@@ -1300,6 +1343,11 @@ def run_stage4_document_check(
     compile_mode: str | None = None,
     lexicon: str | None = None,
     dry_run: bool = False,
+    logical_target: Path | None = None,
+    render_root: Path | None = None,
+    no_cache: bool = False,
+    verify_input: bool = False,
+    verify_single_include: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str | None], bool]:
     """Run Engine 2 Stage 2 (`math-agent-linter document-check --theme both`)."""
     if output_pdf is not None:
@@ -1316,6 +1364,8 @@ def run_stage4_document_check(
         "--theme",
         "both",
     ]
+    if render_root is not None:
+        argv.extend(["--render-root", str(render_root)])
     if replace_in_repo:
         argv.extend(["--replace-in-repo", replace_in_repo])
     if output_pdf is not None:
@@ -1326,6 +1376,14 @@ def run_stage4_document_check(
         argv.extend(["--compile-mode", compile_mode])
     if lexicon is not None:
         argv.extend(["--lexicon", lexicon])
+    if logical_target is not None:
+        argv.extend(["--logical-target", str(logical_target)])
+    if no_cache:
+        argv.append("--no-cache")
+    if verify_input:
+        argv.append("--verify-input")
+    if verify_single_include:
+        argv.append("--verify-single-include")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -1363,6 +1421,8 @@ def run_stage4_document_check(
                 "defect_count": len(c_defects),
                 "subsection_scores": {},
                 "quantitative_signals": {},
+                "api_called": False,
+                "cache_stats": {"hits": 0, "misses": 0, "total": 0},
                 "raw": {
                     "mode": "document-check",
                     "passed": False,
@@ -1376,7 +1436,7 @@ def run_stage4_document_check(
         _classify_linter_failure(rc, stdout, stderr, "document-check")
     assert payload is not None
 
-    api_called = (not dry_run) and bool(payload.get("raw_answers"))
+    api_called = _payload_api_called(payload, dry_run=dry_run)
     raw_defects = payload.get("defects") or []
 
     def _sub_for_line(line_no: int) -> str:
@@ -1500,6 +1560,13 @@ def run_stage4_document_check(
         "defect_count": len(defects),
         "subsection_scores": payload.get("subsection_scores") or {},
         "quantitative_signals": payload.get("quantitative_signals") or {},
+        "api_called": api_called,
+        "cache_stats": _cache_stats(payload),
+        **(
+            {"compiled_inputs": payload["compiled_inputs"]}
+            if isinstance(payload.get("compiled_inputs"), dict)
+            else {}
+        ),
         "raw": payload,
     }
     return summary, defects, {"light": light_str, "dark": dark_str}, api_called
@@ -1704,6 +1771,8 @@ def _run_subsections_stage2_stage3_parallel(
     all_proof_paragraphs: bool = False,
     dry_run: bool = False,
     reports_dir: Path | None = None,
+    logical_target: Path | None = None,
+    no_cache: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool, str | None]:
     """Run Stage 2 (`section-check`) and Stage 3 (`reader-check`) concurrently across subsections.
 
@@ -1719,6 +1788,8 @@ def _run_subsections_stage2_stage3_parallel(
     for sid, sub_ls, sub_le, sub_eff_lines, _ in per_sub_meta:
         tasks.append(("section", sid, sub_ls, sub_le, sub_eff_lines))
         tasks.append(("reader", sid, sub_ls, sub_le, sub_eff_lines))
+
+    source_context = {"logical_target": logical_target} if logical_target is not None else {}
 
     def _exec_task(
         kind: str,
@@ -1738,6 +1809,8 @@ def _run_subsections_stage2_stage3_parallel(
                 glossary=glossary,
                 lexicon=lexicon,
                 dry_run=dry_run,
+                no_cache=no_cache,
+                **source_context,
             )
         return run_stage3_reader_check(
             config,
@@ -1750,6 +1823,8 @@ def _run_subsections_stage2_stage3_parallel(
             lexicon=lexicon,
             all_proof_paragraphs=all_proof_paragraphs,
             dry_run=dry_run,
+            no_cache=no_cache,
+            **source_context,
         )
 
     configured_workers = max(1, int(getattr(config, "max_gate_workers", 4) or 1))
@@ -1952,6 +2027,7 @@ def run_pending_subsections_gate(
             sem_warnings_by_sid.setdefault(str(w["subsection_id"]), []).append(w)
 
     out_reports: list[dict[str, Any]] = []
+    reader_notes = reader_policy.inspect_file(resolved_target, config)
     for sid, sub_ls, sub_le, sub_eff_lines, sub_lines_arg, step_name in per_sub_info:
         s1_summary, s1_defects = s1_by_sid[sid]
         if not s1_summary["passed"] or s1_summary.get("lexicon_failed"):
@@ -2017,6 +2093,7 @@ def run_pending_subsections_gate(
             {
                 "subsection_id": sid,
                 "scoped_lines": sub_lines_arg,
+                "reader_style": reader_policy.scoped(reader_notes,[sub_eff_lines or (sub_ls,sub_le)]),
                 "step_name": step_name,
                 "passed": sub_passed,
                 "failed_stage": failed_stage,
@@ -2052,13 +2129,22 @@ def run_gate(
     check_compile: bool = False,
     dry_run: bool = False,
     reports_dir: Path | None = None,
+    standalone_themes: bool = False,
+    source_snapshot: Path | None = None,
+    no_cache: bool = False,
+    verify_book_input: bool = False,
 ) -> dict[str, Any]:
     """Execute the deterministic 4-stage hard gate and return a structured report."""
-    if not target_file.is_file():
-        raise GateInputError(f"Target Typst file not found: {target_file}")
-    resolved_target = target_file.resolve()
+    gate_input = target_file if source_snapshot is None else source_snapshot
+    if not gate_input.is_file():
+        raise GateInputError(f"Target Typst file not found: {gate_input}")
+    resolved_target = gate_input.resolve()
+    # The personalized transaction supplies a canonical destination for the
+    # report and a separate private manuscript for every check.
+    logical_target = resolved_target if source_snapshot is None else target_file
+    source_context = {"logical_target": logical_target} if source_snapshot is not None else {}
     try:
-        repo_root = infer_repo_root(resolved_target, repo_root_arg)
+        repo_root = infer_repo_root(logical_target, repo_root_arg)
         scope: ResolvedScope = resolve_scope(
             resolved_target,
             lines_arg=lines_arg,
@@ -2129,8 +2215,10 @@ def run_gate(
     compile_result = None
     if check_compile and not (any_s1_failed or any_lex_failed):
         compiled_sha = sha256_file(resolved_target)
+        compile_root = resolved_target.parent if source_snapshot is not None and standalone_themes else repo_root
         compile_defects = run_scoped_compile(
-            config, resolved_target, repo_root, scope, replace_in_repo, compile_mode,
+            config, resolved_target, compile_root, scope, replace_in_repo, compile_mode,
+            verify_single_include=verify_book_input,
         )
         if sha256_file(resolved_target) != compiled_sha:
             raise GateInputError("Target changed during compile verification.")
@@ -2166,6 +2254,8 @@ def run_gate(
             all_proof_paragraphs=all_proof_paragraphs,
             dry_run=dry_run,
             reports_dir=reports_dir,
+            no_cache=no_cache,
+            **source_context,
         )
         subsection_results.extend(par_results)
         collected_defects.extend(par_defects)
@@ -2201,18 +2291,32 @@ def run_gate(
         else:
             out_pdf_path = Path(output_pdf) if output_pdf else None
             out_dark_path = Path(output_dark_pdf) if output_dark_pdf else None
-            s4_summary, s4_defects, output_pdfs, s4_api = run_stage4_document_check(
-                config,
-                resolved_target,
-                repo_root=repo_root,
-                replace_in_repo=replace_in_repo,
-                output_pdf=out_pdf_path,
-                output_dark_pdf=out_dark_path,
-                all_subsections=scope.all_subsections,
-                compile_mode=compile_mode,
-                lexicon=lexicon,
-                dry_run=dry_run,
-            )
+            # The document linter emits *both* PDFs through its book path.
+            # Compile and evaluate the same source as the earlier stages.
+            project = nullcontext((repo_root, replace_in_repo))
+            if standalone_themes:
+                main = repo_root / "main.typ"
+                if replace_in_repo is not None or (main.exists() and logical_target != main):
+                    raise GateInputError("Use the existing project's two-theme gate")
+                project = standalone_book()
+            with project as (layout_root, mounted):
+                s4_summary, s4_defects, output_pdfs, s4_api = run_stage4_document_check(
+                    config,
+                    resolved_target,
+                    repo_root=repo_root,
+                    render_root=layout_root if standalone_themes else None,
+                    replace_in_repo=mounted,
+                    output_pdf=out_pdf_path,
+                    output_dark_pdf=out_dark_path,
+                    all_subsections=scope.all_subsections,
+                    compile_mode="book" if standalone_themes else compile_mode,
+                    lexicon=lexicon,
+                    dry_run=dry_run,
+                    logical_target=logical_target if source_snapshot is not None else None,
+                    no_cache=no_cache,
+                    verify_input=verify_book_input,
+                    verify_single_include=verify_book_input,
+                )
             gemini_api_called = gemini_api_called or s4_api
             if reports_dir is not None:
                 (reports_dir / "document-check.json").write_text(
@@ -2268,16 +2372,33 @@ def run_gate(
         )
     )
 
+    semantic_cache = {"hits": 0, "misses": 0, "total": 0}
+    cache_holders = [
+        stage
+        for entry in subsection_results
+        for stage in (entry.get("stages") or {}).values()
+        if isinstance(stage, dict)
+    ]
+    if isinstance(doc_public, dict):
+        cache_holders.append(doc_public)
+    for holder in cache_holders:
+        stats = holder.get("cache_stats")
+        if isinstance(stats, dict):
+            for key in semantic_cache:
+                semantic_cache[key] += int(stats.get(key) or 0)
+
     report = {
         "schema_version": 1,
         "tool_version": __version__,
         "command": "gate",
-        "target_file": str(resolved_target),
+        "target_file": str(logical_target),
         "repo_root": str(repo_root),
         "scope": scope.to_dict(),
         "passed": overall_passed,
         "dry_run": bool(dry_run),
         "gemini_api_called": gemini_api_called,
+        "semantic_cache_policy": "disabled" if no_cache else "enabled",
+        "semantic_cache": semantic_cache,
         "failed_stage": None if overall_passed else failed_stage,
         "subsection_results": subsection_results,
         "document_result": doc_public,
@@ -2288,6 +2409,13 @@ def run_gate(
         "warnings": deduped_warnings,
         "repair_targets": repair_targets,
     }
+    # This report never enters defect consolidation, retries, or repair routing.
+    ranges = [scope.lines] if scope.lines else [
+        (s.line_start, s.line_end) for s in scope.all_subsections if s.subsection_id in scope.subsection_ids
+    ]
+    report["reader_style"] = reader_policy.scoped(reader_policy.inspect_file(resolved_target, config), ranges)
+    if source_snapshot is not None:
+        report["source_snapshot"] = str(resolved_target)
     if compile_result is not None:
         if sha256_file(resolved_target) != compile_result["target_sha256"]:
             raise GateInputError("Target changed during compile verification; run the gate again.")
@@ -2366,4 +2494,14 @@ def format_gate_human(report: dict[str, Any]) -> str:
             rx = w.get("prescription")
             if rx:
                 lines.append(f"        -> {rx}")
+    style = report.get("reader_style") or {}
+    if style.get("status") == "unavailable":
+        lines.append("  Local reader advice unavailable. Gate unchanged.")
+    elif style.get("findings"):
+        lines.append("  Local reader advice (optional)")
+        locations = dict.fromkeys((x["line"], x["rule"]) for x in style["findings"])
+        for line, key in list(locations)[:10]:
+            lines.append(f"    L{line} [{key}] {style['guidance'][key]}")
+        if len(locations) > 10 or style.get("truncated"):
+            lines.append("    See study measure --structure for full evidence.")
     return "\n".join(lines)

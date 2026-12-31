@@ -203,11 +203,15 @@ def connect(db_path: Path) -> sqlite3.Connection:
         fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
     conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA_SQL)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -216,11 +220,11 @@ def transaction(conn: sqlite3.Connection):
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    else:
         conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 def _row_to_run(row: sqlite3.Row) -> dict:
@@ -378,10 +382,31 @@ def commit_step(
     resume_after=_UNSET,
     authorized=_UNSET,
     now: int | None = None,
+    now_fn=None,
+    required_lease: tuple[str, str] | None = None,
+    commit_guard=None,
 ) -> dict:
-    ts = int(time.time()) if now is None else now
     encoded_ctx = json.dumps(context, ensure_ascii=False)
     with transaction(conn):
+        def _current_ts() -> int:
+            if now_fn is not None:
+                return int(now_fn())
+            return int(time.time()) if now is None else now
+
+        def _check_required_lease() -> None:
+            if required_lease is None:
+                return
+            key, owner_step = required_lease
+            lease_now = _current_ts()
+            if conn.execute(
+                """SELECT 1 FROM resource_leases
+                   WHERE resource_key = ? AND run_id = ? AND owner_step = ? AND expires_at > ?""",
+                (key, run_id, owner_step, lease_now),
+            ).fetchone() is None:
+                raise InvalidTransitionError("Target lease lost")
+
+        ts = _current_ts()
+        _check_required_lease()
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {run_id}")
@@ -400,6 +425,10 @@ def commit_step(
         new_verified_sha = (
             row["verified_gate_sha256"] if verified_gate_sha256 is _UNSET else verified_gate_sha256
         )
+        if commit_guard is not None:
+            commit_guard()
+            _check_required_lease()
+            ts = _current_ts()
 
         # Enforce hard invariant at DB commit level: DONE requires GATING source state
         # AND a fresh passing gate matching current_sha256.
@@ -462,16 +491,14 @@ def commit_step(
         new_base_sha = row["base_sha256"] if base_sha256 is _UNSET else base_sha256
         new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
         new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
-        new_pause_reason = (
-            (None if next_state not in PAUSED_STATES else row["pause_reason"])
-            if pause_reason is _UNSET
-            else pause_reason
-        )
-        new_resume_after = (
-            (None if next_state not in PAUSED_STATES else row["resume_after"])
-            if resume_after is _UNSET
-            else resume_after
-        )
+        # Only paused states own a pause reason and cooldown. Terminal states
+        # must not carry a stale Pause line in status output.
+        if next_state not in PAUSED_STATES:
+            new_pause_reason = None
+            new_resume_after = None
+        else:
+            new_pause_reason = row["pause_reason"] if pause_reason is _UNSET else pause_reason
+            new_resume_after = row["resume_after"] if resume_after is _UNSET else resume_after
         new_authorized = row["authorized"] if authorized is _UNSET else int(bool(authorized))
 
         conn.execute(
@@ -514,9 +541,9 @@ def commit_step(
     return load_run(conn, run_id)
 
 
-def build_target_lease_keys(target_file: str) -> list[str]:
-    resolved = str(Path(target_file).resolve())
-    return [f"write:{resolved}"]
+def build_target_lease_keys(target_file: str, *, canonical: bool = False) -> list[str]:
+    path = target_file if canonical else str(Path(target_file).resolve())
+    return [f"write:{path}"]
 
 
 def acquire_leases(
@@ -555,6 +582,17 @@ def acquire_leases(
                 (key, run_id, owner_step, ts, expires_at),
             )
     return True, []
+
+
+def renew_lease(conn: sqlite3.Connection, *, resource_key: str, run_id: str, owner_step: str,
+                now: int, ttl_sec: int) -> bool:
+    """Extend a lease only while its current owner still holds it."""
+    updated = conn.execute(
+        """UPDATE resource_leases SET expires_at = MAX(expires_at, ?)
+           WHERE resource_key = ? AND run_id = ? AND owner_step = ? AND expires_at > ?""",
+        (now + ttl_sec, resource_key, run_id, owner_step, now),
+    )
+    return updated.rowcount == 1
 
 
 def gc_expired_leases(conn: sqlite3.Connection, *, now: int | None = None) -> int:
