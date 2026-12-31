@@ -493,6 +493,11 @@ deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`�
 
 #### GitHub PR 검토와 수정 (`deliver`)
 
+이 저장소에서는 소유자를 등록하고 게시 전에 실행 세대와 수리 예산을 확인합니다.
+[병합 검수와 게시 소유권](DELIVERY.md)에 담당 세션 연결, 별도 실행 허용,
+승인 범위, 중단된 전송 확인 및 원본을 보존하는 인수 절차를 정리했습니다.
+다른 저장소에서 소유자 옵션을 생략하면 기존 로컬 절차를 사용합니다.
+
 GitHub에 로그인한 저장소 소유자가 같은 저장소에 작성한 열린 PR만 지원합니다.
 초안은 제외합니다. `--repo`는 저장소 최상위 디렉터리이며 `origin`에는 인증 정보를
 넣지 않습니다. `--preview-policy`는 PR과 Git 객체를 읽어 기준 커밋의 정책을
@@ -511,11 +516,13 @@ omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
   PR의 진행·대기 실행이 있으면 해당 ID를 먼저 확인합니다. `resume --run-id ID` 또는
   `approve --run-id ID --run-now`에 **같은 상태 디렉터리와 DB**를 지정합니다.
   `--no-publish-status`는 게시를 생략합니다. GitHub 병합 API는 PR head만 고정합니다.
-  `--auto-merge squash|merge|rebase`를 요청해도 검증한 기준 SHA까지 서버에서 강제할
-  수 없으므로 상태 게시 후 `auto_merge_base_binding_unavailable`로 차단합니다.
+  기존 로컬 절차에서 `--auto-merge squash|merge|rebase`를 요청하면 상태 게시 후
+  `auto_merge_base_binding_unavailable`로 차단합니다. 소유자를 등록한 실행은
+  [병합 조건](DELIVERY.md#병합-조건)을 다시 확인합니다.
   [GitHub 병합 API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 - 수정을 허용하면 기준 브랜치를 PR 브랜치로 병합할 수 있습니다. 검수 실패 시
-  `FIX_LOOP`가 `branch-rw`에서 수리하고 `DELIVER_PUSH`가 변경 승인, slice·pr 검사 명령,
+  `FIX_LOOP`가 `branch-rw`에서 수리합니다. 소유자를 등록하면 `DELIVER_PREPUSH`에서,
+  기존 로컬 실행은 `DELIVER_PUSH`에서 변경 승인, slice·pr 검사 명령,
   동반 경로와 불변식, 실제 HEAD 및 원격 대상을 확인한 뒤 일반 push합니다.
   자동 수리로 Runner, Model Selector, Task Planner, common-tools, runner-observer-mcp,
   `.github/`, 게이트 설정 또는 보호 명세가 바뀌면 지문과 SHA를 확인해 승인합니다.
