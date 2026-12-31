@@ -2512,12 +2512,14 @@ def _mark_target_includes(
     fork: Path,
     mounted: Path,
     *,
+    entry: Path,
     original_hashes: dict[Path, str] | None = None,
-) -> tuple[str, list[tuple[Path, str]]]:
+) -> tuple[str, list[tuple[Path, str]], bool]:
     """Mark the candidate's literal markup include without changing its source bytes."""
     marker = "math-excerpt-" + uuid4().hex
     include_line = re.compile(r'^([ \t]*)#include[ \t]+"([^"\r\n]+)"([ \t]*(?://[^\r\n]*)?\r?)$', re.M)
     marked_sites: list[tuple[Path, str]] = []
+    ends_book = False
 
     for path in fork.rglob("*"):
         if path == mounted or path.suffix.lower() != ".typ" or not path.is_file():
@@ -2561,10 +2563,16 @@ def _mark_target_includes(
                         if _logical_path(included) == mounted:
                             start = f'(context [#metadata(here().page()) <{marker}-start>])'
                             end = f'(context [#metadata(here().page()) <{marker}-end>])'
+                            # At the end of the entry Typst already drains pending floats.
+                            # An explicit flush after an included #set page can instead
+                            # start an empty page with the enclosing page style.
+                            terminal = path == entry and not source[m.end():].strip()
+                            ends_book |= terminal
+                            flush = "" if terminal else " + place.flush()"
                             edits.append((
                                 m.start(),
                                 m.end(),
-                                f'{indent}#({start} + (include "{name}") + place.flush() + {end}){suffix}',
+                                f'{indent}#({start} + (include "{name}"){flush} + {end}){suffix}',
                             ))
                             marked_sites.append((path, name))
                         i = m.end()
@@ -2586,7 +2594,7 @@ def _mark_target_includes(
             # Replace only the fork copy. A copied source can retain read-only permissions.
             path.unlink()
             path.write_bytes(marked.encode("utf-8", errors="surrogateescape"))
-    return marker, marked_sites
+    return marker, marked_sites, ends_book
 
 
 def _verify_single_rendered_inclusion(
@@ -2642,8 +2650,8 @@ def _verify_single_rendered_inclusion(
                 clone_ref = "/" + clone_path.relative_to(fork_resolved).as_posix()
             else:
                 clone_ref = os.path.relpath(clone_path, includer_path.parent).replace(os.sep, "/")
-            old_frag = f'<{marker}-start>]) + (include "{raw_name}") + place.flush()'
-            new_frag = f'<{marker}-start>]) + (include "{clone_ref}") + place.flush()'
+            old_frag = f'<{marker}-start>]) + (include "{raw_name}")'
+            new_frag = f'<{marker}-start>]) + (include "{clone_ref}")'
             updated = text.replace(old_frag, new_frag)
             includer_path.unlink()
             includer_path.write_bytes(updated.encode("utf-8", errors="surrogateescape"))
@@ -2903,10 +2911,11 @@ def render_section_excerpt(
 
                 original_hashes: dict[Path, str] = {}
                 marker = None
+                ends_book = False
                 marked_sites: list[tuple[Path, str]] = []
                 if cover_file and mounted_target != compile_entry:
-                    marker, marked_sites = _mark_target_includes(
-                        fork_root, mounted_target, original_hashes=original_hashes
+                    marker, marked_sites, ends_book = _mark_target_includes(
+                        fork_root, mounted_target, entry=compile_entry, original_hashes=original_hashes
                     )
                 prefix = "section" if is_section_mode else "book"
                 slice_next_headings: Sequence[str] = () if is_section_mode else next_headings
@@ -2962,6 +2971,9 @@ def render_section_excerpt(
                             font_paths=font_paths, typst_bin=typst_bin, qpdf_bin=qpdf_bin,
                             timestamp=timestamp,
                         )
+                        if ends_book:
+                            # The final float can land after the closing metadata marker.
+                            ep = tp
                     else:
                         sp, ep, tp = find_section_page_range(
                             full_pdf,

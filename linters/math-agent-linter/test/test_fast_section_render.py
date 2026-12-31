@@ -454,6 +454,37 @@ def test_cli_compile_mode_flag_on_render_excerpt_and_document_check(
     assert len(img_blocks) == 4  # 2 pages * 2 themes
 
 
+@pytest.mark.skipif(not HAS_RENDER_TOOLS, reason="requires the native Typst and PDF tools")
+@pytest.mark.parametrize("layout", ["local-page", "last-float", "interior"])
+def test_verified_excerpt_ends_on_the_last_physical_page_of_its_content(tmp_path: Path, layout: str):
+    repo = tmp_path / "book"
+    repo.mkdir()
+    entry = repo / "main.typ"
+    target = repo / "chapter.typ"
+    page = "#set page(width: 166mm, height: 197mm, margin: 17mm)\n"
+    before = "#set page(fill: white)\n" if layout == "local-page" else page
+    after = "#pagebreak()\n= Appendix\n\nOutside" if layout == "interior" else ""
+    entry.write_text(before + '#include "chapter.typ" // excerpt\n' + after, encoding="utf-8")
+    content = "= Motion\n\nTrajectory.\n"
+    if layout == "local-page":
+        content = page + content
+    else:
+        content += "#block(height: 110mm)[Body]\n#place(bottom, float: true, block(height: 60mm)[Diagram])\n"
+    target.write_text(content, encoding="utf-8")
+    output = tmp_path / "excerpt.pdf"
+    with render_section_excerpt(
+        target, repo, output_pdf=output, compile_mode="book",
+        verify_input=True, verify_single_include=True, include_page_images=False,
+    ):
+        pages = int(subprocess.check_output(["qpdf", "--show-npages", str(output)]))
+        text = subprocess.check_output(["pdftotext", str(output), "-"], text=True)
+    assert pages == (1 if layout == "local-page" else 2)
+    assert "Trajectory" in text and "Outside" not in text
+    if layout != "local-page":
+        assert "Diagram" in text.split("\f")[1]
+    assert target.read_text(encoding="utf-8") == content
+
+
 def test_verify_input_rejects_duplicate_nonliteral_includes_and_reports_compiled_inputs(tmp_path: Path):
     """BLOCKER regressions: excerpt-coverage (all Typst include forms) and stale-book-dependencies."""
     repo = tmp_path / "book_dup"
