@@ -29,15 +29,21 @@ class SelectionPolicyTest(IsolatedRunnerTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / "catalog.json"
+        self.ready = self.root / "verified.json"
         self.task = {"task_id": "fixture", "goal": "fixture", "environment": "local",
                      "required_tools": ["repository", "shell"], "blocked_quota_groups": ["cooling"]}
 
     def catalog(self, *profiles):
         data = {"profiles": profiles, "require_verified_math_profiles": True}
         self.path.write_text(json.dumps(data), encoding="utf-8")
+        rows = {p["id"]: {"availability": "available", "verified_by": "operator", "verified_at": 90}
+                for p in profiles if p.get("availability") == "available"}
+        self.ready.write_text(json.dumps({"schema_version": 1, "updated_at": 90, "profiles": rows, "quota_groups": {}}))
+        self.ready.chmod(0o600)
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     def math(self, **kwargs):
+        kwargs.setdefault("readiness_path", str(self.ready))
         return selector.resolve_routing_candidates(
             selector.MathRunnerConfig(), run_dir=self.root, catalog_path=str(self.path), now=100,
             target_file="fixture.typ", scope={"mode": "subsection", "subsection_ids": ["S01"]},

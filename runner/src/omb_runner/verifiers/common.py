@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from ..adapters import CliRequest
 from ..atomic_write import write_bytes_atomic

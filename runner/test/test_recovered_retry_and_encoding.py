@@ -7,8 +7,8 @@ import unittest
 from contextlib import redirect_stdout
 
 from omb_runner.adapters import CliRequest
-from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress, worker_output
-from omb_runner.opencode_stream import diagnostic_tail
+from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+from omb_runner.opencode_stream import diagnostic_tail, worker_output
 
 
 def _events(*events):

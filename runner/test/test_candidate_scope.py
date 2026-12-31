@@ -1618,6 +1618,8 @@ class MalformedCheckpointIntegrationTests(CandidateScopeTestCase):
                 finally:
                     conn.close()
 
+    # These checkpoint fixtures use synthetic SHAs in an empty directory.
+    @mock.patch.object(state_machine, "_check_merge_checkout", lambda *args, **kwargs: True)
     def test_verifying_tolerates_non_dict_preflight(self):
         for label, bad_preflight in (
             ("string", "malformed-preflight"),
@@ -1718,6 +1720,8 @@ class MalformedCheckpointIntegrationTests(CandidateScopeTestCase):
             finally:
                 conn.close()
 
+    # These checkpoint fixtures use synthetic SHAs in an empty directory.
+    @mock.patch.object(state_machine, "_check_merge_checkout", lambda *args, **kwargs: True)
     def test_verifying_tolerates_non_dict_results(self):
         for label, bad_results in (
             ("string", "malformed-results"),
@@ -1762,6 +1766,8 @@ class MalformedCheckpointIntegrationTests(CandidateScopeTestCase):
                 finally:
                     conn.close()
 
+    # These checkpoint fixtures use synthetic SHAs in an empty directory.
+    @mock.patch.object(state_machine, "_check_merge_checkout", lambda *args, **kwargs: True)
     def test_verifying_malformed_results_do_not_skip_required_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = RunnerConfig(
@@ -2312,6 +2318,8 @@ class LeaseCheckpointIntegrationTests(CandidateScopeTestCase):
                 ), mock.patch.object(
                     state_machine.integrations, "run_verification_command",
                     side_effect=AssertionError("verification must not run"),
+                ), mock.patch.object(
+                    state_machine.integrations, "committed_changes", return_value={},
                 ):
                     out = state_machine._handle_gating(
                         conn, config, loaded, now_fn=lambda: 400,

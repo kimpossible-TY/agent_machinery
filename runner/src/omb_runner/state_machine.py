@@ -3235,12 +3235,12 @@ def _step_resets(ctx, step, now):
     return set()
 
 
-def _verifier_resets(ctx, specs, now):
+def _verifier_resets(ctx, specs, now, *, known_missing=False):
     """Only wait when each missing step can recover from its own cooldown."""
     resets = set()
     for spec in specs:
         for step in _pending_verifier_steps(ctx, spec):
-            candidate = _pick_verifier_candidate(ctx, step)
+            candidate = None if known_missing else _pick_verifier_candidate(ctx, step)
             if candidate and supports_step(candidate, step.get("substep"), step.get("codebase_required_jobs")):
                 continue
             deadlines = _step_resets(ctx, step, now)
@@ -3503,7 +3503,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     missing = [spec for spec in pending if spec.get("strategy", "standard") == "standard"
                and _pick_verifier_candidate(ctx, spec) is None]
     optional = [spec for spec in missing if not spec.get("required", True)
-                and not _verifier_resets(ctx, [spec], now)]
+                and not _verifier_resets(ctx, [spec], now, known_missing=True)]
     def record_unavailable(optional):
         for spec in optional:
             role = spec["role"]
@@ -3527,7 +3527,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         pending = [spec for spec in pending if spec not in deferred]
         missing = []
     if missing:
-        resets = _verifier_resets(ctx, missing, now)
+        resets = _verifier_resets(ctx, missing, now, known_missing=True)
         if resets:
             ctx["paused_from_state"] = "VERIFYING"
             return store.commit_step(conn, run_id, next_state="PAUSED_QUOTA",
@@ -4172,7 +4172,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     committed = integrations.committed_changes(run["repo_root"], run["base_sha"], cur_sha)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     failures.append({"gate": "write_scope", "reason": "committed_paths_unavailable"})
-                unexpected.extend(p for p in committed if not _path_in_allowed_writes(p, task["write_paths"]))
+                unexpected.extend(p for p in committed if not _path_in_allowed_writes(p, _write_paths))
             for entry in status_changes:
                 p = entry.get("path")
                 if p and not _path_in_allowed_writes(p, _write_paths):

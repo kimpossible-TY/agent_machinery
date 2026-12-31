@@ -484,7 +484,8 @@ class MergeGateRegressionTests(unittest.TestCase):
         return path
 
     def test_parent_startup_error_before_step_start_is_preserved(self):
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
 
         events = [
             {"type": "error", "sessionID": "parent", "message": "429 rate limited"},
@@ -508,7 +509,8 @@ class MergeGateRegressionTests(unittest.TestCase):
         self.assertNotIn("429", child_failure)
 
     def test_lone_startup_error_without_step_start_is_preserved_by_both_paths(self):
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
 
         path = self._write_events([
             {"type": "error", "sessionID": "parent", "message": "429 rate limited"},
@@ -517,7 +519,8 @@ class MergeGateRegressionTests(unittest.TestCase):
         self.assertIn("429", worker_output(path)[2])
 
     def test_child_error_with_sessionid_alias_is_not_attributed_to_parent(self):
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
 
         path = self._write_events([
             {"type": "step_start", "sessionID": "parent"},
@@ -525,7 +528,9 @@ class MergeGateRegressionTests(unittest.TestCase):
             {"type": "step_finish", "sessionID": "parent", "part": {"messageID": "m", "reason": "stop"}},
         ])
         self.assertIsNone(read_review_progress(path, final=True).provider_error)
-        self.assertIsNone(worker_output(path)[2])
+        # The bare finish has no parent response, but the child's error
+        # cannot be attributed to the parent.
+        self.assertNotIn("429", worker_output(path)[2] or "")
 
     def test_verifier_lone_429_startup_error_classifies_as_quota_not_nonzero(self):
         script = _write_exec_script(
@@ -542,15 +547,16 @@ exit 1""",
         self.assertEqual(res.status, "quota_429")
 
     def test_single_error_envelope_preserves_provider_diagnostic(self):
-        from omb_runner.adapters.opencode import worker_output
+        from omb_runner.opencode_stream import worker_output
 
         path = self.root / "stdout.log"
         path.write_text(json.dumps({"type": "error", "sessionID": "parent", "message": "401 unauthorized"}),
                         encoding="utf-8")
         parent, output, failure = worker_output(path)
-        self.assertEqual(parent, "parent")
+        self.assertIsNone(parent)
         self.assertEqual(output, "")
         self.assertIn("401", failure)
+        self.assertEqual(worker_output(path, "parent")[:2], ("parent", ""))
 
     def test_final_text_parts_are_not_merged(self):
         from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
@@ -566,7 +572,15 @@ exit 1""",
             {"type": "text", "sessionID": "parent",
              "part": {"id": "p2", "messageID": "m", "text": json.dumps(result)}},
         ])
-        self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
+        self.assertIsNone(OpencodeAdapter().parse_output(req, stream, None)[1])
+        stop = json.dumps({"type": "step_finish", "sessionID": "parent",
+                           "part": {"messageID": "m", "reason": "stop"}})
+        stream += "\n" + stop
+        self.assertIsNone(OpencodeAdapter().parse_output(req, stream, None)[1])
+        lines = [json.loads(line) for line in stream.splitlines()]
+        lines[1]["part"]["messageID"] = "draft"
+        closed = "\n".join(json.dumps(event) for event in lines)
+        self.assertEqual(OpencodeAdapter().parse_output(req, closed, None)[1], result)
 
         report = {"role": "reviewer", "verdict": "pass", "findings": [], "checked_sha": None,
                   "evidence": [], "unverified_items": [], "next_action": None}
