@@ -702,6 +702,22 @@ def initialize_run_budget(
         raise ReviewBudgetError(f"budget store unavailable: {exc}") from exc
 
 
+def read_pr_budget(conn: sqlite3.Connection, *, scope: SqliteScope) -> BudgetSnapshot | None:
+    """Snapshot a PR without binding a repair run or creating a ledger."""
+    repo, pr_no = _scope_parts(scope, None, None)
+    try:
+        with _read_snapshot(conn):
+            if not _tables_present(conn):
+                if _present_tables(conn):
+                    raise CorruptStateError("review budget schema is partially missing")
+                return None
+            return _snapshot(conn, repo, pr_no, _load_pr(conn, repo, pr_no))
+    except BudgetNotInitializedError:
+        return None
+    except sqlite3.Error as exc:
+        raise ReviewBudgetError(f"budget store unavailable: {exc}") from exc
+
+
 def get_budget(
     conn: sqlite3.Connection,
     *,

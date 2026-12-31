@@ -333,6 +333,14 @@ def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limi
 POLICY_SNAPSHOT_VERSION = 3
 
 
+def policy_snapshot_commands(repo, head, *, generated=None):
+    """Exact read-only streams used for one policy evidence fingerprint."""
+    return (
+        canonical_git_diff_cmd(repo, "--cached", "--raw", "--no-abbrev", "-z", head, "--"),
+        canonical_git_diff_cmd(repo, "--full-index" if generated else "--binary", head, "--", patch=True),
+    )
+
+
 def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
     """Bind preflight evidence to tracked changes and untracked input bytes."""
     def git(*args):
@@ -350,18 +358,11 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
         with review_git_env(repo) as env:
             env = review_patch_env(env)
             staged = hashlib.sha256()
-            stream_command_stdout(
-                canonical_git_diff_cmd(
-                    repo, "--cached", "--raw", "--no-abbrev", "-z", head, "--",
-                ),
-                staged.update, env=env,
-            )
+            index_cmd, tree_cmd = policy_snapshot_commands(repo, head, generated=generated)
+            stream_command_stdout(index_cmd, staged.update, env=env)
             if staged.digest() != hashlib.sha256(b"").digest():
                 digest.update(b"index\0" + staged.digest())
-            stream_command_stdout(
-                canonical_git_diff_cmd(repo, "--full-index" if generated else "--binary", head, "--", patch=True),
-                digest.update, env=env,
-            )
+            stream_command_stdout(tree_cmd, digest.update, env=env)
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
             if not raw_path:
                 continue

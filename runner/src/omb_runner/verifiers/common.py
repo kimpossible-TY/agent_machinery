@@ -455,6 +455,14 @@ def collect_changed_paths(
     return sorted(set(paths))
 
 
+def merge_patch_command(repo, base, candidate):
+    """Canonical raw patch read for the pinned merge candidate."""
+    return _canonical_git_diff_cmd(
+        repo, "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+        "--binary", "--full-index", base, candidate, "--", patch=True,
+    )
+
+
 def _merge_diff_inputs(repo, effective_base, run):
     git_env = _pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env())
 
@@ -474,7 +482,7 @@ def _merge_diff_inputs(repo, effective_base, run):
     diff_stat = diff("--stat").strip()
     changed_files = collect_changed_paths(repo, effective_base, run["current_sha"], merge=True)
     raw_diff, file_truncated, raw_prefix = _stream_merge_diff(
-        diff_cmd("--binary", "--full-index", patch=True), git_env, limit,
+        merge_patch_command(repo, effective_base, run["current_sha"]), git_env, limit,
     )
     if file_truncated:
         expected_prefix = b"diff --git "[:min(11, len(raw_prefix))]
