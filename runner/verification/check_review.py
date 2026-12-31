@@ -214,6 +214,8 @@ def check(root, tmp):
     generator = trusted_bytes["GenerateReview.lean"]
     (tmp / "lean-toolchain").write_bytes(trusted_bytes["lean-toolchain"])
     env = {"PATH": os.environ["PATH"], "HOME": str(Path.home())}
+    if "ELAN_HOME" in os.environ:
+        env["ELAN_HOME"] = os.environ["ELAN_HOME"]
     executable = "lean"
 
     def lean(*args, cwd=tmp, source=None, **extra_env):
