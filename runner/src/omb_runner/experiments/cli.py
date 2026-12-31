@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+import subprocess
 import sys
 from collections import Counter
 from datetime import UTC, datetime
@@ -11,9 +12,10 @@ from pathlib import Path
 from ..utf8_safe import sanitize_utf8_value
 from .assessment import assess, iso
 from .events import example
+from .inventory import inventory
 from .journal import Journal
 from .lifecycle import ACTIONS, PLANS, RATIONALES
-from .registry import CATEGORIES, PROJECT, REASONS, Registry, read_json
+from .registry import CATEGORIES, PROJECT, REASONS, ROOT, Registry, read_json
 
 
 def parser():
@@ -26,6 +28,10 @@ def parser():
     preview = groups.add_parser("preview-event", allow_abbrev=False, help="synthetic example, never sent")
     preview.add_argument("--reason", choices=REASONS, required=True)
     preview.add_argument("--as-of", required=True)
+    scan = groups.add_parser("inventory", allow_abbrev=False)
+    scan.add_argument("--repo", type=Path, default=ROOT.parent)
+    scan.add_argument("--profile", type=Path)
+    scan.add_argument("--project")
     for command in ("status", "assess", "reconcile", "record"):
         lookup = groups.add_parser(command, allow_abbrev=False)
         lookup.add_argument("--project", default="agent_machinery")
@@ -112,6 +118,11 @@ def execute(args, registry):
         return example(registry, args.reason, args.as_of)
     if args.project is not None and not PROJECT.fullmatch(args.project):
         raise ValueError("invalid project")
+    if args.command == "inventory":
+        profile = read_json(args.profile) if args.profile is not None else None
+        if args.profile is not None and not isinstance(profile, dict):
+            raise ValueError("expected a profile object")
+        return inventory(registry, args.repo, profile=profile, project=args.project)
     if args.command == "list":
         if args.category is not None and args.category not in CATEGORIES:
             raise ValueError("invalid category")
@@ -179,6 +190,7 @@ def main(argv=None):
         TypeError,
         ValueError,
         sqlite3.Error,
+        subprocess.SubprocessError,
     ) as e:
         # Never echo raw report contents, paths or credentials in a diagnostic.
         detail = str(e) if type(e) is ValueError else "invalid or unavailable input"
