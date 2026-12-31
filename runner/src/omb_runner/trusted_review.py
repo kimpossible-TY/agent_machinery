@@ -274,6 +274,8 @@ def verify(conn, config, run, ctx, now_fn=time.time):
                            base_sha=run["base_sha"],
                            fingerprint=sm._policy_snapshot(run["repo_root"], run["current_sha"]),
                            failures=[f for f in result["gate_summary"]["failures"] if f["gate"] == "verification"]))
+            if checks.get("merge_tests"):
+                ctx["verification_preflight"].update(merge_tests=checks["merge_tests"], dirty=False)
             if checks.get("merge_gui"):
                 ctx["merge_gui"] = checks["merge_gui"]
             receipt(ctx, ctx["trusted_outcome"])

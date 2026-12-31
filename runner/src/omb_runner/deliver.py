@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from .config import RunnerConfig
 from . import pr_ownership, pr_publication
-from . import integrations, merge_gui, push_gate, repo_profile, spec_successors, verification_policy
+from . import integrations, merge_gui, merge_tests, push_gate, repo_profile, spec_successors, verification_policy
 from .review_locations import has_actionable_findings
 from .verifiers.specs import valid_report_path
 
@@ -491,7 +491,8 @@ def inspect_initial_pr(
     profile, policy, policy_sha256 = load_trusted_policy(objects, live_base)
     mb = clean_git(objects, "merge-base", live_base, head_sha).stdout.strip()
     initial_paths = changed_paths(objects, mb, head_sha)
-    plan = verification_policy.build_plan(policy, stage="merge", changed_paths=initial_paths, review_base=live_base)
+    plan = verification_policy.build_plan(policy, stage="merge", changed_paths=initial_paths,
+                                          review_base=live_base, merge_tree=(objects, head_sha))
     return {
         "objects_dir": str(objects),
         "base_sha": live_base,
@@ -632,6 +633,32 @@ def candidate_test_checkout(checkout: Path, revision: str):
         yield candidate
 
 
+def _experiment_container(command, root, base, name, mount):
+    """Rebuild just the two fixed merge commands. No host evaluation of policy text."""
+    if "omb-runner.unittest=" not in command:
+        return None
+    flags = ["--rm", "--init", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL",
+             "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m"]
+    options = ["-w", "/candidate/runner", "-e", "HOME=/tmp"]
+    prefix = ["docker", "run", *flags, "--mount", "type=bind,src=$PWD,dst=/candidate,readonly", *options]
+    docker = ["docker", "run", *flags, "--name", name, "--mount", mount, *options]
+    suite = ["--label", "omb-runner.unittest=experiments", "-e", "PYTHONPATH=src:test",
+             "-e", "PYTHONDONTWRITEBYTECODE=1", _MERGE_IMAGE, "python3", "-B", "-m", "unittest",
+             "discover", "-s", "test", "-p", "test_experiment*.py", "-v"]
+    script = "runner/scripts/assessment_unittest.py"
+    cat = ["git", "--no-replace-objects", "cat-file", "blob"]
+    assess = ["-i", "--label", "omb-runner.unittest=assessment", _MERGE_IMAGE, "python3", "-I", "-B", "-"]
+    args = shlex.split(command)
+    if args == prefix + suite:
+        return shlex.join(docker + suite)
+    if args == cat + ["$" + "{OMB_DIFF_BASE}:" + script, "|"] + prefix + assess:
+        if not _is_sha40(base):
+            raise DeliverError("missing assessment script revision")
+        source = ["git", "--no-replace-objects", "-C", str(root), "cat-file", "blob", f"{base}:{script}"]
+        return shlex.join(source) + " | " + shlex.join(docker + assess)
+    return None
+
+
 def run_candidate_test(command, *, repo_root, log_path, timeout_sec, env_overrides=None, report_paths=()):
     """Mount the checkout read-only except for the verifier's declared report files."""
     name = f"omb-deliver-{uuid.uuid4().hex}"
@@ -675,10 +702,11 @@ def run_candidate_test(command, *, repo_root, log_path, timeout_sec, env_overrid
                  "sh", command]
     docker = ["docker", "run", *_CONTAINER_FLAGS, "--name", name, "--mount", mount,
               *report_mounts, *options, *env, *entry]
+    scoped = None if report_paths else _experiment_container(command, root, base, name, mount)
     succeeded = False
     try:
         result = integrations.run_verification_command(
-            shlex.join(docker), repo_root=str(Path(repo_root).parent), log_path=log_path,
+            scoped or shlex.join(docker), repo_root=str(Path(repo_root).parent), log_path=log_path,
             timeout_sec=timeout_sec, posix_shell=True,
         )
         succeeded = result == (0, False)
@@ -914,7 +942,8 @@ def sync_candidate(
     branch_rw_path = candidate_ro.with_name("branch-rw")
 
     touched = changed_paths(objects, live_base, merge_sha)
-    plan = verification_policy.build_plan(policy, stage="merge", changed_paths=touched, review_base=live_base)
+    plan = verification_policy.build_plan(policy, stage="merge", changed_paths=touched,
+                                          review_base=live_base, merge_tree=(objects, merge_sha))
 
     candidate = DeliverCandidate(
         pr=pr,
@@ -1214,6 +1243,8 @@ def publish_gate_result(
     if not all(map(_is_sha40, (base_sha, head_sha, merge_sha))):
         return {"status": "blocked", "reason": "missing_candidate_identity"}
 
+    if not merge_tests.matches(config, run, ctx, cached=True):
+        return {"status": "blocked", "reason": "stale_merge_test_evidence"}
     if ctx.get("delivery_generation"):
         return _publish_owned(config, state_dir, run, ctx, desired_state=desired_state)
     auto_merge = ctx.get("deliver_auto_merge")
@@ -1229,7 +1260,8 @@ def publish_gate_result(
     if desired_state == "success":
         profile, policy, digest = load_trusted_policy(objects, base_sha)
         plan = verification_policy.build_plan(policy, stage="merge", review_base=base_sha,
-                                              changed_paths=changed_paths(objects, base_sha, merge_sha))
+                                              changed_paths=changed_paths(objects, base_sha, merge_sha),
+                                              merge_tree=(objects, merge_sha))
         preflight = ctx.get("verification_preflight") or {}
         results = preflight.get("results") or []
         if (run["state"] != "DELIVER_PUBLISH" or run["current_sha"] != merge_sha

@@ -143,6 +143,7 @@ def build_plan(
     review_base: str | None = None,
     write_dirs: tuple[str, ...] | list[str] = (),
     provisional: bool = False,
+    merge_tree: tuple[object, str] | None = None,
 ) -> dict:
     """Resolve tests and verifier specs without executing any of them.
 
@@ -167,6 +168,9 @@ def build_plan(
     if documentation_only and "documentation_test_commands" in actions:
         actions = {**actions, "test_commands": actions["documentation_test_commands"]}
     matches = matching_rules(actions, paths, write_dirs)
+    if stage == "merge" and merge_tree:
+        from .merge_tests import assessment_rules
+        matches = assessment_rules(actions, matches, review_base, merge_tree)
     reasons = [f"stage:{stage}"]
     if paths is None:
         reasons.append("unknown_change_scope")

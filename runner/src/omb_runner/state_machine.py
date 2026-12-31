@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from . import __version__, deliver, evolution, gui_backends, merge_gui, selection_policy
+from . import __version__, deliver, evolution, gui_backends, merge_gui, merge_tests, selection_policy
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
@@ -304,6 +304,14 @@ def _carry_forward_stale_synth_defects(previous: dict, new_ctx: dict) -> None:
         changed = True
     if changed:
         new_ctx["verifier_substeps"] = target_substeps
+
+
+def _check_saved_merge_tests(config, run):
+    ctx = run["context"]
+    if (ctx.get("merge_candidate")
+            and (run["state"] == "DONE" or run["state"] == "BLOCKED" and ctx.get("gate_summary") is not None)
+            and not merge_tests.matches(config, run, ctx, cached=True)):
+        raise RunnerError("stale_merge_test_evidence")
 
 
 def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
@@ -921,10 +929,10 @@ def _with_verifier_defaults(specs, catalog_path):
     return result
 
 
-def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha, *, write_dirs=(), provisional=False):
+def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha, *, write_dirs=(), provisional=False, merge_tree=None):
     plan = verification_policy.build_plan(
         policy, stage=stage, changed_paths=changed_paths, review_base=base_sha, write_dirs=write_dirs,
-        provisional=provisional,
+        provisional=provisional, merge_tree=merge_tree,
     )
     by_role = {spec["role"]: spec for spec in plan["verification_specs"]}
     deferred_roles = set(plan.get("deferred_verifier_roles", ()))
@@ -1471,6 +1479,7 @@ def _start_review_run_impl(
                 )
         verification_plan = _verification_plan(
             policy, stage or "pr", paths, verification_specs, review_base_sha,
+            merge_tree=(target_repo, merge_candidate["candidate_sha"]) if merge_candidate else None,
         )
         if requested_profile and any(spec.get("selection") for spec in verification_plan["verification_specs"]):
             raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
@@ -1611,6 +1620,7 @@ def _start_review_run_impl(
                 raise RunnerError(f"review_run_identity_mismatch:{lookup_id}")
             if review_cache.review_goal_id(prior_ctx) != review_cache.review_goal_id(context):
                 raise RunnerError(f"review_run_identity_mismatch:{lookup_id}")
+            _check_saved_merge_tests(config, previous)
             retry_reason = None
             if (previous.get("state") in ("DONE", "BLOCKED", "FAILED", "CANCELLED")
                     and "catalog_sha256" not in prior_ctx):
@@ -1622,7 +1632,10 @@ def _start_review_run_impl(
                 except ValueError:
                     retry_reason = "retry_of_spec_run"
                 else:
-                    if _is_retryable_diff_incomplete_merge(previous):
+                    if (merge_tests.retryable_start(conn, config, previous, context)
+                            and not _merge_finder_evidence_blocks_retry(previous)):
+                        retry_reason = "retry_of_incomplete_tests"
+                    elif _is_retryable_diff_incomplete_merge(previous):
                         retry_reason = "retry_of_diff_incomplete_run"
                     elif _cached_merge_is_stale(previous, context):
                         retry_reason = "retry_of_stale_scope_run"
@@ -1647,6 +1660,7 @@ def _start_review_run_impl(
     )
 
     def _reuse_existing(existing: dict) -> dict:
+        _check_saved_merge_tests(config, existing)
         existing_ctx = existing["context"]
         if verifiers.gui._validate_approved_plan_origin(
                 existing_ctx, approval_path=existing_ctx.get("acceptance_plan_path"),
@@ -3621,12 +3635,25 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
     if ctx.get("deliver_mode"):
         run_test = partial(deliver.run_candidate_revision_test, run["current_sha"])
     paths = [rdir / "logs" / f"{log_prefix}-{index}.log" for index in range(len(commands))]
+    if paths:
+        paths[0].parent.mkdir(mode=0o700, exist_ok=True)
 
     def local(index):
-        return run_test(
-            commands[index], repo_root=run["repo_root"], log_path=paths[index],
-            timeout_sec=config.default_gate_timeout_sec, **command_options,
-        )
+        try:
+            return run_test(
+                commands[index], repo_root=run["repo_root"], log_path=paths[index],
+                timeout_sec=config.default_gate_timeout_sec, **command_options,
+            )
+        except OSError as exc:
+            if not ctx.get("merge_candidate") or not merge_tests.labelled(commands[index]):
+                raise
+            # Keep any partial assertion output if the log was already opened.
+            try:
+                with paths[index].open("x", encoding="utf-8") as log:
+                    log.write(f"Could not start required test ({type(exc).__name__})\n")
+            except FileExistsError:
+                pass
+            return 127, False
 
     def record_result(index, code, timed_out, evidence=None):
         command = commands[index]
@@ -4027,6 +4054,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         try:
             plan = _verification_plan(
                 policy, ctx["verification_plan"]["stage"], paths, ctx["explicit_verification_specs"], base_sha,
+                merge_tree=(run["repo_root"], merge["candidate_sha"]) if merge else None,
             )
         except (KeyError, TypeError, ValueError, RunnerError) as exc:
             ctx["verification_plan_error"] = str(exc)
@@ -4155,9 +4183,24 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         ctx["review_verified_acceptance_plan_sha256"] = plan_fp
     if ctx.get("review_only") and not ctx.get("review_verified_catalog_sha256"):
         ctx["review_verified_catalog_sha256"] = catalog_fp
+    try:
+        report = merge_tests.capture(config, run, ctx, evidence, allow_unstarted=True)
+        if report and any(s.get("unstarted") for s in report["suites"]):
+            evidence["incomplete_merge_tests"] = report
+            incomplete = True
+        else:
+            incomplete = False
+            if report:
+                evidence["merge_tests"] = report
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        failures.append({"gate": "verification", "reason": "incomplete_merge_test_evidence"})
+        incomplete = True
+    # An absent or partial suite is not a candidate verdict. In particular do
+    # not spend a repair attempt, publish a status, or invoke a reviewer.
     return store.commit_step(
-        conn, run_id, next_state="GATING" if failures else "VERIFYING",
-        reason="policy_preflight_failed" if failures else "policy_preflight_passed",
+        conn, run_id, next_state="BLOCKED" if incomplete else "GATING" if failures else "VERIFYING",
+        reason="incomplete_merge_test_evidence" if incomplete else (
+            "policy_preflight_failed" if failures else "policy_preflight_passed"),
         context=ctx, now=int(now_fn()),
         attempt_record=store.AttemptRecord(
             step_name="verify:preflight", attempt=number, status="blocked" if failures else "ok",
@@ -4556,6 +4599,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             and not spec_copy_ignored_paths(ctx.get("verification_specs"))):
         ctx.pop("verification_preflight", None)
         preflight = None
+    if merge and (preflight is not None or ctx.get("verification_results")) and not merge_tests.matches(config, run, ctx):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_test_evidence",
+                                 context=ctx, now=now)
     if _legacy_fingerprint_changed(preflight, run["repo_root"], run["current_sha"]):
         # Evidence captured by an older fingerprint format can differ from the
         # current digest even when HEAD matches; drop both the old preflight
@@ -5469,6 +5515,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     attempt = store.next_attempt_number(conn, run_id, "gate")
 
     preflight = ctx.get("verification_preflight")
+    if ctx.get("merge_candidate") and not merge_tests.matches(config, run, ctx):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_test_evidence",
+                                 context=ctx, now=now)
     legacy_mismatch = _legacy_fingerprint_changed(preflight, run["repo_root"], run["current_sha"])
     plan = ctx.get("verification_plan")
     recorded_profile = ctx.get("verification_repo_profile") or {}
@@ -5482,6 +5531,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             expected_plan = _verification_plan(
                 ctx["verification_policy"], plan["stage"], plan["changed_paths"],
                 ctx["explicit_verification_specs"], base_sha,
+                merge_tree=(run["repo_root"], run["current_sha"]) if ctx.get("merge_candidate") else None,
             )
         except (KeyError, TypeError, ValueError, RunnerError):
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
@@ -5817,6 +5867,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return _spot_interrupted(conn, run, ctx, exc, now_fn)
             failures.extend(command_failures)
     gate_checks["verification"] = verify_results
+    if preflight_valid and "merge_tests" in preflight:
+        gate_checks["merge_tests"] = preflight["merge_tests"]
     if review_only and ctx.get("review_verified_catalog_sha256") is None:
         ctx["review_verified_catalog_sha256"] = current_catalog_fp
 
@@ -6885,6 +6937,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
 def _drive_locked(conn, config, run, now_fn):
     """Drive an active run while holding its controller lock when required."""
     run_id = run["run_id"]
+    _check_saved_merge_tests(config, run)
     if run["state"] == "DONE" and _is_stale_merge_run(run["context"], completed=True):
         raise RunnerError("stale_merge_review")
     if run["state"] in store.TERMINAL_OR_PAUSED:

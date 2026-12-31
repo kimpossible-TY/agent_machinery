@@ -55,7 +55,7 @@ def evaluate(config, base, head, candidate):
     paths = [os.fsdecode(p) for p in git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
                                       "--name-only", "-z", base, candidate, "--").split(b"\0") if p]
     plan = verification_policy.build_plan(profile["verification_policy"], stage="merge",
-                                           changed_paths=paths, review_base=base)
+                                           changed_paths=paths, review_base=base, merge_tree=(LOCAL, candidate))
     specs = [v for v in plan["verification_specs"] if v.get("required", True)
              and v["strategy"] in merge_gui.PUBLISHER_GUI_STRATEGIES]
     if not specs:
