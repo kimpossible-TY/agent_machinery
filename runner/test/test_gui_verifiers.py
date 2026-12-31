@@ -1729,7 +1729,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
 
     def test_gating_rechecks_external_gui_results_against_candidate(self):
         from unittest.mock import patch
-        from omb_runner import integrations
+        from omb_runner import integrations, merge_comparison
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -1747,21 +1747,31 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
 
             with contextlib.closing(store.connect(config.state_dir / "runner.sqlite3")) as conn:
                 for merge in (False, True):
-                    for submission, error in (
-                        (valid, None),
-                        (wrong_revision, "acceptance_results_revision_mismatch"),
-                        (symlink, "acceptance_results_unreadable"),
-                    ):
+                    submissions = [(valid, None), (wrong_revision, "acceptance_results_revision_mismatch"),
+                                   (symlink, "acceptance_results_unreadable")]
+                    role = "gui-external"
+                    spec = {"role": role, "strategy": role, "required": not merge}
+                    if merge:
+                        policy = {"version": 1, "merge_review_profile": "fixture", "stages": {
+                            "slice": {}, "pr": {},
+                            "merge": {"verifiers": [spec], "test_commands": ["test -f src/app.py"]},
+                        }}
+                        (repo / ".omb-runner.json").write_text(json.dumps({"verification_policy": policy}))
+                        subprocess.run(["git", "add", ".omb-runner.json"], cwd=repo, check=True)
+                        subprocess.run(["git", "commit", "-qm", "merge policy"], cwd=repo, check=True)
+                        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+                        profile = repo_profile.load_merge_policy_profile(repo, sha)
+                        valid.write_text(json.dumps({"revision": sha}), encoding="utf-8")
+                        submissions.append((valid, "stale_merge_review"))
+                    for submission, error in submissions:
                         with self.subTest(merge=merge, submission=submission.name):
-                            role = "gui-external"
-                            run_id = f"external-{merge}-{submission.stem}"
+                            stale = error == "stale_merge_review"
+                            run_id = f"external-{merge}-{submission.stem}-{stale}"
                             ctx = {
                                 "task_snapshot": {"task_id": "review", "write_paths": [], "acceptance": ["GUI"]},
                                 "acceptance_plan_path": str(plan),
                                 "acceptance_results_path": str(submission),
-                                "verification_specs": [
-                                    {"role": role, "strategy": role, "required": not merge},
-                                ],
+                                "verification_specs": [spec],
                                 "verification_results": {role: {"verdict": "pass", "checked_sha": sha}},
                             }
                             if merge:
@@ -1770,8 +1780,20 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                     "merge_findings_version": sm.MERGE_FINDINGS_VERSION,
                                 }
                                 ctx["verification_repo_profile"] = {}
+                                if not stale:
+                                    ctx["merge_candidate"].update(
+                                        policy_version=1, policy_sha256=merge_comparison.policy_digest(profile),
+                                    )
+                                    ctx.update(verification_repo_profile=profile, verification_policy=policy,
+                                               verification_plan={"stage": "merge"}, explicit_verification_specs=[])
                             store.create_run(conn, run_id=run_id, task_id="review", plan_id="plan",
                                              repo_root=str(repo), base_sha=sha, context=ctx, max_retries=0)
+                            if merge and not stale:
+                                with store.transaction(conn):
+                                    conn.execute("UPDATE runs SET state='VERIFYING' WHERE run_id=?", (run_id,))
+                                row = store.load_run(conn, run_id)
+                                checked = sm._verification_preflight(conn, config, row, row["context"], lambda: 99)
+                                self.assertEqual(checked["state"], "VERIFYING")
                             with store.transaction(conn):
                                 conn.execute("UPDATE runs SET state='GATING' WHERE run_id=?", (run_id,))
                             row = store.load_run(conn, run_id)
@@ -1779,6 +1801,12 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                             with patch.object(integrations, "acceptance_check",
                                               return_value=(0, {"status": "ok"}, "")) as checker:
                                 result = sm._handle_gating(conn, config, row, lambda: 100)
+                            if stale:
+                                checker.assert_called_once()
+                                self.assertEqual(result["state"], "BLOCKED")
+                                self.assertEqual(store.list_transition_events(conn, run_id)[-1]["reason"], error)
+                                self.assertIsNone(result["context"]["gate_summary"])
+                                continue
                             checks = result["context"]["gate_summary"]["checks"]
                             if error:
                                 self.assertEqual(result["state"], "BLOCKED")
