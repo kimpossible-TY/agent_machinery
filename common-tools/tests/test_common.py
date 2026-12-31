@@ -137,6 +137,19 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(code,0); self.assertEqual(r['result']['counts']['skipped'],1)
         self.assertEqual(self.call(*args,'--exit-code','1')[1]['result']['test_status'],'failed')
 
+    def test_unittest_parallel_test_skips_metadata(self):
+        body = ('unittest-test-skips=0\n' + '-' * 70 + '\n'
+                'Ran 1 test in 0.1s\n\nOK (skipped=1)\n')
+        path = self.put('tests.log', body)
+        code, r = self.call('test-log', '--file', path, '--format', 'unittest', '--exit-code', '0')
+        self.assertEqual(code, 0)
+        self.assertEqual(r['result']['test_status'], 'passed')
+        self.assertEqual(r['result']['counts']['skipped'], 1)
+        for metadata in ('unittest-test-skips=1', 'unittest-test-skips=2'):
+            bad = self.put('tests.log', body.replace('unittest-test-skips=0', metadata))
+            self.assertNotEqual(self.call('test-log', '--file', bad, '--format', 'unittest',
+                                          '--exit-code', '0')[0], 0)
+
     def test_bad_or_multiple_logs_never_pass(self):
         good='Ran 1 test in 0.1s\n\nOK\n'
         for text in ['OK\n',good+'unfinished',good+good,'Ran 1 test in 0.1s\n\nOK (skipped=1)\n','Ran 1 test in 0.1s\n\nOK (errors=1)\n','Ran 0 tests in 0.1s\n\nOK\n','Ran 2 tests in 0.1s\n\nFAILED (errors=1)\n']:

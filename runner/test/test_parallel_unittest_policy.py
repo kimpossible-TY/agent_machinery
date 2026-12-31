@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -59,6 +60,7 @@ class ParallelTests(unittest.TestCase):
                 inventory=inventory,
                 completed=g,
                 fixture_skipped=[],
+                test_skips=[],
                 count=len(g),
                 events={k: [] for k in driver.EVENTS},
             )
@@ -74,6 +76,7 @@ class ParallelTests(unittest.TestCase):
             {"events": {}},
             {"count": 1},
             {"fixture_skipped": [[2, "setUpClass (a.T)"]], "completed": [0, 1], "count": 2},
+            {"test_skips": None},
         ):
             bad = deepcopy(parts)
             next(p for p in bad if p["count"] == 3).update(change)
@@ -95,6 +98,7 @@ class ParallelTests(unittest.TestCase):
                     inventory=inventory,
                     completed=[i for i in g if i != 0],
                     fixture_skipped=[[0, "setUpClass (a.T)"]],
+                    test_skips=[],
                     count=len(g) - 1,
                     events={
                         **{k: [] for k in driver.EVENTS},
@@ -106,6 +110,7 @@ class ParallelTests(unittest.TestCase):
                     inventory=inventory,
                     completed=g,
                     fixture_skipped=[],
+                    test_skips=[],
                     count=len(g),
                     events={k: [] for k in driver.EVENTS},
                 ))
@@ -297,6 +302,97 @@ class CommandTests(unittest.TestCase):
         self.assertIn("RuntimeError: module setup boom", log)
         self.assertIn("FAILED (errors=1)", log)
 
+    def test_partial_fixture_skip_with_single_passing_test_succeeds(self):
+        (self.tests / "test_b.py").unlink()
+        self.write_test("c", """
+            import unittest
+
+            class SkippedClass(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("class optional dep")
+
+                def test_one(self):
+                    self.fail("must not run")
+        """)
+        self.commit()
+        log = self.execute(0)
+        self.assertIn("Ran 1 test", log)
+        self.assertIn("OK (skipped=1)", log)
+
+    def test_subtest_skips_do_not_mask_executed_tests(self):
+        self.write_test("b", """
+            import unittest
+
+            class T(unittest.TestCase):
+                def test_body(self):
+                    for n in (1, 2):
+                        with self.subTest(n=n):
+                            self.skipTest("optional subtest")
+        """)
+        self.commit()
+        log = self.execute(0)
+        self.assertIn("Ran 2 tests", log)
+        self.assertIn("OK (skipped=2)", log)
+
+    def test_partial_custom_suite_run_is_rejected(self):
+        self.write_test("c", """
+            import unittest
+
+            class PartialSuite(unittest.TestSuite):
+                def run(self, result, debug=False):
+                    for test in list(self)[:2]:
+                        test(result)
+                    return result
+
+            class T(unittest.TestCase):
+                def test_one(self):
+                    pass
+
+                def test_two(self):
+                    pass
+
+                def test_three(self):
+                    pass
+
+            def load_tests(loader, tests, pattern):
+                return PartialSuite(loader.loadTestsFromTestCase(T))
+        """)
+        self.commit()
+        self.assertNotIn("Ran ", self.execute(2, check_evidence=False))
+
+    def test_custom_suite_fixture_skip_is_accounted(self):
+        (self.tests / "test_b.py").unlink()
+        self.write_test("c", """
+            import unittest
+
+            class SkippedClass(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("class optional dep")
+
+                def test_skipped(self):
+                    self.fail("must not run")
+
+            class Good(unittest.TestCase):
+                def test_good(self):
+                    self.assertTrue(True)
+
+            class Wrapped(unittest.TestSuite):
+                pass
+
+            def load_tests(loader, tests, pattern):
+                inner = unittest.TestSuite([
+                    loader.loadTestsFromTestCase(SkippedClass),
+                    loader.loadTestsFromTestCase(Good),
+                ])
+                return Wrapped(inner)
+        """)
+        self.commit()
+        log = self.execute(0)
+        self.assertIn("Ran 2 tests", log)
+        self.assertIn("OK (skipped=1)", log)
+
     def test_all_skipped_via_fixture_is_not_success(self):
         self.write_test("a", """
             import unittest
@@ -352,6 +448,15 @@ class CommandTests(unittest.TestCase):
         sibling_lean.parent.mkdir(parents=True)
         sibling_lean.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         sibling_lean.chmod(0o755)
+        clean_bin = self.root / "clean-bin"
+        clean_bin.mkdir()
+        for name, target in (
+            ("git", shutil.which("git")),
+            ("env", shutil.which("env")),
+            ("python3", sys.executable),
+        ):
+            self.assertIsNotNone(target)
+            (clean_bin / name).symlink_to(target)
         self.write_test("a", """
             import os, shutil, unittest
             from pathlib import Path
@@ -363,7 +468,7 @@ class CommandTests(unittest.TestCase):
                     self.assertTrue(fallback.is_file(), str(fallback))
         """)
         self.commit()
-        self.execute(0)
+        self.execute(0, extra_env={"PATH": str(clean_bin)})
 
     def test_subtest_failure_is_an_assertion(self):
         self.case("b", "with self.subTest(n=3): self.assertEqual(1, 2)")
@@ -418,7 +523,7 @@ class CommandTests(unittest.TestCase):
         )
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if list(tmp_parent.glob("pr-*/1/output")):
+            if list(tmp_parent.glob("pr-*/1/started")):
                 break
             time.sleep(0.05)
         self.assertTrue(list(tmp_parent.glob("pr-*")), "expected coordinator temp dir before SIGTERM")
@@ -438,6 +543,64 @@ class CommandTests(unittest.TestCase):
                     chunk = b"x" * 65536
                     for _ in range(257):
                         sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+        """)
+        self.commit()
+        log = self.execute(2, check_evidence=False)
+        self.assertIn("worker output exceeded 16 MiB limit", log)
+        self.assertNotIn("Ran ", log)
+
+    def test_oversized_worker_log_stops_running_worker(self):
+        self.write_test("b", """
+            import sys, time, unittest
+
+            class T(unittest.TestCase):
+                def test_flood_then_sleep(self):
+                    chunk = b"x" * 65536
+                    for _ in range(257):
+                        sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    time.sleep(20)
+        """)
+        self.commit()
+        started = time.monotonic()
+        log = self.execute(2, check_evidence=False)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("worker output exceeded 16 MiB limit", log)
+        self.assertNotIn("Ran ", log)
+
+    def test_worker_output_at_budget_fits_final_summary(self):
+        total = driver.MAX_LOG_BYTES - driver.final_summary_reserve(self.base) - 128
+        self.write_test("b", f"""
+            import sys, unittest
+
+            class T(unittest.TestCase):
+                def test_big_output(self):
+                    chunk = b"x" * 65536
+                    remaining = {total}
+                    while remaining > 0:
+                        piece = chunk[:min(len(chunk), remaining)]
+                        sys.stdout.buffer.write(piece)
+                        remaining -= len(piece)
+                    sys.stdout.buffer.flush()
+        """)
+        self.commit()
+        log = self.execute(0)
+        self.assertIn("Ran 2 tests", log)
+
+    def test_near_limit_output_with_final_summary_is_rejected(self):
+        total = driver.MAX_LOG_BYTES - 100
+        self.write_test("b", f"""
+            import sys, unittest
+
+            class T(unittest.TestCase):
+                def test_big_output(self):
+                    chunk = b"x" * 65536
+                    remaining = {total}
+                    while remaining > 0:
+                        piece = chunk[:min(len(chunk), remaining)]
+                        sys.stdout.buffer.write(piece)
+                        remaining -= len(piece)
                     sys.stdout.buffer.flush()
         """)
         self.commit()

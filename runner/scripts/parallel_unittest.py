@@ -3,10 +3,12 @@
 The policy loads this driver from the base commit. Workers inherit the gate's
 process group and deadline. Only the coordinator emits a unittest summary.
 """
+from collections import Counter
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import sys
@@ -36,6 +38,59 @@ class Terminated(BaseException):
     def __init__(self, signum):
         super().__init__(f"terminated by signal {signum}")
         self.signum = signum
+
+
+class WorkerOutputOverflow(RuntimeError):
+    pass
+
+
+def final_summary_reserve(revision):
+    # Lower bound for the terminal worker lines and unittest summary so
+    # streaming cannot consume bytes the complete final log requires.
+    worker_lines = sum(len(f"worker {i}: 0 tests at {revision}\n") for i in (1, 2))
+    overhead = (
+        worker_lines + 1 + len("unittest-test-skips=0\n")
+        + len("-" * 70) + 1 + len("Ran 1 test in 0.000s\n") + 1 + len("OK\n")
+    )
+    return max(overhead, len("worker output exceeded 16 MiB limit\n"))
+
+
+class OutputBudget:
+    def __init__(self, stream, limit):
+        self._stream = stream
+        self.limit = limit
+        self.written = 0
+        self.overflow = False
+
+    def write(self, data, limit=None):
+        cap = self.limit if limit is None else min(self.limit, limit)
+        remaining = max(0, cap - self.written)
+        truncated = len(data) > remaining
+        if truncated:
+            data = data[:remaining]
+            if cap == self.limit:
+                self.overflow = True
+        if data:
+            self._stream.write(data)
+            self.written += len(data)
+        return not truncated
+
+    def flush(self):
+        self._stream.flush()
+
+
+class BoundedTextStream:
+    def __init__(self, budget, encoding="utf-8"):
+        self.budget = budget
+        self.encoding = encoding
+
+    def write(self, text):
+        data = text.encode(self.encoding, errors="replace")
+        self.budget.write(data)
+        return len(text)
+
+    def flush(self):
+        self.budget.flush()
 
 
 @contextmanager
@@ -116,15 +171,24 @@ class Trace(unittest.TestResult):
         super().__init__()
         self.active_test = None
         self.active_id = None
+        self.active_suite_test = None
         self.saw_start = False
         self.saw_stop = False
         self.fixture_events = {}
+        self.started_ids = []
+        self.stopped_ids = []
+        self.test_skips = []
 
     def startTest(self, test):
         if self.active_test is not None:
             if test is not self.active_test or test.id() != self.active_id:
                 raise RuntimeError("test order changed")
             self.saw_start = True
+        elif self.active_suite_test is not None:
+            raise RuntimeError("overlapping test execution")
+        else:
+            self.active_suite_test = test
+        self.started_ids.append(test.id())
         super().startTest(test)
 
     def stopTest(self, test):
@@ -133,6 +197,11 @@ class Trace(unittest.TestResult):
             if test is not self.active_test or test.id() != self.active_id:
                 raise RuntimeError("test order changed")
             self.saw_stop = True
+        else:
+            if test is not self.active_suite_test:
+                raise RuntimeError("test order changed")
+            self.active_suite_test = None
+        self.stopped_ids.append(test.id())
 
     def addError(self, test, err):
         super().addError(test, err)
@@ -143,6 +212,8 @@ class Trace(unittest.TestResult):
         super().addSkip(test, reason)
         if isinstance(test, unittest.suite._ErrorHolder):
             self.fixture_events[test.id()] = "skip"
+        elif not isinstance(test, getattr(unittest.case, "_SubTest", ())):
+            self.test_skips.append(str(test))
 
 
 class TracingSuite(unittest.TestSuite):
@@ -193,10 +264,33 @@ class TracingSuite(unittest.TestSuite):
                     raise RuntimeError(f"incomplete test execution: {self._inventory[i][1]}")
                 self._completed.append(i)
             else:
-                before = result.testsRun
+                leaves = list(cases(test))
+                expected = [leaf.id() for leaf in leaves]
+                started_before = len(result.started_ids)
+                stopped_before = len(result.stopped_ids)
                 test(result)
-                if result.testsRun < before:
-                    raise RuntimeError(f"invalid suite run count: {self._inventory[i][1]}")
+                started = result.started_ids[started_before:]
+                stopped = result.stopped_ids[stopped_before:]
+                if started != stopped:
+                    raise RuntimeError(f"incomplete test execution: {self._inventory[i][1]}")
+                observed = Counter(started)
+                expected_counts = Counter(expected)
+                if observed - expected_counts:
+                    raise RuntimeError(f"unexpected suite execution: {self._inventory[i][1]}")
+                missing = expected_counts - observed
+                if missing:
+                    for leaf in leaves:
+                        leaf_id = leaf.id()
+                        if missing[leaf_id] <= 0:
+                            continue
+                        module_key = f"setUpModule ({leaf.__class__.__module__})"
+                        class_key = f"setUpClass ({unittest.util.strclass(leaf.__class__)})"
+                        if (module_key not in result.fixture_events
+                                and class_key not in result.fixture_events):
+                            raise RuntimeError(
+                                f"incomplete suite execution: {self._inventory[i][1]} missing {leaf_id}"
+                            )
+                        missing[leaf_id] -= 1
                 self._completed.append(i)
 
         if top_level:
@@ -224,10 +318,14 @@ def worker(slot, output):
         inventory=inventory,
         completed=completed,
         fixture_skipped=fixture_skipped,
+        test_skips=result.test_skips,
         count=result.testsRun,
         events=events,
     )
-    output.write_text(json.dumps(data), encoding="utf-8")
+    payload = json.dumps(data).encode("utf-8")
+    if len(payload) > MAX_LOG_BYTES:
+        raise RuntimeError("worker result exceeded size limit")
+    output.write_bytes(payload)
 
 
 def _strict_increasing_ints(values):
@@ -247,7 +345,10 @@ def combine(parts, result):
             raise ValueError("inconsistent discovery or incomplete test run")
         completed = data.get("completed")
         fixture_skipped = data.get("fixture_skipped", [])
-        if not _strict_increasing_ints(completed) or not isinstance(fixture_skipped, list):
+        test_skips = data.get("test_skips")
+        if (not _strict_increasing_ints(completed) or not isinstance(fixture_skipped, list)
+                or not isinstance(test_skips, list)
+                or not all(isinstance(name, str) for name in test_skips)):
             raise ValueError("invalid worker completion records")
         recorded_fixture_names = {
             entry[0]
@@ -255,6 +356,15 @@ def combine(parts, result):
             for entry in data["events"][key]
             if isinstance(entry, list) and len(entry) >= 1 and isinstance(entry[0], str)
         }
+        recorded_skips = [
+            entry[0]
+            for entry in data["events"]["skipped"]
+            if isinstance(entry, list) and len(entry) >= 1 and isinstance(entry[0], str)
+        ]
+        skip_counts = Counter(recorded_skips)
+        test_skip_counts = Counter(test_skips)
+        if any(test_skip_counts[name] > skip_counts[name] for name in test_skip_counts):
+            raise ValueError("missing test skip outcome")
         skipped_indices = []
         for item in fixture_skipped:
             if (not isinstance(item, list) or len(item) != 2
@@ -281,9 +391,12 @@ def combine(parts, result):
             raise ValueError("inconsistent test count")
         for key in EVENTS:
             getattr(result, key).extend(data["events"][key])
+        if not hasattr(result, "test_skips"):
+            result.test_skips = []
+        result.test_skips.extend(test_skips)
         result.testsRun += count
     has_non_pass = bool(result.errors or result.failures or result.unexpectedSuccesses)
-    if not has_non_pass and (result.testsRun == 0 or len(result.skipped) >= result.testsRun):
+    if not has_non_pass and (result.testsRun == 0 or len(result.test_skips) >= result.testsRun):
         raise ValueError("missing or entirely skipped suite")
 
 
@@ -333,29 +446,57 @@ def prepare(root, revision):
     return repo / "runner", env
 
 
-def stream_log(path, remaining):
-    if not path.exists():
-        return remaining, False
-    buffer = getattr(sys.stderr, "buffer", None)
-    sys.stderr.flush()
-    overflowed = False
-    with path.open("rb") as stream:
-        while remaining > 0:
-            chunk = stream.read(min(_LOG_CHUNK_BYTES, remaining))
-            if not chunk:
+def forward_worker_output(children, budget, limit):
+    selector = selectors.DefaultSelector()
+    streams = {}
+
+    def close_stream(fd):
+        if fd in streams:
+            try:
+                selector.unregister(fd)
+            except Exception:
+                pass
+            streams.pop(fd).close()
+
+    try:
+        for child in children:
+            fd = child.stdout.fileno()
+            os.set_blocking(fd, False)
+            streams[fd] = child.stdout
+            selector.register(fd, selectors.EVENT_READ)
+        while streams:
+            events = selector.select(0.05)
+            for key, _ in events:
+                fd = key.fd
+                try:
+                    chunk = os.read(fd, _LOG_CHUNK_BYTES)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    close_stream(fd)
+                    continue
+                if not budget.write(chunk, limit):
+                    return False
+            if all(child.poll() is not None for child in children):
+                for fd in list(streams):
+                    while True:
+                        try:
+                            chunk = os.read(fd, _LOG_CHUNK_BYTES)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            close_stream(fd)
+                            break
+                        if not budget.write(chunk, limit):
+                            return False
+                    if fd in streams:
+                        close_stream(fd)
                 break
-            if buffer is not None:
-                buffer.write(chunk)
-            else:
-                sys.stderr.write(chunk.decode("utf-8", errors="replace"))
-            remaining -= len(chunk)
-        if remaining == 0 and stream.read(1):
-            overflowed = True
-    if buffer is not None:
-        buffer.flush()
-    else:
-        sys.stderr.flush()
-    return remaining, overflowed
+        return True
+    finally:
+        for fd in list(streams):
+            close_stream(fd)
+        selector.close()
 
 
 def read_limited_json(path):
@@ -377,48 +518,61 @@ def run_workers(result):
             driver = ["-c", sys.orig_argv[sys.orig_argv.index("-c") + 1]]
         else:
             driver = [str(Path(__file__).resolve())]
+        budget = getattr(result, "output_budget", None)
+        if budget is None:
+            budget = OutputBudget(getattr(sys.stderr, "buffer", sys.stderr), MAX_LOG_BYTES)
         children = []
-        terminated = False
-        log_overflow = False
         try:
             for i, (cwd, env) in enumerate(prepared):
                 cmd = [sys.executable, "-I", "-B", *driver, str(i), str(roots[i] / "result.json")]
-                with (roots[i] / "output").open("wb") as log:
-                    children.append(subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT))
-            codes = [p.wait() for p in children]
-        except Terminated:
-            terminated = True
-            raise
+                children.append(subprocess.Popen(
+                    cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+                ))
+                (roots[i] / "started").touch()
+            if not forward_worker_output(
+                    children, budget, MAX_LOG_BYTES - final_summary_reserve(revision)):
+                raise WorkerOutputOverflow("worker output exceeded 16 MiB limit")
+            budget.flush()
+            codes = [child.wait() for child in children]
+            if any(codes):
+                raise RuntimeError(f"unconfirmed worker exits: {codes}")
+            check_checkout("..", revision)
+            parts = []
+            for root in roots:
+                check_checkout(root / "repo", revision)
+                parts.append(read_limited_json(root / "result.json"))
+            combine(parts, result)
+            stream = getattr(result, "stream", None)
+            for i, part in enumerate(parts):
+                line = f"worker {i + 1}: {part['count']} tests at {revision}"
+                if stream is not None and hasattr(stream, "writeln"):
+                    stream.writeln(line)
+                    stream.flush()
+                else:
+                    print(line, file=sys.stderr)
         finally:
-            for p in children:
-                if p.poll() is None:
-                    p.kill()
-                    p.wait()
-            if not terminated:
-                remaining = MAX_LOG_BYTES
-                for root in roots:
-                    remaining, overflowed = stream_log(root / "output", remaining)
-                    if overflowed:
-                        log_overflow = True
-                        break
-        if log_overflow:
-            raise RuntimeError("worker output exceeded 16 MiB limit")
-        if any(codes):
-            raise RuntimeError(f"unconfirmed worker exits: {codes}")
-        check_checkout("..", revision)
-        parts = []
-        for root in roots:
-            check_checkout(root / "repo", revision)
-            parts.append(read_limited_json(root / "result.json"))
-        combine(parts, result)
-        for i, part in enumerate(parts):
-            print(f"worker {i + 1}: {part['count']} tests at {revision}", file=sys.stderr)
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+            for child in children:
+                if child.returncode is None:
+                    child.wait()
 
 
 class CombinedResult(unittest.TextTestResult):
+    def __init__(self, stream, descriptions, verbosity):
+        super().__init__(stream, descriptions, verbosity)
+        underlying = getattr(stream, "stream", stream)
+        self.output_budget = getattr(underlying, "budget", None)
+        self.test_skips = []
+
     def getDescription(self, test):
         # Workers serialize the original descriptions and formatted tracebacks.
         return test
+
+    def printErrors(self):
+        super().printErrors()
+        self.stream.writeln(f"unittest-test-skips={len(self.test_skips)}")
 
 
 def main():
@@ -430,7 +584,22 @@ def main():
     if git("status", "--porcelain", "--untracked-files=all"):
         os.environ["PYTHONPATH"] = "src"
         os.execl(sys.executable, sys.executable, "-B", "-m", "unittest", "discover", "-s", "test")
-    result = unittest.TextTestRunner(resultclass=CombinedResult).run(run_workers)
+    budget = OutputBudget(getattr(sys.stderr, "buffer", sys.stderr), MAX_LOG_BYTES)
+    stream = BoundedTextStream(budget, getattr(sys.stderr, "encoding", None) or "utf-8")
+    try:
+        result = unittest.TextTestRunner(stream=stream, resultclass=CombinedResult).run(run_workers)
+    except Terminated:
+        raise
+    except WorkerOutputOverflow as exc:
+        stream.write(f"{exc}\n")
+        stream.flush()
+        return 2
+    except Exception:
+        traceback.print_exc(file=stream)
+        stream.flush()
+        return 2
+    if budget.overflow:
+        return 2
     return 0 if result.wasSuccessful() else 1
 
 
