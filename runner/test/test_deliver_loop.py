@@ -180,6 +180,8 @@ class FakeGitHubFixture:
         return merge_sha
 
     def fake_github_api(self, endpoint: str, *args: str, timeout: int = 30):
+        if endpoint == f"repos/{self.repository}":
+            return {"id": 777, "full_name": self.repository}
         if endpoint == "user":
             return {"login": self.owner}
         if endpoint == f"repos/{self.repository}/git/ref/heads/main":
@@ -204,9 +206,9 @@ class FakeGitHubFixture:
                 if arg == "-f" and i + 1 < len(args) and "=" in args[i + 1]:
                     k, v = args[i + 1].split("=", 1)
                     parsed[k] = v
-            rec = {"sha": sha, **parsed}
+            rec = {"sha": sha, "id": len(self.statuses) + 1, **parsed}
             self.statuses.append(rec)
-            return {"state": parsed.get("state"), "context": parsed.get("context")}
+            return dict(rec)
         if endpoint.startswith(f"repos/{self.repository}/commits/") and endpoint.endswith("/statuses?per_page=100"):
             sha = endpoint.split("/")[-2]
             return [s for s in reversed(self.statuses) if s["sha"] == sha]
@@ -307,6 +309,9 @@ class DeliverLoopTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"OMB_MAX_PARALLEL_VERIFIERS": "1", "OMB_IGNORE_HOST_ENV": "1"}))
         self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
         self.enterContext(fake_docker(Path(self.enterContext(tempfile.TemporaryDirectory()))))
+        self.owner_dir = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ownership"
+        self.enterContext(patch("omb_runner.pr_ownership.root", return_value=self.owner_dir))
+        self.enterContext(patch.dict(os.environ, OMB_VM_CAPACITY="0"))
         self.origins = {}
         def local_transport(repo, *args, hooks_path=os.devnull, **kwargs):
             translated = [self.origins.get(arg, arg) for arg in args]
@@ -1200,6 +1205,41 @@ class DeliverLoopTests(unittest.TestCase):
             sanitized = deliver.sanitized_test_env_overrides(state_dir)
             self.assertIn("OMB_RUNNER_CLI_TIMEOUT_SEC", sanitized)
             self.assertIsNone(sanitized["OMB_RUNNER_CLI_TIMEOUT_SEC"])
+
+
+
+def install_test_reviewer(case):
+    """Use an isolated review process with only the fixture model and local Git transport."""
+    from omb_runner import trusted_review
+    runtime = Path(case.enterContext(tempfile.TemporaryDirectory())).resolve()
+    root = Path(__file__).resolve().parents[2]
+    entry = runtime / "runner/bin/omb-runner"
+    entry.parent.mkdir(parents=True)
+    (runtime / "runner/src").symlink_to(root / "runner/src", target_is_directory=True)
+    (runtime / "common-tools").symlink_to(root / "common-tools", target_is_directory=True)
+    (runtime / "model-selector").symlink_to(root / "model-selector", target_is_directory=True)
+    entry.write_text(f"""
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, {str(root / "runner/src")!r})
+from omb_runner import cli, cli_runner
+if not set(sys.argv) & {{"review", "status", "resume", "approve"}}:
+    raise RuntimeError("not a test review")
+model = Path(os.environ["OMB_CODEX_BIN"]).resolve()
+db = Path(sys.argv[sys.argv.index("--db") + 1]).resolve()
+if not model.is_relative_to(db.parents[5]) or model.name not in ("mock-model", "model"):
+    raise RuntimeError("review needs the local fixture executable")
+os.environ.update(OMB_IGNORE_HOST_ENV="1", GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1",
+                  GIT_CONFIG_GLOBAL=os.devnull)
+with patch.object(cli_runner, "_host_memory_pressure_level", return_value=1):
+    sys.exit(cli.main())
+""")
+    def resolve(ctx, directory, base):
+        model = Path(os.environ["OMB_CODEX_BIN"]).resolve()
+        case.assertTrue(model.is_relative_to(directory.resolve().parents[4]))
+        return runtime, base
+    case.enterContext(patch.object(trusted_review, "_runtime", side_effect=resolve))
 
 
 if __name__ == "__main__":

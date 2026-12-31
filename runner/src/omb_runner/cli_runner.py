@@ -587,6 +587,10 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
         # Both pool admission and a serialized provider may have queued us.
         if req.renew_leases and not req.renew_leases(req.timeout_sec + 60):
             return _lease_lost()
+        from .pr_ownership import before_spawn
+        owner = before_spawn(config.state_dir, req.run_id)
+        if owner:
+            spawn_argv = owner.command(spawn_argv, step=req.step_name)
         with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
             try:
                 proc = subprocess.Popen(
@@ -695,6 +699,8 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 raise
 
     harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
+    if owner:
+        owner.require_drained()
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"

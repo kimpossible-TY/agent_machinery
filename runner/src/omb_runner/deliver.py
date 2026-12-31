@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .config import RunnerConfig
+from . import pr_ownership, pr_publication
 from . import integrations, merge_gui, push_gate, repo_profile, spec_successors, verification_policy
 from .review_locations import has_actionable_findings
 from .verifiers.specs import valid_report_path
@@ -169,6 +170,35 @@ def github_api(endpoint: str, *args: str, timeout: int = 30) -> Any:
         return json.loads(proc.stdout)
     except ValueError as exc:
         raise GitHubTransportError(f"gh api {endpoint} returned invalid JSON") from exc
+
+
+def github_pr_merge(
+    repository: str,
+    pr: int,
+    *,
+    method: str,
+    match_head_commit: str,
+    timeout: int = 60,
+) -> dict[str, Any]:
+    if method not in ("squash", "merge", "rebase"):
+        raise DeliverError(f"invalid auto-merge method: {method}")
+    proc = subprocess.run(
+        [
+            "gh", "pr", "merge", str(pr),
+            "--repo", repository,
+            f"--{method}",
+            "--match-head-commit", match_head_commit,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        raise DeliverError(f"gh pr merge #{pr} failed: {detail}")
+    return {"merged": True, "method": method, "match_head_commit": match_head_commit}
 
 
 def resolve_target_repository(
@@ -491,7 +521,49 @@ def _verify_identical_head_tree(objects: Path, base_sha: str, head_sha: str, mer
 
 def _push_commit_to_pr_branch(objects: Path, worktree: Path, origin_url: str, commit_sha: str,
                               head_ref: str, *, repository: str, pr: int, base_ref: str,
-                              expected_base: str, expected_head: str) -> None:
+                              expected_base: str, expected_head: str, receipt=None, recheck=None):
+    def transmit():
+        _send_repair(objects, worktree, origin_url, commit_sha, head_ref, repository=repository,
+                     pr=pr, base_ref=base_ref, expected_base=expected_base, expected_head=expected_head,
+                     defer_reconciliation=receipt is not None)
+        return {"head": commit_sha}
+
+    if receipt is None and recheck is None:
+        transmit()
+        return
+    if receipt is None or not callable(recheck) or parse_github_repo_slug(origin_url) != repository:
+        raise pr_ownership.OwnershipError("missing push receipt or unexpected origin")
+
+    def validate():
+        # Revalidate after consent, before a durable sending intent. A moved
+        # branch is an ownership conflict, not an uncertain network result.
+        pull, actual = _resolve_pr_snapshot(repository, repository.split("/")[0], pr, base_ref)
+        if (actual != expected_base or pull["head"]["ref"] != head_ref or pull["head"]["sha"] != expected_head
+                or clean_git(worktree, "merge-base", expected_head, commit_sha).stdout.strip() != expected_head
+                or clean_git(worktree, "rev-parse", "HEAD").stdout.strip() != commit_sha):
+            raise pr_ownership.OwnershipError("refusing to push a changed branch, base or checkout")
+        recheck()
+
+    return pr_publication.push(
+        repository, pr, ref=head_ref, before=expected_head, after=commit_sha, base=expected_base,
+        validate=validate, transmit=transmit, github=github_api, receipt=receipt,
+    )
+
+
+def import_local_repair(objects: Path, worktree: Path, commit_sha: str) -> None:
+    """Import one pinned commit without copying the repair worker's Git configuration."""
+    if (not _is_sha40(commit_sha) or worktree.resolve() != worktree
+            or repo_profile.resolve_git_common_dir(worktree) != worktree.with_suffix(".git")
+            or clean_git(worktree, "rev-parse", "HEAD").stdout.strip() != commit_sha):
+        raise DeliverError("local repair source changed")
+    clean_git(objects, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+              str(worktree), f"{commit_sha}:refs/deliver/repairs/{commit_sha}",
+              extra_env={"GIT_ALLOW_PROTOCOL": "file"})
+
+
+def _send_repair(objects: Path, worktree: Path, origin_url: str, commit_sha: str,
+                              head_ref: str, *, repository: str, pr: int, base_ref: str,
+                              expected_base: str, expected_head: str, defer_reconciliation=False) -> None:
     if not _is_sha40(commit_sha) or not _is_sha40(expected_head):
         raise DeliverError("invalid push revision")
     if repo_profile.resolve_git_common_dir(worktree) != worktree.with_suffix(".git"):
@@ -499,8 +571,7 @@ def _push_commit_to_pr_branch(objects: Path, worktree: Path, origin_url: str, co
     if (integrations.policy_snapshot(str(worktree), commit_sha) != hashlib.sha256(b"").hexdigest()
             or clean_git(worktree, "merge-base", "--is-ancestor", expected_head, commit_sha, check=False).returncode):
         raise DeliverError("repair checkout changed or is not a successor")
-    clean_git(objects, "fetch", "--no-tags", "--no-write-fetch-head", str(worktree),
-              f"{commit_sha}:refs/deliver/repairs/{commit_sha}")
+    import_local_repair(objects, worktree, commit_sha)
     pull, base = _resolve_pr_snapshot(repository, repository.split("/")[0], pr, base_ref)
     if base != expected_base or pull["head"]["ref"] != head_ref:
         raise DeliverError("GitHub PR changed before repair push")
@@ -528,6 +599,10 @@ def _push_commit_to_pr_branch(objects: Path, worktree: Path, origin_url: str, co
             detail = (proc.stderr or proc.stdout or "").strip()[:300]
         except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
             detail = str(exc)[:300]
+    if defer_reconciliation:
+        # The owner ledger records an uncertain transmission and requires a
+        # matching reconciliation before resuming, even if the ref advanced.
+        raise PushUncertain(commit_sha)
     # A dropped reply can follow a successful receive-pack. Reconcile via
     # the branch ref itself; the PR API can still be showing the old head.
     try:
@@ -670,6 +745,8 @@ def sync_candidate(
     expected_base: str | None = None,
     pending_sync: dict | None = None,
     checkpoint_sync=None,
+    managed=False,
+    expected_recheck=None,
     poll_attempts: int = 45,
     sleep_fn=time.sleep,
 ) -> dict[str, Any]:
@@ -715,7 +792,11 @@ def sync_candidate(
     profile, policy, policy_sha256 = load_trusted_policy(objects, live_base)
 
     merge_base = clean_git(objects, "merge-base", live_base, head_sha).stdout.strip()
+    if expected_recheck and (live_base, head_sha) != expected_recheck[:2]:
+        raise DeliverError("base or head changed during preflight recheck")
     if merge_base != live_base:
+        if expected_recheck:
+            raise DeliverError("preflight recheck cannot change the branch")
         if no_fix or not authorized:
             return {
                 "status": "blocked",
@@ -769,6 +850,10 @@ def sync_candidate(
                 != clean_git(branch_rw, "merge-tree", "--write-tree", head_sha, live_base).stdout.splitlines()[0]):
             raise DeliverError("dirty or unexpected base-sync merge tree")
         checkpoint_sync({**intent, "new_head": merged_head}, None)
+        if managed:
+            return dict(status="prepush", base_sha=live_base, head_sha=head_sha, head_ref=head_ref,
+                        new_head_sha=merged_head, branch_worktree=str(branch_rw), objects_dir=str(objects),
+                        profile=profile, policy=policy, policy_sha256=policy_sha256)
         modified = _paths(branch_rw, "diff", "--no-renames", "--name-only", "--diff-filter=MDT",
                           "-z", live_base, merged_head, "--")
         if repo_profile.match_protected_spec_paths(profile, modified):
@@ -814,6 +899,8 @@ def sync_candidate(
         if attempt_idx + 1 < max(1, poll_attempts):
             sleep_fn(1.5)
 
+    if expected_recheck and merge_sha != expected_recheck[2]:
+        raise DeliverError("candidate changed during preflight recheck")
     if not merge_sha:
         return {
             "status": "blocked",
@@ -960,6 +1047,9 @@ def finalize_and_push_fix(
             "status": "fix_failed",
             "failures": [{"gate": "clean_commit", "reason": "no_new_commit_created", "head": new_head}],
         }
+
+    if ctx.get("delivery_generation"):
+        return {"status": "prepush", "new_head_sha": new_head}
 
     # 3. Control-plane & protected-spec approval guards BEFORE pushing
     cp = check_control_plane_changes(
@@ -1124,6 +1214,8 @@ def publish_gate_result(
     if not all(map(_is_sha40, (base_sha, head_sha, merge_sha))):
         return {"status": "blocked", "reason": "missing_candidate_identity"}
 
+    if ctx.get("delivery_generation"):
+        return _publish_owned(config, state_dir, run, ctx, desired_state=desired_state)
     auto_merge = ctx.get("deliver_auto_merge")
     closed_pull = None
     if desired_state == "success" and auto_merge in ("squash", "merge", "rebase"):
@@ -1253,4 +1345,105 @@ def publish_gate_result(
         "merged": merged_sha is not None,
         "merge_method": auto_merge if merged_sha else None,
         "merged_sha": merged_sha,
+    }
+
+
+def _publish_owned(
+    config: RunnerConfig,
+    state_dir: Path,
+    run: dict[str, Any],
+    ctx: dict[str, Any],
+    *,
+    desired_state: str,
+) -> dict[str, Any]:
+    """Re-verify exact PR/base SHAs, publish `omb-runner/merge` status, and optionally auto-merge."""
+    pr = int(ctx["deliver_pr"])
+    repository = str(ctx["deliver_repository"])
+    owner = str(ctx["deliver_owner"])
+    base_ref = str(ctx.get("deliver_base_ref") or "main")
+    identity = ctx.get("merge_candidate") or {}
+    base_sha = identity.get("base_sha")
+    head_sha = identity.get("head_sha")
+    merge_sha = identity.get("candidate_sha")
+    objects = Path(ctx["deliver_objects_dir"])
+
+    pull, live_base = _resolve_pr_snapshot(repository, owner, pr, base_ref, require_live_base_match=False)
+    live_head = (pull.get("head") or {}).get("sha")
+    live_merge = pull.get("merge_commit_sha")
+
+    if desired_state == "success":
+        if live_head != head_sha:
+            return {"status": "blocked", "reason": "pr_head_moved_during_verification"}
+        if live_base != base_sha:
+            return {"status": "resync_base", "live_base_sha": live_base}
+        if live_merge != merge_sha:
+            return {"status": "blocked", "reason": "merge_candidate_moved_during_verification"}
+        _verify_identical_head_tree(objects, base_sha, head_sha, merge_sha)
+        gate = ctx.get("gate_summary") or {}
+        if gate.get("passed") is not True:
+            return {"status": "blocked", "reason": "gate_summary_not_passed"}
+        checks = (gate.get("checks") or {}).get("merge_gui") or {}
+        for spec in (ctx.get("verification_plan") or {}).get("verification_specs", []):
+            if spec.get("required", True) and spec.get("strategy") in ("gui-external", "gui-background", "gui-live"):
+                proof = checks.get(spec["role"]) or {}
+                gui_digest = hashlib.sha256(
+                    json.dumps(checks, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                if (
+                    proof.get("verdict") != "pass"
+                    or proof.get("checked_sha") != merge_sha
+                    or not proof.get("evidence")
+                    or proof.get("unverified_items")
+                    or identity.get("gui_sha256") != gui_digest
+                ):
+                    return {"status": "blocked", "reason": "missing_or_inconsistent_merge_gui_evidence"}
+
+    from . import trusted_review
+    receipt = trusted_review.receipt(ctx, desired_state)
+    pr_publication.bind_review(receipt, base=base_sha, head=head_sha, candidate=merge_sha, state=desired_state)
+
+    def validate_snapshot():
+        deliver_target = trusted_review.receipt(ctx, desired_state)
+        if deliver_target != receipt:
+            raise pr_ownership.OwnershipError("review changed before publication")
+        _verify_identical_head_tree(objects, base_sha, head_sha, merge_sha)
+        if load_trusted_policy(objects, base_sha)[2] != identity["policy_sha256"]:
+            raise pr_ownership.OwnershipError("policy changed before publication")
+        current, actual_base = _resolve_pr_snapshot(repository, owner, pr, base_ref)
+        if (actual_base != base_sha or current["head"]["sha"] != head_sha
+                or current.get("merge_commit_sha") != merge_sha
+                or current["head"]["ref"] != ctx["deliver_head_ref"]):
+            raise pr_ownership.OwnershipError("PR changed before publication")
+
+    validate_snapshot()
+    published_shas: list[str] = []
+    if ctx.get("deliver_publish_status", True) and _is_sha40(merge_sha) and _is_sha40(head_sha):
+        for sha in dict.fromkeys((merge_sha, head_sha)):
+            pr_publication.publish_status(
+                repository, pr, sha=sha, state=desired_state, base=base_sha, head=head_sha,
+                candidate=merge_sha, validate=validate_snapshot, github=github_api,
+            )
+            published_shas.append(sha)
+
+    merge_receipt = None
+    auto_merge = ctx.get("deliver_auto_merge")
+    if desired_state == "success" and auto_merge in ("squash", "merge", "rebase"):
+        merge_receipt = pr_publication.merge(
+            repository, pr, base=base_sha, head=head_sha, candidate=merge_sha, method=auto_merge,
+            validate=validate_snapshot, github=github_api,
+            transmit=lambda: github_pr_merge(repository, pr, method=auto_merge, match_head_commit=head_sha),
+        )
+
+    return {
+        "status": "published",
+        "pr": pr,
+        "repository": repository,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "candidate_sha": merge_sha,
+        "github_status": desired_state,
+        "context": STATUS_CONTEXT,
+        "published_shas": published_shas,
+        "merged": bool(merge_receipt and merge_receipt.get("merged")),
+        "merge_method": auto_merge if merge_receipt else None,
     }

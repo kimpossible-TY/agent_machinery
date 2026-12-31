@@ -18,6 +18,7 @@ from . import acceptance_coverage, semantic
 from . import evolution
 from . import lifecycle
 from .spot import pool as spot_pool
+from . import delivery_owner, pr_ownership
 from .private_lock import file_lock
 from . import state_machine as sm
 from . import store, work_items
@@ -148,6 +149,29 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
         command.add_argument("--preview-policy", action="store_true", help="Print the verification plan without starting a run")
 
     p_deliver = sub.add_parser("deliver", allow_abbrev=False)
+    pr_ownership.add_control(sub)
+    from . import delivery_supplement, reviewed_repair, timeout_handoff
+    delivery_supplement.options(sub)
+    timeout_handoff.options(sub)
+    reviewed_repair.options(sub)
+    pr_ownership.add_options(p_deliver)
+    adopt = sub.add_parser("adopt-verification", allow_abbrev=False)
+    pr_ownership.add_options(adopt)
+    for opt in ("run-id", "expected-base", "expected-head", "expected-candidate"):
+        adopt.add_argument("--" + opt, required=True)
+    adopt.add_argument("--authorize", action="store_true")
+    adopt.add_argument("--recheck-request", help="park this unacknowledged repair for one preflight recheck")
+    adopt.add_argument("--expected-review-sha256")
+    adopt.add_argument("--expected-log-sha256", action="append", help="repeat in policy command order")
+    adopt.add_argument("--expected-note-sha256")
+    adopt.add_argument("--park", action="store_true", help="hold for an explicit later resync")
+    finish = sub.add_parser("merge-verified", allow_abbrev=False)
+    pr_ownership.add_options(finish)
+    finish.add_argument("--pr", type=int, required=True)
+    finish.add_argument("--after-pr", type=int, help="require this PR to have merged into main")
+    for opt in ("expected-base", "expected-head", "expected-candidate"):
+        finish.add_argument("--" + opt, required=True)
+    finish.add_argument("--authorize", action="store_true")
     p_deliver.add_argument("--pr", type=int, required=True, help="GitHub pull request number")
     p_deliver.add_argument("--repo", help="Optional local repository checkout used to resolve GitHub origin")
     p_deliver.add_argument("--github-repo", help="Explicit GitHub owner/repo slug")
@@ -201,12 +225,18 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
     p_ev_dismiss.add_argument("--reason", required=True)
 
     p_resume = sub.add_parser("resume")
+    pr_ownership.add_options(p_resume)
     g_resume = p_resume.add_mutually_exclusive_group(required=True)
     g_resume.add_argument("--run-id")
     g_resume.add_argument("--due", action="store_true")
 
     p_approve = sub.add_parser("approve")
+    pr_ownership.add_options(p_approve)
     p_approve.add_argument("--run-id", required=True)
+    p_approve.add_argument("--expected-tests", type=int, help="verified unittest count for a command timeout")
+    p_approve.add_argument("--confirm-recheck", help="original review ID for the parked preflight")
+    p_approve.add_argument("--approval-kind", choices=("control_plane", "protected_spec"),
+                           help="Approve just the indicated pending delivery obligation")
     p_approve.add_argument("--note")
     p_approve.add_argument("--allow-spec-successors", action="store_true",
                            help="Allow identical protected-spec transitions for this registered work item")
@@ -343,6 +373,12 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
     )
 
     try:
+        if args.command == "merge-verified":
+            _emit(delivery_owner.merge_verified(args))
+            return 0
+        if args.command == "ownership":
+            _emit(pr_ownership.control(args))
+            return 0
         if args.command == "work-item":
             guard = (sm._run_admission(config)
                      if getattr(args, "work_command", None) in ("register", "reopen", "relate", "attach")
@@ -422,7 +458,14 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                             )
                             should_sweep_spot = is_default_db or has_spot_runs
                             due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                            results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
+                            for entry in due_runs:
+                                saved = store.load_run(conn, entry["run_id"])["context"]
+                                if saved.get("deliver_mode") and not saved.get("delivery_detached"):
+                                    continue
+                                try:
+                                    results.append(sm.resume_run(conn, config, entry["run_id"], now_fn=now_fn))
+                                except pr_ownership.OwnershipError:
+                                    continue
             except BaseException as exc:
                 if should_sweep_spot:
                     with suppress(Exception):
@@ -550,7 +593,10 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                 return exit_code
 
             if args.command == "resume":
-                summary = sm.resume_run(conn, config, args.run_id, now_fn=now_fn)
+                summary = sm.resume_run(
+                    conn, config, args.run_id, now_fn=now_fn, owner_session=args.owner_session,
+                    detached=args.detached, takeover=args.takeover,
+                )
                 _emit(summary)
                 return _exit_code_for_state(summary["state"])
 
@@ -573,6 +619,9 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                     config,
                     args.run_id,
                     note=args.note,
+                    owner_session=args.owner_session, detached=args.detached, takeover=args.takeover,
+                    approval_kind=args.approval_kind, expected_tests=args.expected_tests,
+                    confirm_recheck=args.confirm_recheck,
                     allow_spec_successors=args.allow_spec_successors,
                     acceptance_plan_path=args.acceptance_plan,
                     acceptance_results_path=args.acceptance_results,
@@ -663,6 +712,40 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                 _emit(summary)
                 return 0
 
+            if args.command in ("inspect-reviewed-failure", "adopt-reviewed-repair"):
+                _emit(reviewed_repair.command(conn, config, args))
+                return 0
+
+            if args.command in ("inspect-timeout", "adopt-timeout"):
+                _emit(timeout_handoff.command(conn, config, args))
+                return 0
+
+            if args.command in ("inspect-prepush", "hold-prepush", "adopt-prepush"):
+                _emit(delivery_supplement.command(conn, config, args))
+                return 0
+
+            if args.command == "adopt-verification":
+                pins = (args.recheck_request, args.expected_review_sha256,
+                        args.expected_log_sha256, args.expected_note_sha256)
+                if any(x is not None for x in pins):
+                    from . import delivery_recheck
+                    if not (all(pins) and args.authorize and args.park and args.takeover and not args.detached):
+                        raise ValueError("preflight handoff requires all pins, --park, --takeover and --authorize")
+                    summary = delivery_recheck.adopt(
+                        conn, config, args.run_id, expected=(args.expected_base, args.expected_head, args.expected_candidate),
+                        generation=args.takeover, session=args.owner_session, op_id=args.recheck_request,
+                        review_hash=args.expected_review_sha256, log_hashes=args.expected_log_sha256,
+                        note_hash=args.expected_note_sha256, now_fn=now_fn)
+                    _emit(summary)
+                    return _exit_code_for_state(summary["state"])
+                summary = delivery_owner.adopt_verification(
+                    conn, config, args.run_id, expected_base=args.expected_base, expected_head=args.expected_head,
+                    expected_candidate=args.expected_candidate, authorize=args.authorize, park=args.park,
+                    session=args.owner_session, detached=args.detached, takeover=args.takeover, now_fn=now_fn,
+                )
+                _emit(summary)
+                return _exit_code_for_state(summary["state"])
+
             if args.command == "deliver":
                 run_id = args.run_id or _default_run_id(f"deliver-pr-{args.pr}")
                 summary = sm.start_deliver_run(
@@ -688,6 +771,7 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                     auto_merge=args.auto_merge,
                     no_fix=args.no_fix,
                     publish_status=not args.no_publish_status,
+                    owner_session=args.owner_session, detached=args.detached, takeover=args.takeover,
                     preview_policy=args.preview_policy,
                     authorize=args.authorize,
                     dry_run=args.dry_run,
@@ -757,7 +841,7 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                 )
                 _emit(result)
                 return 0 if result["passed"] else 1
-    except (sm.RunnerError, evolution.EvolutionError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
+    except (sm.RunnerError, sm.deliver.DeliverError, pr_ownership.OwnershipError, evolution.EvolutionError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
         _emit({"schema_version": 1, "tool_version": __version__, "status": "error", "error": str(exc)})
         return 2
     return 2
