@@ -1,4 +1,5 @@
 """Candidate-scoped goal evidence and the public, replayable work-item feed."""
+from contextlib import nullcontext
 import json
 import re
 from uuid import uuid4
@@ -85,6 +86,8 @@ def event(row):
 
 
 def append(conn, item, kind, sha, payload, now):
+    if not conn.in_transaction:
+        raise RuntimeError("work item and harness events require one transaction")
     event = conn.execute(
         """INSERT INTO work_item_events(event_id,work_item_id,seq,kind,at,candidate_sha,payload)
            SELECT ?,?,coalesce(max(seq),0)+1,?,?,?,? FROM work_item_events WHERE work_item_id=?""",
@@ -233,6 +236,14 @@ def relate(conn, item, run, kind, other, now):
 
 
 def select_candidate(conn, item, sha, roles, actor, reason, now, expected_seq=None):
+    """Serialize the sequence check with the candidate and audit writes."""
+    from . import store
+
+    with nullcontext() if conn.in_transaction else store.transaction(conn):
+        _select_candidate(conn, item, sha, roles, actor, reason, now, expected_seq)
+
+
+def _select_candidate(conn, item, sha, roles, actor, reason, now, expected_seq):
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         raise ValueError("expected full lowercase candidate SHA")
     current = status(conn, item, now)

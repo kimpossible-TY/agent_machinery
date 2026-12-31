@@ -34,6 +34,24 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
                  '--require-role', 'code', '--require-role', 'gui')
         self.assert_repo_admission_lock_unchanged()
 
+    def test_candidate_and_audit_write_roll_back_together(self):
+        from omb_runner import harness_capture, work_items
+
+        with closing(store.connect(self.db)) as conn:
+            before = work_items.history(conn, self.item)
+            seq = before[-1]["seq"]
+            with patch.object(harness_capture, "append", side_effect=OSError("audit unavailable")):
+                with self.assertRaisesRegex(OSError, "audit unavailable"):
+                    work_items.select_candidate(conn, self.item, B, ["code"], "pm", "retry", 42, seq)
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(work_items.history(conn, self.item), before)
+            with store.transaction(conn):
+                work_items.select_candidate(conn, self.item, B, ["code"], "pm", "retry", 43, seq)
+                self.assertTrue(conn.in_transaction)
+        with closing(store.connect(self.db)) as conn:
+            self.assertEqual(work_items.history(conn, self.item)[-1]["candidate_sha"], B)
+            self.assertEqual(len(work_items.history(conn, self.item)), len(before) + 1)
+
     def cli(self, *args):
         raw = subprocess.check_output([RUNNER, '--state-dir', str(self.state), '--db', str(self.db),
                                        'work-item', *args, '--json'])
@@ -277,6 +295,7 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
                 run = store.load_run(conn, name)
                 run["context"].update(task_snapshot={}, work_item_verified_checkout=A,
                                       verification_preflight={"candidate_sha": A, "dirty": False,
+                                                              "snapshot_version": state_machine.integrations.POLICY_SNAPSHOT_VERSION,
                                                               "fingerprint": empty},
                                       verification_policy={},
                                       verification_specs=[dict(role="gui", strategy="gui-background",
