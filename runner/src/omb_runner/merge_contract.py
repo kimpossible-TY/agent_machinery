@@ -135,6 +135,7 @@ def validate_preview(preview, *, base, head, candidate, policy):
 
 
 def _test_failure(plan, checks):
+    from .test_evidence import passing_totals
     commands = plan["test_commands"]
     rows = checks.get("verification")
     _require(isinstance(rows, list) and len(rows) == len(commands), "missing merge test evidence")
@@ -148,10 +149,7 @@ def _test_failure(plan, checks):
         if "test_log" in row or fmt and row["exit_code"] == 0:
             log = _map(row.get("test_log"), "missing merge test log")
             stats = _map(log.get("result"), "missing merge test totals")
-            _require(log.get("status") == "ok" and stats.get("test_status") == "passed"
-                     and stats.get("exit_code") == 0 and (not fmt or stats.get("format") == fmt)
-                     and type(stats.get("tests")) is int and stats["tests"] > 0
-                     and _map(stats.get("counts", {})).get("skipped", 0) < stats["tests"],
+            _require(log.get("status") == "ok" and passing_totals(stats, fmt or stats.get("format")),
                      "unverified merge test log")
         if row["exit_code"] != 0:
             _require(row["exit_code"] == 1, "indeterminate test process exit")

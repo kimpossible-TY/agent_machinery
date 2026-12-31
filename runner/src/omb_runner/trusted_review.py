@@ -215,7 +215,7 @@ def clear(ctx):
                 "trusted_exit_code", "trusted_outcome", "trusted_review_id", "trusted_error",
                 "verification_preflight", "verification_preflight_invalidated", "verifier_selections",
                 "pending_verifier_timeouts", "exhausted_verifiers", "gate_summary", "fix_feedback",
-                "deliver_publication", "preflight_decision"):
+                "deliver_publication", "preflight_decision", "merge_comparison"):
         ctx.pop(key, None)
     ctx.update(verification_results={}, verifier_substeps={})
 
@@ -269,13 +269,15 @@ def verify(conn, config, run, ctx, now_fn=time.time):
                        verification_results=result.get("verification_results", {}),
                        verifier_selections=result.get("verifier_selections") or {},
                        verification_preflight=dict(
-                           results=checks["verification"], candidate_sha=run["current_sha"],
+                           results=checks["verification"], candidate_sha=run["current_sha"], dirty=False,
                            invariant_results=checks["repo_invariants"], warnings=result["gate_summary"]["warnings"],
                            base_sha=run["base_sha"],
                            fingerprint=sm._policy_snapshot(run["repo_root"], run["current_sha"]),
                            failures=[f for f in result["gate_summary"]["failures"] if f["gate"] == "verification"]))
+            if checks.get("merge_comparison"):
+                ctx["merge_comparison"] = checks["merge_comparison"]
             if checks.get("merge_tests"):
-                ctx["verification_preflight"].update(merge_tests=checks["merge_tests"], dirty=False)
+                ctx["verification_preflight"]["merge_tests"] = checks["merge_tests"]
             if checks.get("merge_gui"):
                 ctx["merge_gui"] = checks["merge_gui"]
             receipt(ctx, ctx["trusted_outcome"])

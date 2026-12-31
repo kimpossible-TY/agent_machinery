@@ -47,3 +47,24 @@ class LogCheck:
         if self.tool_rc:
             return f"{self.report.value} (tool exit {self.tool_rc})"
         return self.report.value
+
+
+def passing_totals(stats, fmt):
+    """Reapply the omb-common test-log rules to persisted successful counts."""
+    if (not isinstance(stats, dict) or stats.get("format") != fmt or stats.get("test_status") != "passed"
+            or type(stats.get("exit_code")) is not int or stats["exit_code"] != 0):
+        return False
+    counts, total = stats.get("counts"), stats.get("tests")
+    if (type(total) is not int or total < 1 or not isinstance(counts, dict)
+            or any(type(n) is not int or n < 0 for n in counts.values())):
+        return False
+    if any(counts.get(k) for k in ("failures", "errors", "unexpected successes", "fail", "failed",
+                                   "cancelled", "files_failed")):
+        return False
+    skipped = counts.get("skipped", 0)
+    if fmt == "unittest":
+        return skipped < total
+    if fmt in ("vitest", "node-test"):
+        passed = counts.get("passed" if fmt == "vitest" else "pass", 0)
+        return passed > 0 and skipped + counts.get("todo", 0) < total
+    return False

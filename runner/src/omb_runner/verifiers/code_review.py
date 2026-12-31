@@ -1,6 +1,7 @@
 """Deep multi-pass code review strategy (`code-review-deep`)."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -272,10 +273,13 @@ def _record_incomplete_deep_review(
         f"revision={run['base_sha']}..{run['current_sha']}",
         *status_lines,
     ])
-    _write_text_atomic(
-        report_path,
-        f"{header}\n\n## Findings\n{findings_md}\n\n## Unverified Items\n{unverified_md}\n",
-    )
+    body = f"{header}\n\n## Findings\n{findings_md}\n\n## Unverified Items\n{unverified_md}\n"
+    if incomplete_reason in ("invalid_merge_comparison", "stale_merge_comparison"):
+        # A different resumer may have published a complete report. Never
+        # share either of its paths, even between the last read and the CAS.
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        report_path = reports_dir / f"comparison-incomplete-{digest}.md"
+    _write_text_atomic(report_path, body)
     # A blocked run can exit at the coordinator without normal verifier publication.
     roles = [item["role"] for item in specs if item.get("strategy") == "code-review-deep"]
     owner = "code-reviewer" if "code-reviewer" in roles else (roles[0] if roles else role)
@@ -363,6 +367,7 @@ def preserve_exhausted_deep_reviews(
             failed_unverified=failed_unverified,
             status_lines=status_lines,
             next_action=next_action,
+            incomplete_reason=reason if reason in ("invalid_merge_comparison", "stale_merge_comparison") else None,
         )
 
 
@@ -712,6 +717,37 @@ def _run_code_review_deep(
     preflight_context = review_evidence_lines(
         _as_dict(ctx.get("verification_preflight")), effective_base_sha, run["current_sha"],
     )
+    comparison_entries = []
+    comparison = ctx.get("merge_comparison") if merge else None
+    if comparison:
+        summary_path = _artifact_path("comparison", "json")
+        comparison_rule = (
+            "정책 대조 실험 사용 제한: 아래는 공식 병합 시험(verification)과 별도로 실행한 대조 실험이며, "
+            "각 대조는 목적(unittest/script/git-stdin)으로 구분한다. "
+            "대조 결과는 제안한 시험의 동작을 검토할 때만 사용한다. "
+            "후보 자체의 필수 시험이나 참조 PR의 병합 판정을 대신할 수 없다. "
+            "추가 근거가 필요하면 unverified_items에 남긴다."
+        )
+        summary_json = json.dumps(
+            {"usage_restrictions": comparison_rule, **comparison}, ensure_ascii=False, indent=2,
+        ) + "\n"
+        _write_text_atomic(summary_path, summary_json)
+        counts = ", ".join(
+            f"{row['name']}(목적={row['purpose']}) {row['tests']}건 중 예상한 단언 실패 {row['expected_failures']}건"
+            for row in comparison["controls"]
+        )
+        topics = " · ".join(comparison["review_topics"])
+        note = (
+            f"정책 검출력에 대한 별도 대조 실험(공식 병합 시험 아님). 이 후보의 코드와 참조 커밋 {comparison['reference_sha']}을 "
+            f"결합한 트리 {comparison['combined_tree']}에서 고정한 기대 결과와 일치했다. {counts}. "
+            f"검증 내역과 원본 위치는 {summary_path}에서 확인한다."
+        )
+        if topics:
+            note += f" 운영자가 지정한 검토 항목은 독립적으로 확인한다. {topics}"
+        comparison_entries = [
+            (comparison_rule, False, None, None),
+            (note, True, summary_path, summary_json),
+        ]
     preflight_context_path = _artifact_path("preflight", "txt")
     preflight_context_raw = "\n".join(preflight_context)
     preflight_context_block = None
@@ -795,6 +831,9 @@ def _run_code_review_deep(
             pf_entry = (preflight_context_block, True, preflight_context_path, preflight_context_raw)
             finder1_entries.append(pf_entry)
             finder2_entries.append(pf_entry)
+        if comparison_entries:
+            finder1_entries.extend(comparison_entries)
+            finder2_entries.extend(comparison_entries)
         schema_entry = (
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
             False, None, None,
@@ -988,6 +1027,8 @@ def _run_code_review_deep(
     synth_entries.extend((line, False, None, None) for line in synth_tail)
     if preflight_context_block:
         synth_entries.append((preflight_context_block, True, preflight_context_path, preflight_context_raw))
+    if comparison_entries:
+        synth_entries.extend(comparison_entries)
     synth_entries.append((
         f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
         False, None, None,

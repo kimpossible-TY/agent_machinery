@@ -441,6 +441,8 @@ omb-runner egm-search --repo /path/to/repo --revision COMMIT_SHA \
 
 #### 보호된 `main` 병합 후보
 
+검수 정책을 바꾸는 PR은 [참조 커밋을 사용한 대조 실험](MERGE_COMPARISON.md)을 검수자에게 별도로 전달할 수 있습니다. 후보 자체의 필수 검사는 기준 커밋이 지정합니다.
+
 저장소가 신뢰하는 CI에서 정확한 기준 SHA와 깨끗하게 체크아웃한 후보 SHA를 넘깁니다.
 GitHub merge queue를 쓰는 경우 `merge_group.checks_requested` 이벤트의
 `merge_group.base_sha`와 `merge_group.head_sha`입니다.
@@ -452,7 +454,12 @@ omb-runner --state-dir "$trusted_state_dir" review --repo "$candidate_checkout" 
 
 runner는 기준 커밋의 `.omb-runner.json`을 읽고 그 프로필을 실행에 고정합니다.
 JSON 결과의 `state`가 `DONE`이고 `gate_summary.passed`가 true이며 `merge_candidate`의 두 SHA가 현재 이벤트와
-일치할 때 CI가 해당 후보의 필수 검사를 성공으로 게시합니다. GitHub에서는 보호된
+일치할 때 CI가 해당 후보의 필수 검사를 성공으로 게시합니다. Runner는 완료 기록의 기준·후보·정책·검수
+버전, 필수 역할과 시험 근거, 최종 `gate_summary`와 `checks`를 다시 확인하며 손상된 완료 기록은 수정하지
+않고 review와 resume에서 거부합니다. 대조 자료를 선택한 검수는 판정 확정 직전에도 자료를 재검증하고,
+일시적으로 자료 확인만 실패한 차단은 원본 기록과 ID를 보존한 채 복원된 동일 자료를 다시 검증한 후속
+검수 하나로 이어집니다. 확정 지적·변조·다른 사유의 차단은 우회하지 않습니다. 자세한 계약은
+[대조 실험 문서](MERGE_COMPARISON.md)를 참고합니다. GitHub에서는 보호된
 워크플로 또는 지정된 GitHub App이 검사 결과를 게시하도록 설정합니다. 같은 저장소와
 상태 DB에서 동일 기준·후보·정책·검수 범위의 요청은 하나의 실행을 공유합니다. 진행 중,
 일시 정지, 사전 검사 차단 상태도 재사용합니다. 진행 중인 중복 요청은 비성공 상태를

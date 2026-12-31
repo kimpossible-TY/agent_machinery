@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -89,7 +88,7 @@ class PurposeTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, OMB_MERGE_COMPARISON=json.dumps(
             {str(checkout): dict(directory=str(root), contract_sha256=pin)})))
         policy = dict(verification_policy=dict(stages=dict(merge=dict(rules=[dict(test_commands=commands)]))))
-        self.enterContext(patch.object(deliver, "clean_git", return_value=SimpleNamespace(stdout=json.dumps(policy))))
+        self.enterContext(patch("omb_runner.merge_comparison._regular_blob", return_value=json.dumps(policy).encode()))
         bound = cp.observe(ctx, preview)
         self.assertEqual(bound["purposes"], roles)
         self.assertEqual(cp.observe(ctx, preview, result=result), bound)

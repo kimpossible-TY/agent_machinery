@@ -150,8 +150,8 @@ def observe(ctx, preview, *, result=None):
         pin = merge_contract.digest(contract)
         _need(choice["contract_sha256"] == pin and contract["base_sha"] == identity["base_sha"]
               and packet["head_sha"] == head, "unrelated comparison contract")
-        text = deliver.clean_git(ctx["deliver_objects_dir"], "--no-replace-objects", "cat-file", "blob",
-                                 head+":.omb-runner.json").stdout
+        from .merge_comparison import _regular_blob
+        text = _regular_blob(ctx["deliver_objects_dir"], head, ".omb-runner.json")
         stage = json.loads(text)["verification_policy"]["stages"]["merge"]
         commands = {hashlib.sha256(c.encode()).hexdigest(): c for rule in [stage, *stage.get("rules", [])]
                     for c in rule.get("test_commands", [])}

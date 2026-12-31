@@ -463,7 +463,7 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                                 if saved.get("deliver_mode") and not saved.get("delivery_detached"):
                                     continue
                                 try:
-                                    results.append(sm.resume_run(conn, config, entry["run_id"], now_fn=now_fn))
+                                    results.append(sm.resume_run(conn, config, entry["run_id"], expected_run=entry, now_fn=now_fn))
                                 except pr_ownership.OwnershipError:
                                     continue
             except BaseException as exc:
