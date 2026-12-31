@@ -22,8 +22,17 @@ class ReaderInvariants(IsolatedRunnerTestCase):
         _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
 
     def check(self, script, *args, ok):
+        # check-task-evidence.py defaults --base to $OMB_DIFF_BASE, which in
+        # operational runs names a commit of the enclosing repo. That value
+        # must not leak into this test's temporary repo, whose origin/main is
+        # the intended base; drop it only for that script's subprocess (an
+        # explicit --base argument still wins). Parent env is untouched.
+        env = None
+        if script == "check-task-evidence.py":
+            env = {key: value for key, value in os.environ.items()
+                   if key != "OMB_DIFF_BASE"}
         result = subprocess.run([sys.executable, "-B", RUNNER_ROOT / "scripts" / script, *args],
-                                cwd=self.repo, capture_output=True, text=True)
+                                cwd=self.repo, capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result.stderr
 
@@ -69,6 +78,40 @@ class ReaderInvariants(IsolatedRunnerTestCase):
             with self.subTest(broken=broken):
                 task.write_text("- [x] 2.3 done " + broken)
                 self.assertIn("2.3", self.check("check-task-evidence.py", ok=False))
+
+    def test_external_diff_base_does_not_leak_into_temp_repo(self):
+        # Regression: an inherited OMB_DIFF_BASE naming a commit that does
+        # not exist in this temporary repo must not become the script's
+        # base. The script should diff against this repo's origin/main, so
+        # valid evidence passes and invalid evidence still fails (for the
+        # evidence reason, not a merge-base error). Before the isolation in
+        # check() above, the valid case failed here with git merge-base
+        # erroring on the foreign commit.
+        evidence = f"<!-- evidence: file=src/app.py test=tests/app.py#test_value commit={self.base} -->"
+        _commit_file(self.repo, "tests/app.py", "def test_value(): pass")
+        task = self.repo / "openspec/changes/sample/tasks.md"
+        task.parent.mkdir(parents=True)
+        task.write_text(f"- [x] 2.3 done {evidence}\n")
+        foreign_base = "1" * 40  # well-formed sha absent from this repo
+        original = os.environ.get("OMB_DIFF_BASE")
+        with patch.dict(os.environ, {"OMB_DIFF_BASE": foreign_base}):
+            self.assertEqual(os.environ["OMB_DIFF_BASE"], foreign_base)
+            # Valid evidence passes against this repo's origin/main.
+            self.check("check-task-evidence.py", ok=True)
+            # Invalid evidence still fails, with the evidence diagnostic.
+            broken = evidence.replace("src/app", "src/missing")
+            task.write_text(f"- [x] 2.3 done {broken}\n")
+            errors = self.check("check-task-evidence.py", ok=False)
+            self.assertIn("missing or invalid evidence", errors)
+            self.assertNotIn("merge-base", errors)
+            # An explicit --base keeps its meaning despite the env leak
+            # guard: a bogus explicit base fails, origin/main passes.
+            task.write_text(f"- [x] 2.3 done {evidence}\n")
+            self.check("check-task-evidence.py", "--base", foreign_base, ok=False)
+            self.check("check-task-evidence.py", "--base", "origin/main", ok=True)
+            self.assertEqual(os.environ.get("OMB_DIFF_BASE"), foreign_base)
+        # Parent environment is preserved exactly.
+        self.assertEqual(os.environ.get("OMB_DIFF_BASE"), original)
 
     def test_task_diff_ignores_old_checks_and_audits_new_checks(self):
         path = "openspec/changes/active/tasks.md"

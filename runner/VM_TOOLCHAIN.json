@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "tools": {
+    "python": {
+      "version": "3.12.3"
+    },
+    "ruby": {
+      "version": "3.2.3"
+    },
+    "lean": {
+      "version": "4.24.0",
+      "release": "leanprover/lean4:v4.24.0"
+    },
+    "typst": {
+      "version": "0.15.1"
+    },
+    "typst-lint": {
+      "version": "0.4.0-rules"
+    },
+    "math-agent-linter": {
+      "version": "0.1.0",
+      "uv_lock_sha256": "6153aaebe082df5323e50864d5067bb7b9c6b9f5214564619abd290fe2705c7f"
+    },
+    "docker": {
+      "image": "python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149"
+    }
+  },
+  "profiles": {
+    "core": [
+      "python",
+      "ruby",
+      "child-env"
+    ],
+    "lean": [
+      "lean"
+    ],
+    "math": [
+      "typst",
+      "typst-lint",
+      "math-agent-linter"
+    ],
+    "docker": [
+      "docker"
+    ]
+  }
+}
