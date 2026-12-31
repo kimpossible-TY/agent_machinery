@@ -277,3 +277,38 @@ class TimeoutTests(unittest.TestCase):
         self.assertEqual(self.phase(), "parked")
         self.assertFalse(self.model.exists())
         self.assert_read_only()
+
+
+class StandaloneTests(unittest.TestCase):
+    def test_local_publisher_and_remote_dispatch_previews_respect_the_same_scope(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        import tempfile
+        from merge_evidence_fixture import packet
+        from omb_runner import vm_merge_publisher as GATE
+        from test_vm_merge_policy import VM
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(po, "root", return_value=root/"ownership"))
+        scope = po.Scope(777, 14)
+        target = GATE.Candidate("a"*40, "b"*40, "c"*40)
+        policy = "d"*64
+        preview, _ = packet(target, policy)
+        key = contract.preflight_key(GATE.subject(target, policy), preview["verification_plan"], target.base)
+        with po._transaction() as db:
+            db.execute("INSERT INTO preflight_rechecks VALUES(?,?,?,?,'started',NULL)",
+                       (scope.key, key, "original-driver", "{}"))
+        with patch.object(GATE, "run_review", return_value=(0, preview)) as launch:
+            with scope.claim("independent", run_key="new-db", session="other"):
+                with self.assertRaisesRegex(GATE.GateError, "already owned"):
+                    GATE.verify(root, root, root, target, policy)
+            self.assertEqual(launch.call_count, 1)
+            self.assertTrue(launch.call_args.kwargs["preview"])
+            args = SimpleNamespace(pr=14, publish=False)
+            with patch.object(Path, "home", return_value=root), \
+                    patch.object(GATE, "candidate_checkout", return_value=nullcontext(root)), \
+                    patch.object(GATE, "github", return_value=dict(full_name=GATE.REPOSITORY, id=777)):
+                with self.assertRaisesRegex(contract.Recheck, "already owned"):
+                    VM["review_and_publish"](root, GATE, args, target, policy)
+                self.assertEqual(launch.call_count, 2)
+                self.assertTrue(launch.call_args.kwargs["preview"])
+                GATE.check_recheck(target, policy, preview, number=15)

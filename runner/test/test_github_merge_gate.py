@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from runner_test_case import IsolatedRunnerTestCase
 
+from merge_evidence_fixture import packet
 from omb_runner import vm_merge_publisher as VM_GATE
 from omb_runner.config import RunnerConfig
 
@@ -85,6 +86,26 @@ class GitHubMergeGateTests(IsolatedRunnerTestCase):
                 (root / "untracked.txt").write_text("dirty")
                 self.assertEqual(GATE.main(["31"]), 2)
                 run.assert_not_called()
+
+    def test_managed_publisher_rechecks_the_clean_runtime_before_posting(self):
+        from contextlib import nullcontext
+        candidate = VM_GATE.Candidate("a"*40, "b"*40, "c"*40)
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(VM_GATE, "github", return_value=dict(login=VM_GATE.OWNER)),
+              patch.object(VM_GATE, "resolve_candidate", return_value=candidate),
+              patch.object(VM_GATE, "trusted_policy_digest", side_effect=["p", "moved", "p", "p"]),
+              patch.object(VM_GATE, "publishing_owner", side_effect=lambda *_: nullcontext()) as claim,
+              patch.object(VM_GATE, "candidate_checkout", side_effect=lambda *_: nullcontext(Path(temp))),
+              patch.object(VM_GATE, "verify", return_value=("success", {"run_id": "r"})),
+              patch.object(VM_GATE, "publish") as publish, patch.object(GATE, "runner_main") as ordinary):
+            args = ["31", "--trusted-runtime", temp, "--owner-session", "controller"]
+            self.assertEqual(GATE.main(args), 2)
+            publish.assert_not_called()
+            self.assertEqual(GATE.main(args), 0)
+            publish.assert_called_once_with(31, candidate, "success", "r",
+                                            Path(temp).resolve() / "runner/state/github-merge-gate")
+            self.assertEqual(claim.call_args.args[2].owner_session, "controller")
+            ordinary.assert_not_called()
 
     def test_shared_resolver_requires_same_repo_owner_and_live_main(self):
         deliver = GATE.deliver
@@ -193,30 +214,29 @@ class VmPublisherTests(IsolatedRunnerTestCase):
                 VM_GATE.resolve_candidate(31)
 
     def test_success_requires_exact_runner_evidence(self):
-        summary = {
-            "state": "DONE",
-            "run_id": "merge-run",
-            "verification_plan": {"stage": "merge"},
-            "gate_summary": {"passed": True},
-            "merge_candidate": {
-                "candidate_sha": self.candidate.merge,
-                "base_sha": self.candidate.base,
-                "policy_sha256": self.digest,
-            },
-        }
+        preview, summary = packet(self.candidate, self.digest)
 
-        def verify(state, code):
-            output = subprocess.CompletedProcess([], code, json.dumps(state), "")
-            with patch.object(VM_GATE, "command", return_value=output):
+        def verify(state, code, plan=preview):
+            with patch.object(VM_GATE, "run_review", side_effect=[(0, plan), (code, state)]):
                 return VM_GATE.verify(Path("/runtime"), Path("/state"), Path("/candidate"),
                                    self.candidate, self.digest)[0]
 
         self.assertEqual(verify(summary, 0), "success")
-        required = {"stage": "merge", "verification_specs": [
-            {"role": "dogfood-eater", "strategy": "gui-external"}]}
+        required, no_gui = packet(self.candidate, self.digest)
+        for entry in (required, no_gui):
+            entry["verification_plan"]["verification_specs"][0]["strategy"] = "gui-external"
         with self.assertRaisesRegex(VM_GATE.GateError, "GUI evidence"):
-            verify({**summary, "verification_plan": required}, 0)
-        self.assertEqual(verify({**summary, "state": "BLOCKED"}, 1), "failure")
+            verify(no_gui, 0, required)
+        _, blocked = packet(self.candidate, self.digest)
+        blocked["state"] = "BLOCKED"
+        gate = blocked["gate_summary"]
+        gate["passed"] = False
+        row = gate["checks"]["verification"][0]
+        row["exit_code"] = 1
+        gate["failures"] = [dict(gate="verification", reason="verification_command_failed", **row)]
+        self.assertEqual(verify(blocked, 1), "failure")
+        with self.assertRaises(VM_GATE.GateError):
+            verify({**summary, "state": "BLOCKED"}, 1)
         for altered, code in (
             ({**summary, "verification_plan": {"stage": "slice"}}, 0),
             ({**summary, "state": "VERIFYING"}, 0),
@@ -280,10 +300,25 @@ class VmPublisherTests(IsolatedRunnerTestCase):
                     with VM_GATE.candidate_checkout(state, 31, candidate, persistent=persistent):
                         self.fail("accepted a dirty checkout")
             self.assertEqual(common_dirs, [str((state / "candidates.git").resolve())] * 2)
+            def post(endpoint, *args):
+                fields = dict(args[n + 1].split("=", 1) for n, arg in enumerate(args) if arg == "-f")
+                return dict(fields, id=1 if endpoint.endswith(merge) else 2)
+
             with patch.object(VM_GATE, "resolve_candidate", return_value=candidate), patch.object(
-                VM_GATE, "github", return_value={"state": "success", "context": VM_GATE.CONTEXT},
-            ) as github, patch("builtins.print"):
-                VM_GATE.publish(31, candidate, "success", "test-run", state)
+                VM_GATE, "github", side_effect=post,
+            ) as github, patch("builtins.print"), patch.object(
+                VM_GATE.pr_ownership, "root", return_value=root / "owners"
+            ), patch.dict("os.environ", OMB_VM_CAPACITY="0"), patch.object(
+                VM_GATE.pr_publication, "scope_for", return_value=VM_GATE.pr_ownership.Scope(7, 31)
+            ):
+                with self.assertRaises(VM_GATE.pr_ownership.OwnershipError):
+                    VM_GATE.publish(31, candidate, "success", "test-run", state)
+                with VM_GATE.pr_ownership.Scope(7, 31).claim("test-run", run_key="gate", detached=True):
+                    with self.assertRaises(VM_GATE.pr_ownership.OwnershipError):
+                        VM_GATE.publish(31, candidate, "success", "test-run", state)
+                    preview, result = packet(candidate, self.digest)
+                    VM_GATE.validate_evidence(0, result, candidate, self.digest, preview)
+                    VM_GATE.publish(31, candidate, "success", result["run_id"], state)
             self.assertEqual(
                 [call.args[0].rsplit("/", 1)[-1] for call in github.call_args_list],
                 [merge, head],
@@ -294,12 +329,25 @@ class VmPublisherTests(IsolatedRunnerTestCase):
             with self.assertRaisesRegex(VM_GATE.GateError, "update the PR branch"):
                 VM_GATE.require_identical_head_tree(remote, VM_GATE.Candidate(newer_base, head, merge))
 
+
+
     def test_partial_publication_stops_if_the_head_moves(self):
         moved = VM_GATE.Candidate(self.candidate.base, "e" * 40, "f" * 40)
-        with (patch.object(VM_GATE, "resolve_candidate", side_effect=[self.candidate, self.candidate, moved]),
+        def post(endpoint, *args):
+            fields = dict(args[n + 1].split("=", 1) for n, arg in enumerate(args) if arg == "-f")
+            return dict(fields, id=1)
+
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(VM_GATE.pr_ownership, "root", return_value=Path(temp) / "owners"),
+              patch.object(VM_GATE.pr_publication, "scope_for", return_value=VM_GATE.pr_ownership.Scope(7, 31)),
+              patch.dict(os.environ, OMB_VM_CAPACITY="0", OMB_RUNNER_REMOTE_WORKER="0"),
+              patch.object(VM_GATE, "resolve_candidate", side_effect=[self.candidate, self.candidate, moved]),
               patch.object(VM_GATE, "require_identical_head_tree"),
-              patch.object(VM_GATE, "github", return_value={"state": "success", "context": VM_GATE.CONTEXT}) as github):
+              patch.object(VM_GATE, "github", side_effect=post) as github,
+              VM_GATE.pr_ownership.Scope(7, 31).claim("test-run", run_key="gate", detached=True)):
+            preview, result = packet(self.candidate, self.digest)
+            VM_GATE.validate_evidence(0, result, self.candidate, self.digest, preview)
             with self.assertRaisesRegex(VM_GATE.GateError, "moved"):
-                VM_GATE.publish(31, self.candidate, "success", "test-run", Path("/state"))
+                VM_GATE.publish(31, self.candidate, "success", result["run_id"], Path(temp))
         self.assertEqual(github.call_count, 1)
         self.assertEqual(github.call_args.args[0].split("/")[-1], self.candidate.merge)

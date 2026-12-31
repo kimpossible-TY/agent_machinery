@@ -11,7 +11,7 @@ import sys
 RUNTIME = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RUNTIME / "runner/src"))
 
-from omb_runner import deliver, integrations
+from omb_runner import deliver, integrations, pr_ownership, vm_merge_publisher as publisher
 from omb_runner.cli import main as runner_main
 
 REPOSITORY = "kimpossible-TY/agent_machinery"
@@ -34,13 +34,35 @@ def admission_fence(runtime: Path, state_dir: Path):
         raise deliver.DeliverError(str(exc)) from exc
 
 
+def _controlled(args):
+    runtime = (args.trusted_runtime or RUNTIME).resolve()
+    state_dir = runtime / "runner/state/github-merge-gate"
+    with admission_fence(runtime, state_dir):
+        if publisher.github("user").get("login") != publisher.OWNER:
+            raise publisher.GateError("the publisher requires the repository owner's GitHub login")
+        candidate = publisher.resolve_candidate(args.pr)
+        digest = publisher.trusted_policy_digest(runtime, candidate)
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with publisher.publishing_owner(args.pr, candidate, args):
+            with publisher.candidate_checkout(state_dir, args.pr, candidate) as checkout:
+                state, evidence = publisher.verify(runtime, state_dir, checkout, candidate, digest)
+            if publisher.trusted_policy_digest(runtime, candidate) != digest:
+                raise publisher.GateError("trusted policy changed during verification")
+            publisher.publish(args.pr, candidate, state, evidence["run_id"], state_dir)
+    return 0 if state == "success" else 1
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    pr_ownership.add_options(parser)
+    parser.add_argument("--trusted-runtime", type=Path, help="clean checkout at the exact upstream main")
     parser.add_argument("pr", type=int, help="GitHub pull request number")
     args = parser.parse_args(argv)
     if args.pr <= 0:
         parser.error("PR number must be positive")
     try:
+        if args.trusted_runtime or args.owner_session or args.detached or args.takeover is not None:
+            return _controlled(args)
         base = deliver.clean_git(RUNTIME, "rev-parse", "HEAD").stdout.strip()
         if integrations.policy_snapshot(str(RUNTIME), base) != hashlib.sha256(b"").hexdigest():
             raise deliver.DeliverError("run this publisher from a clean checkout at the current GitHub main SHA")
@@ -60,7 +82,8 @@ def main(argv=None):
                     os.environ.pop("AGENT_MACHINERY_ROOT", None)
                 else:
                     os.environ["AGENT_MACHINERY_ROOT"] = original
-    except (deliver.DeliverError, OSError, subprocess.SubprocessError) as exc:
+    except (deliver.DeliverError, pr_ownership.OwnershipError, ValueError, KeyError, TypeError,
+            OSError, subprocess.SubprocessError) as exc:
         print(f"merge gate: {exc}", file=sys.stderr)
         return 2
 

@@ -13,6 +13,8 @@ import re
 import subprocess
 import tempfile
 
+from omb_runner import merge_contract, pr_ownership, pr_publication
+
 OWNER = "kimpossible-TY"
 REPOSITORY = f"{OWNER}/agent_machinery"
 ORIGIN = f"https://github.com/{REPOSITORY}.git"
@@ -20,7 +22,7 @@ CONTEXT = "omb-runner/merge"
 PULL_ENDPOINT = f"repos/{REPOSITORY}/pulls"
 
 
-class GateError(RuntimeError):
+class GateError(ValueError):
     pass
 
 
@@ -159,13 +161,13 @@ def run_runner(runtime, state_dir, args):
         if key not in {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
     }
     env["AGENT_MACHINERY_ROOT"] = str(runtime)
-    proc = command(
-        [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir), *args],
-        # VM admission and each actual model/test step have separate deadlines.
-        # Killing the state machine between them would lose durable evidence.
-        cwd=runtime, env=env, check=False,
-        timeout=None if env.get("OMB_VM_CAPACITY") == "1" else 3600,
-    )
+    argv = [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir), *args]
+    owner = pr_ownership.current(required=False)
+    if owner is not None:
+        proc = owner.run_review(argv, cwd=runtime, env=env, stderr=subprocess.PIPE, timeout=3600)
+    else:
+        proc = command(argv, cwd=runtime, env=env, check=False,
+                       timeout=None if env.get("OMB_VM_CAPACITY") == "1" else 3600)
     try:
         result = json.loads(proc.stdout)
     except ValueError as exc:
@@ -173,41 +175,59 @@ def run_runner(runtime, state_dir, args):
     return proc.returncode, result
 
 
+def subject(candidate, policy_digest):
+    return dict(base=candidate.base, head=candidate.head, candidate=candidate.merge, policy=policy_digest)
+
+
+def check_recheck(candidate, policy_digest, preview, *, number=None):
+    """Consult the controller ledger before dispatch, including a remote review."""
+    from omb_runner import delivery_recheck
+    owner = pr_ownership.current(required=False)
+    key = merge_contract.preflight_key(subject(candidate, policy_digest), preview["verification_plan"], candidate.base)
+    if owner is not None:
+        owner.guarded(lambda db, row: delivery_recheck.require_available(db, row["scope"], key))
+    elif number is not None:
+        scope = pr_publication.scope_for(REPOSITORY, number, github)
+        with pr_ownership._transaction() as db:
+            delivery_recheck.require_available(db, scope.key, key)
+
+
 def verify(runtime, state_dir, checkout, candidate, policy_digest):
+    code, preview = run_review(runtime, state_dir, checkout, candidate, preview=True)
+    if code != 0:
+        raise GateError("could not preview trusted merge policy")
+    try:
+        merge_contract.validate_preview(preview, **subject(candidate, policy_digest))
+        check_recheck(candidate, policy_digest, preview)
+    except merge_contract.Recheck as exc:
+        raise GateError(str(exc)) from exc
     code, result = run_review(runtime, state_dir, checkout, candidate)
-    return validate_evidence(code, result, candidate, policy_digest)
+    return validate_evidence(code, result, candidate, policy_digest, preview)
 
 
-def validate_evidence(code, result, candidate, policy_digest):
-    if (type(code) is not int or not isinstance(result, dict)
-            or result.get("current_sha", candidate.merge) != candidate.merge
-            or result.get("base_sha", candidate.base) != candidate.base):
-        raise GateError("runner evidence is not for this candidate")
-    identity = result.get("merge_candidate") or {}
-    if (identity.get("candidate_sha"), identity.get("base_sha"), identity.get("policy_sha256")) != (
-        candidate.merge, candidate.base, policy_digest,
-    ):
-        raise GateError("runner evidence does not match the trusted candidate and policy")
-    if (result.get("verification_plan") or {}).get("stage") != "merge":
-        raise GateError("runner evidence did not use merge policy")
-    state = result.get("state")
-    gate = result.get("gate_summary") or {}
-    if (state == "DONE" and code == 0 and gate.get("passed") is True
-            and gate.get("failures", []) == []):
-        checks = (gate.get("checks") or {}).get("merge_gui") or {}
-        for spec in result["verification_plan"].get("verification_specs", []):
-            if spec.get("required", True) and spec.get("strategy") in ("gui-external", "gui-background", "gui-live"):
-                proof = checks.get(spec["role"]) or {}
-                if (proof.get("verdict") != "pass" or proof.get("checked_sha") != candidate.merge
-                        or not proof.get("evidence") or proof.get("unverified_items")
-                        or identity.get("gui_sha256") != hashlib.sha256(json.dumps(
-                            checks, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-                        ).encode()).hexdigest()):
-                    raise GateError("missing or inconsistent merge GUI evidence")
-        return "success", result
-    if state in {"BLOCKED", "FAILED"} and code == 1:
-        return "failure", result
-    raise GateError(f"runner did not reach a publishable terminal state: {state}")
+def validate_evidence(code, result, candidate, policy_digest, preview=None):
+    try:
+        receipt = merge_contract.Receipt.issue(code, result, preview, **subject(candidate, policy_digest))
+        outcome = json.loads(receipt.packet)["outcome"]
+        if pr_ownership.current(required=False) is not None:
+            pr_publication.bind_review(receipt, base=candidate.base, head=candidate.head,
+                                       candidate=candidate.merge, state=outcome)
+        return outcome, result
+    except merge_contract.Recheck as exc:
+        raise GateError(str(exc)) from exc
+
+
+def publishing_owner(number, candidate, args):
+    scope = pr_publication.scope_for(REPOSITORY, number, github)
+    run_id = f"publisher-{number}-{candidate.merge}"
+    return scope.claim(run_id, run_key=run_id, session=pr_ownership.session_name(args.owner_session),
+                       detached=args.detached, takeover=args.takeover)
+
+
+def publish_merge(number, candidate, validate, transmit):
+    return pr_publication.merge(REPOSITORY, number, base=candidate.base, head=candidate.head,
+                                candidate=candidate.merge, method="merge", validate=validate,
+                                transmit=transmit, github=github)
 
 
 def publish(number, candidate, state, run_id, state_dir):
@@ -216,18 +236,15 @@ def publish(number, candidate, state, run_id, state_dir):
     if resolve_candidate(number) != candidate:
         raise GateError("main or the PR head moved during verification")
     require_identical_head_tree(state_dir / "candidates.git", candidate)
-    # Some GitHub rulesets require the status on the PR head. Both SHAs have the tested tree.
-    for sha in dict.fromkeys((candidate.merge, candidate.head)):
+    def validate():
         if resolve_candidate(number) != candidate:
             raise GateError("main or the PR head moved during publication")
-        result = github(
-            f"repos/{REPOSITORY}/statuses/{sha}", "--method", "POST",
-            "-f", f"state={state}", "-f", f"context={CONTEXT}",
-            "-f", f"description=omb-runner merge candidate {state}",
-            "-f", f"target_url=https://github.com/{REPOSITORY}/pull/{number}",
+
+    for sha in dict.fromkeys((candidate.merge, candidate.head)):
+        pr_publication.publish_status(
+            REPOSITORY, number, sha=sha, state=state, base=candidate.base, head=candidate.head,
+            candidate=candidate.merge, validate=validate, github=github,
         )
-        if (result.get("state"), result.get("context"), result.get("sha", sha)) != (state, CONTEXT, sha):
-            raise GateError("GitHub did not confirm the requested status")
     print(json.dumps({"pr": number, "candidate_sha": candidate.merge, "head_sha": candidate.head,
                       "base_sha": candidate.base, "github_status": state, "context": CONTEXT,
                       "run_id": run_id}))
