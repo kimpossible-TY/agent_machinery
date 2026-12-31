@@ -316,6 +316,7 @@ def _build_initial_context(
         "gui_background_results_path": None,
         "gui_passed_cases": {},
         "gui_deferred_cases": [],
+        "gui_background_handoffs": {},
         "gui_built_sha": None,
     }
 
@@ -1092,6 +1093,10 @@ def _start_review_run_impl(
 
     def _reuse_existing(existing: dict) -> dict:
         existing_ctx = existing["context"]
+        if verifiers.gui._validate_approved_plan_origin(
+                existing_ctx, approval_path=existing_ctx.get("acceptance_plan_path"),
+                current_sha=existing["current_sha"]):
+            raise RunnerError(f"review_run_identity_mismatch:{run_id}")
         if _stored_verification_evidence_malformed(existing_ctx):
             raise RunnerError(f"review_run_identity_mismatch:{run_id}")
         if merge_candidate and existing.get("state") == "DONE" and _is_stale_merge_run(existing_ctx, completed=True):
@@ -3047,6 +3052,13 @@ def _acceptance_plan_fingerprint(config, run, ctx, profile=None):
     merge = ctx.get("merge_candidate")
     if merge:
         return review_cache.merge_acceptance_plan_sha256(ctx, run["repo_root"], profile, merge)
+    # A bound GUI copy is an output of the source plan, not a new request.
+    # The GUI verifier and the gate also check the copy and its provenance.
+    origin = ctx.get("gui_approved_plan_origin")
+    if (isinstance(origin, dict) and origin.get("status") == "bound"
+            and ctx.get("acceptance_plan_path") == origin.get("bound_path")
+            and "gui_approval_input_plan_path" in ctx):
+        ctx = dict(ctx, acceptance_plan_path=ctx["gui_approval_input_plan_path"])
     return review_cache.acceptance_plan_sha256(ctx, run["repo_root"], profile)
 
 
@@ -3341,6 +3353,10 @@ def _invalidate_gui_verification_state(ctx):
         "gui_built_sha": None,
         "gui_bound_acceptance_plan_path": None,
         "gui_bound_plan_sha": None,
+        "gui_bound_acceptance_plans": {},
+        "gui_background_handoffs": {},
+        "gui_background_plan_source": None,
+        "gui_background_plan_digest": None,
     })
 
 
@@ -4325,12 +4341,36 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         first_tier = [s for s in specialized_specs if s.get("strategy") not in ("gui-live", "gui-design")]
         second_tier = [s for s in specialized_specs if s.get("strategy") == "gui-live"]
         spec = first_tier[0] if first_tier else (second_tier[0] if second_tier else specialized_specs[0])
+        # Evaluate the live-skip decision with the same repo_root/gui_cfg
+        # _run_gui_verify will load, so the foreground-focus lease is
+        # released exactly when (and only when) live will actually skip.
+        skip_live = False
+        if spec.get("strategy") == "gui-live" and ctx.get("live_gui_authorized") \
+                and not ctx.get("gui_background_failed"):
+            try:
+                _profile = repo_profile.load_run_profile(
+                    config, Path(run["repo_root"]), ctx)
+            except Exception:
+                # Fail closed on the lease decision: keep the lease and
+                # let _run_gui_verify surface any profile error itself.
+                _profile = None
+                skip_live = False
+            else:
+                _gui_cfg = (_profile or {}).get("gui_test") \
+                    if isinstance((_profile or {}).get("gui_test"), dict) else {}
+                skip_live = verifiers.skip_live_after_background(
+                    ctx, spec, repo_root=Path(run["repo_root"]), gui_cfg=_gui_cfg,
+                    current_sha=run["current_sha"])
+        approved_plan_error = verifiers.gui._validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=run["current_sha"])
         needs_lease = not (
             spec.get("strategy") == "gui-live"
             and (
                 not ctx.get("live_gui_authorized")
                 or bool(ctx.get("gui_background_failed"))
-                or verifiers.skip_live_after_background(ctx, spec)
+                or skip_live
+                or approved_plan_error
             )
         )
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
@@ -4356,6 +4396,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     now=now,
                 )
 
+        ctx["_gui_live_lease_held"] = bool(res_keys)
         try:
             if res_keys:
                 config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
@@ -4371,6 +4412,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 **prepare_review(spec, ctx),
             )
         finally:
+            ctx.pop("_gui_live_lease_held", None)
             if res_keys:
                 store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
 
@@ -4931,7 +4973,19 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ctx["review_verified_catalog_sha256"] = current_catalog_fp
 
     # 4. Run acceptance-check if acceptance plan is attached
-    if ctx.get("acceptance_plan_path"):
+    approved_plan_error = verifiers.gui._validate_approved_plan_origin(
+        ctx, approval_path=ctx.get("acceptance_plan_path"),
+        current_sha=cur_sha)
+    if approved_plan_error:
+        gate_checks["acceptance_check"] = {
+            "error": f"gui_approved_plan_identity_invalid:{approved_plan_error}",
+        }
+        failures.append({
+            "gate": "acceptance_check",
+            "reason": "gui_approved_plan_identity_invalid",
+            "detail": approved_plan_error,
+        })
+    elif ctx.get("acceptance_plan_path"):
         plan_before = _acceptance_plan_fingerprint(config, run, ctx, profile)
         rc_ac, ac_out, err_ac = integrations.acceptance_check(
             config,
@@ -4943,9 +4997,22 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             ctx["review_verified_acceptance_plan_sha256"] = plan_before
         if plan_before != current_plan_fp or plan_before != plan_after:
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
-        gate_checks["acceptance_check"] = ac_out or {"error": err_ac[:300]}
-        if rc_ac != 0:
-            failures.append({"gate": "acceptance_check", "reason": "acceptance_check_failed"})
+        approved_plan_error = verifiers.gui._validate_approved_plan_origin(
+            ctx, approval_path=ctx.get("acceptance_plan_path"),
+            current_sha=cur_sha)
+        if approved_plan_error:
+            gate_checks["acceptance_check"] = {
+                "error": f"gui_approved_plan_identity_invalid:{approved_plan_error}",
+            }
+            failures.append({
+                "gate": "acceptance_check",
+                "reason": "gui_approved_plan_identity_invalid",
+                "detail": approved_plan_error,
+            })
+        else:
+            gate_checks["acceptance_check"] = ac_out or {"error": err_ac[:300]}
+            if rc_ac != 0:
+                failures.append({"gate": "acceptance_check", "reason": "acceptance_check_failed"})
     else:
         if ctx.get("review_verified_acceptance_plan_sha256") is None:
             ctx["review_verified_acceptance_plan_sha256"] = current_plan_fp
@@ -5288,6 +5355,9 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
     if blocked is not None:
         return blocked
+    verifiers.gui.restore_fix_loop_plan_source(
+        ctx, current_sha=run.get("current_sha"))
+    ctx.pop("gui_approval_input_plan_path", None)
     ctx["active_candidate_idx"] = 0
     ctx.pop("timeout_fallbacks", None)
     _reset_verifier_round(ctx)
@@ -6280,16 +6350,32 @@ def _approve_run_impl(
             evidence_plan_sha = _acceptance_plan_fingerprint(config, run, ctx)
         new_plan_path = str(Path(acceptance_plan_path).resolve())
         ctx["acceptance_plan_path"] = new_plan_path
+        verifiers.gui.record_approved_plan_path(
+            ctx, new_plan_path, current_sha=run.get("current_sha"))
+        handoff = ctx.get("gui_approved_plan_origin")
+        if handoff is not None:
+            ctx.setdefault("gui_approval_input_plan_path", old_plan_path)
+        else:
+            ctx.pop("gui_approval_input_plan_path", None)
         plan_sha = _acceptance_plan_fingerprint(config, run, ctx)
         ctx["acceptance_plan_sha256"] = plan_sha
-        plan_replaced = (new_plan_path != old_plan_path or plan_sha != old_plan_sha)
+        # Keep the handoff and any invalid marker intact. A different
+        # operator-supplied plan must instead invalidate completed GUI work.
+        plan_replaced = handoff is None and (new_plan_path != old_plan_path or plan_sha != old_plan_sha)
         if plan_replaced:
             dependent_roles = {
                 spec.get("role") for spec in ctx.get("verification_specs") or []
                 if isinstance(spec, dict)
                 and spec.get("strategy") in ("gui-external", "gui-background", "gui-live", "gui-design")
             }
+            # Historical runs may only list pending live specs. Identify
+            # completed GUI roles from the verified output in that case.
             results = dict(ctx.get("verification_results") or {})
+            dependent_roles.update(
+                role for role, result in results.items()
+                if isinstance(result, dict) and result.get("gui_mode") in ("live", "background")
+                and role not in {s.get("role") for s in ctx.get("verification_specs") or [] if isinstance(s, dict)}
+            )
             substeps = dict(ctx.get("verifier_substeps") or {})
             retained_completed = (
                 any(role not in dependent_roles for role in results)
@@ -6339,6 +6425,9 @@ def _approve_run_impl(
             ctx["gui_background_results_path"] = None
             ctx["gui_passed_cases"] = {}
             ctx["gui_deferred_cases"] = []
+            ctx["gui_background_handoffs"] = {}
+            ctx["gui_background_plan_source"] = None
+            ctx["gui_background_plan_digest"] = None
             ctx["gui_results_submitted"] = False
             if not acceptance_results_path:
                 ctx["acceptance_results_path"] = None

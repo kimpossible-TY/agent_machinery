@@ -1773,5 +1773,85 @@ class GuiVerifierFreshnessTest(IsolatedRunnerTestCase):
             )
 
 
+class GuiStandaloneLiveHandoffTests(unittest.TestCase):
+    def _run(self, root, ctx, *, pick_candidate_fn, resolve_backend=None):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        run = dict(
+            run_id="adhoc-live", task_id="t1",
+            current_sha="a" * 40, repo_root=str(root))
+        cfg = SimpleNamespace(state_dir=root / "state")
+        patches = [patch.object(repo_profile, "load_run_profile", return_value={})]
+        if resolve_backend is not None:
+            patches.append(patch.object(
+                gui_backends, "resolve_gui_backend", return_value=resolve_backend))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            return _run_gui_verify(
+                None, cfg, run, ctx,
+                dict(role="gui-live", strategy="gui-live"),
+                pick_candidate_fn=pick_candidate_fn,
+                next_attempt_fn=None, now_fn=None)
+
+    def test_approved_standalone_ad_hoc_live_reaches_candidate_selection(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = dict(
+                task_snapshot={},
+                verification_results={},
+                verification_specs=[
+                    {"role": "gui-live", "strategy": "gui-live"}],
+                live_gui_authorized=True,
+            )
+            picked = []
+
+            def pick_candidate(_ctx, _spec):
+                picked.append(True)
+                return None
+
+            backend = SimpleNamespace(name="mock-gui")
+            result = self._run(
+                root, ctx, pick_candidate_fn=pick_candidate,
+                resolve_backend=(
+                    backend,
+                    SimpleNamespace(
+                        ready=True, reason="", next_step=None, details={}),
+                    None,
+                ))
+            self.assertEqual(result, ([], "no_candidate", None))
+            self.assertEqual(len(picked), 1)
+            self.assertNotIn("gui-live", ctx.get("verification_results") or {})
+
+    def test_unapproved_standalone_ad_hoc_live_still_pauses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = dict(
+                task_snapshot={},
+                verification_results={},
+                verification_specs=[
+                    {"role": "gui-live", "strategy": "gui-live"}],
+            )
+            picked = []
+
+            def pick_candidate(_ctx, _spec):
+                picked.append(True)
+                return None
+
+            result = self._run(root, ctx, pick_candidate_fn=pick_candidate)
+            self.assertEqual(
+                result, ([], "paused_approval", "awaiting_live_gui_authorization"))
+            self.assertEqual(picked, [])
+            handoff = json.loads((
+                root / "state" / "runs" / "adhoc-live" / "reports"
+                / "gui-live-handoff.json").read_text(encoding="utf-8"))
+            self.assertIsNone(handoff["acceptance_plan_path"])
+            self.assertEqual(handoff["deferred_cases"], [])
+            self.assertEqual(handoff["passed_background_cases"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
