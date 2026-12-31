@@ -61,8 +61,8 @@ class ReadinessFeedbackTests(IsolatedRunnerTestCase):
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            # Catalog has codex-sol, codex-terra (both chatgpt-primary) and agy-neon-high (google-primary).
-            rpath = _seed_readiness(root, ["codex-sol", "codex-terra", "agy-neon-high", "agy-neon-xhigh"], now=1000)
+            # Catalog has codex-sol-62, codex-sol-62-deep (both chatgpt-primary) and agy-neon-high (google-primary).
+            rpath = _seed_readiness(root, ["codex-sol-62", "codex-sol-62-deep", "agy-neon-high", "agy-neon-xhigh"], now=1000)
 
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps({
@@ -158,7 +158,7 @@ print(json.dumps({{
                 db_path = root / "runner.sqlite3"
                 sdir = root / "rstate"
 
-                # Task 1: selector picks codex-sol (quality), hits 429, skips codex-terra (same chatgpt-primary),
+                # Task 1: selector picks codex-sol-62 (quality), hits 429, skips codex-sol-62-deep (same chatgpt-primary),
                 # falls back to agy-neon-high, updates readiness.local.json, and reaches DONE!
                 c1, r1 = self._run_cli([
                     "--db", str(db_path), "--state-dir", str(sdir),
@@ -179,7 +179,7 @@ print(json.dumps({{
                 self.assertEqual(c1_exec, 0, msg=r1_exec)
                 self.assertEqual(r1_exec["state"], "DONE")
                 self.assertEqual(r1_exec["last_attempt"]["executor"], "omb-common")
-                # codex was called ONLY ONCE (codex-terra in same quota_group was skipped!)
+                # codex was called ONLY ONCE (codex-sol-62-deep in same quota_group was skipped!)
                 self.assertEqual(len(codex_calls.read_text().splitlines()), 1)
                 self.assertEqual(len(agy_calls.read_text().splitlines()), 1)
                 self.assertIn("gemini-4-neon-xhigh", agy_calls.read_text())

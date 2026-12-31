@@ -470,9 +470,13 @@ def _run_code_review_deep(
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     if pending_finders:
-        cand = pick_candidate_fn(ctx, spec)
-        if cand is None:
-            return attempt_records, "no_candidate", None
+        # Each Finder is a distinct specialist substep; the selector
+        # may rank them differently, so pick per Finder.
+        finder_cands = {}
+        for fkey in pending_finders:
+            finder_cands[fkey] = pick_candidate_fn(ctx, {**spec, "substep": fkey})
+            if finder_cands[fkey] is None:
+                return attempt_records, "no_candidate", None
 
         shared_diff_entries: list[tuple[str, bool, Path | None, str | None]] = [
             (
@@ -555,7 +559,7 @@ def _run_code_review_deep(
         max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
-                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", cand, pr, att, now_fn))
+                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", finder_cands[fkey], pr, att, now_fn))
                 for fkey, att, pr in jobs
             ]
             raw_outcomes = [(fkey, att, fut.result()) for fkey, att, fut in futs]
@@ -563,6 +567,7 @@ def _run_code_review_deep(
         needs_retry = False
         failed_finders: list[tuple[str, str]] = []
         for fkey, att, (st, fn, res) in raw_outcomes:
+            cand = finder_cands[fkey]
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
             if res.status == "ok":
                 finders_done[fkey] = sanitize_utf8_value(res.structured_output)
@@ -653,8 +658,8 @@ def _run_code_review_deep(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
-    # Otherwise run Parent Synthesizer
-    cand = pick_candidate_fn(ctx, spec)
+    # Otherwise run Parent Synthesizer (its own, family-aware substep)
+    cand = pick_candidate_fn(ctx, {**spec, "substep": "synth"})
     if cand is None:
         return attempt_records, "no_candidate", None
 

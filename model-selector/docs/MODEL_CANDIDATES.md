@@ -1,125 +1,112 @@
-# Local execution candidates — 2026-12-12
+# Local execution candidates — 2026-12-15
 
-The local catalog defines 19 profiles. Meta Muse Ember 1.1 is the preferred eligible implementation profile. Tier 2 code reviewers use the resolved OpenGateway order.
-`docs/model-inventory.json` records model-list observations from Codex's local
-cache, `agy models`, and `opencode models`, while execution readiness across all
-listed executors remains `unknown`. Credentials, account identities, cache prompts,
-and raw error bodies remain excluded from inventory snapshots.
+The [local catalog](../config/catalog.local.json) has nine execution profiles for four model families.
+The profile ID identifies an executor, model, effort and quota group. The family identifies the
+underlying model when choosing an independent reviewer.
 
-Refresh the inventory evidence with:
+| Profile | CLI model | Effort | Tier | Quota group |
+| --- | --- | --- | --- | --- |
+| `opencode-ember` | `meta/muse-ember-1.1` | default | 2 | meta-api |
+| `opencode-deepseek-eco` | `opengateway/deepseek/deepseek-v4.1-flash-eco` | default | 2 | opengateway |
+| `codex-sol-62` | `gpt-6.2-sol` | high | 3 | chatgpt-primary |
+| `codex-sol-62-deep` | `gpt-6.2-sol` | xhigh | 3 | chatgpt-primary |
+| `opencode-openai-sol` | `openai/gpt-6.2-sol` | default | 3 | openai-api, fallback only |
+| `agy-neon-high` | `gemini-4-neon-high` | high | 3 | google-primary |
+| `opencode-neon-high` | `google/antigravity-gemini-4-neon-high` | model-defined | 3 | google-primary |
+| `agy-neon-xhigh` | `gemini-4-neon-xhigh` | xhigh | 3 | google-primary |
+| `opencode-neon-xhigh` | `google/antigravity-gemini-4-neon-xhigh` | model-defined | 3 | google-primary |
+
+For migration, replace pins to `codex-sol` and `codex-sol-deep` with `codex-sol-62` and
+`codex-sol-62-deep` after checking each new route. Old Sol readiness records stay
+bound to 6.1. Recheck both profiles before enabling them.
+
+Eco is an OpenGateway alias. Its ID does not pin a dated checkpoint. Register
+`deepseek/deepseek-v4.1-flash-eco` under the existing OpenCode `opengateway`
+provider before probing. Keep authentication in the provider configuration.
+The OpenCode OpenAI API route may incur charges. It follows all eligible primary
+profiles, requires its own availability check, and shares the Sol family with Codex.
+
+## Intent-aware routing and generic ordering
+
+Set `routing_intent` on the Planner task for predictable routing. Tools, environment,
+readiness, cooldowns, visual requirements and risk floors filter candidates first.
+Tier 2 profiles can satisfy minimum Tier 1 requirements. An explicit verifier
+`allowed_tiers` list is an exact set, so `[2]` cannot fall through to Tier 3.
+
+| Task intent | First choice | Next family |
+| --- | --- | --- |
+| `routine`, `documentation` | Ember | DeepSeek Eco |
+| `implementation` | DeepSeek Eco | Ember |
+| `debugging`, `review` | DeepSeek Eco | Sol |
+| `refactoring` | DeepSeek Eco | Neon |
+| `math`, `deep_reasoning` | Sol | Neon |
+| `analysis`, `structure` | Neon | Sol |
+| `gui_verification` | Neon | DeepSeek Eco |
+
+With `infer_intent` enabled, a missing intent uses local Korean and English goal
+hints and defaults to `implementation`. The selected intent appears in
+`assessment.routing_intent`. Explicit intent takes precedence. An unmapped intent
+uses generic preference order. No extra model call is made. A `requested_profile`
+must be eligible at assignment and on cache lookup. For math, including math
+inferred from the goal, a pin selects the initial worker. If it becomes unavailable
+during dispatch or retry, the runner may switch providers within the assigned
+fallback list. Peers must still meet the original tier floor, tools, environment
+and readiness requirements. Paid fallback-only profiles cannot enter this pinned
+fallback list. A cooling pin at assignment waits for its reset. If an old
+assignment loses its profile or model identity, the selector returns `needs_review`.
+Issue a revised task ID for a new assignment.
+
+## Verifier routes
+
+`routing_preferences[role]` sets the verifier pool. `verifier_routes[role]` maps each
+strategy or `strategy.substep` to an ordering from `routing_preferences`. The task intent
+can override the default ordering. All substeps draw from the role's eligible candidates.
+The runner records recommended IDs in `verifier_selections` and actual dispatches in
+the attempt history. An explicit pin remains fixed.
+
+For standalone reviews, `verifier-candidates --routing-intent` accepts the original
+domain. When no domain was supplied, the runner can pass a user or Planner goal to
+`--goal-stdin` for the same local inference as worker selection. The goal stays
+out of the selector command line. Protected merge reviews omit both hints.
+
+| Check | Preferred family |
+| --- | --- |
+| Standard tester, document audit | Ember |
+| Isolated tester, standard code review | DeepSeek Eco |
+| EGM comprehension, style | Ember |
+| EGM zoom-out, structural | Neon |
+| EGM design | Sol |
+| EGM implementation-readiness, codebase-details | DeepSeek Eco, or Sol for math |
+| Deep Finder 1 (correctness, regression) | Sol xhigh |
+| Deep Finder 2 (design, duplication) | Neon xhigh |
+| Synthesis | Sol xhigh, or Neon xhigh for analysis and GUI verification |
+
+Math takes priority for testers and standard audits. A known worker family is
+deprioritized for standalone verdicts and synthesis. Each Finder and each Goldfish
+lens retains an independent context. See the [runner guide](../../runner/README.md)
+for grade constraints, preflight checks and clean-pass synthesis rules.
+
+Inspect the live readiness overlay without launching a worker or a reviewer.
+
+```sh
+PYTHONPATH=src python3 -m model_selector.cli verifier-candidates \
+  --catalog config/catalog.local.json --readiness .state/readiness.local.json \
+  --role docs-auditor --strategy egm-docs --routing-intent math \
+  --tool repository --tool shell --tier 2 --tier 3
+```
+
+## Readiness and verification
+
+Static availability is `unknown`. Registry observations alone never activate a profile.
+Verify the exact CLI route before using `update-readiness`. A 429 on `google-primary`
+blocks all Neon efforts on both executors. An auth failure disables the affected
+profile. Exhaustion within the allowed set pauses or blocks execution.
 
 ```sh
 PYTHONPATH=src python3 -m model_selector.inventory --catalog config/catalog.local.json
 ```
 
-The inventory uses existing model registries. Codex evidence comes from a local
-cache with its own timestamp, `observed` indicates presence of the model ID in
-that executor's list (and effort presence for Codex), and OpenCode Gemini models
-use `effort: "model-defined"`.
-
-## Initial policy and provisional settings
-
-| Profile ID | Executor / Model | Effort | Tier | Intended use | Quota group |
-| --- | --- | --- | --- | --- | --- |
-| `codex-luna` | `codex` / `gpt-6-luna` | `high` | 1 | Small changes | `chatgpt-primary` |
-| `codex-terra` | `codex` / `gpt-6.1-terra` | `high` | 2 | Normal coding | `chatgpt-primary` |
-| `codex-sol` | `codex` / `gpt-6.1-sol` | `high` | 3 | Complex coding, review, math | `chatgpt-primary` |
-| `codex-sol-deep` | `codex` / `gpt-6.1-sol` | `xhigh` | 3 | Deep coding / reasoning | `chatgpt-primary` |
-| `opencode-ember` | `opencode` / `meta/muse-ember-1.1` | `default` | 2 | General implementation via Meta | `meta-api` |
-| `opencode-deepseek-ultrafast` | `opencode` / `opengateway/deepseek/deepseek-v4.1-flash-ultrafast` | `default` | 2 | Tier 1-2 implementation & lightweight fix worker via OpenGateway (dynamically ordered by effective cost; Tier 3 routes straight to Sol/Neon) | `opengateway` |
-| `opencode-ergo-ultrafast` | `opencode` / `opengateway/amazon/ergo-1.0-ultrafast` | `default` | 2 | Promo/dynamic Tier 1-2 implementation worker via OpenGateway (dynamically ordered by effective cost) | `opengateway` |
-| `opencode-ergo` | `opencode` / `amazon-bedrock/global.amazon.ergo-1.0` | `default` | 3 | Fallback-only implementation worker (`fallback_only: true`, cost-capped) | `aws-bedrock` |
-| `opencode-deepseek` | `opencode` / `opencode/deepseek-v4.1-flash-free` | `default` | 1 | Small documents/configuration | `opencode-free` |
-| `agy-hydrogen-low` | `agy` / `gemini-4-hydrogen-low` | `low` | 1 | Routine / simple tasks | `google-primary` |
-| `opencode-hydrogen-low` | `opencode` / `google/antigravity-gemini-4-hydrogen-low` | `model-defined` | 1 | Routine / simple tasks (OpenCode fallback) | `google-primary` |
-| `agy-hydrogen-medium` | `agy` / `gemini-4-hydrogen-medium` | `medium` | 1 | Routine intermediate fallback | `google-primary` |
-| `opencode-hydrogen-medium` | `opencode` / `google/antigravity-gemini-4-hydrogen-medium` | `model-defined` | 1 | Routine intermediate OpenCode fallback | `google-primary` |
-| `agy-hydrogen-high` | `agy` / `gemini-4-hydrogen-high` | `high` | 2 | Standard implementation | `google-primary` |
-| `opencode-hydrogen-high` | `opencode` / `google/antigravity-gemini-4-hydrogen-high` | `model-defined` | 2 | Standard implementation (OpenCode fallback) | `google-primary` |
-| `agy-neon-high` | `agy` / `gemini-4-neon-high` | `high` | 3 | High-tier implementation / analysis | `google-primary` |
-| `opencode-neon-high` | `opencode` / `google/antigravity-gemini-4-neon-high` | `model-defined` | 3 | High-tier implementation / analysis (OpenCode fallback) | `google-primary` |
-| `agy-neon-xhigh` | `agy` / `gemini-4-neon-xhigh` | `xhigh` | 3 | Deep reasoning / extended analysis | `google-primary` |
-| `opencode-neon-xhigh` | `opencode` / `google/antigravity-gemini-4-neon-xhigh` | `model-defined` | 3 | Deep reasoning / extended analysis (OpenCode fallback) | `google-primary` |
-
-Capability tiers, usage ranks, latency ranks, priorities, and `routing_preferences`
-are provisional operator settings. Actual cost, latency, and coding performance
-require separate project verification.
-
-### Excluded and retired Gemini candidates
-
-The following profiles and model families are **not** current candidates in
-`config/catalog.local.json`:
-
-- **Retired Gemini 3.8 Flash (`agy-flash`, `opencode-flash`)**: removed from the
-  2026-11-20 candidate catalog; routine tasks route through Hydrogen (`low` /
-  `medium`). Only `opencode-ergo` sets `fallback_only: true`.
-- **Retired Gemini 4 Argon (`agy-argon`, `opencode-gemini`)**: superseded by the
-  Gemini 4 Hydrogen + Neon scheme.
-- **Retired Hydrogen `xhigh` (`agy-hydrogen-xhigh`, `opencode-hydrogen-xhigh`)**:
-  Tier 3 deep-reasoning and analysis routes now use Gemini 4 Neon (`high` and
-  `xhigh`).
-- **Excluded Gemini 4 Carbon (`gemini-4-carbon-*`)**: remains excluded from
-  `config/catalog.local.json` under the current Hydrogen + Neon candidate policy.
-
-## Intent-aware routing and generic ordering
-
-Standard Planner exports work directly with this selector. `task.routing_intent`
-is optional. Policy v4 retains the v3 preferences after hard eligibility and tier filtering.
-
-| Intent | Priority order |
-| --- | --- |
-| `routine` | `codex-luna` → `agy-hydrogen-low` → `opencode-deepseek` → `opencode-hydrogen-low` → `agy-hydrogen-medium` → `opencode-hydrogen-medium` |
-| `implementation` | `opencode-ember` → `opencode-deepseek-ultrafast` ↔ `opencode-ergo-ultrafast` *(live OpenGateway cost order)* → `codex-terra` → `agy-hydrogen-high` → `opencode-deepseek` → `opencode-hydrogen-high` → `codex-sol` → `agy-neon-high` → `opencode-neon-high` → `opencode-ergo` (`fallback_only`) |
-| `deep_reasoning` | `agy-neon-xhigh` → `opencode-neon-xhigh` → `agy-neon-high` → `opencode-neon-high` |
-| `analysis` | `agy-neon-high` → `opencode-neon-high` → `codex-terra` → `agy-neon-xhigh` → `opencode-neon-xhigh` |
-| `review` | `codex-sol` → `agy-neon-high` → `opencode-neon-high` |
-| `math` | `codex-sol` → `agy-neon-high` → `agy-hydrogen-low` |
-| `documentation` | `opencode-deepseek` → `agy-hydrogen-low` → `codex-luna` |
-
-For matching Hydrogen and Neon effort pairs, `agy` precedes `opencode`.
-`routing_intent` applies after availability, `required_tools`, `environment`,
-`blocked_quota_groups`, `needs_visual` (`gui`), and Decisions `capability_tier >= tier`
-filtering. Partial catalogs (including Revmux-filtered subsets) prioritize the
-remaining matching IDs in `routing_preferences`. Explicit `requested_profile`
-bypasses classification and applies directly when eligible.
-
-Omitted or unmapped `routing_intent` values and catalogs lacking
-`routing_preferences` use the existing generic `preference` ordering (`balanced`,
-`quality`, or `economy`). When a catalog configures `"fallback_only": true` on a
-profile, `core.py` sorts it behind all other eligible candidates under every
-`preference` and `routing_intent` (selected automatically only when fallback-only
-profiles alone qualify, or explicitly via `requested_profile`). In
-`config/catalog.local.json`, only `opencode-ergo` sets `fallback_only: true` to
-prevent automatic AWS Bedrock billing unless explicitly requested.
-
-## Readiness, shared Google quota, and verification boundary
-
-All profiles in `config/catalog.local.json` start with `availability: unknown`
-and stay excluded from assignment until PM verifies current authentication,
-subscription entitlement, quota, and executor repository/shell access and marks
-verified profiles `available`. Model-list observation establishes ID presence;
-execution readiness requires separate verification.
-
-All 10 `agy` and `opencode` Gemini profiles (6 Hydrogen and 4 Neon) share
-`quota_group: "google-primary"`. After a 429, PM submits a revised request with
-a new `task_id` and records `google-primary` in `blocked_quota_groups`,
-excluding all Gemini profiles across both `agy` and `opencode` from selection
-and fallbacks. When no independent profile (`chatgpt-primary`, `opengateway`, `aws-bedrock`, or `opencode-free`)
-qualifies, routing returns `unavailable`.
-
-Effort `model-defined` and `default` indicate omitting a separate effort flag
-until the executor adapter validates supported syntax. GUI and Cloud execution
-profiles remain absent here; local profiles apply to repository/shell tasks
-only and preserve the Mac rule forbidding Rust builds.
-
-## Calibration and verification boundary
-
-Existing examples, classification thresholds, Planner input contracts, public
-profile identity fields, output shapes, and reason codes remain intact. Verification
-for this policy rests on the 2026-11-20 local model-list observations and offline
-Decisions fixture tests. Earlier API authentication checks are documented in
-[LIVE_VALIDATION.md](LIVE_VALIDATION.md).
-
-Representative task labeling supports threshold calibration, while live assigned
-routing and actual OpenMausBot task dispatch each remain separate verification
-scopes requiring their own checks.
+The local worker profiles advertise repository and shell access. GUI verification
+uses the runner's separately controlled tools. Cloud-only tasks still require a
+cloud executor. The routing priorities are operator choices, subject to workload
+validation. See [historical validation](LIVE_VALIDATION.md) for earlier checks.

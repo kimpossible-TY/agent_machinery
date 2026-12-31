@@ -306,7 +306,14 @@ exit 1""",
         )
 
         cfg = RunnerConfig(state_dir=self.root / "state", max_timeout_fallbacks=2)
-        with patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), \
+
+        def echo_packet_candidates(_config, packet_path, *_args):
+            # Real check-candidates preserves packet order for equal
+            # dispatch keys (stable sort); echo the packet back.
+            packet = json.loads(Path(packet_path).read_text(encoding="utf-8"))
+            return 0, {"candidates": packet["candidates"]}, ""
+
+        with patch.object(state_machine.integrations, "check_candidates", side_effect=echo_packet_candidates), \
              patch.object(state_machine.integrations, "update_readiness") as mock_readiness:
             # 1st timeout: 0-byte hang on opencode-ergo -> skips ahead to different executor (agy-neon-high).
             with patch.object(state_machine, "run_cli", return_value=zero_timeout_res):

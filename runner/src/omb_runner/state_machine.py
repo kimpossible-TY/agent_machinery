@@ -58,7 +58,7 @@ from .state_locks import (
     ensure_locks_dir,
     open_admission_lock,
 )
-from . import spec_successors, vm_context
+from . import quota_state, spec_successors, vm_context
 from .push_gate import (
     RunnerError,
     _compute_spec_change_fingerprint,
@@ -287,6 +287,7 @@ def _build_initial_context(
         "blocked_quota_groups": list(blocked_quota_groups),
         "disabled_profiles": [],
         "quota_resets": [],
+        "runtime_cooldowns": {},
         "resume_sessions": {},
         "fix_feedback": None,
         "human_note": None,
@@ -1318,6 +1319,32 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             )
         candidates = [sel_out["selection"], *sel_out.get("fallbacks", [])]
         ctx["assessment"] = sel_out.get("assessment", {})
+        # Preserve the selector's dispatch order and cooling peers: the
+        # execution recheck must be able to promote a recovered regular
+        # candidate over a paid fallback instead of re-deriving order.
+        deferred = [c for c in (sel_out.get("deferred_fallbacks") if isinstance(sel_out.get("deferred_fallbacks"), list) else [])
+                    if isinstance(c, dict)]
+        order = sel_out.get("candidate_order") if isinstance(sel_out.get("candidate_order"), list) else []
+        order = [pid for pid in order if isinstance(pid, str)]
+        if not order:
+            order = [c["id"] for c in [*candidates, *deferred]]
+        else:
+            for c in [*candidates, *deferred]:
+                if c.get("id") not in order:
+                    order.append(c["id"])
+        by_id = {c["id"]: c for c in candidates}
+        ranked = [by_id[pid] for pid in order if pid in by_id]
+        candidates = ranked + [c for c in candidates if c["id"] not in {r["id"] for r in ranked}]
+        ctx["candidate_order"] = order
+        ctx["deferred_fallbacks"] = deferred
+        deferred_resets = sel_out.get("deferred_fallback_resets")
+        ctx["deferred_fallback_resets"] = (
+            {str(k): v for k, v in deferred_resets.items() if type(v) is int}
+            if isinstance(deferred_resets, dict) else {}
+        )
+        resets = sel_out.get("quota_resets") if isinstance(sel_out.get("quota_resets"), list) else []
+        ctx["quota_resets"] = [r for r in resets if type(r) is int]
+        ctx.setdefault("runtime_cooldowns", {})
         ctx["candidates"] = candidates
         ctx["active_candidate_idx"] = 0
         return store.commit_step(
@@ -1360,6 +1387,30 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             ),
             now=now,
         )
+
+    reason_codes = sel_out.get("reason_codes") if isinstance(sel_out.get("reason_codes"), list) else []
+    if sel_status == "unavailable" and "stored_assignment_cooling" in reason_codes:
+        resets = sel_out.get("quota_resets") if isinstance(sel_out.get("quota_resets"), list) else []
+        valid_resets = [r for r in resets if type(r) is int and r > now]
+        if valid_resets:
+            ctx["paused_from_state"] = "PLAN_VALIDATED"
+            ctx["quota_resets"] = sorted(set(valid_resets))
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="PAUSED_QUOTA",
+                reason="selector_stored_assignment_cooling",
+                context=ctx,
+                selector_task_id=sel_input["task_id"],
+                pause_reason="quota_exhausted",
+                resume_after=min(valid_resets),
+                attempt_record=store.AttemptRecord(
+                    step_name="model_select", attempt=attempt, executor="model-selector",
+                    status="quota_429", exit_code=rc, started_at=now, finished_at=now,
+                    result_json=sel_out,
+                ),
+                now=now,
+            )
 
     return store.commit_step(
         conn,
@@ -1619,6 +1670,30 @@ def _classify_fix_loop_failures(failures: list | None) -> str:
     return "standard"
 
 
+def _resequence_candidate_order(ctx: dict) -> None:
+    """Reflect a deliberate runtime reorder in the stored candidate_order.
+
+    Non-active (deferred/cooling) ids keep their saved positions so a later
+    recovery still wins over later-ranked active peers, while active ids take
+    the new runtime order.
+    """
+    active_ids = [c.get("id") for c in (ctx.get("candidates") or [])
+                  if isinstance(c, dict) and isinstance(c.get("id"), str)]
+    order = [pid for pid in (ctx.get("candidate_order") or []) if isinstance(pid, str)]
+    if not order:
+        ctx["candidate_order"] = active_ids
+        return
+    active_rank = {pid: index for index, pid in enumerate(active_ids)}
+    positions = [index for index, pid in enumerate(order) if pid in active_rank]
+    for pid in active_ids:
+        if pid not in order:
+            order.append(pid)
+            positions.append(len(order) - 1)
+    for pos, pid in zip(positions, active_ids):
+        order[pos] = pid
+    ctx["candidate_order"] = order
+
+
 def _downgrade_exec_candidates(ctx: dict) -> dict | None:
     """For mechanical/light fixes after a Tier-3 attempt, delegate to an eligible Tier-2 worker.
 
@@ -1689,6 +1764,7 @@ def _downgrade_exec_candidates(ctx: dict) -> dict | None:
     target_cand = {k: target[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
     existing = list(ctx.get("candidates") or [])
     ctx["candidates"] = [target_cand] + [c for c in existing if c.get("id") != target_cand["id"]]
+    _resequence_candidate_order(ctx)
     ctx["fix_minimum_tier_override"] = LIGHT_FIX_TARGET_TIER
     return {"from_profile": last_id, "to_profile": target_cand["id"]}
 
@@ -1713,6 +1789,7 @@ def _escalate_exec_candidates(ctx: dict) -> dict | None:
         return None
     stronger_ids = {c["id"] for c in stronger}
     ctx["candidates"] = stronger + [c for c in candidates if c.get("id") not in stronger_ids]
+    _resequence_candidate_order(ctx)
     return {"from_profile": last_id, "to_profile": stronger[0]["id"]}
 
 
@@ -1801,15 +1878,51 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if isinstance(orig_tier, int)
             else fix_tier_override
         )
-    packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": ctx["candidates"],
-                                       "assessment": dispatch_assessment}), encoding="utf-8")
+    deferred = [c for c in (ctx.get("deferred_fallbacks") or []) if isinstance(c, dict)]
+    approved_by_id: dict[str, dict] = {}
+    for cand in [*ctx["candidates"], *deferred]:
+        if isinstance(cand, dict) and isinstance(cand.get("id"), str):
+            approved_by_id.setdefault(cand["id"], cand)
+    saved_order = [pid for pid in (ctx.get("candidate_order") or []) if isinstance(pid, str)]
+    ordered_ids = [pid for pid in saved_order if pid in approved_by_id]
+    ordered_ids.extend(pid for pid in approved_by_id if pid not in ordered_ids)
+    packet_candidates = [approved_by_id[pid] for pid in ordered_ids]
+    packet = {
+        "task": dispatch_task,
+        "candidates": packet_candidates,
+        "assessment": dispatch_assessment,
+        # Approved fallbacks (incl. deferred/peers) must survive the
+        # recheck even when a pinned primary is unavailable.
+        "assigned_fallback_ids": [c["id"] for c in packet_candidates],
+        "assigned_workers": packet_candidates,
+        "disabled_profiles": list(ctx.get("disabled_profiles") or []),
+        "include_quota_resets": True,
+    }
+    runtime_cooldowns = quota_state.active_runtime_cooldowns(ctx, now)
+    if runtime_cooldowns:
+        packet["runtime_cooldowns"] = runtime_cooldowns
+    packet_path.write_text(json.dumps(packet), encoding="utf-8")
     rc, current, _ = integrations.check_candidates(
         config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), now)
     if rc or not isinstance(current, dict) or not isinstance(current.get("candidates"), list):
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="candidate_recheck_failed",
                                  context=ctx, now=now)
-    # These worker adapters launch local processes. Cloud jobs need a cloud executor.
-    eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
+    quota_state.adopt_reported_cooldowns(ctx, current.get("cooldowns"), now=now)
+    quota_state.merge_quota_resets(ctx, current.get("quota_resets"), now=now)
+    # Preserve the recheck's order (not a set) and the saved candidate_order
+    # (including still-deferred peers): a recovered earlier-ranked candidate
+    # must win over a later active fallback. Already-consumed prefix stays consumed.
+    rechecked = [p for p in current["candidates"] if isinstance(p, dict) and p.get("environment") == "local"]
+    consumed = list(ctx["candidates"][: int(ctx.get("active_candidate_idx") or 0)])
+    consumed_ids = {c.get("id") for c in consumed}
+    rechecked = [p for p in rechecked if p.get("id") not in consumed_ids]
+    reordered = rechecked + [c for c in packet_candidates
+                             if c.get("id") not in {p.get("id") for p in rechecked} and c.get("id") not in consumed_ids]
+    ctx["candidates"] = consumed + reordered
+    ctx["active_candidate_idx"] = len(consumed)
+    ctx["candidate_order"] = ordered_ids
+    _resequence_candidate_order(ctx)
+    eligible_ids = {p["id"] for p in rechecked}
     idx, cand = _pick_next_candidate(ctx, eligible_ids)
     if cand is None:
         resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > now]
@@ -1957,9 +2070,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if cand["quota_group"] not in groups:
             groups.append(cand["quota_group"])
         ctx["blocked_quota_groups"] = groups
-        resets = list(ctx.get("quota_resets", []))
-        resets.append(reset_ts)
-        ctx["quota_resets"] = resets
+        quota_state.record_runtime_cooldown(ctx, cand["quota_group"], reset_ts, now=finished_at)
         ctx["active_candidate_idx"] = idx + 1
 
         next_idx, _ = _pick_next_candidate(ctx)
@@ -1974,6 +2085,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 now=finished_at,
             )
         _checkpoint_worker(run, ctx)
+        resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > finished_at]
         return store.commit_step(
             conn,
             run_id,
@@ -1981,7 +2093,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             reason="quota_429_all_candidates_exhausted",
             context=ctx,
             pause_reason="quota_exhausted",
-            resume_after=min(resets),
+            resume_after=min(resets) if resets else reset_ts,
             attempt_record=attempt_rec,
             now=finished_at,
         )
@@ -2075,6 +2187,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 same_exec = [c for c in remaining if c.get("executor") == cand.get("executor")]
                 if diff_exec and same_exec:
                     ctx["candidates"] = list(ctx["candidates"][: idx + 1]) + diff_exec + same_exec
+                    _resequence_candidate_order(ctx)
             next_idx, _ = _pick_next_candidate(ctx, eligible_ids)
             if next_idx is not None:
                 ctx["timeout_fallbacks"] = timeout_fallbacks + 1
@@ -2182,7 +2295,16 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     disabled_profiles = set(ctx.get("disabled_profiles", []))
     if "selection" in spec:
         response = ctx.get("verifier_selections", {}).get(spec["role"], {})
-        for cand in response.get("candidates", []):
+        by_id = {c["id"]: c for c in response.get("candidates", []) if isinstance(c, dict)}
+        # Substep specialists (finders, lenses, synth) have their own
+        # selector ordering; honour it instead of reusing the plain list.
+        substep_ids = (response.get("substeps") or {}).get(spec.get("substep") or "")
+        ordered = [by_id[pid] for pid in substep_ids if pid in by_id] if isinstance(substep_ids, list) else []
+        if spec.get("substep") and isinstance(substep_ids, list):
+            pool = ordered
+        else:
+            pool = list(response.get("candidates", []))
+        for cand in pool:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
         return None
@@ -2317,7 +2439,8 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 )
             if cand["quota_group"] not in blocked_groups:
                 blocked_groups.append(cand["quota_group"])
-            quota_resets.append(reset_ts)
+            quota_state.record_runtime_cooldown(ctx, cand["quota_group"], reset_ts, now=finished_at)
+            quota_resets = [r for r in ctx.get("quota_resets", []) if type(r) is int]
             needs_retry = True
         elif res.status == "auth_error":
             if ctx.get("readiness_path"):
@@ -2779,6 +2902,13 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
+            quota_state.adopt_reported_cooldowns(ctx, response.get("cooldowns"), now=now)
+            if isinstance(response.get("substeps"), dict):
+                substeps_map = dict(ctx.get("verifier_substeps") or {})
+                role_sub = dict(substeps_map.get(spec["role"]) or {})
+                role_sub.update(response["substeps"])
+                substeps_map[spec["role"]] = role_sub
+                ctx["verifier_substeps"] = substeps_map
 
     task_keys = []
     if not ctx.get("review_only") and os.environ.get("OMB_VM_CAPACITY") == "1":
@@ -2959,6 +3089,11 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 for rts in local_ctx.get("quota_resets") or []:
                     if rts not in quota_resets:
                         quota_resets.append(rts)
+                local_runtime = local_ctx.get("runtime_cooldowns") or {}
+                if isinstance(local_runtime, dict):
+                    for group, until in local_runtime.items():
+                        if isinstance(group, str) and type(until) is int:
+                            quota_state.record_runtime_cooldown(ctx, group, until)
                 if okind == "retry":
                     retry_specs.append(spec_item)
                 elif okind == "no_candidate":
@@ -4110,36 +4245,43 @@ def _resume_run_impl(conn, config: RunnerConfig, run_id: str, *, now_fn=time.tim
             store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
                               context=ctx, pause_reason=None, resume_after=None, now=now)
             return drive(conn, config, run_id, now_fn=now_fn)
-        task = ctx.get("task_snapshot")
-        _quota_groups = task.get("blocked_quota_groups", [])
-        ctx["blocked_quota_groups"] = list(_quota_groups) if isinstance(_quota_groups, list) else []
-        ctx["quota_resets"] = []
+        task = ctx["task_snapshot"]
+        runtime = quota_state.active_runtime_cooldowns(ctx, now)
+        ctx["runtime_cooldowns"] = runtime
+        blocked = task.get("blocked_quota_groups", [])
+        blocked = list(blocked) if isinstance(blocked, list) else []
+        for group in runtime:
+            if group not in blocked:
+                blocked.append(group)
+        ctx["blocked_quota_groups"] = blocked
+        ctx["quota_resets"] = sorted(set(runtime.values()))
         ctx["active_candidate_idx"] = 0
         target_state = ctx.get("paused_from_state") or "EXECUTING"
         ctx["paused_from_state"] = None
 
-        keys = _task_lease_keys(run, task)
-        ok, conflicts = store.acquire_leases(
-            conn,
-            run_id=run_id,
-            owner_step=target_state,
-            resource_keys=keys,
-            now=now,
-            ttl_sec=config.default_lease_ttl_sec,
-        )
-        if not ok:
-            ctx["pending_approval_step"] = target_state if target_state == "VERIFYING" else "MODEL_SELECTED"
-            ctx["lease_conflicts"] = conflicts
-            store.commit_step(
+        if target_state in ("EXECUTING", "VERIFYING"):
+            keys = _task_lease_keys(run, task)
+            ok, conflicts = store.acquire_leases(
                 conn,
-                run_id,
-                next_state="PAUSED_APPROVAL",
-                reason="resource_lease_conflict_on_quota_resume",
-                context=ctx,
-                pause_reason="resource_conflict",
+                run_id=run_id,
+                owner_step=target_state,
+                resource_keys=keys,
                 now=now,
+                ttl_sec=config.default_lease_ttl_sec,
             )
-            return build_summary(conn, run_id)
+            if not ok:
+                ctx["pending_approval_step"] = target_state if target_state == "VERIFYING" else "MODEL_SELECTED"
+                ctx["lease_conflicts"] = conflicts
+                store.commit_step(
+                    conn,
+                    run_id,
+                    next_state="PAUSED_APPROVAL",
+                    reason="resource_lease_conflict_on_quota_resume",
+                    context=ctx,
+                    pause_reason="resource_conflict",
+                    now=now,
+                )
+                return build_summary(conn, run_id)
 
         store.commit_step(
             conn,

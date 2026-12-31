@@ -8,6 +8,9 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+from .catalog_schema import json_loads_bounded, json_text
 
 
 def parse_models(executor, output):
@@ -37,7 +40,7 @@ def collect():
             continue
         try:
             if executor == "codex":
-                cache = json.loads((Path.home() / ".codex/models_cache.json").read_text())
+                cache = json_loads_bounded((Path.home() / ".codex/models_cache.json").read_text(encoding="utf-8"))
                 record["source"] = "codex_model_cache"
                 record["source_updated_at"] = cache.get("fetched_at")
                 record["models"] = [
@@ -50,7 +53,7 @@ def collect():
                 record["source"] = "cli_models"
                 record["models"] = parse_models(executor, completed.stdout)
             record["status"] = "observed" if record["models"] else "empty"
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, subprocess.SubprocessError):
             record["status"] = "lookup_failed"
             # Never serialize raw subprocess stderr or local cache identity fields.
     return result
@@ -76,11 +79,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", help="Optional candidate catalog to check; never modified")
     args = parser.parse_args()
-    result = collect()
-    if args.catalog:
-        result["catalog_checks"] = check_catalog(json.loads(Path(args.catalog).read_text()), result)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    try:
+        result = collect()
+        if args.catalog:
+            result["catalog_checks"] = check_catalog(json_loads_bounded(Path(args.catalog).read_text(encoding="utf-8")), result)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        print(json.dumps({"status": "error", "reason_codes": ["invalid_inventory_input"]}))
+        return 1
+    print(json_text(result, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

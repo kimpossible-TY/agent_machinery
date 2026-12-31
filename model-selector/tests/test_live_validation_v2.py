@@ -1755,6 +1755,22 @@ def evaluate(task, key, timeout=30):
             self.assertEqual(report["actual_call_count"], 0)
             self.assertIsNone(report["imported_modules"])
 
+    def test_surrogate_values_roundtrip_through_canonical_bytes_and_report(self):
+        surrogate_payload = {"profile_id": "profile-\ud800", "valid": "caf\u00e9"}
+        encoded = runner.canonical_json_bytes(surrogate_payload)
+        # Strict UTF-8 must succeed and json.loads must restore the surrogate.
+        self.assertEqual(json.loads(encoded.decode("utf-8")), surrogate_payload)
+        # Valid text keeps the historical ensure_ascii=False canonical form.
+        self.assertEqual(
+            runner.canonical_json_bytes({"valid": "caf\u00e9"}),
+            json.dumps({"valid": "caf\u00e9"}, sort_keys=True,
+                       ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "report.json"
+            runner.write_report(surrogate_payload, dest)
+            self.assertEqual(
+                json.loads(dest.read_bytes().decode("utf-8")), surrogate_payload)
+
     def test_r5_case_insensitive_path_alias_inside_target_blocked_pre_run(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1809,6 +1825,22 @@ def evaluate(task, key, timeout=30):
 
             lower_alias = Path(str(target).replace("TargetCaseDir", "targetcasedir"))
             upper_alias = Path(str(target).replace("TargetCaseDir", "TARGETCASEDIR"))
+            # On case-sensitive filesystems (e.g. Linux ext4) the case-folded
+            # aliases are distinct nonexistent paths, not aliases of target.
+            # The portable inode-identity assertions above already ran
+            # unconditionally; only exercise the alias CLI loop below when
+            # this filesystem actually folds case to the target inode.
+            target_stat = os.stat(target_resolved)
+
+            def _same_inode(path):
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    return False
+                return (st.st_dev, st.st_ino) == (target_stat.st_dev, target_stat.st_ino)
+
+            if not (_same_inode(lower_alias) and _same_inode(upper_alias)):
+                return
             # Confirm we are on a case-insensitive filesystem where the alias refers to the same directory inode.
             self.assertTrue(lower_alias.exists() and upper_alias.exists())
             self.assertEqual(os.stat(lower_alias)[:2], os.stat(target)[:2])

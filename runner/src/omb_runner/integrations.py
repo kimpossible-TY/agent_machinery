@@ -556,6 +556,61 @@ def verifier_candidates(config, ctx, spec):
         argv.extend(["--disabled-profile", profile])
     if ctx.get("readiness_path"):
         argv.extend(["--readiness", ctx["readiness_path"]])
+    # Protected merge review must never delegate to a fallback-only
+    # (paid) billing route, and omits both domain hints (routing intent and
+    # goal inference).
+    plan = ctx.get("verification_plan") if isinstance(ctx.get("verification_plan"), dict) else {}
+    protected_merge = bool(
+        ctx.get("merge_candidate") or plan.get("stage") == "merge" or spec.get("protected_merge"))
+    if protected_merge:
+        argv.append("--protected-merge")
+    # Strategy/substep specialization, worker independence and the
+    # codebase-details OpenCode requirement are selector-side policy;
+    # forward them instead of silently collapsing to the plain ordering.
+    argv.extend(["--strategy", str(spec.get("strategy", "standard"))])
+    task = ctx.get("task_snapshot") if isinstance(ctx.get("task_snapshot"), dict) else {}
+    sel_input = ctx.get("selector_input") if isinstance(ctx.get("selector_input"), dict) else {}
+    assessment = ctx.get("assessment") if isinstance(ctx.get("assessment"), dict) else {}
+    intent = (spec.get("routing_intent") or task.get("routing_intent")
+              or sel_input.get("routing_intent") or assessment.get("routing_intent"))
+    if intent and not protected_merge:
+        argv.extend(["--routing-intent", str(intent)])
+    worker = None
+    worker_id = ctx.get("last_exec_profile_id")
+    for cand in ctx.get("candidates", []) or []:
+        if isinstance(cand, dict) and cand.get("id") == worker_id:
+            worker = cand
+            break
+    profile_by_id = {}
+    resolved_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
+    if resolved_path:
+        try:
+            catalog = json.loads(Path(resolved_path).read_text(encoding="utf-8"))
+            if isinstance(catalog, dict):
+                profile_by_id = {p["id"]: p for p in catalog.get("profiles", [])
+                                 if isinstance(p, dict) and isinstance(p.get("id"), str)}
+        except (OSError, ValueError):
+            profile_by_id = {}
+    worker_profile = profile_by_id.get(worker_id) if worker_id else None
+    if worker_id:
+        argv.extend(["--worker-profile", str(worker_id)])
+    worker_model = (worker or {}).get("model") or (worker_profile or {}).get("model")
+    if worker_model:
+        argv.extend(["--worker-model", str(worker_model)])
+    # Only pass the catalog family when that profile id still describes the
+    # executed model; a reused id must not suppress model-based family inference.
+    worker_family = None
+    if worker_profile and worker_model and worker_profile.get("model") == worker_model:
+        worker_family = worker_profile.get("family")
+    if worker_family:
+        argv.extend(["--worker-family", str(worker_family)])
+    runtime_cooldowns = ctx.get("runtime_cooldowns")
+    if isinstance(runtime_cooldowns, dict):
+        for group, until in runtime_cooldowns.items():
+            if isinstance(group, str) and group and type(until) is int and until > 0:
+                argv.extend(["--cooling-group", group, str(until)])
+    if spec.get("codebase_required_jobs"):
+        argv.append("--codebase-required-jobs")
     try:
         return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -328,6 +328,74 @@ def _read_readiness_cooldowns(readiness_path: str | None, *, now: int) -> tuple[
     return group_resets, disabled_profiles
 
 
+def load_math_readiness_snapshot(
+    config, *, run_dir, catalog_path, readiness_path, now,
+    effective_filename: str = "resolved-catalog.json",
+):
+    """One validated snapshot for timers, disabled profiles and the
+    effective catalog.  Returns a dict with ``profile_resets``,
+    ``group_resets``, ``disabled``, ``effective_path``, ``effective_catalog``
+    and ``resolved_catalog_sha`` or ``None`` on failure.  Deriving timers
+    from one read and availability from a second could resurrect/cool a
+    profile between reads; the selector CLI derives all three from a
+    single load."""
+    resolved_out = run_dir / effective_filename
+    argv = [
+        config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness",
+        "--readiness", str(readiness_path), "--now", str(now),
+        "--catalog", str(catalog_path), "--effective-output", str(resolved_out),
+    ]
+    rc, parsed, _err = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+    if rc != 0 or not isinstance(parsed, dict) or not resolved_out.is_file():
+        return None
+    timers = parsed.get("profiles") if isinstance(parsed.get("profiles"), dict) else {}
+    groups = parsed.get("quota_groups") if isinstance(parsed.get("quota_groups"), dict) else {}
+    profile_resets = {str(k): v for k, v in timers.items() if type(v) is int and v > now}
+    group_resets = {str(k): v for k, v in groups.items() if type(v) is int and v > now}
+    try:
+        catalog = json.loads(resolved_out.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    # Profiles the effective snapshot itself marks unavailable are also
+    # disabled for deterministic pooling (same single snapshot). Track
+    # which of those are permanent (not explained by an active timer).
+    disabled = set(profile_resets)
+    permanent = set()
+    for p in catalog.get("profiles", []):
+        if not isinstance(p, dict) or not isinstance(p.get("id"), str):
+            continue
+        pid = p["id"]
+        if p.get("availability") != "available":
+            disabled.add(pid)
+            if pid not in profile_resets and p.get("quota_group") not in group_resets:
+                permanent.add(pid)
+    for pid in parsed.get("disabled") or []:
+        if isinstance(pid, str):
+            disabled.add(pid)
+            permanent.add(pid)
+    return {
+        "profile_resets": profile_resets,
+        "group_resets": group_resets,
+        "disabled": disabled,
+        "permanently_disabled": permanent,
+        "effective_path": str(resolved_out),
+        "effective_catalog": catalog,
+        "resolved_catalog_sha": sha256_file(resolved_out),
+    }
+
+
+def _run_math_snapshot(config, *, run_dir, catalog_path, readiness_path, now):
+    """Backwards-compatible tuple view of the single readiness snapshot."""
+    snapshot = load_math_readiness_snapshot(
+        config, run_dir=run_dir, catalog_path=catalog_path,
+        readiness_path=readiness_path, now=now,
+    )
+    if snapshot is None:
+        return None
+    return (snapshot["group_resets"], snapshot["disabled"], snapshot["effective_path"],
+            snapshot["resolved_catalog_sha"])
+
+
 def _format_selector_question(sel_out: dict, status: str | None) -> str:
     for key in ("question", "clarification_question"):
         raw_q = sel_out.get(key)
@@ -379,6 +447,7 @@ def _resolve_deterministic_catalog_candidates(
         "selector_task_id": None,
         "resolved_catalog_sha": resolved_catalog_sha,
         "candidates": candidates,
+        "candidate_order": [c["id"] for c in candidates],
         "quota_resets": sorted(group_resets.values()),
         "blocked_quota_groups_from_readiness": sorted(group_resets.keys()),
     }
@@ -423,8 +492,14 @@ def resolve_routing_candidates(
     profile/default `effort` intact when `effort` is `None`.
     """
     explicit_effort = extract_explicit_effort({"effort": effort})
-    group_resets, readiness_disabled = _read_readiness_cooldowns(readiness_path, now=now)
-    blocked_groups = set(blocked_quota_groups or []) | set(group_resets.keys())
+    # Timers/disabled/effective catalog come from one validated snapshot
+    # taken below (no separate local parse that could disagree with it).
+    # The direct-`--cli` path does not consume them.
+    profile_resets: dict[str, int] = {}
+    group_resets, readiness_disabled = {}, set()
+    # Static task blocked groups are part of task identity; transient
+    # readiness timers are not and must never be folded into the task.
+    blocked_groups = set(blocked_quota_groups or [])
 
     # 1. Direct interactive CLI selection (`--cli codex|agy|opencode [--model ...]`)
     if cli:
@@ -483,18 +558,17 @@ def resolve_routing_candidates(
     if readiness_path and os.path.lexists(readiness_path):
         if not Path(readiness_path).is_file() or not (config.model_selector_root / "src" / "model_selector").is_dir():
             return {"status": "error", "error": "readiness_resolution_unavailable"}
-        resolved_out = run_dir / "resolved-catalog.json"
-        rc_res, _, _ = resolve_catalog(
-            config,
-            catalog_path=catalog_path,
-            readiness_path=readiness_path,
-            output_path=str(resolved_out),
-            now=now,
+        snapshot = load_math_readiness_snapshot(
+            config, run_dir=run_dir, catalog_path=catalog_path,
+            readiness_path=readiness_path, now=now,
         )
-        if rc_res != 0 or not resolved_out.is_file():
+        if snapshot is None:
             return {"status": "error", "error": "readiness_resolution_failed"}
-        effective_catalog_path = str(resolved_out)
-        resolved_catalog_sha = sha256_file(resolved_out)
+        profile_resets = snapshot["profile_resets"]
+        group_resets = snapshot["group_resets"]
+        readiness_disabled = snapshot["disabled"]
+        effective_catalog_path = snapshot["effective_path"]
+        resolved_catalog_sha = snapshot["resolved_catalog_sha"]
 
     # 2. Live or decision-file `model-selector recommend`
     if live_selector or decision_file:
@@ -531,24 +605,91 @@ def resolve_routing_candidates(
             try:
                 catalog = json.loads(Path(effective_catalog_path).read_text(encoding="utf-8"))
                 pool = math_candidates(catalog, profile_id, blocked_groups, readiness_disabled)
+                deferred_raw = sel_out.get("deferred_fallbacks") or []
                 candidates = [project(c) for c in (sel_out["selection"], *sel_out.get("fallbacks", []))]
+                deferred = [project(c) for c in deferred_raw]
+                # Deferred (cooling) peers are not in the current pool;
+                # validate them against the recovered catalog instead of
+                # dropping them, mirroring the selector's own deferral.
+                sel_resets = [r for r in (sel_out.get("quota_resets") or []) if type(r) is int]
+                if deferred:
+                    raw_cat = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
+                    # Deferred peers must match a raw catalog route
+                    # exactly (same route fields the selector compares),
+                    # so a stale/forged deferred entry cannot smuggle
+                    # an unapproved profile into dispatch.
+                    raw_by_id = {p["id"]: project(p) for p in raw_cat.get("profiles", [])
+                                 if isinstance(p, dict) and isinstance(p.get("id"), str)}
+                    if any(raw_by_id.get(c["id"]) != c for c in deferred):
+                        return {"status": "error", "error": "ineligible_selector_assignment"}
+                raw_order = sel_out.get("candidate_order") if isinstance(sel_out.get("candidate_order"), list) else []
+                candidate_order = [pid for pid in raw_order if isinstance(pid, str)]
+                by_id = {c["id"]: c for c in candidates}
+                if candidate_order:
+                    candidates = [by_id[pid] for pid in candidate_order if pid in by_id] + [
+                        c for c in candidates if c["id"] not in set(candidate_order)]
+                deferred_ids = [c["id"] for c in deferred]
+                for pid in [*[c["id"] for c in candidates], *deferred_ids]:
+                    if pid not in candidate_order:
+                        candidate_order.append(pid)
             except (OSError, KeyError, TypeError, ValueError):
                 return {"status": "error", "error": "invalid_selector_assignment"}
             if (rc != 0 or any(c not in pool for c in candidates)
                     or (profile_id and candidates[0]["id"] != profile_id)):
                 return {"status": "error", "error": "ineligible_selector_assignment"}
+            # Per-profile resume times for deferred peers. The selector's
+            # exact per-candidate map is authoritative; snapshot profile /
+            # group timers are only a structured fallback for older rows.
+            supplied_resets = sel_out.get("deferred_fallback_resets")
+            supplied_resets = supplied_resets if isinstance(supplied_resets, dict) else {}
+            deferred_resets = {}
+            for c in deferred:
+                until = supplied_resets.get(c["id"])
+                if type(until) is not int or until <= now:
+                    until = None
+                if until is None:
+                    per_id = profile_resets.get(c["id"])
+                    per_group = group_resets.get(c.get("quota_group"))
+                    candidates_until = [t for t in (per_id, per_group) if type(t) is int and t > now]
+                    if candidates_until:
+                        until = max(candidates_until)
+                    elif sel_resets:
+                        # Conservative (never earlier than any reported reset)
+                        # when an older response omitted per-id deadlines.
+                        until = max(sel_resets)
+                if type(until) is int and until > now:
+                    deferred_resets[c["id"]] = until
+            all_resets = sorted(
+                set(group_resets.values()) | set(sel_resets) | set(deferred_resets.values()))
             return {
                 "status": "assigned",
                 "routing_mode": "selector",
                 "selector_task_id": sel_input["task_id"],
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "candidates": candidates,
+                "deferred_fallbacks": deferred,
+                "deferred_fallback_resets": deferred_resets,
+                "candidate_order": candidate_order,
                 "explicit_effort": explicit_effort,
-                "quota_resets": sorted(group_resets.values()),
+                "quota_resets": all_resets,
                 "blocked_quota_groups_from_readiness": sorted(group_resets.keys()),
                 "selector_raw": sel_out,
             }
         if s_status in ("needs_review", "needs_clarification", "needs_decision"):
+            # Stored-assignment outage is a hold, not a re-selection
+            # trigger: never auto-promote a (possibly paid) fallback
+            # because the previously assigned worker disappeared.
+            reason_codes = sel_out.get("reason_codes") if isinstance(sel_out.get("reason_codes"), list) else []
+            if "stored_assignment_no_longer_available" in reason_codes:
+                return {
+                    "status": "paused_approval",
+                    "pause_reason": s_status,
+                    "question": _format_selector_question(sel_out, s_status),
+                    "routing_mode": "selector",
+                    "selector_task_id": sel_input["task_id"],
+                    "resolved_catalog_sha": resolved_catalog_sha,
+                    "selector_raw": sel_out,
+                }
             # Defense-in-depth: on automated live `--live-selector` runs (without an explicit offline
             # `decision_file`), fall back cleanly to the deterministic catalog + readiness chain
             # (`DEFAULT_MATH_PROFILE_ORDER`) while preserving `selector_raw` metadata instead of
@@ -593,13 +734,19 @@ def resolve_routing_candidates(
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "selector_raw": sel_out,
             }
-        if group_resets:
+        # Stored-assignment cooling and any other selector-reported
+        # resume times must be honoured even when this snapshot has no
+        # group timer of its own (e.g. profile-level timers).
+        sel_resets = [r for r in (sel_out.get("quota_resets") or []) if type(r) is int and r > now]
+        all_resets = sorted(set(group_resets.values()) | set(sel_resets))
+        if all_resets:
             return {
                 "status": "paused_quota",
                 "routing_mode": "selector",
                 "selector_task_id": sel_input["task_id"],
                 "resolved_catalog_sha": resolved_catalog_sha,
-                "resume_after": min(group_resets.values()),
+                "resume_after": min(all_resets),
+                "quota_resets": all_resets,
                 "selector_raw": sel_out,
             }
         return {
