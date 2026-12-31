@@ -86,6 +86,101 @@ class GeminiPolicyTests(unittest.TestCase):
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(result["reason_codes"], ["no_available_eligible_profile"])
 
+    def test_legacy_local_catalog_structure_inactivity_and_removed_models(self):
+        self.local_catalog = json.loads((ROOT / "tests/fixtures/catalog.local-v7.json").read_text())
+        profiles = self.local_catalog["profiles"]
+        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-12-v7")
+        self.assertEqual(len(profiles), 19)
+        self.assertTrue(all(p["availability"] == "unknown" for p in profiles))
+        self.assertEqual([p["id"] for p in profiles if p.get("fallback_only", False)], ["opencode-ergo"])
+
+        by_id = {p["id"]: p for p in profiles}
+        removed_ids = {
+            "agy-flash",
+            "opencode-flash",
+            "agy-argon",
+            "opencode-gemini",
+            "agy-hydrogen-xhigh",
+            "opencode-hydrogen-xhigh",
+        }
+        self.assertTrue(removed_ids.isdisjoint(by_id))
+        self.assertFalse(any("carbon" in p["model"].lower() or "carbon" in p["id"].lower() for p in profiles))
+
+        non_gemini_ids = {
+            "codex-luna",
+            "codex-terra",
+            "codex-sol",
+            "codex-sol-deep",
+            "opencode-ember",
+            "opencode-deepseek-ultrafast",
+            "opencode-ergo-ultrafast",
+            "opencode-ergo",
+            "opencode-deepseek",
+        }
+        self.assertTrue(non_gemini_ids.issubset(by_id))
+        self.assertEqual(
+            {k: by_id["opencode-deepseek-ultrafast"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "opencode-deepseek-ultrafast", "executor": "opencode", "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast", "effort": "default", "capability_tier": 2, "usage_rank": 2, "latency_rank": 1, "priority": 5, "quota_group": "opengateway"},
+        )
+        self.assertEqual(
+            {k: by_id["opencode-ergo-ultrafast"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "opencode-ergo-ultrafast", "executor": "opencode", "model": "opengateway/amazon/ergo-1.0-ultrafast", "effort": "default", "capability_tier": 2, "usage_rank": 2, "latency_rank": 1, "priority": 6, "quota_group": "opengateway"},
+        )
+        self.assertEqual(
+            {k: by_id["opencode-ergo"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group", "fallback_only")},
+            {"id": "opencode-ergo", "executor": "opencode", "model": "amazon-bedrock/global.amazon.ergo-1.0", "effort": "default", "capability_tier": 3, "usage_rank": 2, "latency_rank": 1, "priority": 19, "quota_group": "aws-bedrock", "fallback_only": True},
+        )
+        gemini_profiles = [p for p in profiles if p["id"] not in non_gemini_ids]
+        self.assertEqual(len(gemini_profiles), 10)
+        for p in gemini_profiles:
+            self.assertEqual(p["quota_group"], "google-primary")
+            self.assertNotIn("fallback_only", p)
+            if p["executor"] == "opencode":
+                self.assertEqual(p["effort"], "model-defined")
+
+        self.assertEqual(
+            {k: by_id["agy-neon-high"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "agy-neon-high", "executor": "agy", "model": "gemini-4-neon-high", "effort": "high", "capability_tier": 3, "usage_rank": 3, "latency_rank": 3, "priority": 15, "quota_group": "google-primary"},
+        )
+        self.assertEqual(
+            {k: by_id["opencode-neon-high"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "opencode-neon-high", "executor": "opencode", "model": "google/antigravity-gemini-4-neon-high", "effort": "model-defined", "capability_tier": 3, "usage_rank": 3, "latency_rank": 3, "priority": 16, "quota_group": "google-primary"},
+        )
+        self.assertEqual(
+            {k: by_id["agy-neon-xhigh"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "agy-neon-xhigh", "executor": "agy", "model": "gemini-4-neon-xhigh", "effort": "xhigh", "capability_tier": 3, "usage_rank": 4, "latency_rank": 4, "priority": 17, "quota_group": "google-primary"},
+        )
+        self.assertEqual(
+            {k: by_id["opencode-neon-xhigh"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "opencode-neon-xhigh", "executor": "opencode", "model": "google/antigravity-gemini-4-neon-xhigh", "effort": "model-defined", "capability_tier": 3, "usage_rank": 4, "latency_rank": 4, "priority": 18, "quota_group": "google-primary"},
+        )
+
+        result = route(self.base_task, self.local_catalog, decision_for_tier(1))
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["reason_codes"], ["no_available_eligible_profile"])
+
+    def test_routing_preferences_hydrogen_and_neon_stages(self):
+        self.local_catalog = json.loads((ROOT / "tests/fixtures/catalog.local-v7.json").read_text())
+        catalog = self.activated_catalog()
+        cases = [
+            ("routine", 1, ["codex-luna", "agy-hydrogen-low", "opencode-deepseek"]),
+            ("implementation", 2, ["opencode-ember", "opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
+            ("implementation", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
+            ("review", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
+            ("math", 2, ["codex-sol", "agy-neon-high"]),
+            ("analysis", 2, ["agy-neon-high", "opencode-neon-high", "codex-terra"]),
+            ("documentation", 1, ["opencode-deepseek", "agy-hydrogen-low", "codex-luna"]),
+            ("deep_reasoning", 3, ["agy-neon-xhigh", "opencode-neon-xhigh"]),
+        ]
+        for intent, tier, expected in cases:
+            with self.subTest(intent=intent, tier=tier):
+                task = dict(self.base_task, routing_intent=intent)
+                result = route(task, catalog, decision_for_tier(tier))
+                ids = [p["id"] for p in [result["selection"], *result["fallbacks"]]]
+                self.assertEqual(ids[:len(expected)], expected)
+                remaining = self.activated_catalog(set(ids) - {expected[0]})
+                self.assertEqual(route(task, remaining, decision_for_tier(tier))["selection"]["id"], expected[1])
+
     def test_routing_preferences_by_domain_and_tier(self):
         catalog = self.activated_catalog()
         cases = [
