@@ -20,7 +20,7 @@ ORIGIN = "https://github.com/kimpossible-TY/agent_machinery.git"
 
 
 def publisher(root):
-    return SimpleNamespace(**runpy.run_path(str(root / "runner/bin/omb-github-merge-gate")))
+    return SimpleNamespace(**runpy.run_path(str(root / "runner/src/omb_runner/vm_merge_publisher.py")))
 
 
 def request_for(number, candidate, digest):
