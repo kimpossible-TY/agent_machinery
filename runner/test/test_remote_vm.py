@@ -162,6 +162,13 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             (local / "a").write_text("working\n")
             (local / "gone").unlink()
             (local / "visible").write_text("new")
+            # The admission shell uses umask 077 even when the source did not.
+            (local / "visible").chmod(0o640)
+            (local / "bin").mkdir()
+            tool = local / "bin" / "run me"
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o751)
+            os.link(tool, local / "bin" / "second name")
             (local / "state").mkdir()
             (local / "state/private.db").write_text("secret")
             _install_offline_runner_source(root / "tools")
@@ -192,6 +199,10 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 self.assertFalse((dst / "gone").exists())
                 self.assertFalse((dst / "state").exists())
                 self.assertEqual((dst / "visible").read_text(), "new")
+                self.assertEqual(stat.S_IMODE((dst / "visible").stat().st_mode), 0o640)
+                self.assertEqual(stat.S_IMODE((dst / "bin" / "run me").stat().st_mode), 0o751)
+                self.assertTrue((dst / "bin" / "run me").samefile(dst / "bin" / "second name"))
+                self.assertEqual(stat.S_IMODE((dst / "bin").stat().st_mode), 0o700)
                 (dst / "a").write_text("preserve")
                 git("commit", "-qm", "local-only")
                 new = vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local))
@@ -200,6 +211,26 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 (local / "auth.json").write_text("{}")
                 with self.assertRaises(ValueError):
                     vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local))
+
+    def test_untracked_restore_never_overwrites_a_checkout_or_installs_special_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current = root / "existing"
+            current.write_bytes(b"keep")
+            for name, mode in (("existing", 0o644), ("special", 0o1755)):
+                with self.subTest(name=name):
+                    data = io.BytesIO()
+                    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+                        entry = tarfile.TarInfo(name)
+                        entry.mode, entry.size = mode, 3
+                        archive.addfile(entry, io.BytesIO(b"new"))
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", "-c", vm._RESTORE_UNTRACKED, tmp],
+                        input=data.getvalue(), capture_output=True, timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(current.read_bytes(), b"keep")
+                    self.assertFalse((root / "special").exists())
 
     def test_remote_locked_command_needs_no_flock_binary_and_serializes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3530,6 +3561,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             (repo / "ignored").mkdir()
             (repo / "ignored" / "private.db").write_text("ignored\n")
             (repo / "untracked note.txt").write_text("upload me\n")
+            (repo / "untracked note.txt").chmod(0o644)
             self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
 
             cfg = RemoteVmConfig(
@@ -3559,6 +3591,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertFalse(dst.joinpath("deleted.txt").exists())
             self.assertFalse(dst.joinpath("ignored").exists())
             self.assertEqual(dst.joinpath("untracked note.txt").read_text(), "upload me\n")
+            self.assertEqual(stat.S_IMODE((dst / "untracked note.txt").stat().st_mode), 0o644)
             self.assertEqual(dst.joinpath("both.txt").read_text(), "working\n")
             self.assertEqual(subprocess.check_output(
                 ["git", "-C", str(dst), "show", ":both.txt"],

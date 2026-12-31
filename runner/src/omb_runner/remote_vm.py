@@ -1760,10 +1760,13 @@ def _validate_untracked_paths(root: Path, paths: bytes) -> None:
         path = root_resolved / rel
         try:
             resolved = path.resolve()
+            if (rel.is_absolute() or ".." in rel.parts or ".git" in rel.parts
+                    or resolved != path or not resolved.is_relative_to(root_resolved)):
+                raise ValueError("unsupported or sensitive untracked input; use --local")
+            mode = path.lstat().st_mode
         except (OSError, RuntimeError) as exc:
             raise ValueError("unsupported or sensitive untracked input; use --local") from exc
-        if (rel.is_absolute() or ".." in rel.parts or resolved != path
-                or not resolved.is_relative_to(root_resolved) or not resolved.is_file()
+        if (not stat.S_ISREG(mode) or stat.S_IMODE(mode) & ~0o777
                 or rel.name.startswith(".env") or rel.suffix in {".pem", ".key", ".sqlite3", ".db"}
                 or rel.name in {"auth.json", "credentials.json", "id_rsa", "id_ed25519"}):
             raise ValueError("unsupported or sensitive untracked input; use --local")
@@ -1780,6 +1783,37 @@ def _untracked_archive(root: Path, paths: bytes) -> bytes:
             rel = Path(os.fsdecode(raw))
             archive.add(root / rel, arcname=str(rel), recursive=False)
     return buf.getvalue()
+
+
+# Admission keeps umask 077 for the checkout and its directories. The policy
+# snapshot includes all untracked file permission bits, and not every remote
+# tar honors -p. Restore ordinary modes only on files we just created.
+_RESTORE_UNTRACKED = """\
+import os, shutil, sys, tarfile
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve(strict=True)
+written = {}
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as archive:
+    for member in archive:
+        rel = Path(member.name)
+        dest = root / rel
+        if (rel.is_absolute() or ".." in rel.parts or ".git" in rel.parts
+                or dest.resolve() != dest or member.mode & ~0o777):
+            raise ValueError("unsupported untracked member")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if member.isreg():
+            with archive.extractfile(member) as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                os.fchmod(out.fileno(), member.mode)
+                os.utime(out.fileno(), (member.mtime, member.mtime))
+        elif member.islnk() and member.linkname in written:
+            os.link(written[member.linkname], dest)
+        else:
+            raise ValueError("unsupported untracked member type")
+        written[member.name] = dest
+"""
 
 
 def _local_git(local_dir: Path, *args, env=None, stderr=None):
@@ -2142,7 +2176,8 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     if working:
         _remote_checked(cfg, ip, f"git -C {target} apply --whitespace=nowarn -", working)
     if untracked:
-        _remote_checked(cfg, ip, f"tar -xzkf - -C {target}", untracked)
+        restore = shlex.join(["python3", "-I", "-B", "-c", _RESTORE_UNTRACKED, target])
+        _remote_checked(cfg, ip, restore, untracked)
     check = f"from omb_runner.integrations import policy_snapshot; print(policy_snapshot({target!r}, {head!r}))"
     verified = _remote_checked(cfg, ip, f"PYTHONPATH={cfg.remote_machinery_root}/runner/src python3 -B -P -c {shlex.quote(check)}")
     if verified != snapshot or integrations.policy_snapshot(str(local_dir), head) != snapshot:
