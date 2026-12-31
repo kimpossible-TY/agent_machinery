@@ -17,7 +17,7 @@ import time
 import tempfile
 from typing import BinaryIO
 
-from . import capacity
+from . import capacity, harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import extract_last_expected_result
 from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, read_verifier_output
@@ -491,11 +491,14 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
         if slot.cooldown:
             return CliResult("quota_429", None, None, None, "", "", "shared_quota_cooldown", slot.cooldown)
-        slot.result = _run_admitted_cli(req, config, slot)
+        meta = harness_capture.request_metadata(req)
+        result = _run_admitted_cli(req, config, slot, meta)
+        meta.update(status=result.status, exit_code=result.exit_code)
+        slot.result = replace(result, request_metadata=(meta,))
         return slot.result
 
 
-def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Ticket) -> CliResult:
+def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Ticket, meta: dict) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -691,6 +694,7 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 _terminate_process_group(proc)
                 raise
 
+    harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
