@@ -142,6 +142,15 @@ class HistoricalCapture(unittest.TestCase):
         self.assertEqual(runs[0]["quality"]["cohort"], "conflict")
         self.assertIsNone(runs[0]["attempts"][1]["transition_seq"])
 
+    def test_delivery_states_are_visible_in_live_and_historical_records(self):
+        from omb_runner import dashboard, harness_history
+        schema = json.loads((SCHEMAS / "harness-event-v1.schema.json").read_text())
+        for state in ("DELIVER_PREPUSH", "DELIVER_PUSH", "DELIVER_SYNC", "DELIVER_PUBLISH"):
+            with self.subTest(state=state):
+                self.assertIn(state, harness_history.STATES)
+                self.assertIn(state, dashboard._STAGE_RANK)
+                self.assertIn(state, schema["$defs"]["state"]["enum"])
+
     def test_deliver_gate_history_binds_publication_after_pause_to_same_candidate(self):
         self.ready()
         self.step("GATING", current_sha=A)

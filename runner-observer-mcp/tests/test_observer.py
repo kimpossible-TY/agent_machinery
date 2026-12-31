@@ -1049,6 +1049,31 @@ class Case4StateSemanticsTest(ObserverTestBase):
                 self.assertEqual(item["state"], state)
                 self.assertEqual(item["liveness"], "historical")
 
+    def test_interrupted_delivery_exposes_only_matching_stage_and_generation(self) -> None:
+        note = dict(generation=3, stage="VERIFYING", state="stopping", at=NOW,
+                    pending_remote=False, completed=False, remaining_groups=1)
+        for i, changes in enumerate(({}, {"stage": "EXECUTING"}, {"generation": 2},
+                                     {"generation": True}, {"remaining_groups": -1})):
+            run_id = f"interrupted-{i}"
+            self.add_run(run_id, state="VERIFYING", current_sha=SHA_A,
+                         context=dict(deliver_mode=True, delivery_generation=3,
+                                      delivery_interruption={**note, **changes, "private": "hidden"}))
+            item = self.reader().get_run("lagrangian", run_id)["item"]
+            if not changes:
+                self.assertEqual(item["liveness"], "stale")
+                self.assertEqual(item["delivery_interruption"], note)
+            else:
+                self.assertNotIn("delivery_interruption", item)
+
+    def test_delivery_attempts_are_visible_only_in_their_own_stage(self) -> None:
+        stages = {"DELIVER_SYNC": "deliver_sync", "DELIVER_PREPUSH": "deliver_prepush",
+                  "VERIFYING": "trusted_review", "DELIVER_PUBLISH": "deliver_publish"}
+        for state, step in stages.items():
+            self.assertIsNotNone(reader_mod.STEP_RE.fullmatch(step))
+            for other in stages:
+                self.assertEqual(reader_mod.Reader._attempt_matches_state(other, step), state == other)
+        self.assertIsNone(reader_mod.STEP_RE.fullmatch("deliver_prepush:arbitrary"))
+
     def test_schema_constants_match_the_runner_store(self) -> None:
         from omb_runner import store as runner_store
 

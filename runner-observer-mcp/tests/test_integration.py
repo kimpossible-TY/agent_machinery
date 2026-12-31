@@ -19,11 +19,17 @@ class IntegrationTests(ObserverTestBase):
         self.assertEqual(item["candidate_sha"], SHA_B)
 
     def test_deliver_push_recheck_is_bound_to_the_pending_repair(self):
+        self._check_push("DELIVER_PUSH")
+
+    def test_registered_prepush_recheck_identifies_the_unpublished_commit(self):
+        self._check_push("DELIVER_PREPUSH")
+
+    def _check_push(self, stage):
         from dispatch import current_hint
         reader = self.reader()
         for kind in ("control_plane", "spec"):
             pending = {"sha": SHA_B, "fingerprint": FP_F}
-            context = {"merge_candidate": {"candidate_sha": SHA_A}, "pending_approval_step": "DELIVER_PUSH",
+            context = {"merge_candidate": {"candidate_sha": SHA_A}, "pending_approval_step": stage,
                        "deliver_pending_push_sha": SHA_B, f"pending_{kind}_approval": pending}
             self.paused_run(kind, reason=f"{kind}_change_requires_approval", current_sha=SHA_B, context=context)
             view = reader.get_run("lagrangian", kind)

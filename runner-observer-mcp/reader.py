@@ -46,6 +46,7 @@ ACTIVE_STATES = frozenset({
     "MODEL_SELECTED",
     "DELIVER_SYNC",
     "DELIVER_PUSH",
+    "DELIVER_PREPUSH",
     "EXECUTING",
     "VERIFYING",
     "GATING",
@@ -107,7 +108,7 @@ APPROVAL_FIELDS = {
 SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
 MAX_RUN_ID_LENGTH = 151  # Deliver accepts 1 initial character and up to 150 more.
 RUN_ID_RE = re.compile(rf"^[A-Za-z0-9][A-Za-z0-9._:-]{{0,{MAX_RUN_ID_LENGTH - 1}}}$")
-STEP_RE = re.compile(r"^(?:init|model_select|exec|gate|deliver_(?:sync|push|publish)|verify:[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,3})$")
+STEP_RE = re.compile(r"^(?:init|model_select|exec|gate|deliver_(?:sync|push|prepush|publish)|trusted_review|verify:[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,3})$")
 REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -916,7 +917,8 @@ class Reader:
         merge = context.get("merge_candidate")
         candidate = _safe_sha(merge.get("candidate_sha")) if isinstance(merge, dict) else current_sha
         if pause and (pause_reason == "push_uncertain" or (
-                pause.get("action") in APPROVAL_FIELDS and context.get("pending_approval_step") == "DELIVER_PUSH")):
+                pause.get("action") in APPROVAL_FIELDS
+                and context.get("pending_approval_step") in ("DELIVER_PUSH", "DELIVER_PREPUSH"))):
             # This approval concerns the unpushed repair, never the old merge.
             candidate = _safe_sha(context.get("deliver_pending_push_sha"))
             if pause_reason == "push_uncertain" and context.get("pending_approval_step") == "DELIVER_SYNC":
@@ -948,6 +950,20 @@ class Reader:
             "pause": pause,
             "last_event": last,
         }
+        interruption = context.get("delivery_interruption")
+        if (context.get("deliver_mode") is True and isinstance(interruption, dict)
+                and state in ("EXECUTING", "VERIFYING", "DELIVER_PREPUSH")
+                and interruption.get("stage") == state and owner_pid is None
+                and interruption.get("state") in ("stopped", "stopping")
+                and interruption.get("completed") is False
+                and _safe_bool(interruption.get("pending_remote")) is not None
+                and _safe_int(interruption.get("at")) is not None
+                and _safe_int(interruption.get("remaining_groups")) is not None
+                and _safe_int(interruption.get("generation"), minimum=1) is not None
+                and interruption["generation"] == _safe_int(context.get("delivery_generation"))):
+            item["delivery_interruption"] = {k: interruption[k] for k in (
+                "stage", "generation", "remaining_groups", "pending_remote", "state", "at", "completed")}
+            item["liveness"] = "stale"
         if selector_task_id is not None:
             item["selector_task_id"] = selector_task_id
         if bead_id is not None:
@@ -1286,6 +1302,8 @@ class Reader:
     def _attempt_matches_state(state: str, step: Any) -> bool:
         if state == "DELIVER_SYNC":
             return step == "deliver_sync"
+        if state == "DELIVER_PREPUSH":
+            return step == "deliver_prepush"
         if state == "DELIVER_PUSH":
             return step == "deliver_push"
         if state == "DELIVER_PUBLISH":
@@ -1293,7 +1311,7 @@ class Reader:
         if state == "EXECUTING" or state == "FIX_LOOP":
             return step == "exec"
         if state == "VERIFYING":
-            return isinstance(step, str) and step.startswith("verify:")
+            return isinstance(step, str) and (step == "trusted_review" or step.startswith("verify:"))
         if state == "GATING":
             return step == "gate"
         if state == "MODEL_SELECTED":
