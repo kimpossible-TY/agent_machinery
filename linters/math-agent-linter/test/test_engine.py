@@ -1114,6 +1114,217 @@ def test_render_section_excerpt_fork_compile_slice_and_cli(
     assert len(img_blocks) == 2
 
 
+@pytest.mark.skipif(
+    any(shutil.which(b) is None for b in ("typst", "pdftotext", "qpdf", "pdftoppm")),
+    reason="typst, pdftotext, qpdf, and pdftoppm required for excerpt integration test",
+)
+def test_document_check_snapshot_uses_logical_target_and_separate_render_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import subprocess
+
+    repo, replacement = _make_mini_book_repo(tmp_path)
+    (repo / "chapters" / "sec1.typ").write_text(
+        "== First Section <label-in-first>\n\nAlpha marker page one.\n", encoding="utf-8"
+    )
+    snapshot = tmp_path / "private" / "selected.typ"
+    snapshot.parent.mkdir()
+    snapshot.write_text(
+        "== Second Section\n\nSwapped draft page A @label-in-first.\n\n"
+        "#pagebreak()\n\nSwapped draft page B.\n",
+        encoding="utf-8",
+    )
+    mock = MockGenAIClient()
+    monkeypatch.setattr(
+        "math_agent_linter.cli.DecisionClient",
+        lambda *a, **kw: DecisionClient(client=mock, no_cache=True),
+    )
+
+    # Infer the book root and candidate placement from --logical-target.
+    out = tmp_path / "out" / "inferred.pdf"
+    rc = cli_main([
+        "document-check", str(snapshot),
+        "--logical-target", str(repo / "chapters" / "sec2.typ"),
+        "--output-pdf", str(out), "--output-dark-pdf", str(tmp_path / "out" / "inferred_dark.pdf"),
+        "--theme", "both", "--compile-mode", "book", "--no-cache", "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is True
+    assert payload["api_called"] is True and payload["cache_stats"]["hits"] == 0
+    extracted = subprocess.run(["pdftotext", str(out), "-"], capture_output=True, text=True,
+                               check=True).stdout
+    assert "Swapped draft page A" in extracted
+    assert "Alpha marker page one." not in extracted
+    assert any("First Section" in str(part.get("text", ""))
+               for part in mock.decisions.calls[-1]["input"] if isinstance(part, dict))
+
+    # Keep the layout root separate from the semantic project root.
+    layout = tmp_path / "layout"
+    layout.mkdir()
+    (layout / "other.typ").write_text(
+        '#set math.equation(numbering: "(1)")\n$ x = 1 $ <label-in-first>\n',
+        encoding="utf-8",
+    )
+    (layout / "main.typ").write_text(
+        '#let dark = sys.inputs.at("theme", default: "light") == "dark"\n'
+        '#set page(fill: if dark { rgb("#111111") } else { white })\n'
+        '#set text(fill: if dark { white } else { black })\n'
+        '#include "other.typ"\n#include "chapter.typ"\n',
+        encoding="utf-8",
+    )
+    out_layout = tmp_path / "out" / "layout.pdf"
+    mock.decisions.calls.clear()
+    rc2 = cli_main([
+        "document-check", str(snapshot),
+        "--repo-root", str(repo), "--render-root", str(layout),
+        "--logical-target", str(repo / "chapters" / "sec2.typ"),
+        "--replace-in-repo", "chapter.typ",
+        "--output-pdf", str(out_layout),
+        "--output-dark-pdf", str(tmp_path / "out" / "layout_dark.pdf"),
+        "--theme", "both", "--compile-mode", "book", "--no-cache", "--json",
+    ])
+    assert rc2 == 0
+    capsys.readouterr()
+    assert out_layout.is_file()
+    sent = "\n".join(str(part.get("text", ""))
+                     for part in mock.decisions.calls[-1]["input"] if isinstance(part, dict))
+    assert "First Section" in sent and "Layout Section" not in sent
+
+
+    # With no override, the semantic relative path locates the same candidate
+    # in a separate layout tree, even if the snapshot is outside both roots.
+    (layout / "chapters").mkdir()
+    main = layout / "main.typ"
+    main.write_text(main.read_text().replace('"chapter.typ"', '"chapters/sec2.typ"'))
+    args = [
+        "document-check", str(snapshot),
+        "--repo-root", str(repo), "--render-root", str(layout),
+        "--logical-target", str(repo / "chapters" / "sec2.typ"),
+        "--output-pdf", str(out_layout),
+        "--output-dark-pdf", str(tmp_path / "out" / "layout_dark.pdf"),
+        "--theme", "both", "--compile-mode", "book", "--no-cache", "--json",
+    ]
+    assert cli_main(args) == 0
+    capsys.readouterr()
+    extracted = subprocess.run(["pdftotext", str(out_layout), "-"], capture_output=True,
+                               text=True, check=True).stdout
+    assert "Swapped draft page A" in extracted
+
+    # An identical heading in dark mode is insufficient. The dark compile
+    # must have actually read the candidate before a model can see the PDF.
+    main.write_text(main.read_text().replace(
+        '#include "chapters/sec2.typ"',
+        '#if dark [== Second Section\n\nUnrelated layout text.] '
+        'else { include "chapters/sec2.typ" }',
+    ))
+    mock.decisions.calls.clear()
+    assert cli_main([*args, "--verify-input"]) == 2
+    failure = capsys.readouterr()
+    assert "did not include the target" in failure.out + failure.err
+    assert not mock.decisions.calls
+
+
+@pytest.mark.skipif(
+    any(shutil.which(b) is None for b in ("typst", "pdftotext", "qpdf", "pdftoppm")),
+    reason="native Typst and PDF tools required for document integration tests",
+)
+@pytest.mark.parametrize("semantic_root", [True, False])
+def test_verified_document_covers_entire_mounted_file(
+    tmp_path, monkeypatch, capsys, semantic_root,
+):
+    import subprocess
+
+    repo, replacement = _make_mini_book_repo(tmp_path)
+    replacement.write_text(
+        "= Chapter lead-in\n\nLead-in witness.\n#pagebreak()\n"
+        "== Second Section\n\nFirst heading witness.\n#pagebreak()\n"
+        "== Later Heading\n\nLater equation witness $ z = 17 $.\n"
+    )
+    target = repo / "chapters" / "sec2.typ"
+    original = target.read_bytes()
+    mock = MockGenAIClient()
+    monkeypatch.setattr("math_agent_linter.cli.DecisionClient",
+                        lambda *a, **kw: DecisionClient(client=mock, no_cache=True))
+    light, dark = tmp_path / "light.pdf", tmp_path / "dark.pdf"
+    semantic_args = ["--repo-root", str(repo)] if semantic_root else []
+    assert cli_main([
+        "document-check", str(replacement), "--render-root", str(repo), *semantic_args,
+        "--replace-in-repo", "chapters/sec2.typ", "--output-pdf", str(light),
+        "--output-dark-pdf", str(dark), "--theme", "both", "--compile-mode", "book",
+        "--verify-input", "--verify-single-include", "--no-cache", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["passed"]
+    assert target.read_bytes() == original
+    assert mock.decisions.calls
+    for pdf in (light, dark):
+        extracted = subprocess.check_output(["pdftotext", str(pdf), "-"], text=True)
+        for text in ("Lead-in witness.", "First heading witness.", "Later equation witness"):
+            assert text in extracted
+        assert "Alpha marker page one." not in extracted
+        assert "Gamma marker page three." not in extracted
+
+
+@pytest.mark.skipif(
+    any(shutil.which(b) is None for b in ("typst", "pdftotext", "qpdf", "pdftoppm")),
+    reason="native Typst and PDF tools required for document integration tests",
+)
+@pytest.mark.parametrize("command", ["document-check", "lexicon-check"])
+def test_linter_infers_book_through_external_symlink(tmp_path, monkeypatch, capsys, command):
+    import subprocess
+
+    repo, _ = _make_mini_book_repo(tmp_path)
+    (repo / "rules").mkdir()
+    (repo / "rules" / "lexicon.yaml").write_text("domain_notes: [Book vocabulary]\n")
+    other = tmp_path / "other"
+    (other / "rules").mkdir(parents=True)
+    (other / "main.typ").write_text('#include "review.typ"\n')
+    (other / "rules" / "lexicon.yaml").write_text("domain_notes: [Unrelated vocabulary]\n")
+    alias = other / "review.typ"
+    alias.symlink_to(repo / "chapters" / "sec2.typ")
+    if command == "lexicon-check":
+        assert cli_main([command, str(alias), "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert Path(payload["lexicon_path"]).resolve() == (repo / "rules/lexicon.yaml").resolve()
+        return
+    monkeypatch.setattr("math_agent_linter.cli.DecisionClient",
+                        lambda *a, **kw: DecisionClient(client=MockGenAIClient(), no_cache=True))
+    pdf = tmp_path / "review.pdf"
+    assert cli_main(["document-check", str(alias), "--compile-mode", "book",
+                     "--output-pdf", str(pdf), "--json"]) == 0
+    extracted = subprocess.check_output(["pdftotext", str(pdf), "-"], text=True)
+    assert "1.2" in extracted and "Original second section text." in extracted
+
+
+@pytest.mark.skipif(
+    any(shutil.which(b) is None for b in ("typst", "pdftotext", "qpdf")),
+    reason="native Typst and PDF tools required for a verified excerpt",
+)
+def test_verified_book_keeps_deferred_figures_with_the_candidate(tmp_path):
+    import subprocess
+
+    main, target = tmp_path / "main.typ", tmp_path / "chapter.typ"
+    main.write_text(
+        '#set page(width: 200pt, height: 140pt, margin: 16pt)\n'
+        '#include "chapter.typ"\n'
+        '= Following chapter\n'
+        '#lorem(60)\n'
+    )
+    target.write_text(
+        '= Target chapter\n#lorem(40)\n'
+        '#figure(rect(width: 140pt, height: 65pt), caption: [Deferred witness], placement: top)\n'
+    )
+    with render_section_excerpt(target, tmp_path, theme="both", compile_mode="book",
+                                verify_input=True, verify_single_include=True,
+                                include_page_images=False) as result:
+        for pdf in (result.pdf_path, result.dark_pdf_path):
+            assert "Deferred witness" in subprocess.check_output(
+                ["pdftotext", str(pdf), "-"], text=True,
+            )
+
+
 # ---------------------------------------------------------------------------
 # 10. Operator-Transfer Router, Repeated-Tool Contrast, and `reader-check`
 # ---------------------------------------------------------------------------
