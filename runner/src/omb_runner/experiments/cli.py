@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..utf8_safe import sanitize_utf8_value
 from .assessment import assess, iso
+from .events import example
 from .journal import Journal
 from .lifecycle import ACTIONS, PLANS, RATIONALES
 from .registry import CATEGORIES, PROJECT, REASONS, Registry, read_json
@@ -22,6 +23,9 @@ def parser():
     listing.add_argument("--project")
     listing.add_argument("--category")
     listing.add_argument("--local", action="store_true", help="include saved local reminders")
+    preview = groups.add_parser("preview-event", allow_abbrev=False, help="synthetic example, never sent")
+    preview.add_argument("--reason", choices=REASONS, required=True)
+    preview.add_argument("--as-of", required=True)
     for command in ("status", "assess", "reconcile", "record"):
         lookup = groups.add_parser(command, allow_abbrev=False)
         lookup.add_argument("--project", default="agent_machinery")
@@ -104,6 +108,8 @@ def _reconcile(args, registry):
 
 
 def execute(args, registry):
+    if args.command == "preview-event":
+        return example(registry, args.reason, args.as_of)
     if args.project is not None and not PROJECT.fullmatch(args.project):
         raise ValueError("invalid project")
     if args.command == "list":
