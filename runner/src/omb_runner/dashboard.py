@@ -23,6 +23,9 @@ PIPELINE_ORDER = [
 ]
 
 _STAGE_RANK = {name: idx for idx, (name, _) in enumerate(PIPELINE_ORDER)}
+_STAGE_RANK["DELIVER_SYNC"] = _STAGE_RANK["MODEL_SELECTED"]
+_STAGE_RANK["DELIVER_PUSH"] = _STAGE_RANK["EXECUTING"]
+_STAGE_RANK["DELIVER_PUBLISH"] = _STAGE_RANK["GATING"]
 
 
 def format_duration(seconds: int | float | None) -> str:

@@ -6,7 +6,11 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import time
 import subprocess
+
+from .catalog_schema import normalize_legacy_ranks, validate_catalog
+from .readiness_schema import apply_readiness, load_readiness
 
 from . import __version__
 from .config import RunnerConfig
@@ -387,27 +391,23 @@ def diagnose_environment(config: RunnerConfig) -> dict:
     readiness_error: str | None = None
     if readiness_exists:
         try:
-            loaded = json.loads(readiness_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            loaded = load_readiness(readiness_path)
+            total_profiles = len(loaded["profiles"])
+            if catalog_exists:
+                catalog = json.loads(config.default_catalog.read_text(encoding="utf-8"))
+                if not isinstance(catalog, dict) or not isinstance(catalog.get("profiles"), list):
+                    raise ValueError("invalid catalog")
+                catalog = normalize_legacy_ranks(catalog)
+                validate_catalog(catalog)
+                apply_readiness(catalog, loaded, int(time.time()))
+                total_profiles = len(catalog["profiles"])
+                available_profile_ids = sorted(
+                    p["id"] for p in catalog["profiles"]
+                    if p["availability"] == "available" and p["environment"] == "local"
+                    and tools.get(p["executor"], {}).get("available")
+                )
+        except (OSError, ValueError, RecursionError) as exc:
             readiness_error = str(exc)
-        else:
-            profiles = loaded.get("profiles") if isinstance(loaded, dict) else None
-            if isinstance(profiles, dict):
-                total_profiles = len(profiles)
-                available_profile_ids = sorted(
-                    pid
-                    for pid, entry in profiles.items()
-                    if isinstance(entry, dict) and entry.get("availability") == "available"
-                )
-            elif isinstance(profiles, list):
-                total_profiles = len(profiles)
-                available_profile_ids = sorted(
-                    str(entry.get("id") or entry.get("profile_id") or idx)
-                    for idx, entry in enumerate(profiles)
-                    if isinstance(entry, dict) and entry.get("availability") == "available"
-                )
-            else:
-                readiness_error = "readiness JSON missing 'profiles' mapping"
 
     available_count = len(available_profile_ids)
     readiness_info: dict = {
@@ -441,7 +441,7 @@ def diagnose_environment(config: RunnerConfig) -> dict:
             f"Readiness file missing at {readiness_path}; run model-selector update-readiness to mark available profiles."
         )
     elif readiness_error is not None:
-        hints.append(f"Readiness file {readiness_path} is invalid ({readiness_error}); regenerate it via model-selector.")
+        hints.append(f"Check readiness and model catalog ({readiness_error}).")
     elif available_count == 0:
         hints.append(
             f"No available model profiles in {readiness_path}; mark at least one profile available via model-selector."
