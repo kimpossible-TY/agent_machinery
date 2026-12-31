@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -20,12 +21,12 @@ class ExperimentCLI(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def invoke(self, *args, expected=0, extra_env=None):
+    def invoke(self, *args, expected=0, extra_env=None, cli=CLI):
         env = {"HOME": str(self.root), "PATH": os.environ["PATH"]}
         if extra_env:
             env.update(extra_env)
         p = subprocess.run(
-            [str(CLI), *map(str, args)],
+            [str(cli), *map(str, args)],
             cwd=self.root,
             env=env,
             capture_output=True,
@@ -54,6 +55,22 @@ class ExperimentCLI(unittest.TestCase):
         self.assertIsNone(first["priority"])
         self.assertEqual(ARCHIVE.stat().st_mtime_ns, before)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_missing_optional_registry_version_only_blocks_versioned_reports(self):
+        for directory in ("bin", "src", "experiments"):
+            shutil.copytree(ROOT / directory, self.root / directory)
+        cli = self.root / "bin/experiment-manager"
+        registry = self.root / "experiments/registry.json"
+        definitions = json.loads(registry.read_bytes())
+        for row in definitions["entries"]:
+            if row["id"] in ("finder-ranking", "review-control"):
+                del row["version"]
+        registry.write_text(json.dumps(definitions))
+        for key in ("finder-ranking", "review-control"):
+            with self.subTest(key=key):
+                self.invoke("status", "--id", key, cli=cli)
+                response = self.invoke("assess", "--id", key, "--report", ARCHIVE, cli=cli, expected=2)
+                self.assertIn("version", response["error"])
 
     def test_untrusted_input_not_echoed(self):
         source = self.root / "secret-path"

@@ -59,7 +59,7 @@ def assess(entry, policy, report, *, as_of, started_at=None, decision_due_at=Non
         if decision_due_at is not None:
             deadline = utc(decision_due_at)
             overdue = now >= deadline
-            if not due or deadline <= start or (not result["target_reached"] and deadline < scheduled):
+            if not due or deadline <= start or (not result["target_reached"] and deadline <= scheduled):
                 raise ValueError("decision deadline requires a preceding review")
         signals = reasons(result, due=due, overdue=overdue)
     else:

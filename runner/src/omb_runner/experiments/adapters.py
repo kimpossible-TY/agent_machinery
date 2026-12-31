@@ -197,6 +197,9 @@ def _finder(entry, obj):
             and positive(prior.get("pr"))
             and prior["pr"] == row["pr"]
             and prior.get("status") in ("complete", "synth_skipped")
+            # A tokenizer failure affects ranking, but a snapshot mismatch
+            # invalidates the link even if the predecessor had no Shadow plan.
+            and prior.get("measurement_error") != "snapshot_mismatch"
         )
         # The producer omits comparison on repeated heads. Never manufacture one
         # from the top-level summary, a different export, or a neighboring PR.
@@ -263,7 +266,7 @@ def _finder(entry, obj):
         "reviews_v1",
         counts,
         issues=issues,
-        target=counts["transitions"] > 0 and unresolved == 0,
+        target=counts["transitions"] > 0 and unresolved == 0 and "measurement_gap" not in issues,
         metrics={"residual_auc": auc},
     )
 
@@ -380,6 +383,8 @@ def observe(entry, policy, report):
         raise ValueError("unsupported report or project")
     report = normalize(report)
     key = entry["id"]
+    if key in ("finder-ranking", policy["review_control_only"]["id"]) and not label(entry.get("version")):
+        raise ValueError("a version is required to assess this report")
     if key == "finder-ranking":
         return _finder(entry, report)
     if key in OPS:

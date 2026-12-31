@@ -261,6 +261,51 @@ class Adapters(unittest.TestCase):
                     self.assertEqual(result["counts"].get("disabled", 0), 1 if plan is None else 0)
                     self.assertEqual(result["issues"], [])
 
+    def test_snapshot_mismatch_disqualifies_predecessor_across_shadow_versions(self):
+        for version, plan in ((None, None), ("older", "baseline"), (self.finder["version"], "baseline")):
+            for status in ("complete", "synth_skipped"):
+                with self.subTest(version=version, status=status):
+                    prior = self.row(status=status, version=version, plan_status=plan,
+                                     measurement_error="snapshot_mismatch")
+                    result = self.report(prior, self.row(2))
+                    self.assertFalse(result["target_reached"])
+                    self.assertEqual(result["counts"]["transitions"], 0)
+                    self.assertIn("unverified_predecessor", result["issues"])
+                    prior["measurement_error"] = "tokenizer_unavailable"
+                    self.assertTrue(self.report(prior, self.row(2))["target_reached"])
+
+    def test_early_review_requires_consistent_export_but_keeps_valid_scores(self):
+        for rows, repeated in (
+            ([self.row(3, version="older")], 0),
+            ([self.row(3, version="older", project_key="other")], 0),
+            ([], 1),
+            ([self.row(3, comparison=None)], 0),
+        ):
+            with self.subTest(rows=rows, repeated=repeated):
+                packet = self.payload(self.row(), self.row(2), *rows, selection_notes={"repeated_heads": repeated})
+                times = dict(started_at="2026-12-01T00:00:00Z", as_of="2026-12-02T00:00:00Z")
+                result = assess(self.finder, self.reg.policy, packet, **times)
+                obs = result["observation"]
+                self.assertEqual(obs["counts"]["transitions"], 1)
+                self.assertEqual(obs["metrics"]["residual_auc"], dict.fromkeys(ORDERS, 0.5))
+                self.assertFalse(obs["target_reached"])
+                self.assertEqual(result["reasons"], ["measurement_blocked"])
+                with self.assertRaises(ValueError):
+                    assess(self.finder, self.reg.policy, packet, decision_due_at=times["as_of"], **times)
+
+    def test_decision_strictly_follows_first_scheduled_review_unless_target_reached(self):
+        start, first = "2026-12-01T00:00:00Z", "2026-12-15T00:00:00Z"
+        def evaluate(deadline, *rows):
+            return assess(self.finder, self.reg.policy, self.payload(self.row(), *rows),
+                          started_at=start, as_of=first, decision_due_at=deadline)
+
+        for value in ("2026-12-14T23:59:59Z", first):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                evaluate(value)
+        for value in (None, "2026-12-15T00:00:01Z"):
+            self.assertEqual(evaluate(value)["priority"], "review_due")
+        self.assertEqual(evaluate("2026-12-02T00:00:00Z", self.row(2))["priority"], "decision_overdue")
+
     def test_missing_comparison_check_predecessor_and_repeated_heads(self):
         no_prior = self.row(2, previous_id=None)
         del no_prior["comparison"]
@@ -529,8 +574,17 @@ class Adapters(unittest.TestCase):
                         self.assertEqual(obs["counts"]["export_repeated_heads"], expected_count)
                     self.assertEqual(obs["issues"], expected_issues)
                     self.assertEqual(evaluated["priority"], expected_priority)
+                    self.assertEqual(obs["target_reached"], not expected_issues)
                     self.assertEqual(
-                        evaluated["reasons"],
+                        evaluated["reasons"], ["measurement_blocked"] if expected_issues else ["review_due"]
+                    )
+                    # A gap blocks early attribution without postponing the calendar review.
+                    scheduled = assess(
+                        self.finder, self.reg.policy, read_json(path),
+                        as_of="2027-01-08T00:00:00Z", started_at="2026-12-25T00:00:00Z",
+                    )
+                    self.assertEqual(
+                        scheduled["reasons"],
                         ["measurement_blocked", "review_due"] if expected_issues else ["review_due"],
                     )
         for bad in (float("nan"), float("inf"), float("-inf")):
