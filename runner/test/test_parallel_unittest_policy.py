@@ -4,10 +4,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
+from unittest import mock
 
 from omb_runner import integrations, verification_policy
 
@@ -17,27 +21,105 @@ spec = importlib.util.spec_from_file_location("parallel_unittest", SCRIPT)
 driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
 
+CHECK_REVIEW_SPEC = importlib.util.spec_from_file_location(
+    "check_review_under_test", ROOT / "runner/verification/check_review.py"
+)
+check_review = importlib.util.module_from_spec(CHECK_REVIEW_SPEC)
+CHECK_REVIEW_SPEC.loader.exec_module(check_review)
+
+REVIEW_VERIFICATION_SPEC = importlib.util.spec_from_file_location(
+    "test_review_verification_under_test", ROOT / "runner/test/test_review_verification.py"
+)
+test_review_verification = importlib.util.module_from_spec(REVIEW_VERIFICATION_SPEC)
+REVIEW_VERIFICATION_SPEC.loader.exec_module(test_review_verification)
+
 
 class ParallelTests(unittest.TestCase):
     def test_duplicate_import_and_fixture_spans(self):
-        inventory = [[m, m + ".same"] for m in "abac"]
+        inventory = [[[m], m + ".same", False] for m in "abac"]
+        groups = driver.partition(inventory)
+        self.assertIn([0, 1, 2], groups)
+        self.assertIn([3], groups)
+
+    def test_custom_suite_spanning_modules_stays_together(self):
+        inventory = [
+            [["a"], "a.t1", False],
+            [["b"], "b.t1", False],
+            [["a", "c"], "suite:c.S:a.t2", True],
+            [["d"], "d.t1", False],
+        ]
         groups = driver.partition(inventory)
         self.assertIn([0, 1, 2], groups)
         self.assertIn([3], groups)
 
     def test_missing_repeated_or_different_discovery(self):
-        inventory = [[m, m + ".same"] for m in "abac"]
-        parts = [dict(inventory=inventory, completed=g, count=len(g),
-                      events={k: [] for k in driver.EVENTS}) for g in driver.partition(inventory)]
+        inventory = [[[m], m + ".same", False] for m in "abac"]
+        parts = [
+            dict(
+                inventory=inventory,
+                completed=g,
+                fixture_skipped=[],
+                count=len(g),
+                events={k: [] for k in driver.EVENTS},
+            )
+            for g in driver.partition(inventory)
+        ]
         result = unittest.TestResult()
         driver.combine(parts, result)
         self.assertEqual(result.testsRun, 4)
-        for change in ({"completed": [0, 1]}, {"completed": [0, 1, 0]},
-                       {"inventory": inventory[:-1]}, {"events": {}}, {"count": 1}):
+        for change in (
+            {"completed": [0, 1]},
+            {"completed": [0, 1, 0]},
+            {"inventory": inventory[:-1]},
+            {"events": {}},
+            {"count": 1},
+            {"fixture_skipped": [[2, "setUpClass (a.T)"]], "completed": [0, 1], "count": 2},
+        ):
             bad = deepcopy(parts)
             next(p for p in bad if p["count"] == 3).update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 driver.combine(bad, unittest.TestResult())
+
+    def test_combine_accepts_fixture_skip_and_rejects_unbacked_fixture_skip(self):
+        inventory = [
+            [["a"], "a.T.t1", False],
+            [["a"], "a.T.t2", False],
+            [["b"], "b.T.t1", False],
+            [["c"], "c.T.t1", False],
+        ]
+        groups = driver.partition(inventory)
+        parts = []
+        for g in groups:
+            if 0 in g:
+                parts.append(dict(
+                    inventory=inventory,
+                    completed=[i for i in g if i != 0],
+                    fixture_skipped=[[0, "setUpClass (a.T)"]],
+                    count=len(g) - 1,
+                    events={
+                        **{k: [] for k in driver.EVENTS},
+                        "skipped": [["setUpClass (a.T)", "optional dep"]],
+                    },
+                ))
+            else:
+                parts.append(dict(
+                    inventory=inventory,
+                    completed=g,
+                    fixture_skipped=[],
+                    count=len(g),
+                    events={k: [] for k in driver.EVENTS},
+                ))
+        result = unittest.TestResult()
+        driver.combine(parts, result)
+        self.assertEqual(result.testsRun, 3)
+        self.assertEqual(len(result.skipped), 1)
+
+        bad = deepcopy(parts)
+        for p in bad:
+            if p["fixture_skipped"]:
+                p["events"]["skipped"] = []
+        with self.assertRaises(ValueError):
+            driver.combine(bad, unittest.TestResult())
 
 
 class CommandTests(unittest.TestCase):
@@ -74,21 +156,27 @@ class CommandTests(unittest.TestCase):
             "import os, unittest\nclass T(unittest.TestCase):\n    def test_body(self):\n"
             + "        " + body + "\n")
 
-    def execute(self, code, base=True):
+    def write_test(self, name, source):
+        (self.tests / f"test_{name}.py").write_text(textwrap.dedent(source), encoding="utf-8")
+
+    def execute(self, code, base=True, extra_env=None, check_evidence=True):
         env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
         if base:
             env["OMB_DIFF_BASE"] = self.base
         else:
             env.pop("OMB_DIFF_BASE", None)
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.run(["/bin/sh", "-c", self.command], cwd=self.repo, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
-        log = self.root / "test.log"
-        log.write_text(proc.stdout)
-        evidence = subprocess.run([ROOT / "common-tools/bin/omb-common", "test-log", "--format",
-                                   "unittest", "--file", log, "--exit-code", str(proc.returncode)],
-                                  capture_output=True, text=True)
+        if check_evidence:
+            log = self.root / "test.log"
+            log.write_text(proc.stdout)
+            evidence = subprocess.run([ROOT / "common-tools/bin/omb-common", "test-log", "--format",
+                                       "unittest", "--file", log, "--exit-code", str(proc.returncode)],
+                                      capture_output=True, text=True)
+            self.assertEqual(evidence.returncode == 0, code == 0, evidence.stdout)
         self.assertEqual(proc.returncode, code, proc.stdout)
-        self.assertEqual(evidence.returncode == 0, code == 0, evidence.stdout)
         return proc.stdout
 
     def test_trusted_driver_new_tests_and_single_summary(self):
@@ -101,6 +189,181 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(log.count("Ran "), 1)
         self.assertIn("Ran 3 tests", log)
         self.assertIn("OK (skipped=1)", log)
+
+    def test_replace_ref_cannot_override_pinned_base_driver(self):
+        evil = self.root / "evil_driver.py"
+        evil.write_text("import sys; print('REPLACED_DRIVER'); sys.exit(42)\n", encoding="utf-8")
+        evil_blob = self.git("hash-object", "-w", str(evil))
+        orig_blob = self.git("rev-parse", f"{self.base}:runner/scripts/{SCRIPT.name}")
+        self.git("replace", orig_blob, evil_blob)
+        log = self.execute(0)
+        self.assertNotIn("REPLACED_DRIVER", log)
+        self.assertIn("worker 1:", log)
+        self.assertIn("OK", log)
+
+    def test_custom_suite_run_is_executed(self):
+        self.write_test("c", """
+            import unittest
+            from unittest.suite import _ErrorHolder
+
+            class FailingSuite(unittest.TestSuite):
+                def run(self, result, debug=False):
+                    result = super().run(result, debug)
+                    try:
+                        raise AssertionError("custom suite check failed")
+                    except AssertionError:
+                        import sys
+                        result.addFailure(_ErrorHolder("custom suite check"), sys.exc_info())
+                    return result
+
+            class Inner(unittest.TestCase):
+                def test_inner(self):
+                    self.assertTrue(True)
+
+            def load_tests(loader, tests, pattern):
+                return FailingSuite(tests)
+        """)
+        self.commit()
+        log = self.execute(1)
+        self.assertIn("FAIL: custom suite check", log)
+        self.assertIn("custom suite check failed", log)
+        self.assertIn("FAILED (failures=1)", log)
+
+    def test_fixture_partial_skip_and_errors_match_unittest(self):
+        self.write_test("c", """
+            import unittest
+
+            class SkippedClass(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("class optional dep")
+
+                def test_one(self):
+                    self.fail("must not run")
+
+                def test_two(self):
+                    self.fail("must not run")
+        """)
+        self.commit()
+        log = self.execute(0)
+        self.assertIn("Ran 2 tests", log)
+        self.assertIn("OK (skipped=1)", log)
+
+        self.write_test("c", """
+            import unittest
+
+            def setUpModule():
+                raise unittest.SkipTest("module optional dep")
+
+            class M(unittest.TestCase):
+                def test_one(self):
+                    self.fail("must not run")
+        """)
+        self.commit()
+        log = self.execute(0)
+        self.assertIn("Ran 2 tests", log)
+        self.assertIn("OK (skipped=1)", log)
+
+        self.write_test("c", """
+            import unittest
+
+            class BadClass(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise AssertionError("class setup boom")
+
+                def test_one(self):
+                    pass
+        """)
+        self.commit()
+        log = self.execute(1)
+        self.assertIn("ERROR: setUpClass (test_c.BadClass)", log)
+        self.assertIn("AssertionError: class setup boom", log)
+        self.assertIn("FAILED (errors=1)", log)
+
+        self.write_test("c", """
+            import unittest
+
+            def setUpModule():
+                raise RuntimeError("module setup boom")
+
+            class BadModule(unittest.TestCase):
+                def test_one(self):
+                    pass
+        """)
+        self.commit()
+        log = self.execute(1)
+        self.assertIn("ERROR: setUpModule (test_c)", log)
+        self.assertIn("RuntimeError: module setup boom", log)
+        self.assertIn("FAILED (errors=1)", log)
+
+    def test_all_skipped_via_fixture_is_not_success(self):
+        self.write_test("a", """
+            import unittest
+            class A(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("skip a")
+                def test_a(self):
+                    pass
+        """)
+        self.write_test("b", """
+            import unittest
+            def setUpModule():
+                raise unittest.SkipTest("skip b")
+            class B(unittest.TestCase):
+                def test_b(self):
+                    pass
+        """)
+        self.commit()
+        self.assertNotIn("Ran ", self.execute(2))
+
+    def test_single_module_setup_error_preserves_traceback(self):
+        (self.tests / "test_b.py").unlink()
+        self.write_test("a", """
+            import unittest
+            def setUpModule():
+                raise RuntimeError("only module boom")
+            class A(unittest.TestCase):
+                def test_a(self):
+                    pass
+        """)
+        self.commit()
+        log = self.execute(1)
+        self.assertIn("ERROR: setUpModule (test_a)", log)
+        self.assertIn("RuntimeError: only module boom", log)
+        self.assertIn("FAILED (errors=1)", log)
+
+    def test_planner_env_vars_forwarded_to_workers(self):
+        planner = self.root / "fake-planner"
+        planner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        planner.chmod(0o755)
+        rel_planner = os.path.relpath(planner, self.repo / "runner")
+        self.case("a", f"self.assertEqual(os.environ.get('OMB_TASK_PLANNER_BIN'), {str(planner)!r})")
+        self.case("b", f"self.assertEqual(os.environ.get('TASK_PLANNER_BIN'), {str(planner)!r})")
+        self.commit()
+        self.execute(0, extra_env={
+            "OMB_TASK_PLANNER_BIN": rel_planner,
+            "TASK_PLANNER_BIN": str(planner),
+        })
+
+    def test_sibling_lean_binary_visible_without_path_mutation(self):
+        sibling_lean = self.root / "lean/bin/lean"
+        sibling_lean.parent.mkdir(parents=True)
+        sibling_lean.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sibling_lean.chmod(0o755)
+        self.write_test("a", """
+            import os, shutil, unittest
+            from pathlib import Path
+
+            class T(unittest.TestCase):
+                def test_sibling_lean(self):
+                    self.assertIsNone(shutil.which("lean"))
+                    fallback = Path(__file__).resolve().parents[3] / "lean/bin/lean"
+                    self.assertTrue(fallback.is_file(), str(fallback))
+        """)
+        self.commit()
+        self.execute(0)
 
     def test_subtest_failure_is_an_assertion(self):
         self.case("b", "with self.subTest(n=3): self.assertEqual(1, 2)")
@@ -128,3 +391,111 @@ class CommandTests(unittest.TestCase):
         log = self.execute(1)
         self.assertNotIn("worker 1:", log)
         self.assertIn("dirty edit", log)
+
+    def test_sigterm_cleans_temporary_directory(self):
+        tmp_parent = self.root / "coord-tmp"
+        tmp_parent.mkdir()
+        self.write_test("b", """
+            import time, unittest
+            class T(unittest.TestCase):
+                def test_wait(self):
+                    time.sleep(20)
+        """)
+        self.commit()
+        env = dict(
+            os.environ,
+            PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+            OMB_DIFF_BASE=self.base,
+            TMPDIR=str(tmp_parent),
+        )
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", self.command],
+            cwd=self.repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if list(tmp_parent.glob("pr-*/1/output")):
+                break
+            time.sleep(0.05)
+        self.assertTrue(list(tmp_parent.glob("pr-*")), "expected coordinator temp dir before SIGTERM")
+        from omb_runner.process_groups import wait_for_process_group
+        os.killpg(proc.pid, signal.SIGTERM)
+        self.assertTrue(wait_for_process_group(proc, time.monotonic() + 10))
+        if proc.stdout is not None:
+            proc.stdout.close()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(list(tmp_parent.glob("pr-*")), [])
+
+    def test_oversized_worker_log_rejected_without_summary(self):
+        self.write_test("b", """
+            import sys, unittest
+            class T(unittest.TestCase):
+                def test_big_output(self):
+                    chunk = b"x" * 65536
+                    for _ in range(257):
+                        sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+        """)
+        self.commit()
+        log = self.execute(2, check_evidence=False)
+        self.assertIn("worker output exceeded 16 MiB limit", log)
+        self.assertNotIn("Ran ", log)
+
+
+class ElanEnvPropagationTests(unittest.TestCase):
+    def test_check_review_and_compiled_probe_forward_elan_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_bin = base / "bin"
+            fake_bin.mkdir()
+            lean = fake_bin / "lean"
+            expected_elan = str(base / "elan")
+            lean.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                f"if os.environ.get('ELAN_HOME') != {expected_elan!r}:\n"
+                "    sys.stderr.write(f\"bad ELAN_HOME={os.environ.get('ELAN_HOME')!r}\\n\")\n"
+                "    raise SystemExit(3)\n"
+                "if '--version' in sys.argv:\n"
+                "    print('Lean (version 4.24.0, test)')\n"
+                "    raise SystemExit(0)\n"
+                "if '--print-prefix' in sys.argv:\n"
+                f"    print({str(base)!r})\n"
+                "    raise SystemExit(0)\n"
+                "print('ok')\n",
+                encoding="utf-8",
+            )
+            lean.chmod(0o755)
+
+            env_patch = {
+                "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
+                "HOME": str(base / "tmp-home"),
+                "ELAN_HOME": expected_elan,
+            }
+            # 1. check_review.check forwards ELAN_HOME into lean --version / --print-prefix
+            root = base / "candidate"
+            trusted = base / "trusted"
+            build_tmp = base / "work"
+            import shutil
+            shutil.copytree(ROOT / "runner/verification", root)
+            shutil.copytree(ROOT / "runner/verification", trusted)
+            build_tmp.mkdir()
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, env_patch):
+                # Fails later only because fake lean doesn't emit theorem axioms;
+                # getting past version check proves ELAN_HOME reached lean.
+                with self.assertRaisesRegex(ValueError, "unexpected proof output|missing or unexpected theorem"):
+                    check_review.check(root, build_tmp)
+
+            # 2. test_review_verification.ReviewVerificationWithLean._compiled_probe forwards ELAN_HOME
+            case = test_review_verification.ReviewVerificationWithLean("test_either_limit_bounds_the_replay")
+            case.tmp = build_tmp
+            with mock.patch.dict(os.environ, env_patch):
+                self.assertEqual(case._compiled_probe("#check True\n"), ["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
