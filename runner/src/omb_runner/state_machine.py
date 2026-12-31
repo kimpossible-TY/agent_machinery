@@ -2354,6 +2354,15 @@ def _worker_resets(ctx, checked, now):
     disabled = ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])
     deadlines = {timers[c["quota_group"]] for c in checked["candidates"]
                  if c["environment"] == "local" and c["id"] not in disabled and c["quota_group"] in timers}
+    # A recheck may omit every cooling candidate. Keep only timers
+    # belonging to this assignment, never a disabled or forbidden worker.
+    blocked = set((ctx.get("task_snapshot") or {}).get("blocked_quota_groups", []))
+    if not checked["candidates"]:
+        deadlines.update(
+            timers[c["quota_group"]] for c in ctx.get("candidates", [])
+            if c.get("environment") == "local" and c.get("id") not in disabled
+            and c.get("quota_group") in timers and c["quota_group"] not in blocked
+        )
     if "cooldowns" in checked:
         deadlines.update(max(row["until"], timers.get(row["quota_group"], 0))
                          for row in checked["cooldowns"] if row["id"] not in disabled)
@@ -2412,7 +2421,10 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 "assigned_workers": [c for c in ctx["candidates"] if c["environment"] == "local"],
                 "assigned_worker_ids": [c["id"] for c in ctx["candidates"] if c["environment"] == "local"],
                 "disabled_profiles": ctx.get("disabled_profiles", []),
-                "include_quota_resets": True, "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
+                "include_quota_resets": True,
+                "assigned_fallback_ids": ctx.get("assigned_fallback_ids", (
+                    [] if dispatch_task.get("requested_profile") else [c["id"] for c in local]
+                )),
                 "runtime_cooldowns": ctx.get("runtime_cooldowns", {}),
             })
         except (ValueError, OSError):

@@ -275,6 +275,17 @@ class DispatchOrderTests(IsolatedRunnerTestCase):
         self.assertEqual(after["resume_after"], 1500)
         self.assertIn(1500, after["context"]["quota_resets"])
 
+    def test_empty_recheck_ignores_unassigned_and_disabled_worker_timers(self):
+        workers = [_cand("busy", group="active"), _cand("disabled", group="disabled-group"),
+                   _cand("blocked", group="blocked-group")]
+        ctx = {
+            "task_snapshot": {"blocked_quota_groups": ["blocked-group"]},
+            "disabled_profiles": ["disabled"], "candidates": workers,
+            "runtime_cooldowns": {"other": 1050, "disabled-group": 1080, "blocked-group": 1090, "active": 1300},
+        }
+        self.assertEqual(state_machine._worker_resets(ctx, {"candidates": [], "cooldowns": []}, 1000), [1300])
+        self.assertEqual(state_machine._worker_resets(ctx, {"candidates": [], "cooldowns": []}, 1300), [])
+
     def test_exec_quota_429_records_runtime_group_cooldown(self):
         conn = store.connect(self.root / "runner.sqlite3")
         self.addCleanup(conn.close)
