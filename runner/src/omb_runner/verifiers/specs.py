@@ -3,26 +3,25 @@ import json
 from pathlib import Path, PurePosixPath
 import sys
 
-from .egm_docs import EGM_LENS_MAP, EGM_PRESETS
+from ..catalog_schema import VERIFIER_STRATEGIES as VALID_STRATEGIES, EGM_LENSES
+from .egm_docs import EGM_PRESETS
 
 def _pkg():
     return sys.modules[__package__]
-
-VALID_STRATEGIES = frozenset({
-    "standard",
-    "code-review-deep",
-    "code-test-isolated",
-    "egm-docs",
-    "gui-external",
-    "gui-background",
-    "gui-live",
-    "gui-design",
-})
 
 DEFAULT_TEST_PATHS = ["test/**", "tests/**"]
 
 class VerifierSpecError(ValueError):
     pass
+
+
+def valid_report_path(path):
+    """XML artifacts must also be representable as one Docker bind mount."""
+    if not isinstance(path, str) or not path.endswith(".xml") or any(c in path for c in '\0,\r\n"'):
+        return False
+    rel = PurePosixPath(path)
+    return not rel.is_absolute() and rel.as_posix() == path and not {"..", ".git"}.intersection(rel.parts)
+
 
 def normalize_verification_specs(
     verify_roles: list[str] | None = None,
@@ -149,6 +148,10 @@ def normalize_verification_specs(
         if not isinstance(role, str) or not role.strip():
             raise VerifierSpecError("verifier_role_must_be_nonempty_string")
         role = role.strip()
+        if role in (".", "..") or any(c in role for c in ("/", "\\", "\0")):
+            raise VerifierSpecError("invalid_verifier_role_path")
+        if ":" in role:
+            raise VerifierSpecError("verifier_role_contains_step_separator")
         if role in seen:
             raise VerifierSpecError(f"duplicate_verifier_role:{role}")
         seen.add(role)
@@ -201,7 +204,7 @@ def normalize_verification_specs(
                 raise VerifierSpecError("invalid_verifier_allowed_tiers")
             if not isinstance(tools, list) or any(not isinstance(t, str) or not t.strip() for t in tools):
                 raise VerifierSpecError("invalid_verifier_required_tools")
-            if profile or item.get("lens_profiles"):
+            if profile or (strategy != "egm-docs" and item.get("lens_profiles")):
                 raise VerifierSpecError("cannot_mix_verifier_selection_and_pins")
             normalized["selection"] = {"required_tools": list(tools), "allowed_tiers": list(tiers)}
 
@@ -224,6 +227,11 @@ def normalize_verification_specs(
             if tcmds is not None:
                 if not isinstance(tcmds, list) or any(not isinstance(c, str) or not c.strip() for c in tcmds):
                     raise VerifierSpecError("code_test_isolated_invalid_test_commands")
+            reports = item.get("report_paths", [])
+            if not isinstance(reports, list) or not all(map(valid_report_path, reports)):
+                raise VerifierSpecError("code_test_isolated_invalid_report_paths")
+            if reports:
+                normalized["report_paths"] = reports
             cignored = item.get("copy_ignored_paths", [])
             if not isinstance(cignored, list) or any(
                 not isinstance(p, str) or not p.strip() or PurePosixPath(p.strip()).is_absolute() or ".." in PurePosixPath(p.strip()).parts
@@ -251,7 +259,7 @@ def normalize_verification_specs(
                 raise VerifierSpecError(f"invalid_egm_preset:{preset}")
             lenses = item.get("lenses")
             if lenses is not None:
-                if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENS_MAP for lens in lenses):
+                if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENSES for lens in lenses):
                     raise VerifierSpecError("invalid_egm_lenses")
                 if len(set(lenses)) != len(lenses):
                     raise VerifierSpecError("duplicate_egm_lenses")
@@ -327,6 +335,12 @@ def normalize_verification_specs(
             normalized["launch_cmd"] = item["launch_cmd"].strip() if isinstance(item.get("launch_cmd"), str) else None
             normalized["only_unresolved"] = only_unresolved
         elif strategy == "gui-design":
+            if "acceptance_plan_path" in item:
+                plan = item["acceptance_plan_path"]
+                if (not isinstance(plan, str) or not plan.strip() or PurePosixPath(plan.strip()).is_absolute()
+                        or ".." in PurePosixPath(plan.strip()).parts):
+                    raise VerifierSpecError("gui_invalid_acceptance_plan_path")
+                normalized["acceptance_plan_path"] = plan.strip()
             backend_name = item.get("backend") or "auto"
             if not isinstance(backend_name, str) or backend_name not in _pkg().gui_backends.VALID_GUI_BACKENDS:
                 raise VerifierSpecError(f"invalid_gui_backend:{backend_name}")

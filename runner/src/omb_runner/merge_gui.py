@@ -1,13 +1,34 @@
 """Independent GUI acceptance for a trusted merge plan only."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 
 from . import gui_backends, integrations, repo_profile, store, verifiers
 from .verifiers.gui import DEFAULT_GUI_OWNER, capture_digest
+
+GUI_STRATEGIES = {"gui-external", "gui-background", "gui-live"}
+PUBLISHER_GUI_STRATEGIES = GUI_STRATEGIES | {"gui-design"}
+MAX_GUI_METADATA_BYTES = 1024
+MAX_GUI_RESULTS_BYTES = 2**21
+
+
+def _read_evidence(path, limit):
+    def open_regular(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, "rb", opener=open_regular) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("invalid GUI evidence file size or type")
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("GUI evidence exceeded size limit")
+        return data
 
 
 def policy_commit(config, repo, base):
@@ -31,9 +52,9 @@ def policy_commit(config, repo, base):
     return commit
 
 
-def _runner_report(conn, config, repo, identity, spec, folder, plan):
+def _runner_report(conn, config, canonical_root, identity, spec, folder, plan):
     """Read a separately executed background review selected by the trusted build operator."""
-    source = (folder / "source-run-id").read_text().strip()
+    source = _read_evidence(folder / "source-run-id", MAX_GUI_METADATA_BYTES).decode("utf-8").strip()
     if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", source):
         raise ValueError("invalid_gui_source")
     run = store.load_run(conn, source)
@@ -46,7 +67,7 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     receipt = vr.get("gui_receipt") or {}
     if (run["state"] != "DONE" or run["current_sha"] != sha or not ctx.get("review_only")
             or ctx.get("merge_candidate") or ctx.get("dry_run") or ctx.get("review_base_sha") != identity["base_sha"]
-            or ctx.get("canonical_repo_root") != str(repo_profile.resolve_canonical_repo_root(Path(repo)))
+            or ctx.get("canonical_repo_root") != canonical_root
             or gate.get("passed") is not True or status.get("dirty") is not False or status.get("head") != sha
             or vr.get("verdict") != "pass" or vr.get("checked_sha") != sha or vr.get("unverified_items")
             or receipt.get("target_surface") != plan["target_surface"] or receipt.get("artifact_id") != plan["artifact_id"]
@@ -63,9 +84,11 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     root = config.state_dir.resolve() / "runs" / source
     trace = root / "logs" / f"gui-{role}-attempt-{a['attempt']}.audit.jsonl"
     report = root / "reports" / f"gui-{role}-acceptance-results.json"
-    data = report.read_bytes()
-    trace_bytes = trace.read_bytes() if trace.resolve() == trace else b""
-    if (report.resolve() != report or trace.resolve() != trace or not trace_bytes
+    if report.resolve() != report or trace.resolve() != trace:
+        raise ValueError("gui_record_changed")
+    data = _read_evidence(report, MAX_GUI_RESULTS_BYTES)
+    trace_bytes = _read_evidence(trace, MAX_GUI_RESULTS_BYTES)
+    if (not trace_bytes
             or hashlib.sha256(trace_bytes).hexdigest() != receipt.get("trace_sha256")
             or not gui_backends.trace_supports_receipt(
                 (json.loads(line) for line in trace_bytes.splitlines() if line.strip()),
@@ -79,15 +102,18 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     return data, report
 
 
-def check(conn, config, repo, identity, profile, specs):
+def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=None, deliver_repo_root=None,
+          publisher=False):
     checks = {}
+    strategies = PUBLISHER_GUI_STRATEGIES
     for spec in specs:
-        if not spec.get("required", True) or spec.get("strategy") not in ("gui-external", "gui-background", "gui-live"):
+        if not spec.get("required", True) or spec.get("strategy") not in strategies:
             continue
         role = spec["role"]
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                checks[role] = _verify(conn, config, repo, identity, profile, spec, Path(tmp))
+                checks[role] = _verify(conn, config, repo, identity, profile, spec, Path(tmp),
+                                       trusted_state_dir=trusted_state_dir, deliver_repo_root=deliver_repo_root)
         except FileNotFoundError:
             checks[role] = {"reason": "missing_gui_evidence_or_verifier"}
         except (OSError, ValueError, store.RunNotFoundError, subprocess.SubprocessError):
@@ -95,11 +121,13 @@ def check(conn, config, repo, identity, profile, specs):
     return checks
 
 
-def _verify(conn, config, repo, identity, profile, spec, tmp):
+def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_dir=None, deliver_repo_root=None):
     role = spec["role"]
     sha = identity["candidate_sha"]
-    path = spec.get("acceptance_plan_path") or (profile.get("gui_test") or {}).get("acceptance_plan_path")
-    if (not path or Path(path).is_absolute() or ".." in Path(path).parts
+    gui = profile.get("gui_test") or {}
+    design = spec["strategy"] == "gui-design"
+    path = spec.get("acceptance_plan_path") or gui.get("acceptance_plan_path")
+    if ((design and spec.get("runner_gui_profile")) or not path or Path(path).is_absolute() or ".." in Path(path).parts
             or not re.fullmatch(r"[a-zA-Z0-9_-]+", role)):
         return {"reason": "missing_or_invalid_base_gui_contract"}
     source = tmp / "plan.json"
@@ -111,17 +139,21 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
     if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
         return {"reason": "invalid_base_gui_contract"}
     root = config.state_dir.resolve() / "merge-gui"
+    # A remote mirror can supply signed reports, never its own trust anchors.
+    trust = (trusted_state_dir or config.state_dir).resolve() / "merge-gui"
+    if trust.is_relative_to(repo) or (trusted_state_dir is not None and spec.get("runner_gui_profile")):
+        return {"reason": "untrusted_gui_mirror"}
     folder = root / sha / role
     inputs = [folder / "artifact-id"]
     if spec.get("runner_gui_profile"):
         inputs.append(folder / "source-run-id")
     else:
-        inputs.extend([root / "allowed_signers", folder / "results.json", folder / "results.json.sig"])
+        inputs.extend([trust / "allowed_signers", folder / "results.json", folder / "results.json.sig"])
     if root.is_relative_to(repo) or any(p.resolve() != p for p in inputs):
         return {"reason": "untrusted_gui_input_path"}
     if not all(p.is_file() for p in inputs):
         return {"reason": "missing_gui_evidence"}
-    artifact = (folder / "artifact-id").read_text().strip()
+    artifact = _read_evidence(folder / "artifact-id", MAX_GUI_METADATA_BYTES).decode("utf-8").strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact):
         return {"reason": "invalid_gui_build"}
     plan_file, plan, contracts, error = verifiers._prepare_bound_acceptance_plan(
@@ -129,22 +161,25 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
         default_owner=DEFAULT_GUI_OWNER if spec.get("runner_gui_profile") else role,
         artifact_id=artifact, reports_dir=tmp,
     )
+    modes = {"native_visual", "web_visual"}
+    if not design:
+        modes |= {"native_interaction", "browser_interaction", "headless_interaction"}
     if (error or not contracts or plan.get("target_surface") not in ("browser", "native", "mixed")
-            or not any(c.get("required", True) and c["mode"] in (
-                "native_interaction", "browser_interaction", "headless_interaction", "native_visual", "web_visual"
-            ) for c in plan["cases"])):
+            or not any(c.get("required", True) and c["mode"] in modes for c in plan["cases"])):
         return {"reason": "invalid_base_gui_contract"}
 
     if spec.get("runner_gui_profile"):
-        data, report_path = _runner_report(conn, config, repo, identity, spec, folder, plan)
+        canonical_root = deliver_repo_root or str(repo_profile.resolve_canonical_repo_root(Path(repo)))
+        data, report_path = _runner_report(conn, config, canonical_root, identity, spec, folder, plan)
     else:
         report_path = folder / "results.json"
         # Authenticate exactly the bytes passed to acceptance-check. Never consult a
         # plan, key or report from the candidate checkout or operator approval.
-        data = (folder / "results.json").read_bytes()
-        signature = folder / "results.json.sig"
+        data = _read_evidence(report_path, MAX_GUI_RESULTS_BYTES)
+        signature = tmp / "results.json.sig"
+        signature.write_bytes(_read_evidence(folder / signature.name, 64 * 1024))
         verified = subprocess.run(
-            ["ssh-keygen", "-Y", "verify", "-f", str(root / "allowed_signers"),
+            ["ssh-keygen", "-Y", "verify", "-f", str(trust / "allowed_signers"),
              "-I", role, "-n", "omb-merge-gui", "-s", str(signature)],
             input=data, capture_output=True, timeout=15, cwd=tmp,
         )
@@ -154,6 +189,14 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
         if (not isinstance(report, dict) or report.get("verdict") != "pass"
                 or report.get("evidence_verified") is not True or report.get("unverified_items", []) != []):
             return {"reason": "gui_not_verified"}
+        if design:
+            skills = report.get("design_skill_sha256")
+            required = set(spec.get("design_skills") or gui.get("design_skills") or ())
+            if (report.get("strategy") != "gui-design" or not isinstance(skills, dict)
+                    or not required.issubset(skills)
+                    or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
+                           for v in skills.values())):
+                return {"reason": "missing_gui_design_review"}
         for key, expected in (("base_sha", identity["base_sha"]), ("revision", sha),
                               ("target_surface", plan["target_surface"]), ("artifact_id", artifact)):
             if report.get(key) != expected:
