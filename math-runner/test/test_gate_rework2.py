@@ -38,6 +38,17 @@ def _cand(pid, model, group):
             "environment": "local", "quota_group": group}
 
 
+def _recommendation(fake, rc=0):
+    def recommend(config, **kwargs):
+        # Match the real --resolved-output protocol, including on cooldown.
+        directory = Path(kwargs["task_path"]).parent
+        effective = directory / "resolved-catalog.json"
+        snapshot = effective if effective.is_file() else Path(kwargs["catalog_path"])
+        (directory / "selector-resolved-catalog.json").write_bytes(snapshot.read_bytes())
+        return rc, fake, ""
+    return recommend
+
+
 class MathGateReworkTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -57,7 +68,7 @@ class MathGateReworkTests(unittest.TestCase):
                   live_selector=True, now=1000)
         kw.update(over)
         rc = 0 if fake.get("status") == "assigned" else 2
-        with mock.patch("math_runner.selector.recommend_model", return_value=(rc, fake, "")):
+        with mock.patch("math_runner.selector.recommend_model", side_effect=_recommendation(fake, rc)):
             return resolve_routing_candidates(self.cfg, **kw)
 
     def test_stored_assignment_hold_does_not_auto_promote_paid(self):
@@ -148,7 +159,7 @@ class MathGateRework2Tests(unittest.TestCase):
 
         def fake_recommend(config, **kwargs):
             captured.append(json.loads(Path(kwargs["task_path"]).read_text()))
-            return 0, fake, ""
+            return _recommendation(fake)(config, **kwargs)
 
         kwargs = dict(run_dir=self.run_dir, target_file="1.typ",
                       scope={"mode": "subsection", "subsection_ids": ["S01"]},
@@ -190,7 +201,7 @@ class MathGateRework2Tests(unittest.TestCase):
             "candidate_order": ["reg-one", "reg-two", "free-one", "paid-one"],
             "quota_resets": [1200, 1500],
         }
-        with mock.patch("math_runner.selector.recommend_model", return_value=(0, fake, "")):
+        with mock.patch("math_runner.selector.recommend_model", side_effect=_recommendation(fake)):
             routing = resolve_routing_candidates(
                 self.cfg, run_dir=self.run_dir, target_file="1.typ",
                 scope={"mode": "subsection", "subsection_ids": ["S01"]},
