@@ -722,6 +722,7 @@ def commit_step(
     raise_on_mismatch: bool = False,
     lease_keys: list[str] | None = None,
     lease_ttl_sec: int = 1800,
+    lease_conflict: tuple[str, str, str, str | None] | None = None,
     resolved_catalog_sha=_UNSET,
     retry_count=_UNSET,
     pause_reason=_UNSET,
@@ -768,7 +769,16 @@ def commit_step(
                 ttl_sec=lease_ttl_sec,
             )
             if not ok:
-                raise LeaseConflictError(conflicts)
+                if lease_conflict is None:
+                    raise LeaseConflictError(conflicts)
+                # Leave the same transaction owning the paused snapshot. No
+                # window between a failed reservation and the approval pause.
+                state, reason, pause_reason, pending = lease_conflict
+                if state not in allowed or state not in TERMINAL_OR_PAUSED:
+                    raise InvalidTransitionError(f"invalid conflict transition {from_state} -> {state}")
+                safe_next_state, safe_reason = state, sanitize_utf8_text(reason)
+                safe_context = _safe_context(dict(context, pending_approval_step=pending, lease_conflicts=conflicts))
+                encoded_ctx = json_text(safe_context)
 
         records: list[AttemptRecord] = []
         if attempt_record is not None:
@@ -1071,6 +1081,42 @@ def acquire_leases(
             now=ts,
             ttl_sec=ttl_sec,
         )
+
+
+def resume_with_leases(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    expected_run: dict,
+    next_state: str,
+    reason: str,
+    context: dict,
+    resource_keys: list[str],
+    ttl_sec: int,
+    conflict_state: str = "PAUSED_APPROVAL",
+    conflict_reason: str = "resource_lease_conflict_on_quota_resume",
+    conflict_pause_reason: str = "resource_conflict",
+    conflict_pending_step: str | None = None,
+    now: int | None = None,
+) -> tuple[dict, bool, list[dict]]:
+    """Atomically check expected_run, acquire all leases, and transition.
+
+    Returns (run_after, resumed_by_caller, conflicts). Any exception rolls back
+    both lease writes and the state transition.
+    """
+    try:
+        row = commit_step(
+            conn, run_id, expected_run=expected_run, raise_on_mismatch=True,
+            next_state=next_state, reason=reason, context=context,
+            lease_keys=resource_keys, lease_ttl_sec=ttl_sec,
+            lease_conflict=(conflict_state, conflict_reason, conflict_pause_reason, conflict_pending_step),
+            pause_reason=None, resume_after=None, now=now,
+        )
+    except StateConflictError:
+        return load_run(conn, run_id), False, []
+    if row["state"] == conflict_state:
+        return row, False, row["context"].get("lease_conflicts", [])
+    return row, row["state"] == next_state, []
 
 
 def renew_run_leases(conn, run_id, keys, *, now, ttl_sec, pid: int, state="EXECUTING"):
