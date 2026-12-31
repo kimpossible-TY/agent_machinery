@@ -1,8 +1,6 @@
 """Command-line interface for omb-runner."""
 import argparse
-from contextlib import closing, contextmanager, nullcontext
-import fcntl
-import os
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 import sqlite3
 import sys
@@ -19,6 +17,8 @@ from .catalog_schema import json_text
 from . import acceptance_coverage, semantic
 from . import evolution
 from . import lifecycle
+from .spot import pool as spot_pool
+from .private_lock import file_lock
 from . import state_machine as sm
 from . import store, work_items
 
@@ -54,7 +54,8 @@ def _admitted_db_connection(config: RunnerConfig):
             yield conn
 
 
-def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snapshot=None) -> int:
+def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=None) -> int:
+    now_fn = time.time if now_fn is None else now_fn
     parser = argparse.ArgumentParser(description="Deterministic Python + SQLite state machine runner")
     parser.add_argument("--db", help="Override SQLite DB path")
     parser.add_argument("--state-dir", help="Override state directory")
@@ -139,6 +140,8 @@ def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snaps
     p_review.add_argument("--strict-unittest-log", action="store_true")
 
     for command in (p_start, p_review):
+        command.add_argument("--spot-checks", choices=("normal", "urgent"),
+                             help="Run operator-allowlisted Linux plan checks on Seoul workers")
         command.add_argument("--live-egm", action="store_true",
                              help="Send pinned document, code and test snippets to Gemini for codebase-details ordering")
         command.add_argument("--stage", choices=sm.verification_policy.STAGES)
@@ -397,29 +400,42 @@ def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snaps
             if not config.db_path.exists():
                 _emit({"schema_version": 1, "tool_version": __version__, "status": "no_db", "resumed_count": 0, "runs": []})
                 return 0
-            with sm._run_admission(config):
-                config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                lock_path = config.state_dir / "resume-due.lock"
-                if lock_path.is_symlink():
-                    raise store.StoreError("refusing symlink resume-due lock")
-                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-                try:
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
-                        return 0
-                    with closing(store.connect(config.db_path)) as conn:
-                        due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                        results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
-                        _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results})
-                        return 0
-                finally:
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                    os.close(lock_fd)
+            config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_path = config.state_dir / "resume-due.lock"
+            skipped_locked = False
+            should_sweep_spot = False
+            results = []
+            try:
+                with sm._run_admission(config), file_lock(lock_path) as acquired:
+                    if not acquired:
+                        skipped_locked = True
+                    else:
+                        with closing(store.connect(config.db_path)) as conn:
+                            has_spot_runs = conn.execute(
+                                "SELECT 1 FROM runs WHERE CASE WHEN json_valid(context_json) "
+                                "THEN json_extract(context_json, '$.spot_checks') IS NOT NULL ELSE 0 END LIMIT 1"
+                            ).fetchone() is not None
+                            is_default_db = (
+                                not args.db
+                                and not args.state_dir
+                                and config.db_path.resolve() == RunnerConfig().db_path.resolve()
+                            )
+                            should_sweep_spot = is_default_db or has_spot_runs
+                            due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
+                            results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
+            except BaseException as exc:
+                if should_sweep_spot:
+                    with suppress(Exception):
+                        spot_pool.release_due(now_fn=now_fn)
+                if isinstance(exc, OSError):
+                    raise store.StoreError(str(exc)) from exc
+                raise
+            if skipped_locked:
+                _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
+                return 0
+            cleanup = spot_pool.release_due(now_fn=now_fn) if should_sweep_spot else {}
+            _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results, **cleanup})
+            return 0
 
         preview = getattr(args, "preview_policy", False)
         if args.command == "status" and status_snapshot is not None:
@@ -436,6 +452,7 @@ def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snaps
                     work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
+                    spot_checks=args.spot_checks,
                     plan_path=args.plan,
                     task_id=args.task_id,
                     repo_root=args.repo,
@@ -488,6 +505,7 @@ def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snaps
                     work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
+                    spot_checks=args.spot_checks,
                     repo_root=args.repo,
                     plan_path=args.plan,
                     task_id=args.task_id,

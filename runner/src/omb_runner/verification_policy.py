@@ -114,23 +114,51 @@ def _sorted_paths(changed_paths: list[str]) -> list[str]:
     return sorted(set(changed_paths))
 
 
+def matching_rules(actions, paths, write_dirs=()):
+    from .repo_profile import match_posix_glob, may_match_posix_glob_under
+
+    if not isinstance(write_dirs, (list, tuple)):
+        raise ValueError("write_dirs must be a list or tuple")
+    directories = set()
+    for raw in write_dirs:
+        if not _is_nonempty_text(raw):
+            raise ValueError("write_dirs must contain repository-relative directories")
+        directory = PurePosixPath(raw)
+        if directory.is_absolute() or ".." in directory.parts:
+            raise ValueError("write_dirs must contain repository-relative directories")
+        directories.add(directory.as_posix())
+
+    return [
+        rule for rule in actions.get("rules", [])
+        if paths is None or any(match_posix_glob(path, rule["when_paths"]) for path in paths)
+        or any(may_match_posix_glob_under(directory, rule["when_paths"]) for directory in directories)
+    ]
+
+
 def build_plan(
     policy: dict,
     *,
     stage: str,
     changed_paths: list[str] | None,
     review_base: str | None = None,
+    write_dirs: tuple[str, ...] | list[str] = (),
+    provisional: bool = False,
 ) -> dict:
     """Resolve tests and verifier specs without executing any of them.
 
     None indicates that the caller could not determine scope. Include all path
     rules in that case. An empty list represents a verified empty diff.
+    Before coding, write_dirs also includes scopes where new files may appear.
+    A provisional start plan keeps possible test commands and defers selecting
+    conflicting verifier specs until the runner has an actual candidate diff.
     """
     from .repo_profile import match_posix_glob
 
     validate_policy(policy)
     if stage not in STAGES:
         raise ValueError(f"invalid verification stage: {stage}")
+    if provisional and stage == "merge":
+        raise ValueError("merge verification requires a candidate plan")
     paths = None if changed_paths is None else _sorted_paths(changed_paths)
     actions = policy["stages"][stage]
     documentation_only = stage == "merge" and bool(paths) and all(
@@ -138,23 +166,27 @@ def build_plan(
     )
     if documentation_only and "documentation_test_commands" in actions:
         actions = {**actions, "test_commands": actions["documentation_test_commands"]}
-    matches = [
-        rule for rule in actions.get("rules", [])
-        if paths is None or any(match_posix_glob(path, rule["when_paths"]) for path in paths)
-    ]
+    matches = matching_rules(actions, paths, write_dirs)
     reasons = [f"stage:{stage}"]
     if paths is None:
         reasons.append("unknown_change_scope")
     reasons.extend(f"rule:{rule['name']}" for rule in matches)
     commands: dict[str, None] = {}
     specs: dict[str, dict] = {}
+    deferred_roles: set[str] = set()
     for selected in [actions, *matches]:
         commands.update(dict.fromkeys(cmd.strip() for cmd in selected.get("test_commands", [])))
         for spec in normalize_verification_specs(raw_specs=selected.get("verifiers", []), review_base=review_base):
             role = spec["role"]
+            if role in deferred_roles:
+                continue
             if role in specs and specs[role] != spec:
-                raise ValueError(f"conflicting verification policy specs for role: {role}")
-            specs[role] = spec
+                if not provisional:
+                    raise ValueError(f"conflicting verification policy specs for role: {role}")
+                deferred_roles.add(role)
+                del specs[role]
+            else:
+                specs[role] = spec
     if stage == "merge":
         if paths is None or (paths and not documentation_only):
             deep_review, = normalize_verification_specs(
@@ -183,4 +215,5 @@ def build_plan(
         "reasons": reasons,
         "test_commands": list(commands),
         "verification_specs": list(specs.values()),
+        **({"deferred_verifier_roles": sorted(deferred_roles)} if deferred_roles else {}),
     }

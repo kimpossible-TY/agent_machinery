@@ -402,15 +402,17 @@ def canonical_digest(value) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+def sha256_file(path: Path, *, no_follow: bool = False) -> str:
+    if no_follow:
+        stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    else:
+        stream = path.open("rb")
+    with stream:
+        if no_follow:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular file")
+            os.set_blocking(stream.fileno(), True)
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def build_selector_input(plan: dict, task: dict) -> dict:
@@ -439,14 +441,14 @@ def repo_status(config: RunnerConfig, repo_root: str, *, revision: str | None = 
     argv = [config.omb_common_bin, "repo-status", "--repo", repo_root]
     if revision:
         argv.extend(["--revision", revision])
-    return _run_json_tool(argv)
+    return _run_json_tool(argv, env={"GIT_NO_REPLACE_OBJECTS": "1"})
 
 
 def verify_files(config: RunnerConfig, repo_root: str, revision: str, paths: list[str]) -> tuple[int, dict | None, str]:
     argv = [config.omb_common_bin, "verify-files", "--repo", repo_root, "--revision", revision]
     for rel in paths:
         argv.append(f"--path={rel}")
-    return _run_json_tool(argv, env={"GIT_LITERAL_PATHSPECS": "1"})
+    return _run_json_tool(argv, env={"GIT_LITERAL_PATHSPECS": "1", "GIT_NO_REPLACE_OBJECTS": "1"})
 
 
 def committed_changes(repo: str, base: str, head: str) -> dict[str, str]:
@@ -463,7 +465,7 @@ def committed_changes(repo: str, base: str, head: str) -> dict[str, str]:
     return {os.fsdecode(name): status.decode("ascii") for status, name in zip(parts[::2], parts[1::2], strict=True)}
 
 
-def verify_committed_scope(config, repo, revision, head, scopes, changes, dirty_paths):
+def verify_committed_scope(config, repo, revision, head, scopes, changes, dirty_paths, *, verify_paths=()):
     """Expand directory permissions to actual committed files. Verify removals separately."""
     root = Path(repo)
     try:
@@ -474,11 +476,16 @@ def verify_committed_scope(config, repo, revision, head, scopes, changes, dirty_
         if resolved != head:
             return 1, {"status": "error", "error": "commit_sha_mismatch_head"}, ""
         deleted = {path for path, code in changes.items() if code == "D"}
+        files = set(changes) - deleted
+        # A committed file-to-directory replacement has a deletion and new children.
+        # An ignored directory left behind without a committed child is still an error.
+        new_dirs = {parent.as_posix() for path in files for parent in Path(path).parents} if deleted else set()
         for path in deleted:
             local = root / path
-            if local.parent.resolve() != local.parent or os.path.lexists(local):
+            replaced = path in new_dirs and not local.is_symlink() and local.is_dir()
+            if local.parent.resolve() != local.parent or (os.path.lexists(local) and not replaced):
                 return 1, {"status": "error", "error": "deleted_path_still_present"}, ""
-        files = set(changes) - deleted
+        files.update(verify_paths)
         for scope in scopes:
             local = root / scope
             if local.is_symlink():
@@ -493,7 +500,7 @@ def verify_committed_scope(config, repo, revision, head, scopes, changes, dirty_
             if code or not out or out.get("status") != "ok" or out.get("result", {}).get("revision") != head:
                 return code or 1, out, err
         else:
-            out = {"status": "ok", "result": {"revision": head, "files": []}}
+            out = {"status": "ok", "skipped": "no_modified_regular_files", "result": {"revision": head, "files": []}}
         out["result"]["deleted_paths"] = sorted(deleted)
         return 0, out, ""
     except (OSError, ValueError, subprocess.SubprocessError):

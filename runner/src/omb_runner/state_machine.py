@@ -25,7 +25,8 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
 from .config import RunnerConfig
-from . import capacity, integrations
+from . import capacity, integrations, spot
+from .private_lock import idle_shutdown_admission, open_lock_file
 from .machinery_root import (
     InvalidMachineryRootError,
     VM_MACHINERY_ROOT_FILE,
@@ -482,6 +483,218 @@ def _path_in_allowed_writes(rel_path: str, write_paths: list[str]) -> bool:
     return False
 
 
+def _needs_lease_renewal(ctx: dict) -> bool:
+    return os.environ.get("OMB_VM_CAPACITY") == "1" or (
+        bool(ctx.get("spot_checks")) and not ctx.get("dry_run")
+    )
+
+
+def _candidate_git(repo: str, *args: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "-C", repo, *args],
+        env=repo_profile.clean_git_env(), timeout=30,
+    )
+
+
+def _git_ls_tree_entry(repo: str, revision: str, rel_path: str) -> bytes:
+    return _candidate_git(repo, "ls-tree", "-z", revision, "--", rel_path).split(b"\0", 1)[0]
+
+
+def _expand_write_scope_paths(
+    repo: str, base_sha: str, write_paths: list[str],
+) -> tuple[list[str] | None, list[str]]:
+    """Use the base tree for tracked paths and keep every scope where descendants can appear."""
+    normalized: list[str] = []
+    for raw in write_paths:
+        if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+            raise ValueError("write_paths must contain repository-relative paths")
+        path = PurePosixPath(raw)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("write_paths must contain repository-relative paths")
+        normalized.append(path.as_posix())
+    expanded: dict[str, None] = {}
+    directories: dict[str, None] = {}
+    for wp in normalized:
+        try:
+            info = b"" if wp == "." else _git_ls_tree_entry(repo, base_sha, wp)
+            is_tree = wp == "." or info.startswith(b"040000 tree ")
+            directories[wp] = None
+            if not is_tree:
+                path = Path(repo) / wp
+                if not info and not path.is_symlink() and path.is_dir():
+                    continue
+                expanded[wp] = None
+                continue
+            args = ["ls-tree", "-r", "--name-only", "-z", base_sha]
+            if wp != ".":
+                args.extend(["--", wp])
+            out = _candidate_git(repo, *args)
+        except (OSError, subprocess.SubprocessError):
+            return None, []
+        expanded.update(dict.fromkeys(os.fsdecode(entry) for entry in out.split(b"\0") if entry))
+    return list(expanded), list(directories)
+
+
+def _potential_policy_commands(run: dict, ctx: dict, task: dict) -> list[str]:
+    """Commands from rules that could match new files inside write_paths before a worker runs."""
+    policy = ctx.get("verification_policy")
+    plan = ctx.get("verification_plan") or {}
+    stage = plan.get("stage")
+    if not isinstance(policy, dict) or stage not in ("slice", "pr"):
+        return []
+    actions = (policy.get("stages") or {}).get(stage)
+    if not isinstance(actions, dict):
+        return []
+    write_paths, _ = lease_lists(task)
+    if not write_paths:
+        return []
+    base_sha = _policy_base_sha(run, ctx)
+    paths, directories = _expand_write_scope_paths(run["repo_root"], base_sha, write_paths)
+    return list(dict.fromkeys(
+        cmd.strip() for rule in verification_policy.matching_rules(actions, paths, directories)
+        for cmd in rule.get("test_commands", [])
+    ))
+
+
+def _check_write_scope(
+    repo_root: str,
+    base_sha: str,
+    head_sha: str | None,
+    write_paths: list[str],
+    status_changes: list[dict],
+) -> tuple[list[str], dict | None]:
+    """Check uncommitted status changes and committed base..head changes against write_paths."""
+    unexpected: list[str] = []
+    for entry in status_changes:
+        p = entry.get("path")
+        if p and not _path_in_allowed_writes(p, write_paths):
+            unexpected.append(p)
+        orig = entry.get("original_path")
+        if orig and not _path_in_allowed_writes(orig, write_paths):
+            unexpected.append(orig)
+    if head_sha and base_sha and head_sha != base_sha:
+        try:
+            committed = integrations.committed_changes(repo_root, base_sha, head_sha)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return sorted(set(unexpected)), {
+                "gate": "write_scope",
+                "reason": "committed_scope_unverified",
+                "base_sha": base_sha,
+                "head": head_sha,
+                "error": str(exc)[:300],
+            }
+        for p in committed:
+            if p and not _path_in_allowed_writes(p, write_paths):
+                unexpected.append(p)
+    unexpected_sorted = sorted(set(unexpected))
+    if unexpected_sorted:
+        return unexpected_sorted, {
+            "gate": "write_scope",
+            "reason": "unexpected_modified_paths",
+            "paths": unexpected_sorted,
+        }
+    return [], None
+
+
+def _verify_files_path_kind(
+    repo_root: str, base_sha: str, verify_rev: str, rel_path: str, *, direct: bool,
+) -> str:
+    """Classify one path as a directory scope, a verify-files target, or an ignored deletion."""
+    root = Path(repo_root)
+    path = root / rel_path
+    info = _git_ls_tree_entry(repo_root, verify_rev, rel_path)
+    base_info = _git_ls_tree_entry(repo_root, base_sha, rel_path) if base_sha and base_sha != verify_rev else b""
+    if direct and (
+        info.startswith(b"040000 tree ") or base_info.startswith(b"040000 tree ")
+        or (not (info or base_info) and path.is_dir() and not path.is_symlink())
+    ):
+        return "directory"
+    if not direct and info.startswith(b"040000 tree "):
+        # A file replaced by a directory appears in the diff alongside its new files.
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            return "include"
+        return "skip"
+    if not info and base_info:
+        # A committed deletion has no file bytes to verify. Keep paths that
+        # still exist, are present as links, or traverse a symlink parent.
+        try:
+            path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if not any(parent.is_symlink() for parent in path.parents if root in parent.parents):
+                return "skip"
+    if info or base_info or path.exists() or path.is_symlink() or any(
+        parent.is_symlink() for parent in path.parents if root in parent.parents
+    ):
+        return "include"
+    return "include" if direct else "skip"
+
+
+def _resolve_verify_files_paths(
+    repo_root: str,
+    base_sha: str,
+    verify_rev: str,
+    write_paths: list[str],
+    status_changes: list[dict],
+    *,
+    committed: dict[str, str] | None = None,
+) -> tuple[list[str], str | None]:
+    """Resolve file-only paths for verify-files, expanding directory write_paths to changed files."""
+    dir_scopes: list[str] = []
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in write_paths:
+        wp = PurePosixPath(raw).as_posix()
+        if wp == ".":
+            dir_scopes.append(wp)
+            continue
+        try:
+            kind = _verify_files_path_kind(
+                repo_root, base_sha, verify_rev, wp, direct=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], str(exc)[:300]
+        if kind == "directory":
+            dir_scopes.append(wp)
+            continue
+        if kind == "skip":
+            continue
+        if wp not in seen:
+            seen.add(wp)
+            resolved.append(wp)
+    if not dir_scopes:
+        return resolved, None
+    candidates: set[str] = set()
+    if committed is not None:
+        candidates.update(committed)
+    elif base_sha and verify_rev != base_sha:
+        try:
+            candidates.update(collect_changed_paths(repo_root, base_sha, verify_rev))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return [], str(exc)[:300]
+    for entry in status_changes:
+        for key in ("path", "original_path"):
+            val = entry.get(key)
+            if val:
+                candidates.add(PurePosixPath(val).as_posix())
+    for p in sorted(candidates):
+        if p in seen or not _path_in_allowed_writes(p, dir_scopes):
+            continue
+        if committed and p in committed and committed[p] != "D":
+            resolved.append(p)
+            continue
+        try:
+            kind = _verify_files_path_kind(
+                repo_root, base_sha, verify_rev, p, direct=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], str(exc)[:300]
+        if kind == "include":
+            # Keep unexpected entries so verify-files rejects them.
+            seen.add(p)
+            resolved.append(p)
+    return resolved, None
+
+
 ESCALATE_FROM_RETRY = 2  # from the 2nd gate-failure retry, prefer a stronger exec profile
 LIGHT_FIX_MAX_SHOULD_FIX = 2  # <= 2 SHOULD_FIX (with 0 BLOCKER) qualifies for lightweight fix routing
 LIGHT_FIX_TARGET_TIER = 2  # Tier-2 coding worker target when downgrading mechanical/light Tier-3 fixes
@@ -652,19 +865,29 @@ def _with_verifier_defaults(specs, catalog_path):
     return result
 
 
-def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
+def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha, *, write_dirs=(), provisional=False):
     plan = verification_policy.build_plan(
-        policy, stage=stage, changed_paths=changed_paths, review_base=base_sha,
+        policy, stage=stage, changed_paths=changed_paths, review_base=base_sha, write_dirs=write_dirs,
+        provisional=provisional,
     )
     by_role = {spec["role"]: spec for spec in plan["verification_specs"]}
+    deferred_roles = set(plan.get("deferred_verifier_roles", ()))
     for spec in explicit_specs:
         role = spec["role"]
         if stage != "merge" and spec["strategy"] != "gui-external" and not (spec.get("profile") or spec.get("selection")):
             raise RunnerError(f"policy_explicit_verifier_requires_profile:{role}")
+        if role in deferred_roles:
+            continue
         if role in by_role and by_role[role] != spec:
-            raise RunnerError(f"explicit_verifier_conflicts_with_policy:{role}")
-        by_role[role] = spec
+            if not provisional:
+                raise RunnerError(f"explicit_verifier_conflicts_with_policy:{role}")
+            deferred_roles.add(role)
+            del by_role[role]
+        else:
+            by_role[role] = spec
     plan["verification_specs"] = list(by_role.values())
+    if deferred_roles:
+        plan["deferred_verifier_roles"] = sorted(deferred_roles)
     return plan
 
 
@@ -793,6 +1016,7 @@ def _start_run_impl(
     review_base: str | None = None,
     stage: str | None = None,
     preview_policy: bool = False,
+    spot_checks: str | None = None,
     now_fn=time.time,
 ) -> dict:
     plan_file, plan, task = _read_plan_task(plan_path, task_id)
@@ -861,16 +1085,22 @@ def _start_run_impl(
             if not resolved_review_base_sha:
                 raise RunnerError(f"invalid_review_base:{clean_review_base}")
         policy_base_sha = resolved_review_base_sha or base_sha
-        paths = [PurePosixPath(path).as_posix() for path in task.get("write_paths", [])]
-        if stage == "pr":
+        write_paths, _ = lease_lists(task)
+        paths, directories = _expand_write_scope_paths(target_repo, policy_base_sha, write_paths)
+        if stage == "pr" and paths is not None:
             branch_paths = _policy_paths(target_repo, policy_base_sha)
             paths = [*paths, *branch_paths] if branch_paths is not None else None
         verification_plan = _verification_plan(
             policy, stage, paths, verification_specs, policy_base_sha,
+            write_dirs=directories if preview_policy else (), provisional=True,
         )
         if preview_policy:
             _check_vm_protected_base(vm_handoff, policy_base_sha)
-            return {"status": "preview", "verification_plan": verification_plan}
+            commands = list(dict.fromkeys([*verification_commands(task), *verification_plan["test_commands"]]))
+            return {
+                "status": "preview", "verification_plan": verification_plan,
+                **spot.preview(target_repo, spot_checks, stage, commands, config.default_gate_timeout_sec),
+            }
 
     context = _build_initial_context(
         target_repo=target_repo,
@@ -904,6 +1134,7 @@ def _start_run_impl(
     context["live_egm"] = live_egm
     if evolution_proposal_id:
         context["evolution_proposal_id"] = evolution_proposal_id
+    spot.bind(context, target_repo, spot_checks, stage)
     if verification_plan is not None:
         context["verification_policy"] = policy
         context["verification_repo_profile"] = profile
@@ -1066,6 +1297,7 @@ def _start_review_run_impl(
     strict_unittest_log: bool = False,
     stage: str | None = None,
     preview_policy: bool = False,
+    spot_checks: str | None = None,
     now_fn=time.time,
 ) -> dict:
     """Start a read-only branch-wide verification run (no worker execution or repo mutations)."""
@@ -1187,8 +1419,10 @@ def _start_review_run_impl(
         if requested_profile and any(spec.get("selection") for spec in verification_plan["verification_specs"]):
             raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
         if preview_policy:
+            commands = list(dict.fromkeys([*(test_commands or []), *verification_plan["test_commands"]]))
             return {
                 "status": "preview", "verification_plan": verification_plan,
+                **spot.preview(target_repo, spot_checks, stage, commands, config.default_gate_timeout_sec),
                 **({"merge_candidate": merge_candidate} if merge_candidate else {}),
             }
 
@@ -1277,6 +1511,7 @@ def _start_review_run_impl(
             context["review_routing_goal"] = routing_goal
     context.update(work_items.planner_display(task))
     context["live_egm"] = live_egm
+    spot.bind(context, target_repo, spot_checks, stage)
     if verification_plan is not None:
         context["verification_policy"] = policy
         context["verification_repo_profile"] = profile
@@ -2229,7 +2464,7 @@ def _task_lease_keys(run: dict, task: dict) -> list[str]:
     return store.build_resource_keys(run["repo_root"], write_paths, resources)
 
 
-def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
+def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int, *, expected_run=None):
     """Structured BLOCKED rejection for a malformed checkpoint, or None.
 
     Every active/paused state may transition directly to ``BLOCKED`` (see
@@ -2255,6 +2490,7 @@ def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict
     ctx["paused_from_state"] = None
     return store.commit_step(
         conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
+        expected_run=expected_run, raise_on_mismatch=expected_run is not None,
         pause_reason=None, resume_after=None, now=now,
     )
 
@@ -2789,9 +3025,18 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         exec_profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError):
         exec_profile = None
+    spot_requires_commit = False
+    if ctx.get("spot_checks"):
+        try:
+            spot_requires_commit = spot.requires_clean_candidate(run["repo_root"], ctx, [
+                *verification_commands(task), *(ctx.get("verification_plan") or {}).get("test_commands", []),
+                *_potential_policy_commands(run, ctx, task),
+            ])
+        except spot.Unavailable as exc:
+            return _spot_interrupted(conn, run, ctx, exc, now_fn)
     effective_require_clean_commit = bool(ctx.get("require_clean_commit")) or bool(
         (exec_profile or {}).get("require_clean_commit")
-    )
+    ) or spot_requires_commit
     resume_sid = _reusable_resume_session(ctx, cand)
     contract_paths = list(task.get("write_paths") or [])
     contract_base = None
@@ -2821,7 +3066,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return False
         keys = _task_lease_keys(run, task)
         return store.renew_run_leases(
-            conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
+            conn, run_id, keys, now=int(now_fn()), pid=os.getpid(),
+            ttl_sec=max(config.default_lease_ttl_sec, duration),
         )
 
     def worker_started():
@@ -2840,7 +3086,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             workload=capacity.workload(run, coding=True),
             on_spawn=worker_started if saved else None,
             step_name="exec",
-            renew_leases=renew_leases if os.environ.get("OMB_VM_CAPACITY") == "1" else None,
+            renew_leases=renew_leases if _needs_lease_renewal(ctx) else None,
             repo_root=run["repo_root"],
             executor=cand["executor"],
             model=cand["model"],
@@ -2886,6 +3132,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
     if res.status == "ok":
+        if ctx.get("spot_checks"):
+            ctx["spot_requires_clean_commit"] = spot_requires_commit
         ctx["last_worker_result"] = res.structured_output
         ctx["last_exec_profile_id"] = cand["id"]
         ctx["last_exec_model"] = cand["model"]
@@ -2899,6 +3147,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         cur_sha = st_out["result"]["head"] if (rc_st == 0 and st_out and st_out.get("status") == "ok") else run["current_sha"]
         ctx.pop("verification_preflight", None)
         ctx.pop("verification_preflight_invalidated", None)
+        ctx.pop("spot_gate_checks", None)
         next_state = "VERIFYING" if (
             "verification_policy" in ctx or ctx.get("verification_specs") or ctx.get("verification_roles")
         ) else "GATING"
@@ -3311,7 +3560,8 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
     return attempt_records, needs_retry
 
 
-def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None, env_overrides=None):
+def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, base_sha=None, env_overrides=None,
+                       reuse_spot_results=False):
     records = []
     failures = []
     rdir = _run_dir(config, run["run_id"])
@@ -3322,13 +3572,23 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
     run_test = integrations.run_verification_command
     if ctx.get("deliver_mode"):
         run_test = partial(deliver.run_candidate_revision_test, run["current_sha"])
-    for index, command in enumerate(commands):
-        log_path = rdir / "logs" / f"{log_prefix}-{index}.log"
-        code, timed_out = run_test(
-            command, repo_root=run["repo_root"], log_path=log_path,
+    paths = [rdir / "logs" / f"{log_prefix}-{index}.log" for index in range(len(commands))]
+
+    def local(index):
+        return run_test(
+            commands[index], repo_root=run["repo_root"], log_path=paths[index],
             timeout_sec=config.default_gate_timeout_sec, **command_options,
         )
+
+    def record_result(index, code, timed_out, evidence=None):
+        command = commands[index]
+        log_path = paths[index]
         record = {"command": command, "exit_code": code, "timed_out": timed_out, "log_path": str(log_path)}
+        if evidence is not None:
+            if evidence["zone"] == "local":
+                record["log_sha256"] = evidence["log_sha256"]
+            else:
+                record["spot"] = {k: evidence[k] for k in ("zone", "attempt_id", "log_sha256")}
         if timed_out or code != 0:
             failures.append({"gate": "verification", "reason": "verification_command_failed", **record})
         else:
@@ -3341,7 +3601,82 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
                 if log_rc:
                     failures.append({"gate": "test_log", "reason": f"{log_format}_log_unverified", **record})
         records.append(record)
+
+    if commands and ctx.get("spot_checks"):
+        keys = _task_lease_keys(run, ctx["task_snapshot"])
+
+        def guard(duration):
+            return store.renew_run_leases(
+                conn, run["run_id"], keys, now=int(now_fn()), state=run["state"], pid=os.getpid(),
+                ttl_sec=max(config.default_lease_ttl_sec, duration),
+            )
+
+        evidence_key = None
+        if reuse_spot_results:
+            candidate = run["current_sha"]
+            fingerprint = _policy_snapshot(run["repo_root"], candidate)
+            if fingerprint is not None:
+                evidence_key = integrations.canonical_digest([
+                    candidate, fingerprint, commands, command_env, config.default_gate_timeout_sec,
+                    ctx["spot_checks"], bool(ctx.get("strict_unittest_log")),
+                ])
+            cached = ctx.pop("spot_gate_checks", None)
+            if (evidence_key and cached and cached["key"] == evidence_key
+                    and _spot_logs_match(cached["results"], require_hash=True)):
+                spot.requires_clean_candidate(run["repo_root"], ctx, commands)
+                if not guard(config.default_lease_ttl_sec):
+                    raise spot.Unavailable("Spot controller lost the run or its resource leases")
+                ctx["spot_gate_checks"] = cached
+                return cached["results"], []
+
+        def validate_logs(completed, check_owner):
+            for index, evidence in enumerate(completed):
+                check_owner()
+                record_result(index, evidence["code"], evidence["timed_out"], evidence)
+            return not failures
+
+        remote = spot.run_checks(
+            run, ctx, commands, paths, command_env, config.default_gate_timeout_sec,
+            local=local, guard=guard, validate_logs=validate_logs,
+        )
+        if remote is not None:
+            if evidence_key and not failures and fingerprint == _policy_snapshot(run["repo_root"], candidate):
+                ctx["spot_gate_checks"] = {"key": evidence_key, "results": records}
+            return records, failures
+    for index in range(len(commands)):
+        record_result(index, *local(index))
     return records, failures
+
+
+def _spot_logs_match(results, *, require_hash=False):
+    """Check the log receipts from a paid batch, including any local commands in it."""
+    try:
+        for result in results:
+            digest = (result.get("spot") or result).get("log_sha256")
+            if digest is None:
+                if require_hash:
+                    return False
+            elif integrations.sha256_file(Path(result["log_path"]), no_follow=True) != digest:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _spot_interrupted(conn, run, ctx, exc, now_fn):
+    current = store.load_run(conn, run["run_id"])
+    if current["state"] != run["state"] or current["owner_pid"] != run["owner_pid"]:
+        return current
+    pause = isinstance(exc, spot.ApprovalRequired)
+    reason = "spot_budget_approval" if pause else "spot_unavailable"
+    if pause:
+        ctx["pending_approval_step"] = run["state"]
+        ctx["question"] = str(exc)
+    ctx.setdefault("spot_report", {})["message"] = str(exc)
+    return store.commit_step(
+        conn, run["run_id"], next_state="PAUSED_APPROVAL" if pause else "BLOCKED",
+        reason=reason, pause_reason=reason if pause else None, context=ctx, expected_run=current, now=int(now_fn()),
+    )
 
 
 def _policy_snapshot(repo: str, head: str) -> str | None:
@@ -3443,6 +3778,104 @@ def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, 
         include_log_path=True,
         gate_name="repo_invariants",
     )
+
+
+def _requires_clean_commit(run, ctx, profile, commands):
+    return not (ctx.get("review_only") or ctx.get("deliver_mode")) and (
+        bool(ctx.get("require_clean_commit"))
+        or bool((profile or {}).get("require_clean_commit"))
+        or bool(ctx.get("spot_requires_clean_commit"))
+        or spot.requires_clean_candidate(run["repo_root"], ctx, commands)
+    )
+
+
+def _check_candidate_commit(config, run, snapshot, require_clean_commit):
+    """Check the worker's commit and the permitted working-tree bytes."""
+    gate_checks = {}
+    failures = []
+    cur_sha = snapshot["head"] if snapshot is not None else run["current_sha"]
+    status_changes = snapshot.get("changes", []) if snapshot is not None else []
+    worker_out = run["context"].get("last_worker_result") or {}
+    commit_sha = worker_out.get("commit_sha")
+    dirty = bool(snapshot and snapshot.get("dirty"))
+    if require_clean_commit and snapshot is not None:
+        clean_commit_ok = (not dirty) and (cur_sha != run["base_sha"])
+        gate_checks["clean_commit"] = {
+            "required": True,
+            "dirty": dirty,
+            "base_sha": run["base_sha"],
+            "head": cur_sha,
+            "passed": clean_commit_ok,
+        }
+        if dirty:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "working_tree_dirty",
+                "head": cur_sha,
+                "base_sha": run["base_sha"],
+            })
+        if cur_sha == run["base_sha"]:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "no_new_commit_created",
+                "head": cur_sha,
+                "base_sha": run["base_sha"],
+            })
+
+    verify_rev = None
+    if isinstance(commit_sha, str) and commit_sha.strip() and (commit_sha.strip() != run["base_sha"] or not dirty):
+        verify_rev = commit_sha.strip()
+    elif require_clean_commit and snapshot is not None and not dirty and cur_sha != run["base_sha"]:
+        verify_rev = cur_sha
+
+    if verify_rev and require_clean_commit and snapshot is not None:
+        reported_rev = verify_rev
+        if verify_rev != cur_sha:
+            try:
+                verify_rev = _candidate_git(
+                    run["repo_root"], "rev-parse", "--verify", "--end-of-options", verify_rev + "^{commit}",
+                ).strip().decode("ascii")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                verify_rev = None
+        if verify_rev != cur_sha:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "commit_sha_mismatch_head",
+                "commit_sha": reported_rev,
+                "head": cur_sha,
+            })
+            gate_checks["clean_commit"]["passed"] = False
+
+    write_paths, _ = lease_lists(run["context"]["task_snapshot"])
+    if verify_rev and write_paths and snapshot is not None and not any(
+        failure["reason"] == "commit_sha_mismatch_head" for failure in failures
+    ):
+        dirty_paths = {entry[k] for entry in status_changes for k in ("path", "original_path") if entry.get(k)}
+        try:
+            committed = integrations.committed_changes(run["repo_root"], run["base_sha"], cur_sha)
+            verify_paths, error = _resolve_verify_files_paths(
+                run["repo_root"], run["base_sha"], cur_sha, write_paths, status_changes, committed=committed,
+            )
+            if error is not None:
+                raise ValueError(error)
+            rc_vf, vf_out, err_vf = integrations.verify_committed_scope(
+                config, run["repo_root"], verify_rev, cur_sha, write_paths, committed, dirty_paths,
+                verify_paths=verify_paths,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            rc_vf, vf_out, err_vf = 1, None, str(exc)
+        gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
+        if rc_vf != 0:
+            if (vf_out or {}).get("error") == "commit_sha_mismatch_head":
+                failures.append({
+                    "gate": "clean_commit", "reason": "commit_sha_mismatch_head",
+                    "commit_sha": verify_rev, "head": cur_sha,
+                })
+                if "clean_commit" in gate_checks:
+                    gate_checks["clean_commit"]["passed"] = False
+            else:
+                failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
+    return gate_checks, failures
 
 
 def _verification_preflight(conn, config, run, ctx, now_fn):
@@ -3602,12 +4035,45 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     plan_fp = _acceptance_plan_fingerprint(config, run, ctx, profile)
     catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
     recorded_catalog = ctx.get("review_verified_catalog_sha256")
+    # Apply the candidate gates before reserving money or transferring source to Spot.
+    if ctx.get("spot_checks") and not ctx.get("review_only"):
+        _unexpected, scope_failure = _check_write_scope(
+            run["repo_root"], run["base_sha"], snapshot["head"],
+            ctx["task_snapshot"].get("write_paths", []), snapshot.get("changes", []),
+        )
+        if scope_failure is not None:
+            candidate_failures = [scope_failure]
+        else:
+            try:
+                require_clean_commit = _requires_clean_commit(run, ctx, profile, commands)
+            except spot.Unavailable as exc:
+                return _spot_interrupted(conn, run, ctx, exc, now_fn)
+            _, candidate_failures = _check_candidate_commit(config, run, snapshot, require_clean_commit)
+        if candidate_failures:
+            evidence = {
+                "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
+                "fingerprint": fingerprint, "results": [], "failures": candidate_failures,
+                "invariant_results": [], "warnings": [],
+            }
+            ctx["verification_preflight"] = evidence
+            return store.commit_step(
+                conn, run_id, next_state="GATING", reason="policy_preflight_failed",
+                context=ctx, now=int(now_fn()),
+                attempt_record=store.AttemptRecord(
+                    step_name="verify:preflight", attempt=number, status="blocked",
+                    exit_code=1, started_at=now, finished_at=int(now_fn()),
+                    result_json=evidence,
+                ),
+            )
     # Python imports can otherwise create untracked files during the check.
-    preflight_env: dict = {"PYTHONDONTWRITEBYTECODE": "1"}
-    results, failures = _run_plan_commands(
-        config, run, ctx, commands, f"policy-preflight-{number}",
-        base_sha=base_sha if policy is not None else None, env_overrides=preflight_env,
-    )
+    preflight_env = {"PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        results, failures = _run_plan_commands(
+            conn, config, run, ctx, commands, f"policy-preflight-{number}", now_fn=now_fn,
+            base_sha=base_sha if policy is not None else None, env_overrides=preflight_env,
+        )
+    except spot.Unavailable as exc:
+        return _spot_interrupted(conn, run, ctx, exc, now_fn)
     invariant_results, warnings, invariant_failures = _run_invariant_commands(
         config, run, profile, invariant_rules, base_sha, f"policy-invariant-{number}",
         env_overrides=preflight_env,
@@ -3886,7 +4352,7 @@ def _legacy_fingerprint_changed(preflight: object, repo_root: str, current_sha: 
 
 
 def _guard_verifier_leases(conn, config, run, keys, now_fn):
-    if not keys or os.environ.get("OMB_VM_CAPACITY") != "1":
+    if not keys or not _needs_lease_renewal(run["context"]):
         return config
     owner_thread = threading.get_ident()
     database = conn.execute("PRAGMA database_list").fetchone()[2]
@@ -3894,7 +4360,7 @@ def _guard_verifier_leases(conn, config, run, keys, now_fn):
     def renew(duration):
         def check(db):
             return store.renew_run_leases(
-                db, run["run_id"], keys, now=int(now_fn()), state="VERIFYING",
+                db, run["run_id"], keys, now=int(now_fn()), state="VERIFYING", pid=os.getpid(),
                 ttl_sec=max(config.default_lease_ttl_sec, duration),
             )
 
@@ -4380,7 +4846,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 ctx["verifier_substeps"] = substeps_map
 
     task_keys = []
-    if not ctx.get("review_only") and os.environ.get("OMB_VM_CAPACITY") == "1":
+    if not ctx.get("review_only") and _needs_lease_renewal(ctx):
         task = ctx["task_snapshot"]
         task_keys = _task_lease_keys(run, task)
         config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
@@ -4940,10 +5406,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     blocked = _block_malformed_gating_evidence(conn, run, ctx, now)
     if blocked is not None:
         return blocked
-    task = ctx.get("task_snapshot")
-    _write_paths = task.get("write_paths")
-    _write_paths = _write_paths if isinstance(_write_paths, list) else []
-    rdir = _run_dir(config, run_id)
+    task = ctx["task_snapshot"]
+    write_paths, _ = lease_lists(task)
     attempt = store.next_attempt_number(conn, run_id, "gate")
 
     preflight = ctx.get("verification_preflight")
@@ -5101,7 +5565,6 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 1. Check repo status & enforce write_paths scope
     status_changes: list[dict] = []
-    committed = {}
     unexpected = []
     rc_st, st_out, err_st = integrations.repo_status(config, run["repo_root"])
     if rc_st != 0 or not st_out or st_out.get("status") != "ok":
@@ -5120,23 +5583,15 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 status_changes.extend({"path": path} for path in tracked if path not in known)
                 if tracked:
                     res_st["dirty"] = True
+        if ctx.get("spot_checks") and cur_sha != run["current_sha"]:
+            failures.append({"gate": "repo_status", "reason": "spot_candidate_changed", "head": cur_sha})
         if not review_only and not deliver_mode:
-            if cur_sha != run["base_sha"]:
-                try:
-                    committed = integrations.committed_changes(run["repo_root"], run["base_sha"], cur_sha)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    failures.append({"gate": "write_scope", "reason": "committed_paths_unavailable"})
-                unexpected.extend(p for p in committed if not _path_in_allowed_writes(p, _write_paths))
-            for entry in status_changes:
-                p = entry.get("path")
-                if p and not _path_in_allowed_writes(p, _write_paths):
-                    unexpected.append(p)
-                orig = entry.get("original_path")
-                if orig and not _path_in_allowed_writes(orig, _write_paths):
-                    unexpected.append(orig)
+            unexpected, scope_failure = _check_write_scope(
+                run["repo_root"], run["base_sha"], cur_sha, write_paths, status_changes,
+            )
+            if scope_failure is not None:
+                failures.append(scope_failure)
         gate_checks["repo_status"] = {"head": cur_sha, "dirty": res_st.get("dirty"), "unexpected_paths": unexpected}
-        if unexpected:
-            failures.append({"gate": "write_scope", "reason": "unexpected_modified_paths", "paths": sorted(set(unexpected))})
 
     # 2. Check clean commit requirement & verify committed write_paths bytes match working tree
     profile = None
@@ -5150,64 +5605,25 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         profile_error = exc
     else:
         _record_consumed_repo_profile(ctx, profile)
-    require_clean_commit = (
-        False
-        if (review_only or deliver_mode)
-        else (bool(ctx.get("require_clean_commit")) or bool((profile or {}).get("require_clean_commit")))
-    )
-
-    worker_out = ctx.get("last_worker_result") or {}
-    commit_sha = worker_out.get("commit_sha")
+    task_verification_errors = verification_errors(task)
+    commands = [] if task_verification_errors else verification_commands(task)
+    if not any(f["gate"] in {"repo_status", "write_scope"} for f in failures):
+        commit_commands = [*commands, *(ctx.get("verification_plan") or {}).get("test_commands", [])]
+    else:
+        commit_commands = []
+    try:
+        require_clean_commit = _requires_clean_commit(run, ctx, profile, commit_commands)
+    except spot.Unavailable as exc:
+        return _spot_interrupted(conn, run, ctx, exc, now_fn)
     dirty = bool(gate_checks.get("repo_status", {}).get("dirty"))
-    if require_clean_commit and "repo_status" in gate_checks:
-        clean_commit_ok = (not dirty) and (cur_sha != run["base_sha"])
-        gate_checks["clean_commit"] = {
-            "required": True,
-            "dirty": dirty,
-            "base_sha": run["base_sha"],
-            "head": cur_sha,
-            "passed": clean_commit_ok,
-        }
-        if dirty:
-            failures.append({
-                "gate": "clean_commit",
-                "reason": "working_tree_dirty",
-                "head": cur_sha,
-                "base_sha": run["base_sha"],
-            })
-        if cur_sha == run["base_sha"]:
-            failures.append({
-                "gate": "clean_commit",
-                "reason": "no_new_commit_created",
-                "head": cur_sha,
-                "base_sha": run["base_sha"],
-            })
-
-    verify_rev = None
-    if isinstance(commit_sha, str) and commit_sha.strip() and (commit_sha.strip() != run["base_sha"] or not dirty):
-        verify_rev = commit_sha.strip()
-    elif require_clean_commit and ("repo_status" in gate_checks) and not dirty and cur_sha != run["base_sha"]:
-        verify_rev = cur_sha
-
-    if (not review_only and not deliver_mode and verify_rev and _write_paths
-            and not unexpected and "repo_status" in gate_checks):
-        dirty_paths = {entry[k] for entry in status_changes for k in ("path", "original_path") if entry.get(k)}
-        rc_vf, vf_out, err_vf = integrations.verify_committed_scope(
-            config, run["repo_root"], verify_rev, cur_sha, _write_paths, committed, dirty_paths,
+    if not review_only and not deliver_mode and not any(
+        f["gate"] in {"repo_status", "write_scope"} for f in failures
+    ):
+        commit_checks, commit_failures = _check_candidate_commit(
+            config, run, {**res_st, "changes": status_changes}, require_clean_commit,
         )
-        gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
-        if rc_vf != 0:
-            if (vf_out or {}).get("error") == "commit_sha_mismatch_head":
-                failures.append({
-                    "gate": "clean_commit",
-                    "reason": "commit_sha_mismatch_head",
-                    "commit_sha": verify_rev,
-                    "head": cur_sha,
-                })
-                if "clean_commit" in gate_checks:
-                    gate_checks["clean_commit"]["passed"] = False
-            else:
-                failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
+        gate_checks.update(commit_checks)
+        failures.extend(commit_failures)
 
     # 3. Run verification commands declared in plan
     if (legacy_mismatch and "repo_status" in gate_checks
@@ -5244,7 +5660,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             verify_results = []
         else:
             verify_results = preflight["results"]
-            failures.extend(preflight["failures"])
+            failures.extend(failure for failure in preflight["failures"] if failure not in failures)
+            if ctx.get("spot_checks") and not _spot_logs_match(verify_results):
+                failures.append({"gate": "verification", "reason": "spot_preflight_log_changed"})
+                verification_untrusted = True
             if (
                 _ignored_input_provenance_mismatch(
                     ctx,
@@ -5314,7 +5733,6 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             ):
                 failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
                 verification_untrusted = True
-        task_verification_errors = verification_errors(task)
         if task_verification_errors:
             verify_results = []
             gate_checks["verification_errors"] = task_verification_errors
@@ -5323,13 +5741,17 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 "reason": MALFORMED_VERIFICATION_PREFIX,
                 "errors": task_verification_errors,
             })
-        elif not verification_untrusted:
-            verify_results, command_failures = _run_plan_commands(
-                config, run, ctx, verification_commands(task), f"gate-attempt-{attempt}-verify",
-            )
+        elif not verification_untrusted and not (ctx.get("spot_checks") and any(
+            f["gate"] in {"repo_status", "write_scope", "clean_commit", "verify_files"} for f in failures
+        )):
+            try:
+                verify_results, command_failures = _run_plan_commands(
+                    conn, config, run, ctx, commands, f"gate-attempt-{attempt}-verify", now_fn=now_fn,
+                    reuse_spot_results=True,
+                )
+            except spot.Unavailable as exc:
+                return _spot_interrupted(conn, run, ctx, exc, now_fn)
             failures.extend(command_failures)
-        else:
-            verify_results = []
     gate_checks["verification"] = verify_results
     if review_only and ctx.get("review_verified_catalog_sha256") is None:
         ctx["review_verified_catalog_sha256"] = current_catalog_fp
@@ -5432,7 +5854,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             orig = entry.get("original_path")
             if isinstance(orig, str) and orig.strip():
                 touched_paths_set.add(orig.strip())
-        for wp in _write_paths:
+        for wp in write_paths:
             if isinstance(wp, str) and wp.strip():
                 touched_paths_set.add(wp.strip())
 
@@ -5746,6 +6168,9 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     break
         ctx["previous_reviewers"] = reviewers
     _invalidate_gui_verification_state(ctx)
+    ctx.pop("spot_approval", None)
+    ctx.pop("pending_spot", None)
+    ctx.pop("spot_gate_checks", None)
     retry_count = run["retry_count"] + 1
     reason = "retry_with_gate_feedback"
     ctx["fix_minimum_tier_override"] = None
@@ -6250,10 +6675,7 @@ def _admission_lock(state_dir):
 
 def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
     lock_path = locks_dir / f"run-slot-{idx}.lock"
-    if lock_path.is_symlink():
-        raise OSError(f"refusing symlink run-slot lock: {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    return os.open(lock_path, flags, 0o600)
+    return open_lock_file(lock_path)
 
 
 @contextmanager
@@ -6263,13 +6685,20 @@ def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
     if slots < 1:
         raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
     lock_state_dir = config.state_dir
+    admission = nullcontext()
     if os.environ.get("OMB_VM_CAPACITY") == "1":
         # The dedicated VM's idle timer and local runners observe this flock
         # directory. Keep job databases and evidence in their own state dirs.
         host = Path.home() / "Developer/agent_machinery/runner/state"
         if host.is_dir() and not host.is_symlink():
             lock_state_dir = host
-    locks_dir = _ensure_locks_dir(lock_state_dir)
+            admission = idle_shutdown_admission(host)
+    with admission, _run_slot_lock(_ensure_locks_dir(lock_state_dir), slots, ticket):
+        yield
+
+
+@contextmanager
+def _run_slot_lock(locks_dir, slots, ticket):
 
     if slots == 1 and (ticket is None or ticket.deadline is None):
         lock_fd = _open_run_slot_lock(locks_dir, 0)
@@ -6316,8 +6745,33 @@ def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
             os.close(acquired_fd)
 
 
+def _run_controller(config, run):
+    # Serialize the paused-to-active transition with releasing the prior driver.
+    if run["context"].get("spot_checks"):
+        return spot.controller(_run_dir(config, run["run_id"]))
+    return nullcontext(True)
+
+
+def _controller_busy_summary(conn, run_id):
+    summary = build_summary(conn, run_id)
+    if summary["state"] in store.ACTIVE_STATES:
+        raise RunnerError("spot_controller_busy")
+    return summary
+
+
 def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     run = store.load_run(conn, run_id)
+    if run["state"] in store.TERMINAL_OR_PAUSED:
+        return _drive_locked(conn, config, run, now_fn)
+    with _run_controller(config, run) as acquired:
+        if not acquired:
+            return _controller_busy_summary(conn, run_id)
+        return _drive_locked(conn, config, run, now_fn)
+
+
+def _drive_locked(conn, config, run, now_fn):
+    """Drive an active run while holding its controller lock when required."""
+    run_id = run["run_id"]
     if run["state"] == "DONE" and _is_stale_merge_run(run["context"], completed=True):
         raise RunnerError("stale_merge_review")
     if run["state"] in store.TERMINAL_OR_PAUSED:
@@ -6325,19 +6779,22 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     pid = os.getpid()
     vm = os.environ.get("OMB_VM_CAPACITY") == "1"
     with _run_admission(config):
-        if vm and not store.claim_waiting_run(
+        spot_enabled = bool(run["context"].get("spot_checks"))
+        exclusive_owner = vm or spot_enabled
+        if exclusive_owner and not store.claim_waiting_run(
             conn, run, pid=pid, now=int(now_fn()),
-            lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec,
+            lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec if vm else 0,
+            reclaim_dead_owner=spot_enabled and not vm,
         ):
             return build_summary(conn, run_id)
         try:
-            return _drive_admitted(conn, config, run, pid, vm, now_fn)
+            return _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn)
         finally:
-            if vm:
+            if exclusive_owner:
                 store.release_waiting_run(conn, run_id, pid)
 
 
-def _drive_admitted(conn, config, run, pid, vm, now_fn):
+def _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn):
     run_id = run["run_id"]
     lane = capacity.workload(run, coding=not run["context"].get("review_only"))
     with capacity.admit(config, run_id, group=lane) as slot, (
@@ -6346,7 +6803,7 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
         if slot.expired:
             current = store.load_run(conn, run_id)
             if (current["state"] in store.TERMINAL_OR_PAUSED
-                    or current["owner_pid"] != (pid if vm else None)):
+                    or current["owner_pid"] != (pid if exclusive_owner else None)):
                 return build_summary(conn, run_id)
             ctx = dict(current["context"])
             now = int(now_fn())
@@ -6368,12 +6825,12 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
                               resume_after=now + 60 if resumable else None,
                               current_sha=candidate or current["current_sha"], now=now)
             return build_summary(conn, run_id)
-        if not vm:
+        if not exclusive_owner:
             store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:
                 run = store.load_run(conn, run_id)
-                if run["state"] in store.TERMINAL_OR_PAUSED or (vm and run["owner_pid"] != pid):
+                if run["state"] in store.TERMINAL_OR_PAUSED or (exclusive_owner and run["owner_pid"] != pid):
                     if run["state"] in store.TERMINAL_STATES:
                         try:
                             evolution.record_run_observations(conn, config, run_id, now=int(now_fn()))
@@ -6387,7 +6844,8 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
                     return build_summary(conn, run_id)
                 if run["owner_pid"] != pid:
                     raise RunnerError("run_owner_changed")
-                store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+                if not store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn())):
+                    return build_summary(conn, run_id)
                 # Common dispatch entry: no handler (and no work it could
                 # launch) is reachable with a malformed checkpoint, even if
                 # a handler lacks its own guard or routes into another state.
@@ -6409,10 +6867,10 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
                     continue
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
-                if not vm:
+                if not exclusive_owner:
                     store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
         finally:
-            if not vm:
+            if not exclusive_owner:
                 try:
                     store.clear_run_owner(conn, run_id)
                 except Exception:
@@ -6420,94 +6878,102 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
-    with _run_admission(config):
-        return _resume_run_impl(conn, config, run_id, now_fn=now_fn)
-
-
-def _resume_run_impl(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
-    now = int(now_fn())
     run = store.load_run(conn, run_id)
-    if run["state"] == "PAUSED_QUOTA":
-        if run["resume_after"] is not None and now < run["resume_after"]:
+    if run["state"] != "PAUSED_QUOTA":
+        return drive(conn, config, run_id, now_fn=now_fn)
+    with _run_admission(config), _run_controller(config, run) as acquired:
+        if not acquired:
+            return _controller_busy_summary(conn, run_id)
+        run = store.load_run(conn, run_id)
+        if run["state"] == "PAUSED_QUOTA" and not _resume_quota_run(conn, config, run, int(now_fn())):
             return build_summary(conn, run_id)
-        try:
-            _vm_run_inputs(config, run)
-        except (OSError, ValueError) as exc:
-            store.commit_step(conn, run_id, next_state="BLOCKED", reason=str(exc),
-                              context=run["context"], now=now, pause_reason=None, resume_after=None)
-            return build_summary(conn, run_id)
-        if _simulation_pending(conn, run):
-            raise RunnerError("simulation_assignment: start a new run without --decision-file")
-        ctx = dict(run["context"])
-        if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
-            return build_summary(conn, run_id)
-        if "coding_checkpoint" in ctx:
-            saved = ctx["coding_checkpoint"]
-            if not saved or saved != _coding_checkpoint(run["repo_root"]):
-                raise RunnerError("coding_checkout_changed_during_quota_pause")
-        if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
-            ctx["paused_from_state"] = None
-            store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
-                              context=ctx, pause_reason=None, resume_after=None, now=now)
-            return drive(conn, config, run_id, now_fn=now_fn)
-        task = ctx["task_snapshot"]
-        from .readiness_schema import restore_verified_profiles
-        restore_verified_profiles(ctx, ctx.get("readiness_path"), now)
-        _restore_legacy_cooldowns(ctx)
-        runtime = quota_state.active_runtime_cooldowns(ctx, now)
-        ctx["runtime_cooldowns"] = runtime
-        blocked = task.get("blocked_quota_groups", [])
-        blocked = list(blocked) if isinstance(blocked, list) else []
-        for group in runtime:
-            if group not in blocked:
-                blocked.append(group)
-        ctx["blocked_quota_groups"] = blocked
-        ctx["quota_resets"] = sorted(set(runtime.values()))
-        ctx["active_candidate_idx"] = 0
-        target_state = ctx.get("paused_from_state") or "EXECUTING"
+        if run["context"].get("spot_checks"):
+            return _drive_locked(conn, config, store.load_run(conn, run_id), now_fn)
+    return drive(conn, config, run_id, now_fn=now_fn)
+
+
+def _resume_quota_run(conn, config, run, now):
+    run_id = run["run_id"]
+    if run["resume_after"] is not None and now < run["resume_after"]:
+        return False
+    try:
+        _vm_run_inputs(config, run)
+    except (OSError, ValueError) as exc:
+        store.commit_step(conn, run_id, next_state="BLOCKED", reason=str(exc),
+                          context=run["context"], expected_run=run, now=now, pause_reason=None, resume_after=None)
+        return False
+    if _simulation_pending(conn, run):
+        raise RunnerError("simulation_assignment: start a new run without --decision-file")
+    ctx = dict(run["context"])
+    if _block_malformed_checkpoint(conn, config, run, ctx, now, expected_run=run) is not None:
+        return False
+    if "coding_checkpoint" in ctx:
+        saved = ctx["coding_checkpoint"]
+        if not saved or saved != _coding_checkpoint(run["repo_root"]):
+            raise RunnerError("coding_checkout_changed_during_quota_pause")
+    if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
         ctx["paused_from_state"] = None
+        store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
+                          context=ctx, expected_run=run, pause_reason=None, resume_after=None, now=now)
+        return True
+    task = ctx["task_snapshot"]
+    from .readiness_schema import restore_verified_profiles
+    restore_verified_profiles(ctx, ctx.get("readiness_path"), now)
+    _restore_legacy_cooldowns(ctx)
+    runtime = quota_state.active_runtime_cooldowns(ctx, now)
+    ctx["runtime_cooldowns"] = runtime
+    blocked = task.get("blocked_quota_groups", [])
+    blocked = list(blocked) if isinstance(blocked, list) else []
+    for group in runtime:
+        if group not in blocked:
+            blocked.append(group)
+    ctx["blocked_quota_groups"] = blocked
+    ctx["quota_resets"] = sorted(set(runtime.values()))
+    ctx["active_candidate_idx"] = 0
+    target_state = ctx.get("paused_from_state") or "EXECUTING"
+    ctx["paused_from_state"] = None
 
-        if target_state == "PLAN_VALIDATED":
-            # Re-enter selection before authorization and lease acquisition.
-            store.commit_step(conn, run_id, next_state=target_state, reason="selector_cooldown_elapsed",
-                              context=ctx, pause_reason=None, resume_after=None, now=now)
-            return drive(conn, config, run_id, now_fn=now_fn)
+    if target_state == "PLAN_VALIDATED":
+        # Re-enter selection before authorization and lease acquisition.
+        store.commit_step(conn, run_id, next_state=target_state, reason="selector_cooldown_elapsed",
+                          context=ctx, expected_run=run, pause_reason=None, resume_after=None, now=now)
+        return True
 
-        if target_state in ("EXECUTING", "VERIFYING", "DELIVER_SYNC"):
-            keys = _task_lease_keys(run, task)
-            ok, conflicts = store.acquire_leases(
-                conn,
-                run_id=run_id,
-                owner_step=target_state,
-                resource_keys=keys,
-                now=now,
-                ttl_sec=config.default_lease_ttl_sec,
-            )
-            if not ok:
-                ctx["pending_approval_step"] = target_state if target_state in ("VERIFYING", "DELIVER_SYNC") else "MODEL_SELECTED"
-                ctx["lease_conflicts"] = conflicts
-                store.commit_step(
-                    conn,
-                    run_id,
-                    next_state="PAUSED_APPROVAL",
-                    reason="resource_lease_conflict_on_quota_resume",
-                    context=ctx,
-                    pause_reason="resource_conflict",
-                    now=now,
-                )
-                return build_summary(conn, run_id)
-
+    try:
         store.commit_step(
             conn,
             run_id,
             next_state=target_state,
             reason="quota_cooldown_elapsed_resume",
             context=ctx,
+            expected_run=run,
+            lease_keys=_task_lease_keys(run, task),
+            lease_ttl_sec=config.default_lease_ttl_sec,
             pause_reason=None,
             resume_after=None,
             now=now,
         )
-    return drive(conn, config, run_id, now_fn=now_fn)
+    except store.LeaseConflictError as exc:
+        ctx["pending_approval_step"] = target_state if target_state in ("VERIFYING", "DELIVER_SYNC") else "MODEL_SELECTED"
+        ctx["lease_conflicts"] = exc.conflicts
+        store.commit_step(
+            conn,
+            run_id,
+            next_state="PAUSED_APPROVAL",
+            reason="resource_lease_conflict_on_quota_resume",
+            context=ctx,
+            expected_run=run,
+            pause_reason="resource_conflict",
+            now=now,
+        )
+        return False
+    return True
+
+
+def _approval_conflict(actual_state: str) -> RunnerError:
+    if actual_state == "PAUSED_APPROVAL":
+        return RunnerError("approval_request_changed")
+    return RunnerError(f"run_not_paused_for_approval:{actual_state}")
 
 
 def _approval_input_evidence_state(run, ctx, old_plan_sha, *, config=None):
@@ -6659,48 +7125,44 @@ def approve_run(
     run_now: bool = False,
     now_fn=time.time,
 ) -> dict:
-    guard = _run_admission(config) if run_now else nullcontext()
-    with guard:
-        return _approve_run_impl(
-            conn,
-            config,
-            run_id,
-            note=note,
-            allow_spec_successors=allow_spec_successors,
-            acceptance_plan_path=acceptance_plan_path,
-            acceptance_results_path=acceptance_results_path,
-            authorize_live_gui=authorize_live_gui,
-            run_now=run_now,
-            now_fn=now_fn,
-        )
-
-
-def _approve_run_impl(
-    conn,
-    config: RunnerConfig,
-    run_id: str,
-    *,
-    note: str | None = None,
-    allow_spec_successors: bool = False,
-    acceptance_plan_path: str | None = None,
-    acceptance_results_path: str | None = None,
-    authorize_live_gui: bool = False,
-    run_now: bool = False,
-    now_fn=time.time,
-) -> dict:
-    now = int(now_fn())
     run = store.load_run(conn, run_id)
     if run["state"] != "PAUSED_APPROVAL":
-        raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
-    _vm_run_inputs(config, run)
+        raise _approval_conflict(run["state"])
+    guard = _run_admission(config) if run_now else nullcontext()
+    with guard, _run_controller(config, run) as acquired:
+        if not acquired:
+            if not run_now:
+                raise RunnerError("spot_controller_busy")
+            return _controller_busy_summary(conn, run_id)
+        current = store.load_run(conn, run_id)
+        if current != run:
+            raise _approval_conflict(current["state"])
+        try:
+            approved = _approve_paused_run(
+                conn, config, run, now=int(now_fn()), note=note, allow_spec_successors=allow_spec_successors,
+                acceptance_plan_path=acceptance_plan_path, acceptance_results_path=acceptance_results_path,
+                authorize_live_gui=authorize_live_gui,
+            )
+        except store.StateConflictError as exc:
+            raise _approval_conflict(exc.actual_state) from exc
+        if not approved or not run_now:
+            return build_summary(conn, run_id)
+        if run["context"].get("spot_checks"):
+            return _drive_locked(conn, config, store.load_run(conn, run_id), now_fn)
+    return drive(conn, config, run_id, now_fn=now_fn)
+
+
+def _approve_paused_run(conn, config, run, *, now, note, allow_spec_successors,
+                        acceptance_plan_path, acceptance_results_path, authorize_live_gui) -> bool:
+    run_id = run["run_id"]
     if _simulation_pending(conn, run):
         raise RunnerError("simulation_assignment: start a new run without --decision-file")
     ctx = dict(run["context"])
     # Guard before any approval mutation, spec-successor grant, or resume:
     # a malformed checkpoint is blocked atomically without recording an
     # approval the checkpoint cannot support.
-    if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
-        return build_summary(conn, run_id)
+    if _block_malformed_checkpoint(conn, config, run, ctx, now, expected_run=run) is not None:
+        return False
     if note:
         ctx["human_note"] = note
         if ctx.get("question_worker") and ctx.get("question"):
@@ -6807,15 +7269,13 @@ def _approve_run_impl(
     spec_grant = None
     if allow_spec_successors and (pending != "GATING" or not ctx.get("pending_spec_approval")):
         raise RunnerError("not_a_pending_spec_approval")
-    if pending == "PLAN_VALIDATED":
+    lease_keys = None if pending == "PLAN_VALIDATED" else _task_lease_keys(run, ctx["task_snapshot"])
+    if run["pause_reason"] == "spot_budget_approval":
+        spot.approve(ctx)
+        next_state = pending
+    elif pending == "PLAN_VALIDATED":
         next_state = "PLAN_VALIDATED"
     elif pending in ("DELIVER_PUSH", "GATING", "DELIVER_PUBLISH"):
-        if ctx.get("deliver_mode"):
-            ok, _ = store.acquire_leases(conn, run_id=run_id, owner_step=pending,
-                                         resource_keys=ctx["task_snapshot"]["resources"], now=now,
-                                         ttl_sec=config.default_lease_ttl_sec)
-            if not ok:
-                raise RunnerError("resource_lease_conflict_on_approve")
         pending_spec = ctx.get("pending_spec_approval")
         if isinstance(pending_spec, dict) and pending_spec.get("paths"):
             ctx["spec_change_approval"] = {
@@ -6842,23 +7302,10 @@ def _approve_run_impl(
             ctx["pending_control_plane_approval"] = None
         next_state = "VERIFYING" if pending == "GATING" and plan_replaced and cleared_plan_roles else pending
     else:
-        task = ctx.get("task_snapshot")
-        keys = _task_lease_keys(run, task)
         if ctx.get("deliver_mode") and pending in ("MODEL_SELECTED", "DELIVER_SYNC"):
             target_step = "DELIVER_SYNC"
         else:
             target_step = "VERIFYING" if pending == "VERIFYING" else "EXECUTING"
-        ok, conflicts = store.acquire_leases(
-            conn,
-            run_id=run_id,
-            owner_step=target_step,
-            resource_keys=keys,
-            now=now,
-            ttl_sec=config.default_lease_ttl_sec,
-        )
-        if not ok:
-            ctx["lease_conflicts"] = conflicts
-            raise RunnerError("resource_lease_conflict_on_approve")
         next_state = target_step
 
     if ctx.get("review_only"):
@@ -6868,22 +7315,27 @@ def _approve_run_impl(
 
     ctx["pending_approval_step"] = None
     ctx["question"] = None
-    store.commit_step(
-        conn,
-        run_id,
-        next_state=next_state,
-        reason="operator_approved",
-        spec_grant=spec_grant,
-        context=ctx,
-        authorized=True,
-        pause_reason=None,
-        resume_after=None,
-        now=now,
-    )
-    if run_now:
-        return drive(conn, config, run_id, now_fn=now_fn)
-
-    return build_summary(conn, run_id)
+    try:
+        store.commit_step(
+            conn,
+            run_id,
+            next_state=next_state,
+            reason="operator_approved",
+            spec_grant=spec_grant,
+            context=ctx,
+            expected_run=run,
+            raise_on_mismatch=True,
+            lease_keys=lease_keys,
+            lease_ttl_sec=config.default_lease_ttl_sec,
+            authorized=True,
+            pause_reason=None,
+            resume_after=None,
+            now=now,
+        )
+    except store.LeaseConflictError as exc:
+        ctx["lease_conflicts"] = exc.conflicts
+        raise RunnerError("resource_lease_conflict_on_approve") from exc
+    return True
 
 
 def cancel_run(conn, run_id: str, *, reason: str, now_fn=time.time, config=None) -> dict:
@@ -6939,6 +7391,7 @@ def build_summary(conn, run_id: str, *, run: dict | None = None) -> dict:
         "resume_after": run["resume_after"],
         "question": ctx.get("question"),
         "readiness_write_failures": ctx.get("readiness_write_failures", []),
+        **({"spot_report": ctx["spot_report"]} if "spot_report" in ctx else {}),
         **({"selector_diagnostic": ctx["selector_diagnostic"]} if ctx.get("selector_diagnostic") else {}),
         **({"verification_plan_error": ctx["verification_plan_error"]} if "verification_plan_error" in ctx else {}),
         "last_attempt": {

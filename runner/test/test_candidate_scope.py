@@ -5,7 +5,7 @@ ambiguous PRs and real status-posting defects, original-task immutability,
 and structured blocking of malformed checkpoint acceptance.
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -1292,6 +1292,20 @@ class MalformedCheckpointIntegrationTests(CandidateScopeTestCase):
                 self.assertIsNone(loaded["context"].get("pending_spec_approval"))
                 self.assertIsNone(loaded["context"].get("pending_approval_step"))
 
+    def test_approval_rejecting_malformed_checkpoint_preserves_concurrent_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = branch_ctx(["check the diff"])
+            ctx["task_snapshot"]["verification"] = None
+            config, conn = self._paused_run(tmp, paused="PAUSED_APPROVAL", malformed_ctx=ctx)
+            with closing(conn), closing(store.connect(config.db_path)) as other:
+                def cancel_after_approval_read():
+                    state_machine.cancel_run(other, "run-paused", reason="operator_cancelled", now_fn=lambda: 199)
+                    return 200
+
+                with self.assertRaisesRegex(state_machine.RunnerError, "^run_not_paused_for_approval:CANCELLED$"):
+                    state_machine.approve_run(conn, config, "run-paused", now_fn=cancel_after_approval_read)
+                self.assertEqual(store.load_run(conn, "run-paused")["state"], "CANCELLED")
+
     def test_unhandled_active_handlers_block_malformed_checkpoint_before_work(self):
         paths = {
             "INIT": (),
@@ -2212,6 +2226,20 @@ class LeaseCheckpointIntegrationTests(CandidateScopeTestCase):
 
     def test_omitted_write_paths_execution_path_uses_empty_scope_and_releases_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(repo), *args], env=clean_git_env(), text=True,
+                ).strip()
+
+            git("init", "-q")
+            git("-c", "user.name=Runner Test", "-c", "user.email=runner@example.invalid",
+                "commit", "--allow-empty", "-qm", "Base")
+            base = git("rev-parse", "HEAD")
+            git("-c", "user.name=Runner Test", "-c", "user.email=runner@example.invalid",
+                "commit", "--allow-empty", "-qm", "Candidate with no file changes")
             config = RunnerConfig(state_dir=Path(tmp) / "state", db_path=Path(tmp) / "db.sqlite3")
             conn = store.connect(config.db_path)
             try:
@@ -2262,7 +2290,7 @@ class LeaseCheckpointIntegrationTests(CandidateScopeTestCase):
                 # write scope, dispatches the mocked worker, then releases the
                 # lease when gating completes.
                 self._create_run(
-                    conn, tmp, "run-omit", ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"),
+                    conn, str(repo), "run-omit", ctx, ("PLAN_VALIDATED", "MODEL_SELECTED"), base_sha=base,
                 )
                 out = state_machine._handle_model_selected(
                     conn, config, store.load_run(conn, "run-omit"), now_fn=lambda: 200,
@@ -2293,11 +2321,6 @@ class LeaseCheckpointIntegrationTests(CandidateScopeTestCase):
                     state_machine.integrations, "check_candidates",
                     return_value=(0, {"candidates": [cand]}, ""),
                 ), mock.patch.object(
-                    state_machine.integrations, "repo_status",
-                    return_value=(0, {"status": "ok", "result": {
-                        "head": "c" * 40, "dirty": False, "changes": [],
-                    }}, ""),
-                ), mock.patch.object(
                     state_machine, "run_cli", side_effect=_ok_dispatch,
                 ):
                     out = state_machine._handle_executing(
@@ -2311,11 +2334,6 @@ class LeaseCheckpointIntegrationTests(CandidateScopeTestCase):
                 self.assertNotIn("write_paths", loaded["context"]["task_snapshot"])
 
                 with mock.patch.object(
-                    state_machine.integrations, "repo_status",
-                    return_value=(0, {"status": "ok", "result": {
-                        "head": "c" * 40, "dirty": False, "changes": [],
-                    }}, ""),
-                ), mock.patch.object(
                     state_machine.integrations, "run_verification_command",
                     side_effect=AssertionError("verification must not run"),
                 ), mock.patch.object(

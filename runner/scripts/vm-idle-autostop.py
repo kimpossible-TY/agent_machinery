@@ -29,6 +29,7 @@ permanently break non-root runner access, so root never touches them.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -253,13 +254,32 @@ def _recent_pty_activity(now: float, idle_sec: int) -> bool:
     return False
 
 
-def main() -> int:
+# The standard VM's standalone Spot guest cannot import the Runner package.
+# It uses this boot-local marker and a shared lock on the state directory.
+SHUTDOWN_PENDING = Path("/run/omb-runner-poweroff.pending")
+
+
+@contextmanager
+def _exclude_guest(state_dir):
+    fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield not (SHUTDOWN_PENDING.exists() or SHUTDOWN_PENDING.is_symlink())
+    finally:
+        os.close(fd)
+
+
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--user", required=True)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--idle-minutes", type=int, default=45)
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         pw = pwd.getpwnam(args.user)
@@ -290,8 +310,8 @@ def main() -> int:
                 pass
         except OSError:
             return 0
-        with os.fdopen(fd, "r+b") as admission:
-            if not _is_owned_regular(locks / ADMISSION_LOCK_NAME, pw.pw_uid):
+        with os.fdopen(fd, "r+b") as admission, _exclude_guest(state_dir) as idle:
+            if not idle or not _is_owned_regular(locks / ADMISSION_LOCK_NAME, pw.pw_uid):
                 return 0
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -315,13 +335,23 @@ def main() -> int:
                 if dropped:
                     _restore_root()
                 try:
-                    subprocess.run(["/sbin/poweroff"], check=True)
+                    SHUTDOWN_PENDING.touch(mode=0o644, exist_ok=False)
+                    try:
+                        subprocess.run(["/sbin/poweroff"], check=True)
+                    except OSError:
+                        SHUTDOWN_PENDING.unlink()
+                        raise
+                    except subprocess.CalledProcessError as exc:
+                        if exc.returncode > 0:
+                            SHUTDOWN_PENDING.unlink()
+                        raise
                 finally:
                     if dropped:
                         _drop_privileges(pw)
             except (OSError, subprocess.SubprocessError):
-                admission.truncate(0)
-                admission.flush()
+                if not SHUTDOWN_PENDING.exists():
+                    admission.truncate(0)
+                    admission.flush()
                 raise
     finally:
         if dropped and os.geteuid() == 0 and os.getuid() == 0:
