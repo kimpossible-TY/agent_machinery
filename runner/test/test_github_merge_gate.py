@@ -44,6 +44,7 @@ class GitHubMergeGateTests(IsolatedRunnerTestCase):
 
             git = GATE.deliver.clean_git
             git(runtime, "init", "-q")
+            git(runtime, "add", "runner/src")
             git(runtime, "-c", "user.name=Test", "-c", "user.email=test@example.org",
                 "commit", "--allow-empty", "-qm", "trusted main")
 

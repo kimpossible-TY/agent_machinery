@@ -635,6 +635,7 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         spec = {"role": "code-reviewer", "selection": {}}
         response = {"candidates": [sol, eco]}
         ctx = {"catalog_path": str(self.catalog), "candidates": [eco, neon, paid],
+               "task_snapshot": {"acceptance": ["review the candidate"]},
                "last_exec_profile_id": eco["id"], "verifier_selections": {"code-reviewer": response}}
         pinned = dict(ctx, selector_input={"requested_profile": eco["id"]})
         self.assertIsNone(state_machine._escalate_exec_candidates(pinned))
@@ -977,14 +978,15 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         from omb_runner.harness_history import STATES
         schema = json.loads((root / "runner/src/omb_runner/schemas/harness-event-v1.schema.json").read_text())
         self.assertEqual(set(schema["$defs"]["state"]["enum"]), STATES)
-        for filename in ("catalog_schema.py", "readiness_schema.py", "selector_transport.py",
-                         "opencode_stream.py", "route_binding.py"):
+        for filename in ("catalog_schema.py", "readiness_schema.py"):
             source = (root / "model-selector/src/model_selector" / filename).read_bytes()
             for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
                 self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
         self.assertEqual((root / "math-runner/src/math_runner/process_groups.py").read_bytes(),
                          (root / "runner/src/omb_runner/process_groups.py").read_bytes())
-        for filename in ("provider_diagnostics.py", "harness_capture.py"):
+        # Standalone clients share these helpers. The selector has no copy.
+        for filename in ("provider_diagnostics.py", "harness_capture.py",
+                         "selector_transport.py", "opencode_stream.py", "route_binding.py"):
             self.assertEqual((root / "math-runner/src/math_runner" / filename).read_bytes(),
                              (root / "runner/src/omb_runner" / filename).read_bytes())
 
