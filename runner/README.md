@@ -302,6 +302,21 @@ omb-runner review --repo "$repo" --base origin/main --stage pr
 검수 기준 SHA를 참조할 수 있습니다. 병합 후보의 모든 변경 경로가
 `documentation_paths`와 일치하면 `documentation_test_commands`를 사용할 수
 있습니다. CLI 계약이나 실행 예제가 포함된 문서는 경로 예외를 좁게 잡습니다.
+#### 이 저장소의 PR 전체 시험
+
+`pr` 단계의 `runner integration` 규칙은 `OMB_DIFF_BASE`가 가리키는 기준 커밋에서
+[`parallel_unittest.py`](scripts/parallel_unittest.py)를 읽습니다. 깨끗한 후보의 동일한
+커밋을 두 임시 사본에 체크아웃하고 HOME과 임시 디렉터리를 분리합니다. 각 작업자가
+`runner/test` 전체를 발견하고 모듈별 예상 시간을 이용해 나눈 묶음을 실행합니다.
+시간 값은 배정 순서에만 쓰입니다. 두 작업자가 발견한 순서와 중복 횟수, 각 묶음의
+완료 순번을 확인한 뒤 전체 unittest 요약을 한 번 출력합니다.
+
+기준 커밋에 실행기가 없거나 커밋되지 않은 변경이 있으면 시작 전에 기존 직렬 시험을
+선택합니다. 시작 후 프로세스가 중단되거나 결과가 누락되면 직렬로 재시도하지 않습니다.
+단언 실패는 종료 코드 1로 보고하고, 발견 오류·작업자 유실·전체 생략은 코드 2로
+처리합니다. 두 작업자는 상위 명령의 프로세스 그룹과 시간 제한을 공유합니다.
+이 설정은 검수기 동시성, GitHub Actions, `merge`의 Docker 시험을 변경하지 않습니다.
+
 파일럿에서 검수 역할별 모델 선택은 model-selector에 위임합니다.
 검수 명세의 `selection`에는 `required_tools`와 `allowed_tiers`를 지정합니다.
 병합 deep review에는 동일한 형식의 `merge_review_selection`을 사용합니다.

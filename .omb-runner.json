@@ -53,7 +53,7 @@
               ".github/workflows/runner-test.yml"
             ],
             "test_commands": [
-              "cd runner && env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test"
+              "cd runner && if [ -n \"$OMB_DIFF_BASE\" ] && parallel_unittest=$(git show \"${OMB_DIFF_BASE}:runner/scripts/parallel_unittest.py\") && [ -n \"$parallel_unittest\" ]; then env -u OMB_DIFF_BASE python3 -I -B -c \"$parallel_unittest\"; else env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test; fi"
             ]
           }
         ]
