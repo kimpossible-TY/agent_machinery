@@ -27,7 +27,7 @@ def _collab(name: str, default):
     return getattr(sm, name, default) if sm is not None else default
 
 
-def _git_name_only_paths(repo_root: str | Path, git_args: list[str]) -> list[str]:
+def _git_name_only_paths(repo_root: str | Path, git_args: list[str], *, env=None) -> list[str]:
     """Run a NUL-delimited, unquoted git `--name-only -z` query and return repo-relative paths."""
     _subprocess = _collab("subprocess", subprocess)
     _repo_profile = _collab("repo_profile", repo_profile)
@@ -44,7 +44,7 @@ def _git_name_only_paths(repo_root: str | Path, git_args: list[str]) -> list[str
         ],
         capture_output=True,
         text=True,
-        env=_repo_profile.clean_git_env(),
+        env=env or _repo_profile.clean_git_env(),
         timeout=30,
         check=False,
     )
@@ -72,8 +72,11 @@ def _git_modified_or_deleted_paths(
     ]
     if isinstance(head_sha, str) and head_sha.strip():
         args.append(head_sha.strip())
+        args.append("--")
+        return _collab("_git_name_only_paths", _git_name_only_paths)(repo_root, args)
     args.append("--")
-    return _collab("_git_name_only_paths", _git_name_only_paths)(repo_root, args)
+    with integrations.review_git_env(Path(repo_root)) as env:
+        return _collab("_git_name_only_paths", _git_name_only_paths)(repo_root, args, env=env)
 
 
 def _compute_spec_change_fingerprint(

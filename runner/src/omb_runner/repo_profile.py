@@ -3,12 +3,14 @@ import fnmatch
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import sys
 import time
 
 from .config import RunnerConfig
+from . import vm_context
 
 VALID_RULE_SCOPES = frozenset({"both", "gating", "push"})
 VALID_MATCH_SCOPES = frozenset({"gating", "push"})
@@ -76,7 +78,8 @@ def resolve_canonical_repo_root(repo_root: Path) -> Path:
     return root.resolve()
 
 
-def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -> str | None:
+def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD", *,
+                       strict: bool = False) -> str | None:
     """Resolve the merge-base commit between `base_ref` and `head_sha`, falling back to `base_ref^{commit}`."""
     if not isinstance(base_ref, str) or not base_ref.strip():
         return None
@@ -85,7 +88,8 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
     env = clean_git_env()
     try:
         mb = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(root), "merge-base", ref, head_sha],
+            ["git", "--no-optional-locks", *(["--no-replace-objects"] if strict else []),
+             "-C", str(root), "merge-base", *(["--all"] if strict else []), ref, head_sha],
             capture_output=True,
             text=True,
             env=env,
@@ -93,8 +97,10 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
             check=False,
         )
         out = (mb.stdout or "").strip()
-        if mb.returncode == 0 and out:
+        if mb.returncode == 0 and out and "\n" not in out:
             return out
+        if strict:
+            return None
         rp = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
             capture_output=True,
@@ -114,7 +120,7 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
 def _read_regular_file_nofollow(path: Path) -> str:
     if path.is_symlink():
         raise ValueError(f"refusing symlink path: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -306,45 +312,45 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
     return data
 
 
+def _read_profile(candidate: Path) -> dict | None:
+    if candidate.is_symlink():
+        raise ValueError(f"refusing symlink repo profile: {candidate}")
+    try:
+        raw = _read_regular_file_nofollow(candidate)
+    except FileNotFoundError:
+        return None
+    try:
+        loaded = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON in repo profile {candidate}: {exc}") from exc
+    return _validate_profile_dict(loaded, candidate)
+
+
+def load_operator_profile(config: RunnerConfig, canonical_root: Path) -> dict | None:
+    profiles_dir = config.state_dir / "repo-profiles"
+    if profiles_dir.is_symlink():
+        raise ValueError(f"refusing symlink repo-profiles directory: {profiles_dir}")
+    return _read_profile(profiles_dir / f"{canonical_root.name}.json") if canonical_root.name else None
+
+
 def load_repo_profile(config: RunnerConfig, repo_root: Path) -> dict | None:
     """Load a repository profile from checkout, canonical root, or state_dir/repo-profiles."""
     repo_resolved = Path(repo_root).resolve()
     canonical_root = resolve_canonical_repo_root(repo_resolved)
-    repo_key = canonical_root.name
-
-    profiles_dir = config.state_dir / "repo-profiles"
-    if profiles_dir.is_symlink():
-        raise ValueError(f"refusing symlink repo-profiles directory: {profiles_dir}")
-
-    candidates: list[Path] = [repo_resolved / ".omb-runner.json"]
-    canonical_candidate = canonical_root / ".omb-runner.json"
-    if canonical_candidate != candidates[0]:
-        candidates.append(canonical_candidate)
-    if repo_key:
-        candidates.append(profiles_dir / f"{repo_key}.json")
-
-    for candidate in candidates:
-        if candidate.is_symlink():
-            raise ValueError(f"refusing symlink repo profile: {candidate}")
-        if not candidate.exists():
-            continue
-        if not candidate.is_file():
-            raise ValueError(f"repo profile is not a regular file: {candidate}")
-        raw = _read_regular_file_nofollow(candidate)
-        try:
-            loaded = json.loads(raw)
-        except ValueError as exc:
-            raise ValueError(f"invalid JSON in repo profile {candidate}: {exc}") from exc
-        return _validate_profile_dict(loaded, candidate)
-
-    return None
+    if (config.state_dir / "repo-profiles").is_symlink():
+        raise ValueError(f"refusing symlink repo-profiles directory: {config.state_dir / 'repo-profiles'}")
+    for root in dict.fromkeys((repo_resolved, canonical_root)):
+        profile = _read_profile(root / ".omb-runner.json")
+        if profile is not None:
+            return profile
+    return load_operator_profile(config, canonical_root)
 
 
 def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
     """Load the profile blob from the trusted base tree."""
     def git(*args):
         return subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True,
+            ["git", "--no-replace-objects", "-C", str(repo), *args], capture_output=True,
             env=clean_git_env(), timeout=30, check=True,
         ).stdout
 
@@ -363,6 +369,9 @@ def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
 
 
 def load_run_profile(config: RunnerConfig, repo: Path, context: dict) -> dict | None:
+    vm = vm_context.for_run(repo, context)
+    if vm is not None:
+        return vm["profile"]
     if "verification_repo_profile" in context:
         return context["verification_repo_profile"]
     return load_repo_profile(config, repo)
@@ -616,6 +625,13 @@ def _match_single_posix_glob(norm: str, pat: str) -> bool:
     return False
 
 
+def _normalized_posix_pattern(raw: str) -> str:
+    pattern = raw.strip()
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    return pattern.lstrip("/")
+
+
 def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     """Match a repo-relative POSIX path against glob patterns (`_is_allowed_test_path` semantics)."""
     norm = PurePosixPath(rel_posix).as_posix()
@@ -628,13 +644,32 @@ def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     for raw in patterns:
         if not isinstance(raw, str):
             continue
-        pat = raw.strip()
-        while pat.startswith("./"):
-            pat = pat[2:]
-        pat = pat.lstrip("/")
+        pat = _normalized_posix_pattern(raw)
         if not pat:
             continue
         if _match_single_posix_glob(norm, pat):
+            return True
+    return False
+
+
+def might_match_write_scope(scope: str, patterns: list[str]) -> bool:
+    """Include rules that may match a path the task can create under scope.
+
+    fnmatch wildcards can span slashes. The literal prefix can rule out
+    disjoint trees, including for paths that are absent from the checkout.
+    """
+    if scope == "." or match_posix_glob(scope, patterns):
+        return True
+    descendant = scope + "/"
+    for raw in patterns:
+        pattern = _normalized_posix_pattern(raw)
+        meta = re.search(r"[*?\[]", pattern)
+        if meta is None:
+            if pattern.startswith(descendant):
+                return True
+            continue
+        prefix = pattern[:meta.start()]
+        if prefix.startswith(descendant) or descendant.startswith(prefix):
             return True
     return False
 

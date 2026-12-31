@@ -1,9 +1,10 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
 import copy
 import fcntl
+import pwd
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -23,6 +25,12 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import capacity, integrations
+from .machinery_root import (
+    InvalidMachineryRootError,
+    VM_MACHINERY_ROOT_FILE,
+    normalize_remote_directory as _validated_machinery_root,
+    resolve_vm_state_dir,
+)
 from .preflight import review_evidence_lines
 from .review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
@@ -45,7 +53,12 @@ from .prompts import (
     _build_worker_prompt,
     _review_gate_summary,
 )
-from . import spec_successors
+from .state_locks import (
+    admission_shutdown_pending,
+    ensure_locks_dir,
+    open_admission_lock,
+)
+from . import spec_successors, vm_context
 from .push_gate import (
     RunnerError,
     _compute_spec_change_fingerprint,
@@ -298,8 +311,13 @@ def _build_initial_context(
 
 def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None, *, merge: bool = False) -> list[str] | None:
     # Share canonical Git diff path collection with merge review evidence.
+    # Working-tree comparisons must expose assume-unchanged/skip-worktree edits
+    # through the same review_git_env owner the VM screen and fingerprint use.
     try:
-        return collect_changed_paths(repo, base_sha, head_sha, merge=merge)
+        if merge or head_sha is not None:
+            return collect_changed_paths(repo, base_sha, head_sha, merge=merge)
+        with integrations.review_git_env(Path(repo)) as env:
+            return collect_changed_paths(repo, base_sha, head_sha, merge=merge, env=env)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -344,7 +362,61 @@ def _resolve_work_item(task: dict, requested: str | None) -> str | None:
     return planned if planned is not None else requested
 
 
-def start_run(
+def _vm_run_inputs(config, run):
+    repo = Path(run["repo_root"])
+    ctx = run["context"]
+    recorded_root = run.get("canonical_repo_root")
+    vm = vm_context.for_run(repo, ctx, canonical=Path(recorded_root) if recorded_root else None)
+    if vm is not None:
+        canonical = repo_profile.resolve_canonical_repo_root(repo)
+        if repo.resolve() != repo or str(canonical) != run["canonical_repo_root"]:
+            raise ValueError("changed_vm_checkout")
+        _check_vm_state_location(config, repo, canonical)
+        if vm["protected_base"] != (ctx.get("review_base_sha") or run["base_sha"]):
+            raise ValueError("changed_vm_protected_base")
+        policy = (vm["profile"] or {}).get("verification_policy")
+        if policy != ctx.get("verification_policy") or (
+            policy is not None and vm["profile"] != ctx.get("verification_repo_profile")
+        ):
+            raise ValueError("changed_vm_verification_profile")
+    return vm
+
+
+def _check_vm_state_location(config, repo, canonical):
+    if any(path.resolve().is_relative_to(root)
+           for path in (config.state_dir, config.db_path) for root in (repo, canonical)):
+        raise ValueError("vm_state_inside_checkout")
+
+
+def _receive_vm_inputs(config, repo, head):
+    context = vm_context.receive(repo, head)
+    if context:
+        _check_vm_state_location(config, repo, repo_profile.resolve_canonical_repo_root(repo))
+    return context
+
+
+def _check_vm_protected_base(context, base):
+    if context and context["vm_inputs"]["protected_base"] != base:
+        raise ValueError("changed_vm_protected_base")
+
+
+def start_run(*args, **kwargs):
+    """Start under the VM admission fence from the first setup step.
+
+    drive() acquires the same shared admission lock, but the pre-drive
+    setup (plan/profile/base resolution and run creation) previously
+    ran unfenced, letting the idle autostop power off mid-start.
+    --preview-policy is read-only (no DB/run mutation) and must not create
+    locks or otherwise modify the state directory.
+    """
+    config = args[1] if len(args) > 1 else kwargs["config"]
+    if kwargs.get("preview_policy"):
+        return _start_run_impl(*args, **kwargs)
+    with _run_admission(config):
+        return _start_run_impl(*args, **kwargs)
+
+
+def _start_run_impl(
     conn,
     config: RunnerConfig,
     *,
@@ -400,6 +472,7 @@ def start_run(
     if rc != 0 or not status_out or status_out.get("status") != "ok":
         raise RunnerError("repo_status_failed_at_start")
     base_sha = status_out["result"]["head"]
+    vm_handoff = _receive_vm_inputs(config, Path(target_repo), base_sha)
 
     resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
         config,
@@ -437,7 +510,7 @@ def start_run(
     if clean_review_base and not resolved_review_base_sha:
         raise RunnerError(f"invalid_review_base:{clean_review_base}")
 
-    profile = repo_profile.load_repo_profile(config, Path(target_repo))
+    profile = repo_profile.load_run_profile(config, Path(target_repo), vm_handoff)
     policy = (profile or {}).get("verification_policy")
     if (stage or preview_policy) and policy is None:
         raise RunnerError("verification_policy_required")
@@ -464,6 +537,7 @@ def start_run(
             policy, stage, paths, verification_specs, policy_base_sha,
         )
         if preview_policy:
+            _check_vm_protected_base(vm_handoff, policy_base_sha)
             return {"status": "preview", "verification_plan": verification_plan}
 
     context = _build_initial_context(
@@ -492,6 +566,8 @@ def start_run(
         authorize_live_gui=authorize_live_gui,
     )
 
+    _check_vm_protected_base(vm_handoff, resolved_review_base_sha or base_sha)
+    context.update(vm_handoff)
     context.update(work_items.planner_display(task))
     context["live_egm"] = live_egm
     if verification_plan is not None:
@@ -518,28 +594,79 @@ def start_run(
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
-def _check_merge_checkout(repo: str, candidate_sha: str) -> bool:
+def _candidate_changed_gitlinks(repo: str, base_sha: str, candidate_sha: str) -> bool:
+    """True when candidate changes any root gitlink; fail closed on inspection error."""
+    try:
+        env = repo_profile.clean_git_env()
+
+        def links(revision):
+            output = subprocess.check_output(
+                ["git", "--no-optional-locks", "--no-replace-objects", "-C", repo,
+                 "ls-tree", "-r", "-z", "--full-tree", revision],
+                env=env, timeout=30, stderr=subprocess.DEVNULL,
+            )
+            entries = {}
+            for row in output.split(b"\0"):
+                if not row:
+                    continue
+                meta, sep, path = row.partition(b"\t")
+                if not sep:
+                    return None
+                mode, _kind, oid = meta.split()
+                if mode == b"160000":
+                    entries[path] = oid
+            return entries
+
+        base_links = links(base_sha)
+        candidate_links = links(candidate_sha)
+        return base_links is None or candidate_links is None or base_links != candidate_links
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+
+
+def _check_merge_checkout(
+    repo: str, candidate_sha: str, *, verify_gitlink_head: bool = True,
+) -> bool:
     proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", repo, "status", "--porcelain=v1", "--untracked-files=all"],
+        ["git", "--no-optional-locks", "--no-replace-objects", "-C", repo,
+         "status", "--porcelain=v1", "--untracked-files=all"],
         capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
     )
-    return proc.returncode == 0 and not proc.stdout and _policy_snapshot(repo, candidate_sha) is not None
+    return (
+        proc.returncode == 0 and not proc.stdout
+        and _policy_snapshot(repo, candidate_sha) is not None
+        and integrations.checkout_matches_revision(
+            repo, candidate_sha, verify_gitlink_head=verify_gitlink_head,
+        )
+    )
 
 
-def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str) -> tuple[dict, dict]:
+def _merge_review_identity(
+    config, repo: str, base_sha: str, candidate_sha: str, *, vm=None,
+    verify_gitlink_head: bool | None = None,
+) -> tuple[dict, dict]:
     for name, sha in (("base", base_sha), ("candidate", candidate_sha)):
         if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
             raise RunnerError(f"merge_{name}_must_be_full_sha")
-    if not _check_merge_checkout(repo, candidate_sha):
+    if verify_gitlink_head is None:
+        verify_gitlink_head = _candidate_changed_gitlinks(repo, base_sha, candidate_sha)
+    if not _check_merge_checkout(repo, candidate_sha, verify_gitlink_head=verify_gitlink_head):
         raise RunnerError("merge_requires_exact_clean_candidate")
     proc = subprocess.run(
-        ["git", "-C", repo, "merge-base", "--is-ancestor", base_sha, candidate_sha],
+        ["git", "--no-replace-objects", "-C", repo, "merge-base", "--is-ancestor", base_sha, candidate_sha],
         capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
     )
     if proc.returncode != 0:
         raise RunnerError("merge_base_must_be_ancestor_of_candidate")
-    policy_commit = merge_gui.policy_commit(config, Path(repo), base_sha)
+    policy_commit = vm["merge_policy_commit"] if vm is not None else merge_gui.policy_commit(config, Path(repo), base_sha)
+    if policy_commit is None:
+        raise RunnerError("missing_vm_merge_policy_commit")
     profile = repo_profile.load_merge_policy_profile(Path(repo), policy_commit)
+    if vm is not None:
+        try:
+            vm_context.validate_merge_profile(vm, profile)
+        except ValueError as exc:
+            raise RunnerError(str(exc)) from exc
     if "verification_policy" not in profile:
         raise RunnerError("merge_policy_required_at_base")
     profile_bytes = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
@@ -552,10 +679,19 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
     }
     if policy_commit != base_sha:
         identity["policy_commit"] = policy_commit
-    return profile, identity
+    return vm["profile"] if vm is not None else profile, identity
 
 
-def start_review_run(
+def start_review_run(*args, **kwargs):
+    """Review start under the VM admission fence (see start_run)."""
+    config = args[1] if len(args) > 1 else kwargs["config"]
+    if kwargs.get("preview_policy"):
+        return _start_review_run_impl(*args, **kwargs)
+    with _run_admission(config):
+        return _start_review_run_impl(*args, **kwargs)
+
+
+def _start_review_run_impl(
     conn,
     config: RunnerConfig,
     *,
@@ -610,6 +746,7 @@ def start_review_run(
     if rc != 0 or not status_out or status_out.get("status") != "ok":
         raise RunnerError("repo_status_failed_at_start")
     head_sha = status_out["result"]["head"]
+    vm_handoff = _receive_vm_inputs(config, Path(target_repo), head_sha)
 
     merge_candidate = None
     if candidate_sha is not None:
@@ -619,13 +756,16 @@ def start_review_run(
                 verify_egm_docs, verify_gui_background, verify_gui_live, verify_gui_design,
                 requested_profile, decision_file, authorize_live_gui, live_egm, acceptance_plan_path)):
             raise RunnerError("merge_evidence_requires_base_policy_without_verifier_overrides")
-        profile, merge_candidate = _merge_review_identity(config, target_repo, base_ref, candidate_sha)
+        profile, merge_candidate = _merge_review_identity(
+            config, target_repo, base_ref, candidate_sha, vm=vm_handoff.get("vm_inputs"),
+            verify_gitlink_head=True if preview_policy else None,
+        )
         if head_sha != candidate_sha:
             raise RunnerError("merge_requires_exact_clean_candidate")
     else:
         if stage == "merge" and not preview_policy:
             raise RunnerError("merge_requires_candidate_sha")
-        profile = repo_profile.load_repo_profile(config, Path(target_repo))
+        profile = repo_profile.load_run_profile(config, Path(target_repo), vm_handoff)
     policy = (profile or {}).get("verification_policy")
     if (stage or preview_policy) and policy is None:
         raise RunnerError("verification_policy_required")
@@ -643,6 +783,7 @@ def start_review_run(
     )
     if not review_base_sha:
         raise RunnerError(f"invalid_review_base:{effective_base_ref}")
+    _check_vm_protected_base(vm_handoff, review_base_sha)
 
     if policy is None and not any([
         verify_roles,
@@ -780,6 +921,7 @@ def start_review_run(
         authorize_live_gui=authorize_live_gui,
     )
 
+    context.update(vm_handoff)
     context.update(work_items.planner_display(task))
     context["live_egm"] = live_egm
     if verification_plan is not None:
@@ -903,9 +1045,17 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
             context=ctx, now=now,
         )
-    if isinstance(merge_candidate, dict) and merge_candidate and (
+    merge_base_sha = (merge_candidate or {}).get("base_sha")
+    if merge_candidate and (
         not isinstance(merge_candidate.get("candidate_sha"), str)
-        or not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"])
+        or not _check_merge_checkout(
+            run["repo_root"], merge_candidate["candidate_sha"],
+            verify_gitlink_head=(
+                _candidate_changed_gitlinks(
+                    run["repo_root"], merge_base_sha, merge_candidate["candidate_sha"],
+                ) if isinstance(merge_base_sha, str) else True
+            ),
+        )
     ):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
@@ -1686,7 +1836,9 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     attempt = store.next_attempt_number(conn, run_id, "exec")
     try:
-        exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+        repo = Path(run["repo_root"])
+        exec_profile = (repo_profile.load_run_profile(config, repo, ctx)
+                        if "vm_inputs" in ctx else repo_profile.load_repo_profile(config, repo))
     except (ValueError, OSError):
         exec_profile = None
     effective_require_clean_commit = bool(ctx.get("require_clean_commit")) or bool(
@@ -2263,31 +2415,8 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
 
 
 def _policy_snapshot(repo: str, head: str) -> str | None:
-    """Bind preflight evidence to tracked changes and untracked input bytes."""
-    def git(*args):
-        return subprocess.check_output(
-            ["git", "--no-optional-locks", "-C", repo, *args],
-            env=repo_profile.clean_git_env(), timeout=30,
-        )
-
-    try:
-        if git("rev-parse", "HEAD").strip().decode("ascii") != head:
-            return None
-        digest = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "--no-textconv", head, "--"))
-        for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
-            if not raw_path:
-                continue
-            path = Path(repo) / os.fsdecode(raw_path)
-            if path.is_symlink():
-                content = os.fsencode(os.readlink(path))
-            elif path.is_file():
-                content = integrations.sha256_file(path).encode("ascii")
-            else:
-                return None
-            digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
-        return digest.hexdigest()
-    except (OSError, subprocess.SubprocessError):
-        return None
+    """Single policy-snapshot owner: delegate to integrations.policy_snapshot."""
+    return integrations.policy_snapshot(repo, head)
 
 
 def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix, *, env_overrides=None):
@@ -2368,7 +2497,15 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             context=ctx, now=now,
         )
     merge = ctx.get("merge_candidate")
-    if merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
+    merge_base_sha = (merge or {}).get("base_sha")
+    if merge and not _check_merge_checkout(
+        run["repo_root"], merge["candidate_sha"],
+        verify_gitlink_head=(
+            _candidate_changed_gitlinks(
+                run["repo_root"], merge_base_sha, merge["candidate_sha"],
+            ) if isinstance(merge_base_sha, str) else True
+        ),
+    ):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="merge_candidate_changed",
         )
@@ -2399,7 +2536,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             plan = _verification_plan(
                 policy, ctx["verification_plan"]["stage"], paths, ctx["explicit_verification_specs"], base_sha,
             )
-        except (ValueError, RunnerError) as exc:
+        except (KeyError, TypeError, ValueError, RunnerError) as exc:
             ctx["verification_plan_error"] = str(exc)
             preserve_exhausted_deep_reviews(
                 config, run, ctx, list(ctx.get("verification_specs") or []), reason="invalid_verification_plan",
@@ -2446,7 +2583,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     evidence = {
         "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
-        "fingerprint": fingerprint, "results": results, "failures": failures,
+        "fingerprint": fingerprint,
+        "snapshot_version": integrations.POLICY_SNAPSHOT_VERSION,
+        "results": results, "failures": failures,
         "invariant_results": invariant_results, "warnings": warnings,
     }
     if policy is None:
@@ -2465,6 +2604,21 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     )
 
 
+def _invalidate_gui_verification_state(ctx):
+    """Drop GUI build, bound-plan and passed-case caches tied to old verification."""
+    ctx.update({
+        "gui_results_submitted": False,
+        "gui_background_completed": False,
+        "gui_background_failed": False,
+        "gui_background_results_path": None,
+        "gui_passed_cases": {},
+        "gui_deferred_cases": [],
+        "gui_built_sha": None,
+        "gui_bound_acceptance_plan_path": None,
+        "gui_bound_plan_sha": None,
+    })
+
+
 def _invalidate_preflight_after_writable_verifier(ctx, spec):
     if (
         ctx.get("verification_preflight")
@@ -2476,6 +2630,20 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec):
         # main checkout. Isolated code tests run in a separate worktree.
         ctx.pop("verification_preflight")
         ctx["verification_preflight_invalidated"] = True
+
+
+def _preflight_snapshot_current(preflight: object) -> bool:
+    return (isinstance(preflight, dict)
+            and preflight.get("snapshot_version") == integrations.POLICY_SNAPSHOT_VERSION)
+
+
+def _is_legacy_preflight_mismatch(preflight: object, repo_root: str, current_sha: str) -> bool:
+    return (
+        isinstance(preflight, dict)
+        and not _preflight_snapshot_current(preflight)
+        and preflight.get("candidate_sha") == current_sha
+        and preflight.get("fingerprint") != _policy_snapshot(repo_root, current_sha)
+    )
 
 
 def _guard_verifier_leases(conn, config, run, keys, now_fn):
@@ -2523,6 +2691,16 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if not isinstance(preflight, dict):
         if "verification_preflight" in ctx:
             ctx.pop("verification_preflight", None)
+        preflight = None
+    if _is_legacy_preflight_mismatch(preflight, run["repo_root"], run["current_sha"]):
+        # Evidence captured by an older fingerprint format can differ from the
+        # current digest even when HEAD matches; drop both the old preflight
+        # and any verifier results tied to it so checks and required verifiers
+        # re-run against the current working tree.
+        for key in ("verification_preflight", "verification_preflight_invalidated",
+                    "verification_results", "verifier_substeps", "work_item_role_checkouts"):
+            ctx.pop(key, None)
+        _invalidate_gui_verification_state(ctx)
         preflight = None
     if not (preflight or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
@@ -3123,6 +3301,49 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "gate")
 
+    preflight = ctx.get("verification_preflight")
+    legacy_mismatch = _is_legacy_preflight_mismatch(preflight, run["repo_root"], run["current_sha"])
+    plan = ctx.get("verification_plan")
+    recorded_profile = ctx.get("verification_repo_profile") or {}
+    policy_required = plan is not None or "verification_policy" in ctx or "verification_policy" in recorded_profile
+    if policy_required:
+        if not isinstance(ctx.get("verification_policy"), dict) or not isinstance(plan, dict):
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
+                                     context=ctx, now=now)
+        base_sha = _policy_base_sha(run, ctx)
+        try:
+            expected_plan = _verification_plan(
+                ctx["verification_policy"], plan["stage"], plan["changed_paths"],
+                ctx["explicit_verification_specs"], base_sha,
+            )
+        except (KeyError, TypeError, ValueError, RunnerError):
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
+                                     context=ctx, now=now)
+        recorded = preflight if isinstance(preflight, dict) else {}
+        results = recorded.get("results")
+        successful = {r["command"] for r in results if isinstance(r, dict)
+                      and isinstance(r.get("command"), str) and type(r.get("exit_code")) is int
+                      and r["exit_code"] == 0
+                      and r.get("timed_out") is False} if isinstance(results, list) else set()
+        shaped = all(isinstance(recorded.get(key), list)
+                     for key in ("results", "failures", "invariant_results", "warnings"))
+        if recorded.get("failures") and not shaped:
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_preflight",
+                                     context=ctx, now=now)
+        required_commands = [*expected_plan["test_commands"], *task.get("verification", [])]
+        complete = (shaped and plan == expected_plan
+                    and all(cmd in successful for cmd in required_commands)
+                    and expected_plan["verification_specs"] == ctx.get("verification_specs")
+                    and recorded.get("base_sha") == base_sha)
+        if not recorded or (not recorded.get("failures") and (legacy_mismatch or not complete)):
+            # Rebuild the stage plan before trusting its tests or verifier results.
+            for key in ("verification_preflight", "verification_preflight_invalidated",
+                        "verification_results", "verifier_substeps", "work_item_role_checkouts"):
+                ctx.pop(key, None)
+            _invalidate_gui_verification_state(ctx)
+            return store.commit_step(conn, run_id, next_state="VERIFYING",
+                                     reason="policy_preflight_refresh_required", context=ctx, now=now)
+
     failures = []
     gate_checks = {}
     warnings = []
@@ -3200,8 +3421,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     profile = None
     profile_error: Exception | None = None
     try:
-        profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
-        spec_profile = spec_successors.guard_profile(config, Path(run["repo_root"]), run, profile)
+        repo = Path(run["repo_root"])
+        vm = _vm_run_inputs(config, run)
+        profile = repo_profile.load_run_profile(config, repo, ctx)
+        spec_profile = spec_successors.guard_profile(config, repo, run, profile)
     except (ValueError, OSError) as exc:
         profile_error = exc
     require_clean_commit = (
@@ -3261,12 +3484,23 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     gate_checks["clean_commit"]["passed"] = False
 
     # 3. Run verification commands declared in plan
-    preflight = ctx.get("verification_preflight")
+    if (legacy_mismatch and "repo_status" in gate_checks
+            and cur_sha == run["current_sha"] and not preflight.get("failures")):
+        if ctx.get("verification_specs") or ctx.get("verification_roles") or ctx.get("verification_results"):
+            for key in ("verification_preflight", "verification_preflight_invalidated",
+                        "verification_results", "verifier_substeps", "work_item_role_checkouts"):
+                ctx.pop(key, None)
+            _invalidate_gui_verification_state(ctx)
+            return store.commit_step(conn, run_id, next_state="VERIFYING",
+                                     reason="policy_preflight_refresh_required", context=ctx, now=now)
+        _invalidate_gui_verification_state(ctx)
+        ctx.pop("verification_preflight", None)
+        preflight = None
     if preflight:
         verify_results = preflight["results"]
         failures.extend(preflight["failures"])
-        if (preflight["candidate_sha"] != cur_sha
-                or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
+        fingerprint = _policy_snapshot(run["repo_root"], cur_sha)
+        if not fingerprint or preflight.get("candidate_sha") != cur_sha or preflight.get("fingerprint") != fingerprint:
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     else:
         task_verification_errors = verification_errors(task)
@@ -3409,14 +3643,29 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             for candidate_base in (touched_base_sha, run["base_sha"]):
                 if isinstance(candidate_base, str) and candidate_base.strip() and candidate_base not in spec_diff_bases:
                     spec_diff_bases.append(candidate_base)
-            branch_base_ref = spec_profile.get("branch_base_ref")
-            if isinstance(branch_base_ref, str) and branch_base_ref.strip():
-                mb = repo_profile.resolve_merge_base(Path(run["repo_root"]), branch_base_ref, cur_sha or "HEAD")
-                if mb and mb not in spec_diff_bases:
-                    spec_diff_bases.append(mb)
-            modified_existing_set: set[str] = set()
-            for base_rev in spec_diff_bases:
-                modified_existing_set.update(_git_modified_or_deleted_paths(run["repo_root"], base_rev))
+            try:
+                branch_refs = [spec_profile.get("branch_base_ref")]
+                if vm is not None and (profile or {}).get("protected_spec_paths"):
+                    branch_refs.append(profile.get("branch_base_ref"))
+                for branch_base_ref in dict.fromkeys(branch_refs):
+                    if not isinstance(branch_base_ref, str) or not branch_base_ref.strip():
+                        continue
+                    ref = vm_context.base_ref(vm, branch_base_ref)
+                    mb = repo_profile.resolve_merge_base(repo, ref, cur_sha or "HEAD", strict=vm is not None)
+                    if mb and mb not in spec_diff_bases:
+                        spec_diff_bases.append(mb)
+                    elif not mb and vm is not None:
+                        raise ValueError("unverifiable_vm_protected_base")
+                modified_existing_set = set()
+                for base_rev in spec_diff_bases:
+                    if vm is not None:
+                        modified_existing_set.update(spec_successors.modified_paths(repo, base_rev))
+                    else:
+                        modified_existing_set.update(_git_modified_or_deleted_paths(repo, base_rev))
+            except (ValueError, OSError) as exc:
+                modified_existing_set = set()
+                failures.append({"gate": "protected_spec_paths", "reason": "unverifiable_spec_comparison",
+                                 "error": str(exc)})
             modified_protected_specs = repo_profile.match_protected_spec_paths(
                 spec_profile, sorted(modified_existing_set)
             )
@@ -3541,15 +3790,7 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx.pop("work_item_role_checkouts", None)
     ctx.pop("work_item_verified_checkout", None)
     ctx["verifier_substeps"] = {}
-    ctx["gui_results_submitted"] = False
-    ctx["gui_background_completed"] = False
-    ctx["gui_background_failed"] = False
-    ctx["gui_background_results_path"] = None
-    ctx["gui_passed_cases"] = {}
-    ctx["gui_deferred_cases"] = []
-    ctx["gui_built_sha"] = None
-    ctx["gui_bound_acceptance_plan_path"] = None
-    ctx["gui_bound_plan_sha"] = None
+    _invalidate_gui_verification_state(ctx)
     retry_count = run["retry_count"] + 1
     reason = "retry_with_gate_feedback"
     ctx["fix_minimum_tier_override"] = None
@@ -3630,6 +3871,63 @@ HANDLERS = {
 }
 
 
+_VM_MACHINERY_ROOT_FILE = VM_MACHINERY_ROOT_FILE
+_VM_AUTOSTOP_BIN = Path("/usr/local/sbin/omb-idle-autostop")
+
+
+def _vm_state_dir(config):
+    # Gate strictly on VM autostop configuration so ordinary Linux hosts and
+    # explicit --state-dir isolation never leak locks outside the chosen
+    # state dir, and alternate/test checkouts never shadow the installed
+    # service's state dir. All env, persisted-file, and default-root rules
+    # live in machinery_root.resolve_vm_state_dir (shared with
+    # vm-idle-autostop.py).
+    if not Path("/proc/sys/kernel/random/boot_id").is_file():
+        return None
+    if not os.environ.get("OMB_REMOTE_MACHINERY_ROOT"):
+        autostop = _VM_AUTOSTOP_BIN
+        if not (autostop.is_file() and not autostop.is_symlink()):
+            return None
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        pw_dir = None
+    try:
+        return resolve_vm_state_dir(
+            home_dir=pw_dir or None,
+            persisted_file=_VM_MACHINERY_ROOT_FILE,
+        )
+    except InvalidMachineryRootError as exc:
+        raise RunnerError(str(exc)) from exc
+
+
+@contextmanager
+def _run_admission(config: RunnerConfig):
+    with ExitStack() as stack:
+        vm = _vm_state_dir(config)
+        if vm is not None and vm.resolve() != config.state_dir.resolve():
+            stack.enter_context(_admission_lock(vm))
+        stack.enter_context(_admission_lock(config.state_dir))
+        yield
+
+
+def _ensure_locks_dir(state_dir) -> Path:
+    """Single symlink-safe locks-dir helper (shared owner: state_locks)."""
+    return ensure_locks_dir(state_dir)
+
+
+@contextmanager
+def _admission_lock(state_dir):
+    fd = open_admission_lock(state_dir)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        if admission_shutdown_pending(fd):
+            raise RunnerError("vm_shutdown_pending")
+        yield
+    finally:
+        os.close(fd)
+
+
 def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
     lock_path = locks_dir / f"run-slot-{idx}.lock"
     if lock_path.is_symlink():
@@ -3644,16 +3942,14 @@ def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
     slots = config.max_concurrent_runs
     if slots < 1:
         raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
-    locks_dir = config.state_dir / "locks"
+    lock_state_dir = config.state_dir
     if os.environ.get("OMB_VM_CAPACITY") == "1":
         # The dedicated VM's idle timer and local runners observe this flock
         # directory. Keep job databases and evidence in their own state dirs.
         host = Path.home() / "Developer/agent_machinery/runner/state"
         if host.is_dir() and not host.is_symlink():
-            locks_dir = host / "locks"
-    if locks_dir.is_symlink():
-        raise OSError(f"refusing symlink locks directory: {locks_dir}")
-    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_state_dir = host
+    locks_dir = _ensure_locks_dir(lock_state_dir)
 
     if slots == 1 and (ticket is None or ticket.deadline is None):
         lock_fd = _open_run_slot_lock(locks_dir, 0)
@@ -3708,16 +4004,17 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
         return build_summary(conn, run_id)
     pid = os.getpid()
     vm = os.environ.get("OMB_VM_CAPACITY") == "1"
-    if vm and not store.claim_waiting_run(
-        conn, run, pid=pid, now=int(now_fn()),
-        lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec,
-    ):
-        return build_summary(conn, run_id)
-    try:
-        return _drive_admitted(conn, config, run, pid, vm, now_fn)
-    finally:
-        if vm:
-            store.release_waiting_run(conn, run_id, pid)
+    with _run_admission(config):
+        if vm and not store.claim_waiting_run(
+            conn, run, pid=pid, now=int(now_fn()),
+            lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec,
+        ):
+            return build_summary(conn, run_id)
+        try:
+            return _drive_admitted(conn, config, run, pid, vm, now_fn)
+        finally:
+            if vm:
+                store.release_waiting_run(conn, run_id, pid)
 
 
 def _drive_admitted(conn, config, run, pid, vm, now_fn):
@@ -3766,6 +4063,12 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
                     conn, config, run, dict(run["context"]), int(now_fn()),
                 ) is not None:
                     return build_summary(conn, run_id)
+                try:
+                    _vm_run_inputs(config, run)
+                except (OSError, ValueError) as exc:
+                    store.commit_step(conn, run_id, next_state="BLOCKED", reason=str(exc),
+                                      context=run["context"], now=int(now_fn()))
+                    return build_summary(conn, run_id)
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
                 if not vm:
@@ -3779,10 +4082,21 @@ def _drive_admitted(conn, config, run, pid, vm, now_fn):
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
+    with _run_admission(config):
+        return _resume_run_impl(conn, config, run_id, now_fn=now_fn)
+
+
+def _resume_run_impl(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     now = int(now_fn())
     run = store.load_run(conn, run_id)
     if run["state"] == "PAUSED_QUOTA":
         if run["resume_after"] is not None and now < run["resume_after"]:
+            return build_summary(conn, run_id)
+        try:
+            _vm_run_inputs(config, run)
+        except (OSError, ValueError) as exc:
+            store.commit_step(conn, run_id, next_state="BLOCKED", reason=str(exc),
+                              context=run["context"], now=now, pause_reason=None, resume_after=None)
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
         if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
@@ -3853,10 +4167,40 @@ def approve_run(
     run_now: bool = False,
     now_fn=time.time,
 ) -> dict:
+    guard = _run_admission(config) if run_now else nullcontext()
+    with guard:
+        return _approve_run_impl(
+            conn,
+            config,
+            run_id,
+            note=note,
+            allow_spec_successors=allow_spec_successors,
+            acceptance_plan_path=acceptance_plan_path,
+            acceptance_results_path=acceptance_results_path,
+            authorize_live_gui=authorize_live_gui,
+            run_now=run_now,
+            now_fn=now_fn,
+        )
+
+
+def _approve_run_impl(
+    conn,
+    config: RunnerConfig,
+    run_id: str,
+    *,
+    note: str | None = None,
+    allow_spec_successors: bool = False,
+    acceptance_plan_path: str | None = None,
+    acceptance_results_path: str | None = None,
+    authorize_live_gui: bool = False,
+    run_now: bool = False,
+    now_fn=time.time,
+) -> dict:
     now = int(now_fn())
     run = store.load_run(conn, run_id)
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
+    _vm_run_inputs(config, run)
     ctx = dict(run["context"])
     # Guard before any approval mutation, spec-successor grant, or resume:
     # a malformed checkpoint is blocked atomically without recording an

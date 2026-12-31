@@ -83,6 +83,57 @@ class GitHubMergeGateTests(IsolatedRunnerTestCase):
                 GATE.publish(31, self.candidate, "success", "test-run", Path("/state"))
         github.assert_not_called()
 
+    def test_main_holds_admission_fence_across_fetch_verify_and_publish(self):
+        import fcntl
+        import os
+        from contextlib import contextmanager
+        from omb_runner import state_machine as sm
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runtime = root / "runtime"
+            script = runtime / "runner" / "bin" / "omb-github-merge-gate"
+            script.parent.mkdir(parents=True)
+            (runtime / "runner" / "src").symlink_to(
+                Path(__file__).resolve().parents[1] / "src", target_is_directory=True)
+            vm = root / "vm"
+            (vm / "locks").mkdir(parents=True)
+            lock = vm / "locks" / "admission.lock"
+            events = []
+
+            def assert_fenced(label):
+                self.assertTrue(lock.is_file(), f"{label} ran before admission created lock")
+                fd = os.open(lock, os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+                events.append(label)
+
+            @contextmanager
+            def fake_checkout(state_dir, number, candidate):
+                assert_fenced("fetch")
+                yield root / "checkout"
+
+            def fake_verify(*args):
+                assert_fenced("verify")
+                return "success", {"run_id": "merge-run"}
+
+            def fake_publish(*args):
+                assert_fenced("publish")
+
+            with (patch.object(GATE, "__file__", str(script)),
+                  patch.object(GATE, "github", return_value={"login": GATE.OWNER}),
+                  patch.object(GATE, "resolve_candidate", return_value=self.candidate),
+                  patch.object(GATE, "trusted_policy_digest", return_value=self.digest),
+                  patch.object(GATE, "candidate_checkout", side_effect=fake_checkout),
+                  patch.object(GATE, "verify", side_effect=fake_verify),
+                  patch.object(GATE, "publish", side_effect=fake_publish),
+                  patch.object(sm, "_vm_state_dir", return_value=vm),
+                  patch.object(__import__("sys"), "argv", [str(script), "31"])):
+                self.assertEqual(GATE.main(), 0)
+            self.assertEqual(events, ["fetch", "verify", "publish"])
+
     def test_candidate_checkout_isolated_and_same_object_store_on_repeat(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

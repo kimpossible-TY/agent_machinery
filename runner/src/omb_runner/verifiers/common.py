@@ -4,17 +4,15 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import selectors
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
 
 from ..adapters import CliRequest
+from ..atomic_write import write_bytes_atomic
 from ..capacity import workload
 from ..config import RunnerConfig
-from .. import store
+from .. import integrations, store
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
 
 def _pkg():
@@ -106,7 +104,7 @@ def _collect_untracked_files(repo: Path) -> list[str]:
         ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
         capture_output=True,
         text=True,
-        env=_pkg().repo_profile.clean_git_env(),
+        env=_pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env()),
         timeout=30,
         check=False,
     )
@@ -142,19 +140,8 @@ def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
-            fh.write(text)
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    # Single atomic-write owner; utf8_bytes preserves replacement encoding.
+    write_bytes_atomic(path, utf8_bytes(text))
 
 
 _utf8_bytes = utf8_bytes
@@ -327,21 +314,19 @@ def _finalize_bounded_prompt(
     return clipped
 
 
-CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = (
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-renames",
-    "--ignore-submodules=none",
-)
+# Canonical git-diff policy and deadline streaming are owned by
+# integrations (single owner); these names are re-exported for existing
+# verifier/push-gate callers.
+CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = integrations.CANONICAL_GIT_DIFF_FLAGS
 _CANONICAL_GIT_DIFF_FLAGS = CANONICAL_GIT_DIFF_FLAGS
 
 
-def _canonical_git_diff_cmd(repo: str | Path, *diff_args: str) -> list[str]:
-    return [
-        "git", "--no-optional-locks", "--no-replace-objects",
-        "-c", "core.quotePath=false", "-C", str(repo), "diff",
-        *CANONICAL_GIT_DIFF_FLAGS, *diff_args,
-    ]
+def _canonical_git_diff_cmd(repo: str | Path, *diff_args: str, patch: bool = False) -> list[str]:
+    return integrations.canonical_git_diff_cmd(repo, *diff_args, patch=patch)
+
+
+class _DiffLimitReached(Exception):
+    pass
 
 
 def _stream_merge_diff(
@@ -351,55 +336,29 @@ def _stream_merge_diff(
     *,
     timeout: float = 30.0,
 ) -> tuple[bytes, bool, bytes]:
-    """Stream merge diff bytes up to `limit`, terminating Git early when exceeded."""
+    """Stream merge diff bytes up to `limit`, terminating Git early when exceeded.
+
+    Delegates deadline/selector/process-group handling to
+    integrations.stream_command_stdout (the single streaming owner); the
+    consumer aborts the stream as soon as the buffered bytes exceed `limit`.
+    """
     cap = max(0, int(limit))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     buf = bytearray()
-    truncated = False
-    deadline = time.monotonic() + timeout
+
+    def consume(data: bytes) -> None:
+        buf.extend(data)
+        if len(buf) > cap:
+            raise _DiffLimitReached
+
     try:
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        os.set_blocking(fd, False)
-        with selectors.DefaultSelector() as sel:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                if not sel.select(remaining):
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                want = min(65536, cap + 1 - len(buf))
-                try:
-                    chunk = os.read(fd, max(1, want))
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if len(buf) > cap:
-                    truncated = True
-                    break
-        if truncated:
-            return bytes(buf[:cap]), True, bytes(buf[:11])
-        remaining = max(0.0, deadline - time.monotonic())
-        rc = proc.wait(timeout=remaining)
-        if rc != 0:
-            raise subprocess.CalledProcessError(rc, cmd)
-        raw = bytes(buf)
-        return raw, False, raw[:11]
-    finally:
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        integrations.stream_command_stdout(
+            cmd, consume, timeout=timeout, env=env,
+            read_size=lambda: min(65536, cap + 1 - len(buf)),
+        )
+    except _DiffLimitReached:
+        return bytes(buf[:cap]), True, bytes(buf[:11])
+    raw = bytes(buf)
+    return raw, False, raw[:11]
 
 
 def collect_changed_paths(
@@ -408,6 +367,7 @@ def collect_changed_paths(
     head_sha: str | None = None,
     *,
     merge: bool = False,
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     """Return sorted deduplicated changed paths with canonical Git diff options."""
     if merge and not head_sha:
@@ -416,10 +376,27 @@ def collect_changed_paths(
     if head_sha:
         diff_args.append(head_sha)
     diff_args.append("--")
-    proc = subprocess.run(
-        _canonical_git_diff_cmd(repo, *diff_args),
-        capture_output=True, env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
-    )
+    if env is not None:
+        proc = subprocess.run(
+            _canonical_git_diff_cmd(repo, *diff_args),
+            capture_output=True, env=_pkg().integrations.review_patch_env(env),
+            timeout=30, check=False,
+        )
+    elif merge:
+        proc = subprocess.run(
+            _canonical_git_diff_cmd(repo, *diff_args),
+            capture_output=True,
+            env=_pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env()),
+            timeout=30, check=False,
+        )
+    else:
+        with _pkg().integrations.review_git_env(repo) as review_env:
+            proc = subprocess.run(
+                _canonical_git_diff_cmd(repo, *diff_args),
+                capture_output=True,
+                env=_pkg().integrations.review_patch_env(review_env),
+                timeout=30, check=False,
+            )
     proc.check_returncode()
     if merge:
         paths = [p for p in proc.stdout.decode("utf-8").split("\0") if p]
@@ -445,37 +422,44 @@ def _capture_diff_bundle(
         log_dir / _merge_diff_filename(effective_base, run["current_sha"])
         if merge else log_dir / "code-review-diff.patch"
     )
-    git_env = _pkg().repo_profile.clean_git_env()
+    git_env = _pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env())
 
-    def diff_cmd(*options: str) -> list[str]:
-        if merge:
-            return _canonical_git_diff_cmd(
-                repo,
-                "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
-                *options, effective_base, run["current_sha"], "--",
-            )
+    def diff_cmd(*options: str, patch: bool = False) -> list[str]:
+        tail = (effective_base, run["current_sha"], "--") if merge else (effective_base, "--")
+        if patch:
+            return _canonical_git_diff_cmd(repo, *options, *tail, patch=True)
         return _canonical_git_diff_cmd(
             repo,
             "--no-color", "--submodule=short",
-            *options, effective_base, "--",
+            *options, *tail,
         )
 
-    def diff(*options: str) -> str:
+    def diff(*options: str, patch: bool = False) -> str:
         # Merge evidence must come from the two immutable revisions. Ordinary
-        # worker reviews also include local changes and untracked files.
-        proc = subprocess.run(
-            diff_cmd(*options),
-            capture_output=True,
-            text=not merge,
-            encoding=None if merge else "utf-8",
-            errors=None if merge else "replace",
-            env=git_env,
-            timeout=30,
-            check=False,
-        )
+        # worker reviews also include local changes (including assume-unchanged
+        # and skip-worktree edits) and untracked files.
         if merge:
+            proc = subprocess.run(
+                diff_cmd(*options, patch=patch),
+                capture_output=True,
+                text=False,
+                env=git_env,
+                timeout=30,
+                check=False,
+            )
             proc.check_returncode()
             return proc.stdout.decode("utf-8")
+        with _pkg().integrations.review_git_env(repo) as review_env:
+            proc = subprocess.run(
+                diff_cmd(*options, patch=patch),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_pkg().integrations.review_patch_env(review_env),
+                timeout=30,
+                check=False,
+            )
         return proc.stdout or ""
 
     limit = _pkg().MAX_FULL_DIFF_BYTES
@@ -490,7 +474,7 @@ def _capture_diff_bundle(
     file_truncated = False
     if merge:
         raw_diff, file_truncated, raw_prefix = _stream_merge_diff(
-            diff_cmd("--binary", "--full-index"), git_env, limit,
+            diff_cmd("--binary", "--full-index", patch=True), git_env, limit,
         )
         if file_truncated:
             expected_prefix = b"diff --git "[:min(11, len(raw_prefix))]
@@ -504,7 +488,7 @@ def _capture_diff_bundle(
             if not changed_files or not diff_stat or not diff_text.startswith("diff --git ") or len(headers) != len(changed_files):
                 raise ValueError("incomplete merge diff")
     else:
-        diff_text = diff()
+        diff_text = diff(patch=True)
 
     untracked_rels = [] if merge else _pkg()._collect_untracked_files(repo)
     untracked_parts: list[str] = []
@@ -862,7 +846,7 @@ def _create_isolated_worktree(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
         capture_output=True,
         text=True,
-        env=_pkg().repo_profile.clean_git_env(),
+        env=_pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env()),
         timeout=60,
         check=False,
     )
@@ -872,7 +856,7 @@ def _create_isolated_worktree(
     _pkg()._mirror_ignored_paths(repo_root, worktree_dir, list(copy_ignored_paths or []))
 
 def _cleanup_isolated_worktree(repo_root: Path, worktree_dir: Path) -> None:
-    git_env = _pkg().repo_profile.clean_git_env()
+    git_env = _pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env())
     subprocess.run(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree_dir)],
         capture_output=True,

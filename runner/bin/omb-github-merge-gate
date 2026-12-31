@@ -23,6 +23,23 @@ class GateError(RuntimeError):
     pass
 
 
+@contextmanager
+def admission_fence(runtime: Path, state_dir: Path):
+    """Hold the VM shared admission fence across fetch, Runner, cleanup, and publish."""
+    src = runtime / "runner" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from omb_runner import config as runner_config, state_machine
+    config = runner_config.RunnerConfig(
+        state_dir=state_dir, db_path=state_dir / "runner.sqlite3",
+    )
+    try:
+        with state_machine._run_admission(config):
+            yield
+    except state_machine.RunnerError as exc:
+        raise GateError(str(exc)) from exc
+
+
 @dataclass(frozen=True)
 class Candidate:
     base: str
@@ -233,13 +250,14 @@ def main():
     try:
         if github("user").get("login") != OWNER:
             raise GateError("the publisher requires the repository owner's GitHub login")
-        candidate = resolve_candidate(args.pr)
-        digest = trusted_policy_digest(runtime, candidate)
         state_dir = runtime / "runner/state/github-merge-gate"
-        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with candidate_checkout(state_dir, args.pr, candidate) as checkout:
-            state, evidence = verify(runtime, state_dir, checkout, candidate, digest)
-        publish(args.pr, candidate, state, evidence["run_id"], state_dir)
+        with admission_fence(runtime, state_dir):
+            candidate = resolve_candidate(args.pr)
+            digest = trusted_policy_digest(runtime, candidate)
+            state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with candidate_checkout(state_dir, args.pr, candidate) as checkout:
+                state, evidence = verify(runtime, state_dir, checkout, candidate, digest)
+            publish(args.pr, candidate, state, evidence["run_id"], state_dir)
         return 0 if state == "success" else 1
     except (GateError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
         print(f"merge gate: {exc}", file=sys.stderr)

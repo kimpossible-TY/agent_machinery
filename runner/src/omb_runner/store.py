@@ -38,7 +38,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "GATING":          {"VERIFYING", "DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
     "PAUSED_QUOTA":    {"INIT", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "CANCELLED"},
     "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "BLOCKED", "CANCELLED"},
@@ -256,6 +256,15 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_runs_repo_root ON runs(repo_root)"
         )
+
+
+def connect_snapshot(db_path: Path) -> sqlite3.Connection:
+    """Open an exported, atomically replaced snapshot without a journal or sidecars."""
+    if db_path.is_symlink():
+        raise StoreError("refusing symlink database path")
+    conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

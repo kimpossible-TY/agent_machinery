@@ -150,6 +150,14 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
         with closing(store.connect(self.db)) as conn:
             self.assertEqual(len(store.list_runs(conn)), 3)
 
+    def test_work_item_reads_do_not_create_admission_lock(self):
+        locks = self.state / "locks"
+        self.assertFalse(locks.exists())
+        self.assertEqual(self.invoke("work-item", "status", "--id", "W1")["work_item_id"], "W1")
+        self.assertEqual([item["work_item_id"] for item in self.invoke("work-item", "list")["items"]], ["W1"])
+        self.assertEqual(self.invoke("work-item", "events")["events"], [])
+        self.assertFalse(locks.exists())
+
     def test_conflicts_or_incomplete_review_source_leave_no_run(self):
         self.task["work_item_id"] = "W1"
         self.write_plan("plan")
