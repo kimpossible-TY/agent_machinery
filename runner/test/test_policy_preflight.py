@@ -8,14 +8,143 @@ import shlex
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from runner_test_case import IsolatedRunnerTestCase, _isolated_host_tuning
 from unittest.mock import patch
 
-from omb_runner import cli, state_machine, store, verifiers
+from omb_runner import cli, gui_backends, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig
-from omb_runner.preflight import review_evidence_lines
+from omb_runner.preflight import (
+    BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
+    finder_results_current,
+    review_evidence_lines,
+    verifier_scope_id,
+    verifier_task,
+)
+
+
+class VerifierTaskTests(unittest.TestCase):
+    def test_scope_filters_only_the_current_delivery_outcome(self):
+        for text, downstream in (
+            ("Verify omb-runner/merge status payload serialization.", False),
+            ("Confirm that PR #38 has been merged.", True),
+            ("Confirm that PR #39 has been merged.", False),
+            ("Confirm that PR #38 was merged and verify payload serialization.", False),
+            ("Confirm that PR #38 was verified.", False),
+            ("이번 실행에서 PR #38 병합 완료 여부를 확인하지 못합니다.", True),
+            ("이번 실행에서 PR #38이 병합되었는지 확인하세요.", True),
+        ):
+            with self.subTest(text=text):
+                task = {"title": "PR #38", "goal": text, "acceptance": [text]}
+                ctx = {
+                    "task_snapshot": task, "deliver_mode": True, "deliver_pr": 38,
+                    "deliver_base_ref": "main", "merge_candidate": {"candidate_sha": "a" * 40},
+                }
+                scoped = verifier_task(ctx)
+                self.assertEqual(scoped["goal"] == text, not downstream)
+                self.assertEqual(text in scoped["acceptance"], not downstream)
+
+    def test_deliver_verifier_does_not_need_its_own_result(self):
+        aggregate = "All --stage merge tests and verifiers pass for PR #37 against main"
+        task = {"title": "PR #37", "goal": "Deliver the PR", "acceptance": [aggregate, "verify status publishing code"]}
+        ctx = {"task_snapshot": task, "deliver_mode": True, "deliver_pr": 37, "deliver_base_ref": "main"}
+        self.assertIs(verifier_task(ctx), task)
+        ctx["merge_candidate"] = {"candidate_sha": "a" * 40}
+        scoped = verifier_task(ctx)
+        self.assertNotIn(aggregate, scoped["acceptance"])
+        self.assertIn("verify status publishing code", scoped["acceptance"])
+        self.assertIn("검수 이후 러너가 수행", scoped["acceptance"][-1])
+        self.assertNotEqual(scoped["goal"], task["goal"])
+        self.assertEqual(task["acceptance"], [aggregate, "verify status publishing code"])
+        ctx["deliver_mode"] = False
+        self.assertEqual(verifier_task(ctx), task)
+        self.assertIsNot(verifier_task(ctx)["acceptance"], task["acceptance"])
+
+    def test_branch_review_preserves_candidate_goal_and_scopes_cache_identity(self):
+        goals = ("상태 게시 코드의 타임아웃 처리", "GUI 리스 정리")
+        scopes = []
+        for goal in goals:
+            task = {
+                "task_id": BRANCH_REVIEW_TASK_ID,
+                "title": "Branch-wide verification",
+                "goal": goal,
+                "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the candidate diff"],
+            }
+            ctx = {
+                "task_snapshot": task,
+                "merge_candidate": {"candidate_sha": "a" * 40},
+                "review_base_ref": "main",
+            }
+            scoped = verifier_task(ctx)
+            self.assertEqual(scoped["goal"], goal)
+            self.assertEqual(task["goal"], goal)
+            scopes.append(verifier_scope_id(ctx))
+        self.assertEqual(len(set(scopes)), 2)
+
+        deliver_task = {
+            "title": "PR #37",
+            "goal": "Review timeout handling in status publishing code",
+            "acceptance": ["All --stage merge tests and verifiers pass for PR #37 against main"],
+        }
+        deliver_ctx = {
+            "task_snapshot": deliver_task, "deliver_mode": True,
+            "deliver_pr": 37, "deliver_base_ref": "main",
+            "merge_candidate": {"candidate_sha": "a" * 40},
+        }
+        self.assertEqual(verifier_task(deliver_ctx)["goal"], deliver_task["goal"])
+
+    def test_branch_review_literals_have_single_owner(self):
+        # Task creation (state_machine) and scope projection (preflight) must
+        # share the one definition, so renaming the aggregate/task id in the
+        # owner cannot silently reintroduce self-verification.
+        self.assertIs(state_machine.BRANCH_REVIEW_TASK_ID, BRANCH_REVIEW_TASK_ID)
+        self.assertIs(state_machine.BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, BRANCH_REVIEW_AGGREGATE_ACCEPTANCE)
+        task = {
+            "task_id": BRANCH_REVIEW_TASK_ID,
+            "title": "Branch-wide verification",
+            "goal": "verify branch",
+            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the diff"],
+        }
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": "a" * 40}}
+        scoped = verifier_task(ctx)
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, scoped["acceptance"])
+        self.assertIn("check the diff", scoped["acceptance"])
+
+    def test_finder_results_stale_only_when_scope_projection_changed(self):
+        task = {
+            "task_id": BRANCH_REVIEW_TASK_ID,
+            "title": "Branch-wide verification",
+            "goal": "verify branch",
+            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE],
+        }
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": "a" * 40}}
+        # Unstamped result under a scoped prompt: may predate scoping -> stale.
+        self.assertFalse(finder_results_current(ctx, {"finders": {"finder1": {}}}))
+        self.assertFalse(finder_results_current(ctx, {"verifier_scope": "old"}))
+        self.assertTrue(finder_results_current(ctx, {"verifier_scope": verifier_scope_id(ctx)}))
+        # Unscoped task: prompt never changed, legacy unstamped results stay valid.
+        plain = {"task_snapshot": {"task_id": "T-1", "goal": "g", "acceptance": ["ok"]},
+                 "merge_candidate": {"candidate_sha": "a" * 40}}
+        self.assertTrue(finder_results_current(plain, {"finders": {"finder1": {}}}))
+        # No merge candidate: no projection at all.
+        self.assertTrue(finder_results_current({"task_snapshot": task}, {}))
+
+    def test_scope_fingerprint_encodes_lone_surrogates_like_shared_utf8_helper(self):
+        task = {
+            "task_id": BRANCH_REVIEW_TASK_ID,
+            "title": "Branch-wide verification",
+            "goal": "verify branch",
+            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check surrogate \ud800"],
+        }
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": "a" * 40}}
+        safe = {"task_snapshot": {**task, "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check surrogate ?"]},
+                "merge_candidate": {"candidate_sha": "a" * 40}}
+        scope = verifier_scope_id(ctx)
+        self.assertRegex(scope, r"^[a-f0-9]{64}$")
+        self.assertEqual(scope, verifier_scope_id(safe))
 
 
 class PolicyPreflightTests(IsolatedRunnerTestCase):
@@ -91,6 +220,80 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
                 "--repo", str(self.repo), "--stage", "pr", *args,
             ], now_fn=now_fn)
         return status, json.loads(stdout.getvalue())
+
+    def test_merge_review_goal_keeps_runner_owned_outcomes_out_of_gui_design_acceptance(self):
+        self.git("switch", "main")
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "branch_base_ref": "main",
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "test-profile",
+                "stages": {
+                    "slice": {},
+                    "pr": {},
+                    "merge": {"test_commands": ["true"], "verifiers": [
+                        {"role": "gui-design-reviewer", "strategy": "gui-design", "profile": "test-profile"},
+                    ]},
+                },
+            },
+        }), encoding="utf-8")
+        self.git("add", ".omb-runner.json")
+        self.git("commit", "-qm", "Configure required GUI design review")
+        base = self.git("rev-parse", "HEAD")
+        self.git("switch", "feature")
+        self.git("rebase", "main")
+        candidate = self.git("rev-parse", "HEAD")
+        prompts = []
+        backend = SimpleNamespace(
+            name="fake",
+            prepare_session=lambda *a, artifacts_dir, **k: SimpleNamespace(
+                env_overrides=(("OMB_GUI_ARTIFACTS_DIR", str(artifacts_dir)),),
+                audit_log_path=self.root / "audit",
+            ),
+            build_tool_instructions=lambda *a, **k: "Use the mock screen.",
+            audit_trace=lambda session: SimpleNamespace(policy_violations=(), total_calls=1),
+        )
+
+        def fake_cli(request, config):
+            evidence = ["code.py: verified callers directly"]
+            role = "code-reviewer"
+            if request.step_name == "verify:gui-design-reviewer":
+                role = "gui-design-reviewer"
+                prompts.append(request.prompt)
+                capture = Path(dict(request.env_overrides)["OMB_GUI_ARTIFACTS_DIR"]) / "mock-window.png"
+                capture.write_bytes(b"mock screen")
+                evidence = [str(capture)]
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None, stderr_log_path=None,
+                error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": role, "verdict": "pass", "checked_sha": candidate,
+                    "findings": [], "unverified_items": [], "evidence": evidence, "next_action": None,
+                },
+            )
+
+        goal = "Confirm this run published the omb-runner/merge status."
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), patch.object(
+            gui_backends, "resolve_gui_backend", return_value=(backend, None, None),
+        ), patch.object(verifiers, "run_cli", side_effect=fake_cli):
+            status = cli.main([
+                "--state-dir", str(self.state), "review", "--repo", str(self.repo),
+                "--stage", "merge", "--base", base, "--candidate-sha", candidate, "--goal", goal,
+            ])
+        summary = json.loads(stdout.getvalue())
+        self.assertEqual(status, 0, summary)
+        self.assertEqual(summary["verification_results"]["gui-design-reviewer"]["verdict"], "pass")
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn(goal, prompts[0])
+        self.assertIn(f"Verify the candidate diff against {base}", prompts[0])
+        self.assertIn("이번 실행의 최종 게이트 판정, omb-runner/merge 상태 게시와 PR 병합은 검수 이후 러너가 수행", prompts[0])
+        self.assertIn("실제 필수 검증 누락은 unverified_items에 남긴다", prompts[0])
+        self.assertIn("변경된 코드가 이 단계를 구현한다면 그 동작과 테스트는 검토한다", prompts[0])
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, prompts[0])
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            stored = store.load_run(conn, summary["run_id"])
+        self.assertEqual(stored["context"]["task_snapshot"]["goal"], goal)
 
     def test_review_without_policy_checks_matching_invariants_before_finders(self):
         profiles = self.state / "repo-profiles"

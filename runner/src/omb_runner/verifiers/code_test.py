@@ -18,6 +18,7 @@ from .common import load_verifier_profile
 from .common import _matches_revision, _populate_isolated_worktree, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
 from .. import deliver, store
 from .common import retry_provider
+from ..review_scope import verifier_task
 from .common import (
     MAX_CLI_PROMPT_BYTES,
     MAX_INLINE_CHANGED_FILES_BYTES,
@@ -200,7 +201,7 @@ def _run_code_test_isolated(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
-    task = ctx["task_snapshot"]
+    task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = report_directory(run_dir, run, spec)

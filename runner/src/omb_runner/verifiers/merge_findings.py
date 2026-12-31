@@ -3,6 +3,7 @@ import re
 import subprocess
 
 from ..repo_profile import clean_git_env
+from ..review_scope import current_pr_number, is_stale_delivery_outcome_text
 from .common import collect_changed_paths
 
 
@@ -34,6 +35,25 @@ _NESTED_LEVEL = re.compile(
     re.I,
 )
 _BLOCKING_PREFIX = re.compile(r"^\s*(?:[0-9]+[.)]\s+)?(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
+
+# Match standalone observations about the previous run's downstream outcomes
+# in strict O(n) time without nested-quantifier backtracking.
+# A location, cause, or other description of a candidate defect remains review evidence.
+_BLOCKING_LABEL_RE = re.compile(
+    r"^(?:BLOCKER|SHOULD[_ -]?FIX)\s*(?:\[[\w -]{1,80}\]\s*[:：]?|[:：])\s*",
+    re.I,
+)
+
+
+def is_stale_delivery_outcome_finding(item, *, pr_number: int | None = None) -> bool:
+    """Recognize an old finding limited to the execution's own gate, status, or merge."""
+    if not isinstance(item, str) or item.splitlines() != [item]:
+        return False
+    stripped = item.strip()
+    m = _BLOCKING_LABEL_RE.match(stripped)
+    if not m:
+        return False
+    return is_stale_delivery_outcome_text(stripped[m.end():], pr_number=pr_number)
 
 
 def _parse_location(location: str) -> tuple[str, int] | None:
@@ -287,7 +307,10 @@ def _format_stale_finding(role: str, index: int, item, sha_label: str) -> str | 
     return _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
 
 
-def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None) -> list[str]:
+def collect_blocking_findings(
+    finders: dict, *, expected_sha: str | None = None, discard_stale_delivery_outcomes: bool = False,
+    pr_number: int | None = None,
+) -> list[str]:
     """Return deduplicated non-advisory findings from completed Finders in original severity."""
     preserved: list[str] = []
     seen: set[str] = set()
@@ -302,11 +325,54 @@ def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None)
             if stale else None
         )
         for index, item in enumerate(result.get("findings") or [], 1):
+            if discard_stale_delivery_outcomes and is_stale_delivery_outcome_finding(item, pr_number=pr_number):
+                continue
             entry = _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
             if not entry or entry in seen:
                 continue
             seen.add(entry)
             preserved.append(entry)
+    return preserved
+
+
+def _incomplete_review_message(role: str) -> str:
+    return f"{role}: incomplete or unsuccessful review"
+
+
+def collect_synth_blocking_findings(
+    result, *, expected_sha: str | None = None, pr_number: int | None = None,
+) -> list[str]:
+    """Return a synthesizer result's blocking findings in original severity.
+
+    Used when an old-scope synthesizer result is discarded: defects only the
+    synthesizer reported must survive in the stale-finder audit so an
+    interrupted re-review preserves them. Runner-generated status markers
+    provide no independent evidence of a candidate defect.
+    """
+    if not isinstance(result, dict):
+        return []
+    stale = expected_sha is not None and result.get("checked_sha") != expected_sha
+    raw_sha = result.get("checked_sha")
+    sha_label = (
+        (raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing")
+        if stale else None
+    )
+    preserved: list[str] = []
+    seen: set[str] = set()
+    verdict_markers = tuple(f"BLOCKER: {_incomplete_review_message(role)}"
+                            for role in ("finder1", "finder2", "synth"))
+    for index, item in enumerate(result.get("findings") or [], 1):
+        if item == "merge_review_diff_incomplete" or item in verdict_markers:
+            continue
+        if not stale and is_stale_delivery_outcome_finding(item, pr_number=pr_number):
+            continue
+        if isinstance(item, str) and item.startswith("review_status=incomplete: "):
+            continue
+        entry = _format_finder_blocking_entry("synth", index, item, sha_label=sha_label)
+        if not entry or entry in seen:
+            continue
+        seen.add(entry)
+        preserved.append(entry)
     return preserved
 
 
@@ -331,13 +397,31 @@ def collect_unverified_items(results_by_role) -> list[str]:
     return items
 
 
+def _is_runner_unverified_marker(text: str) -> bool:
+    if text == "merge_review_diff_incomplete" or text.startswith("review_status=incomplete:"):
+        return True
+    prefix, sep, suffix = text.rpartition(":")
+    return bool(sep and suffix in ("finder1", "finder2", "synth")
+                and re.fullmatch(r"[A-Za-z0-9_.-]+", prefix))
+
+
+def collect_preserved_unverified_items(results_by_role, *, pr_number: int | None = None) -> list[str]:
+    """Collect concrete old-review unverified omissions, dropping stale runner/outcome markers."""
+    return [
+        item for item in collect_unverified_items(results_by_role)
+        if not _is_runner_unverified_marker(item)
+        and not is_stale_delivery_outcome_text(item, pr_number=pr_number)
+    ]
+
+
 def collect_merge_finder_defects(
     finders: dict,
     *,
     expected_sha: str | None,
     changed_files: list[str] | None,
+    include_verdict: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """Return deduplicated (findings, unverified_items) for completed Finder SHA/evidence defects in merge mode."""
+    """Return Finder SHA/evidence defects and optionally unsuccessful verdicts."""
     findings: list[str] = []
     unverified: list[str] = []
     target_paths = {p for p in (changed_files or []) if isinstance(p, str) and p}
@@ -367,14 +451,34 @@ def collect_merge_finder_defects(
                     u_item = f"{role}: missing grounded evidence for {path}"
                     if u_item not in unverified:
                         unverified.append(u_item)
-        if result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
-            msg = f"{role}: incomplete or unsuccessful review"
+        if include_verdict and result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
+            msg = _incomplete_review_message(role)
             entry = f"BLOCKER: {msg}"
             if entry not in findings:
                 findings.append(entry)
             if msg not in unverified:
                 unverified.append(msg)
     return findings, unverified
+
+
+def collect_stale_merge_finder_defects(
+    finders: dict, *, expected_sha: str | None, changed_files: list[str],
+    pr_number: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """Keep old-scope defects that are independent of the former review prompt."""
+    if not isinstance(finders, dict):
+        return [], []
+    defects, omissions = collect_merge_finder_defects(
+        finders, expected_sha=expected_sha, changed_files=changed_files, include_verdict=False,
+    )
+    blocking = collect_blocking_findings(
+        finders, expected_sha=expected_sha, discard_stale_delivery_outcomes=True,
+        pr_number=pr_number,
+    )
+    unverified = collect_preserved_unverified_items(
+        ((key, finders.get(key)) for key in ("finder1", "finder2")), pr_number=pr_number,
+    )
+    return [*blocking, *defects], [*unverified, *omissions]
 
 
 def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None):
@@ -469,7 +573,7 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
             if missing_paths:
                 msg = f"{role}: missing grounded evidence for {', '.join(missing_paths)}"
             else:
-                msg = f"{role}: incomplete or unsuccessful review"
+                msg = _incomplete_review_message(role)
             errors.append(msg)
             if role != "synth":
                 if incomplete or not role_had_blocking_finding:

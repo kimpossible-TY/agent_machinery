@@ -1,6 +1,67 @@
 """Format revision-bound deterministic checks for independent review."""
 
+import hashlib
 import json
+
+from .utf8_safe import utf8_bytes
+
+from .review_scope import (
+    BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
+    MalformedCheckpointError,
+    verifier_scope_required,
+    verifier_task,
+)
+
+
+def verifier_scope_id(ctx):
+    """Fingerprint of the goal/acceptance actually shown to a verifier."""
+    task = verifier_task(ctx)
+    payload = json.dumps(
+        {"goal": task.get("goal"), "acceptance": task.get("acceptance")},
+        ensure_ascii=False, sort_keys=True,
+    )
+    return hashlib.sha256(utf8_bytes(payload)).hexdigest()
+
+
+def stamp_verifier_result(ctx, result):
+    """Bind a stored verification result to the verifier prompt scope that produced it."""
+    if not verifier_scope_required(ctx) or not isinstance(result, dict):
+        return result
+    try:
+        scope = verifier_scope_id(ctx)
+    except MalformedCheckpointError:
+        # A structural rejection describes the bad checkpoint. It cannot
+        # certify any valid scope.
+        return result
+    if result.get("verifier_scope") == scope:
+        return result
+    return {**result, "verifier_scope": scope}
+
+
+def verification_result_current(ctx, result):
+    """Whether a stored role result was produced under the current verifier scope."""
+    if not verifier_scope_required(ctx):
+        return True
+    try:
+        return isinstance(result, dict) and result.get("verifier_scope") == verifier_scope_id(ctx)
+    except MalformedCheckpointError:
+        return False
+
+
+def finder_results_current(ctx, sub):
+    """Whether persisted Finder results were produced under the current scope.
+
+    Results are only stale when the merge projection actually changes the
+    task shown to verifiers; unscoped tasks keep their original prompt, so
+    legacy unstamped results remain valid there. A scoped result without a
+    matching stamp may have been produced under the pre-scoping prompt
+    (which asked the verifier to confirm its own gate/status/merge), so it
+    must be re-run rather than trusted or silently edited.
+    """
+    if not verifier_scope_required(ctx):
+        return True
+    return verification_result_current(ctx, sub)
 
 
 def review_evidence_lines(preflight, base_sha, candidate_sha):
