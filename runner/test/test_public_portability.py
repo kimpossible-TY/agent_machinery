@@ -76,7 +76,8 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
                     cfg.egm_plugin_root,
                     fake_home / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm" / "0.1.1",
                 )
-                self.assertNotIn("/Users/", str(cfg.egm_plugin_root))
+                # A temporary directory may itself be beneath /Users on macOS.
+                self.assertNotIn("/Users/", str(cfg.egm_plugin_root.relative_to(fake_home)))
                 self.assertNotIn("/Users/", cfg.agy_bin)
                 self.assertNotIn("/Users/", cfg.cursor_bin)
 

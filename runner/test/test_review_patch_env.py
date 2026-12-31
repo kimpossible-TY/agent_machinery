@@ -94,7 +94,7 @@ class ReviewPatchEnvTests(IsolatedRunnerTestCase):
 
     def test_non_merge_review_patch_ignores_ambient_git_diff_opts(self):
         root, repo, base, head, clean_env = self._make_repo()
-        command = integrations.canonical_git_diff_cmd(repo, base, "--", patch=True)
+        command = integrations.canonical_git_diff_cmd(repo, "--full-index", base, "--", patch=True)
         direct = subprocess.run(
             command,
             env=clean_env,
