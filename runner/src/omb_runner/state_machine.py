@@ -7154,6 +7154,9 @@ def approve_run(
 
 def _approve_paused_run(conn, config, run, *, now, note, allow_spec_successors,
                         acceptance_plan_path, acceptance_results_path, authorize_live_gui) -> bool:
+    # Validate the original VM checkout, pinned base and policy before
+    # granting approval, including deferred approval without --run-now.
+    _vm_run_inputs(config, run)
     run_id = run["run_id"]
     if _simulation_pending(conn, run):
         raise RunnerError("simulation_assignment: start a new run without --decision-file")

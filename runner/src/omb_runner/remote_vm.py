@@ -1550,6 +1550,29 @@ def _valid_git_origin(origin: str | None) -> bool:
     return bool(origin) and re.fullmatch(_ORIGIN_RE, origin.strip()) is not None
 
 
+_HOST_DELIVERY_COMMANDS = frozenset({
+    "deliver", "adopt-verification", "ownership", "merge-verified",
+    "inspect-prepush", "hold-prepush", "adopt-prepush", "inspect-timeout", "adopt-timeout",
+    "inspect-reviewed-failure", "adopt-reviewed-repair",
+})
+
+
+def _host_only_delivery(argv, local_db, environ):
+    """Honor the existing host ledger even if the VM is explicitly selected."""
+    command = next(iter(_cli_positionals(argv)), "")
+    if command in _HOST_DELIVERY_COMMANDS:
+        return True
+    if command not in ("approve", "resume", "cancel"):
+        return False
+    flags = {name for name, _, _ in _tokenize_cli_args(argv)}
+    if (flags & {"--db", "--state-dir", "--owner-session", "--takeover", "--detached",
+                 "--confirm-recheck", "--approval-kind", "--expected-tests"}
+            or environ.get("OMB_RUNNER_DB") or environ.get("OMB_RUNNER_STATE_DIR")):
+        return True
+    run_id = _extract_opt_value(argv, "--run-id")
+    return bool(run_id and _run_id_in_sqlite(local_db, run_id))
+
+
 def decide_dispatch(
     argv: list[str],
     *,
@@ -1576,6 +1599,8 @@ def decide_dispatch(
             continue
         cleaned.extend(toks)
 
+    if _host_only_delivery(cleaned, local_db, environ):
+        return "local", cleaned
     if forced is not None:
         return forced, cleaned
     env_target = (environ.get("OMB_EXEC_TARGET") or "auto").strip().lower()
@@ -2386,6 +2411,9 @@ def _validate_remote_command_budget(cfg: RemoteVmConfig, prepared: dict) -> None
 
 
 def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
+    if _host_only_delivery(args, LOCAL_RUNNER_DB, os.environ):
+        print("PR ownership and local delivery checkpoints must stay on the host", file=sys.stderr)
+        return 2
     cfg.require_target()
     if _has_cli_flag(args, "--selector-state"):
         raise ValueError("use VM default selector state or run locally")

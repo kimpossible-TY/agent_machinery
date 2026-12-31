@@ -75,6 +75,32 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
     def setUp(self) -> None:
         self.cfg = RemoteVmConfig(enabled=True, project="test")
 
+    def test_delivery_always_uses_the_host_authority(self):
+        for command in ("deliver", "adopt-verification", "ownership", "merge-verified",
+                        "inspect-prepush", "hold-prepush", "adopt-prepush", "inspect-timeout", "adopt-timeout",
+                        "inspect-reviewed-failure", "adopt-reviewed-repair"):
+            for prefix in ([], ["--vm"], ["--state-dir", "/alternate"], ["--db=/test"]):
+                target, clean = decide_dispatch([*prefix, command, "--repo", "."], remote_cfg=self.cfg,
+                                                 env={"OMB_EXEC_TARGET": "vm"}, repo_has_remote_fn=lambda _: True)
+                self.assertEqual(target, "local")
+                self.assertNotIn("--vm", clean)
+        from omb_runner.remote_vm import run_remote_omb
+        from unittest.mock import patch
+        with patch("omb_runner.remote_vm.ensure_vm_running") as start, patch("sys.stderr"):
+            self.assertEqual(run_remote_omb(self.cfg, ["deliver", "--pr", "1"]), 2)
+            start.assert_not_called()
+
+    def test_continuation_of_local_run_stays_with_local_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "local.sqlite3"
+            _make_db(db, ["delivery"])
+            for cmd in ("resume", "approve", "cancel"):
+                for prefix in (["--vm"], ["--state-dir", tmp]):
+                    target, _ = decide_dispatch([*prefix, cmd, "--run-id=delivery"],
+                                                local_db=db, remote_cfg=self.cfg,
+                                                env={"OMB_EXEC_TARGET": "vm"})
+                    self.assertEqual(target, "local")
+
     def test_no_implicit_cloud_target_or_credential_transfer(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
