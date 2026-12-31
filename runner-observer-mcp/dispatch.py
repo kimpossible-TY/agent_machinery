@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from reader import Reader, ObserverError
+from reader import APPROVAL_FIELDS, Reader, ObserverError
 
 
 @dataclass(frozen=True)
@@ -23,9 +23,9 @@ def current_hint(reader: Reader, item: dict) -> Recheck | None:
     if (item["state"] != "PAUSED_APPROVAL" or not pause.get("actionable")
             or not sha or item["candidate_sha"] != sha):
         return None
-    if pause["action"] == "approve_spec_change":
-        spec = pause["pending_spec"]
-        if spec["sha"] != sha or not spec["fingerprint"]:
+    if field := APPROVAL_FIELDS.get(pause["action"]):
+        pending = pause.get(field) or {}
+        if pending.get("sha") != sha or not pending.get("fingerprint"):
             return None
     return Recheck(reader.event_id(pause["occurrence"]), item["run_id"],
                    reader.config.project, item["last_event"]["at"])

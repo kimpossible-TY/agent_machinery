@@ -12,6 +12,34 @@ from test_observer import (
 
 
 class IntegrationTests(ObserverTestBase):
+    def test_uncertain_base_sync_identifies_merge_even_before_pending_sha_field(self):
+        context = {"pending_approval_step": "DELIVER_SYNC", "deliver_base_sync": {"new_head": SHA_B}}
+        self.paused_run("sync", reason="push_uncertain", current_sha=SHA_A, context=context)
+        item = self.reader().get_run("lagrangian", "sync")["item"]
+        self.assertEqual(item["candidate_sha"], SHA_B)
+
+    def test_deliver_push_recheck_is_bound_to_the_pending_repair(self):
+        from dispatch import current_hint
+        reader = self.reader()
+        for kind in ("control_plane", "spec"):
+            pending = {"sha": SHA_B, "fingerprint": FP_F}
+            context = {"merge_candidate": {"candidate_sha": SHA_A}, "pending_approval_step": "DELIVER_PUSH",
+                       "deliver_pending_push_sha": SHA_B, f"pending_{kind}_approval": pending}
+            self.paused_run(kind, reason=f"{kind}_change_requires_approval", current_sha=SHA_B, context=context)
+            view = reader.get_run("lagrangian", kind)
+            item = view["item"]
+            self.assertEqual(item["pause"]["action"], f"approve_{kind}_change")
+            self.assertIsNotNone(current_hint(reader, item))
+            proof = events_mod.Evidence(kind, item["pause"]["occurrence"], SHA_B, NOW, FP_F,
+                                        generation="gen-1", project="lagrangian")
+            self.assertTrue(events_mod.evaluate_notification(view, proof, now=NOW)["display"])
+            for change in ({"fingerprint": FP_G}, {"candidate_sha": SHA_A}):
+                stale = dataclasses.replace(proof, **change)
+                self.assertFalse(events_mod.evaluate_notification(view, stale, now=NOW)["display"])
+            for change in ({"deliver_pending_push_sha": SHA_A}, {f"pending_{kind}_approval": {"sha": SHA_B}}):
+                self.update_run(kind, context={**context, **change})
+                self.assertIsNone(current_hint(reader, reader.get_run("lagrangian", kind)["item"]))
+
     def test_model_projection_preserves_execution_facts(self):
         models = ["meta/muse-ember-1.1", "amazon-bedrock/global.amazon.ergo-1.0",
                   "/private/credential", "unknown/model"]

@@ -269,6 +269,17 @@ class Case1McpContractTest(ObserverTestBase):
         self.assertEqual(result["structuredContent"]["schema_version"], 1)
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
 
+    def test_deliver_length_run_id_is_listed_and_retrievable(self) -> None:
+        run_id = "deliver-" + "a" * 143
+        self.add_run(run_id, canonical=self.root, current_sha=SHA_A)
+        self.assertEqual(self.reader().list_runs("lagrangian")["items"][0]["run_id"], run_id)
+        result = server_mod.RpcServer(self.config).handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_run", "arguments": {"run_id": run_id}},
+        })
+        self.assertEqual(result["result"]["structuredContent"]["item"]["run_id"], run_id)
+        self.assertEqual(server_mod.GET_RUN_SCHEMA["properties"]["run_id"]["maxLength"], len(run_id))
+
     def test_identity_paths_sql_and_unknown_arguments_are_rejected(self) -> None:
         self.add_run("run-a", canonical=self.root, current_sha=SHA_A)
         server = server_mod.RpcServer(self.config)
@@ -870,6 +881,16 @@ class Case4StateSemanticsTest(ObserverTestBase):
         self.assertEqual(item["liveness"], "historical")
         self.assertEqual(item["state"], "BLOCKED")
         self.assertEqual(item["execution"]["status"], "failed")
+
+    def test_deliver_attempts_are_projected_and_match_active_states(self) -> None:
+        self.add_run("delivery", state="DELIVER_SYNC", owner_pid=os.getpid(), heartbeat_at=NOW)
+        steps = ["deliver_sync", "deliver_push", "deliver_publish"]
+        for index, step in enumerate(steps):
+            self.update_run("delivery", state=step.upper())
+            self.add_attempt("delivery", step, executor="omb-runner", finished_at=None)
+            item = self.reader().get_run("lagrangian", "delivery")["item"]
+            self.assertEqual(item["execution"]["stage"], step)
+            self.assertEqual([a["stage"] for a in item["attempts"]], steps[:index + 1])
 
     def test_dead_owner_is_stale_and_bad_heartbeat_is_unknown(self) -> None:
         dead_pid = 2_147_483_647
