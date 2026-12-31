@@ -3596,9 +3596,9 @@ def _run_plan_commands(conn, config, run, ctx, commands, log_prefix, *, now_fn, 
                 command, strict_unittest_log=bool(ctx.get("strict_unittest_log")),
             )
             if log_format:
-                log_rc, log_result, _ = integrations.test_log(config, str(log_path), code, fmt=log_format)
-                record["test_log"] = log_result
-                if log_rc:
+                check = integrations.check_required_log(config, log_path, code, timed_out, fmt=log_format)
+                record["test_log"] = check.payload
+                if not check.passed:
                     failures.append({"gate": "test_log", "reason": f"{log_format}_log_unverified", **record})
         records.append(record)
 
