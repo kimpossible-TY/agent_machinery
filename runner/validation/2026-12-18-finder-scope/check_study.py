@@ -1,0 +1,210 @@
+import csv
+import unittest
+from itertools import permutations
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import sources
+from dynamics import order_batch, select_batch
+from evaluate import frozen
+from extract import citations, hunk_distance
+from followup import nearby
+from policies import (
+    Frame,
+    distances,
+    heat,
+    pairwise,
+    restart,
+    rng_for,
+    transition_matrix,
+)
+from scipy.linalg import expm
+from study import BUDGETS, RESULTS, hard, labels, mid_score, read
+
+
+class Inputs(unittest.TestCase):
+    def test_patch(self):
+        p = b"index " + b"a" * 40 + b".." + b"b" * 40 + b" 100644\n+yes\n"
+        self.assertTrue(
+            sources.patch_match(p, b"index aaaaaaaa..bbbbbbb 100644\n+yes\n")
+        )
+        self.assertFalse(
+            sources.patch_match(p, b"index aaaaaaac..bbbbbbb 100644\n+yes\n")
+        )
+        self.assertFalse(sources.patch_match(p, p.replace(b"yes", b"no")))
+
+    def test_order(self):
+        def review(h, s, e):
+            return SimpleNamespace(repo="lg", head=h, started=s, finished=e)
+
+        group = [
+            review("a", 0, 1),
+            review("b", 1, 3),
+            review("b", 3, 4),
+            review("c", 2, 5),
+            review("d", 4, 6),
+        ]
+        with patch.object(
+            sources,
+            "ancestor",
+            side_effect=lambda _, old, new: (old, new) != ("b", "d"),
+        ):
+            pairs = list(sources.chains(group))
+        self.assertEqual(
+            [([p.head for p in ps], r.head) for ps, r in pairs],
+            [([], "a"), (["a"], "b"), (["a"], "c"), (["a"], "d")],
+        )
+
+    def test_citations(self):
+        text = "BLOCKER [tag]: [/tmp/a/u.py:18] b/v.js:40, u.py:12"
+        r = SimpleNamespace(
+            files=["a/u.py", "b/v.js"],
+            finders={},
+            synth={"findings": [text, text, "NIT: u.py"]},
+        )
+        parsed, _, _ = citations(r, {"x/u.py"})
+        self.assertEqual(
+            parsed, [("BLOCKER", {"a/u.py": 18, "b/v.js": 40}), ("NIT", {})]
+        )
+        self.assertEqual(hunk_distance(b"@@ -8,1 +8,4 @@ x\n@@ -20 +21 @@", 12), 1)
+        self.assertEqual(hunk_distance(b"@@ -8,1 +8,0 @@ x", 8), 0)
+        # A subsequent edit must match the old coordinates, not the new ones.
+        self.assertTrue(nearby(b"@@ -10,2 +23,2 @@ x", 16, 5))
+        self.assertFalse(nearby(b"@@ -10,2 +23,2 @@ x", 23, 5))
+
+
+class Methods(unittest.TestCase):
+    def test_walk(self):
+        a = np.array([[0.0, 1, 0, 0], [1, 0, 2, 0], [0, 2, 0, 0], [0, 0, 0, 0]])
+        p = transition_matrix(a)
+        seed = np.array([1.0, 0, 0, 0])
+        np.testing.assert_equal(distances(a, seed > 0), [0.0, 1, 2, np.inf])
+        np.testing.assert_allclose(p.sum(axis=1), 1.0)
+        for t in (0.25, 2, 16):
+            np.testing.assert_allclose(
+                heat(p, seed, t), expm(t * (p.T - np.eye(4))) @ seed, atol=1e-12
+            )
+        q = restart(p, seed, 0.35)
+        np.testing.assert_allclose(0.65 * p.T @ q + 0.35 * seed, q)
+        self.assertAlmostEqual(q.sum(), 1.0)
+        self.assertEqual(q[-1], 0.0)
+        self.assertGreater(pairwise(a, np.ones(4), seed > 0, np.ones(4), 1, 0)[1], 1)
+
+    def test_budget(self):
+        f = SimpleNamespace(
+            cost=np.array([100, 2, 4, 2]),
+            must=np.array([True, False, False, False]),
+            n=4,
+        )
+        f.free = ~f.must
+        v = np.array([0.0, 3, 2, 1])
+        np.testing.assert_allclose(mid_score(f, v), [1, 0.875, 0.5, 0.125])
+        np.testing.assert_allclose(mid_score(f, 0 * v), [1, 0.5, 0.5, 0.5])
+        np.testing.assert_equal(hard(f, v, 50, v), [True, True, False, True])
+        np.testing.assert_equal(hard(f, v, 0, v), f.must)
+        self.assertTrue(hard(f, v, 100, v).all())
+        draws = [
+            mid_score(f, np.array([0.0, *perm])) for perm in permutations((1, 2, 3))
+        ]
+        np.testing.assert_allclose(np.mean(draws, axis=0), mid_score(f, 0 * v))
+        order = order_batch(v + 1, np.zeros((1, len(v))), 0)
+        np.testing.assert_equal(select_batch(order, f, 50)[0], hard(f, v, 50, v))
+
+
+def table(name):
+    with (RESULTS / (name + ".csv")).open() as source:
+        return list(csv.DictReader(source))
+
+
+class Replay(unittest.TestCase):
+    def test_freeze_and_disjoint(self):
+        selection = frozen()
+        rows = read()
+        self.assertEqual(len({(r["group"], r["head"]) for r in rows}), len(rows))
+        self.assertEqual(len(table("dev_grid")), 273)
+        self.assertEqual(table("dev_grid")[0]["policy"], selection["primary"])
+        self.assertEqual(sum(selection["residual"].values()), 68)
+        self.assertTrue(
+            {"lg-5e47b476d5", "pr14-f605493341"}.isdisjoint(selection["residual"])
+        )
+
+    def test_observation_not_used_by_ranking(self):
+        r = read()[0]
+        a = Frame(r)
+        b = Frame(dict(r, targets=[], finder={}))
+        for mode in ("base", "history", "graph", "both"):
+            np.testing.assert_equal(a.features(mode), b.features(mode))
+        for (k, v), (k2, v2) in zip(a.rules(), b.rules(), strict=True):
+            self.assertEqual(k, k2)
+            np.testing.assert_equal(v, v2)
+
+    def test_all_transitions(self):
+        primary = frozen()["primary"]
+        result = {(r["group"], int(r["id"])): r for r in table("transitions")}
+        n = block = 0
+        for r in read():
+            f = Frame(r)
+            actual = result[f.group, r["id"]]
+            v = dict(f.rules())[primary]
+            y = labels(r)
+            b = labels(r, {"BLOCKER"})
+            n += y.sum()
+            block += b.sum()
+            np.testing.assert_equal(f.changed, f.age == 0)
+            self.assertTrue(np.all(f.age >= f.evidence))
+            for q in BUDGETS:
+                sel = hard(f, v, q, rng_for(f.key, "tie0").random(f.n))
+                self.assertTrue(sel[f.must].all())
+                self.assertLessEqual(
+                    100 * f.cost[sel & f.free].sum(), q * f.cost[f.free].sum()
+                )
+                self.assertEqual(y[~sel].sum(), int(actual[f"all_miss_{q}"]))
+                self.assertEqual(b[~sel].sum(), int(actual[f"block_miss_{q}"]))
+        self.assertEqual((n, block), (349, 171))
+
+    def test_full_and_random(self):
+        for row in table("budgets"):
+            self.assertLessEqual(float(row["all_cited"]), float(row["anchors"]))
+            if row["budget"] == "100":
+                for key in ("tokens", "anchors", "blockers", "multi", "all_cited"):
+                    self.assertEqual(float(row[key + "_fraction"]), 1.0)
+        for row in table("auc"):
+            if row["policy"] == "random/order":
+                self.assertEqual(float(row["macro"]), 0.5)
+
+    def test_replicate_summary(self):
+        primary = frozen()["primary"]
+        for q in (25, 50, 75, 90):
+            rows = [
+                r
+                for r in table("budgets")
+                if r["policy"] == primary
+                and r["scenario"] == "patch"
+                and int(r["budget"]) == q
+            ]
+            self.assertEqual(len(rows), 3)
+            for name in ("masked_history", "temperature"):
+                other = [
+                    r
+                    for r in table(name)
+                    if int(r["budget"]) == q
+                    and (
+                        r.get("history") == "original"
+                        and r.get("policy") == primary
+                        or r.get("temp") == "0"
+                        and r.get("policy") == "mix"
+                    )
+                ]
+                if name == "temperature" and q > 50:
+                    continue
+                self.assertEqual(len(other), 3)
+                for key in ("anchors", "blockers", "multi"):
+                    self.assertEqual(
+                        sum(float(r[key]) for r in rows),
+                        sum(float(r.get(key, r.get("hits"))) for r in other),
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()
