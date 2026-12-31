@@ -22,7 +22,7 @@ from .. import integrations, quota_state, store
 from ..catalog_schema import escape_id_text as escape_path_text
 from .. import review_cache
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
-from ..readiness_schema import note_auth_failure, record_readiness_event
+from ..readiness_recovery import note_auth_failure, record_readiness_event
 
 def review_fingerprint(run, run_dir, config):
     return _pkg().integrations.policy_snapshot(

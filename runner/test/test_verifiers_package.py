@@ -133,7 +133,7 @@ class VerifiersPackageTest(IsolatedRunnerTestCase):
             self.assertNotIn("p1", ctx2.get("auth_failed_seq", {}))
 
     def test_record_readiness_event_returns_writer_result_and_none_on_failure(self):
-        from omb_runner.readiness_schema import record_readiness_event
+        from omb_runner.readiness_recovery import record_readiness_event
         ctx = {}
         committed = {"updated_at": 100, "availability_seq": 3, "applied": True, "stale": False}
         result = record_readiness_event(

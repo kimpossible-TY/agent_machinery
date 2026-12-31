@@ -7,11 +7,12 @@ import json
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, normalize_legacy_ranks, paths_conflict, sort_profiles, validate_catalog, write_json_atomic
+from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, paths_conflict, validate_catalog, write_json_atomic
+from .route_binding import normalize_legacy_ranks
 from .config import MathRunnerConfig
 from .selector_transport import _run_json_tool, _selector_env
 from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
-from .selection_policy import DEFAULT_MATH_PROFILE_ORDER, MATH_TOOLS, candidate as project, local_pool, math_candidates
+from .selection_policy import DEFAULT_MATH_PROFILE_ORDER, MATH_TOOLS, candidate as project, local_pool, math_candidates, sort_candidates
 from .workspace_guard import sha256_file
 
 DIRECT_CLI_DEFAULTS: dict[str, dict[str, str]] = {
@@ -404,7 +405,7 @@ def _local_pin_pool(catalog, pin, floor, blocked):
             and p["capability_tier"] >= floor and p["quota_group"] not in blocked
             and (p["id"] == pin or not p.get("fallback_only"))
             and {"repository", "shell"}.issubset(p["tools"])]
-    sort_profiles(profiles, (catalog.get("routing_preferences") or {}).get("math", []), "quality")
+    sort_candidates(profiles, {"routing_intent": "math", "preference": "quality"}, catalog)
     profiles.sort(key=lambda p: p["id"] != pin)
     return [project(p) for p in profiles]
 
@@ -520,9 +521,11 @@ def _resolve_deterministic_catalog_candidates(
         local = local_pool(catalog, tools=MATH_TOOLS, blocked=blocked_groups, disabled=readiness_disabled)
         if catalog.get("require_verified_math_profiles"):
             local = [p for p in local if p.get("verified_availability") is True]
-        default_order = () if catalog.get("require_verified_math_profiles") else DEFAULT_MATH_PROFILE_ORDER
-        order = (catalog.get("routing_preferences") or {}).get("math", default_order)
-        sort_profiles(local, order, "quality")
+        preferences = catalog.get("routing_preferences") or {}
+        if "math" not in preferences and not catalog.get("require_verified_math_profiles"):
+            preferences = dict(preferences, math=list(DEFAULT_MATH_PROFILE_ORDER))
+        sort_candidates(local, {"routing_intent": "math", "preference": "quality"},
+                        {"routing_preferences": preferences})
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"status": "error", "error": "invalid_math_catalog"}
     ordered_ids = [p["id"] for p in local]

@@ -211,8 +211,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
 
     def test_math_runner_auth_error_uses_lock_committed_readiness_sequence(self):
         import tempfile
-        from math_runner.readiness_schema import (
-            note_auth_failure, record_readiness_event, restore_verified_profiles, update_readiness)
+        from math_runner.readiness_recovery import note_auth_failure, record_readiness_event, restore_verified_profiles
+        from math_runner.readiness_schema import update_readiness
         from math_runner import selector
         with tempfile.TemporaryDirectory() as directory:
             rpath = Path(directory) / "readiness.local.json"
@@ -522,7 +522,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             source = (root / "model-selector/src/model_selector" / filename).read_bytes()
             for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
                 self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
-        for filename in ("process_groups.py", "provider_diagnostics.py", "selector_transport.py", "route_binding.py",
+        for filename in ("process_groups.py", "provider_diagnostics.py", "selector_transport.py", "route_binding.py", "readiness_recovery.py",
                          "opencode_stream.py", "opencode_state.py", "opencode_records.py", "envelope.py", "utf8_safe.py"):
             self.assertEqual((root / "math-runner/src/math_runner" / filename).read_bytes(),
                              (root / "runner/src/omb_runner" / filename).read_bytes())

@@ -9,7 +9,8 @@ import stat
 import time
 import subprocess
 
-from .catalog_schema import normalize_legacy_ranks, validate_catalog
+from .catalog_schema import validate_catalog
+from .route_binding import normalize_legacy_ranks
 from .readiness_schema import apply_readiness, load_readiness
 
 from . import __version__

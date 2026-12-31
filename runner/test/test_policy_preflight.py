@@ -1189,7 +1189,7 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
                          (root / "runner/src/omb_runner/process_groups.py").read_bytes())
         # Standalone clients share these helpers. The selector has no copy.
         for filename in ("provider_diagnostics.py", "harness_capture.py",
-                         "selector_transport.py", "opencode_stream.py", "route_binding.py"):
+                         "selector_transport.py", "opencode_stream.py", "route_binding.py", "readiness_recovery.py"):
             self.assertEqual((root / "math-runner/src/math_runner" / filename).read_bytes(),
                              (root / "runner/src/omb_runner" / filename).read_bytes())
 
@@ -1238,7 +1238,8 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
 
     def test_recover_only_after_auth_failure_is_reverified(self):
         from types import SimpleNamespace
-        from omb_runner.readiness_schema import restore_verified_profiles, update_readiness
+        from omb_runner.readiness_recovery import restore_verified_profiles
+        from omb_runner.readiness_schema import update_readiness
         ctx = {"disabled_profiles": ["unrelated"]}
         verifiers._record_quota_or_auth(None, "test", ctx, {"id": "peer"},
                                         SimpleNamespace(status="auth_error"), 1100)
@@ -1250,8 +1251,8 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
             self.assertEqual(ctx["disabled_profiles"], expected)
 
     def test_same_second_reverification_restores_by_event_order(self):
-        from omb_runner.readiness_schema import (
-            note_auth_failure, restore_verified_profiles, update_readiness)
+        from omb_runner.readiness_recovery import note_auth_failure, restore_verified_profiles
+        from omb_runner.readiness_schema import update_readiness
         path = self.root / "same-second.json"
         update_readiness(path, event="auth_error", profile_id="peer", now=1000)
         ctx = {"disabled_profiles": ["peer"]}
@@ -1270,8 +1271,8 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertEqual(ctx2["disabled_profiles"], ["peer"])
 
     def test_auth_failure_records_lock_committed_sequence_not_reread_verification(self):
-        from omb_runner.readiness_schema import (
-            note_auth_failure, restore_verified_profiles, update_readiness)
+        from omb_runner.readiness_recovery import note_auth_failure, restore_verified_profiles
+        from omb_runner.readiness_schema import update_readiness
         path = self.root / "auth-order.json"
         failure = update_readiness(path, event="auth_error", profile_id="peer", now=1000)
         ctx = {"disabled_profiles": ["peer"]}
@@ -1285,8 +1286,8 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertEqual(ctx["disabled_profiles"], [])
 
     def test_stale_auth_error_does_not_capture_newer_verification_sequence(self):
-        from omb_runner.readiness_schema import (
-            note_auth_failure, restore_verified_profiles, update_readiness)
+        from omb_runner.readiness_recovery import note_auth_failure, restore_verified_profiles
+        from omb_runner.readiness_schema import update_readiness
         path = self.root / "stale-auth.json"
         verified = update_readiness(path, event="set-availability", profile_id="peer",
                                     availability="available", verified_by="operator", now=1100)
@@ -1307,7 +1308,8 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertEqual(ctx_fallback["disabled_profiles"], [])
 
     def test_failed_auth_write_cannot_reuse_legacy_same_second_verification(self):
-        from omb_runner.readiness_schema import note_auth_failure, restore_verified_profiles, update_readiness
+        from omb_runner.readiness_recovery import note_auth_failure, restore_verified_profiles
+        from omb_runner.readiness_schema import update_readiness
         path = self.root / "legacy.json"
         path.touch(mode=0o600, exist_ok=False)
         path.write_text(json.dumps(dict(schema_version=1, updated_at=1000, quota_groups={}, profiles={

@@ -9,7 +9,7 @@ import shlex
 import time
 from typing import Any
 
-from .readiness_schema import note_auth_failure, record_readiness_event
+from .readiness_recovery import note_auth_failure, record_readiness_event
 from .route_binding import (
     _candidate_route, _reusable_resume_session, _retain_matching_sessions, _simulation, _simulation_pending,
 )
@@ -287,7 +287,7 @@ def _restore_legacy_cooldowns(ctx):
         return
     groups = list(ctx.get("blocked_quota_groups", []))
     resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
-    from .readiness_schema import legacy_cooldowns
+    from .readiness_recovery import legacy_cooldowns
     ctx["runtime_cooldowns"] = legacy_cooldowns(groups, resets, (ctx.get("routing_request") or {}).get("readiness_path"))
 
 
@@ -2855,7 +2855,7 @@ def resume_run(
         rreq["cli"] = None
     ctx["routing_request"] = rreq
 
-    from .readiness_schema import restore_verified_profiles
+    from .readiness_recovery import restore_verified_profiles
     restore_verified_profiles(ctx, rreq.get("readiness_path"), now)
     # Refresh cooldown state on resume
     _restore_legacy_cooldowns(ctx)

@@ -86,14 +86,13 @@ from . import verification_policy
 from . import verifiers
 from .catalog_schema import (
     paths_conflict,
-    preference_key,
-    normalize_legacy_ranks,
-    reviewer_order,
+    reviewer_priority,
     supports_step,
     validate_catalog,
     write_json_atomic,
 )
 from .route_binding import (
+    normalize_legacy_ranks,
     _candidate_route, _reusable_resume_session, _retain_matching_sessions, _simulation, _simulation_pending,
 )
 from .review_locations import finding_label
@@ -3266,7 +3265,7 @@ def _restore_legacy_cooldowns(ctx):
     permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
     groups = [g for g in ctx.get("blocked_quota_groups", []) if g not in permanent]
     resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
-    from .readiness_schema import legacy_cooldowns
+    from .readiness_recovery import legacy_cooldowns
     ctx["runtime_cooldowns"] = legacy_cooldowns(groups, resets, ctx.get("readiness_path"))
 
 
@@ -3768,7 +3767,13 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)
         same_family = set(response.get("same_worker_family", []))
         if prior in candidates and isinstance(prior, dict):
-            candidates = reviewer_order(candidates, same_family if step in ("default", "synth") else set(), prior)
+            if step not in ("default", "synth"):
+                same_family = set()
+            reuse = not prior.get("fallback_only")
+            floor = candidates[0]["capability_tier"]
+            if reuse:
+                floor = max(floor, prior["capability_tier"])
+            candidates.sort(key=lambda p: (reviewer_priority(p, floor, same_family), reuse and p != prior))
         for cand in candidates:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
@@ -7522,7 +7527,7 @@ def _resume_quota_run(conn, config, run, now):
         )
         return resumed
     task = ctx["task_snapshot"]
-    from .readiness_schema import restore_verified_profiles
+    from .readiness_recovery import restore_verified_profiles
     restore_verified_profiles(ctx, ctx.get("readiness_path"), now)
     _restore_legacy_cooldowns(ctx)
     runtime = quota_state.active_runtime_cooldowns(ctx, now)
