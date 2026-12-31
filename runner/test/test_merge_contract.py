@@ -97,6 +97,12 @@ class MergeContractTest(unittest.TestCase):
         row["test_log"] = dict(status="ok", result=stats)
         with self.assertRaises(contract.Recheck):
             self.check(self.result)
+        stats["test_skips"] = 0
+        self.assertEqual(self.check(self.result), "success")
+        for bad_count in (1, 2, -1, None, False, "0"):
+            with patch.dict(stats, test_skips=bad_count), self.assertRaises(contract.Recheck):
+                self.check(self.result)
+        del stats["test_skips"]
         stats["counts"] = {}
         self.assertEqual(self.check(self.result), "success")
         with self.assertRaises(contract.Recheck):

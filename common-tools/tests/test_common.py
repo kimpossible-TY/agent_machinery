@@ -137,6 +137,40 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(code,0); self.assertEqual(r['result']['counts']['skipped'],1)
         self.assertEqual(self.call(*args,'--exit-code','1')[1]['result']['test_status'],'failed')
 
+    def test_unittest_parallel_test_skips_metadata(self):
+        body = ('unittest-test-skips=0\n' + '-' * 70 + '\n'
+                'Ran 1 test in 0.1s\n\nOK (skipped=1)\n')
+        path = self.put('tests.log', body)
+        code, r = self.call('test-log', '--file', path, '--format', 'unittest', '--exit-code', '0')
+        self.assertEqual(code, 0)
+        self.assertEqual(r['result']['test_status'], 'passed')
+        self.assertEqual(r['result']['counts']['skipped'], 1)
+        self.assertEqual(r['result']['test_skips'], 0)
+        for metadata in ('unittest-test-skips=1', 'unittest-test-skips=2'):
+            bad = self.put('tests.log', body.replace('unittest-test-skips=0', metadata))
+            self.assertNotEqual(self.call('test-log', '--file', bad, '--format', 'unittest',
+                                          '--exit-code', '0')[0], 0)
+
+    def test_malformed_parallel_summary_cannot_become_serial_success(self):
+        marker = 'unittest-test-skips=0\n'
+        summary = '-' * 70 + '\nRan 2 tests in 0.1s\n\nOK (skipped=1)\n'
+        args = ('test-log', '--format', 'unittest', '--exit-code', '0', '--file')
+        for prefix in (marker, ''):
+            good = self.put('tests.log', (prefix + summary).replace('\n', '\r\n'))
+            code, data = self.call(*args, good)
+            self.assertEqual(code, 0)
+            self.assertEqual('test_skips' in data['result'], bool(prefix))
+        for malformed in ('unittest-test-skips=x\n', 'unittest-test-skips=-1\n',
+                          'unittest-test-skips=01\n', 'unittest-test-skips=' + '9'*5000 + '\n',
+                          ' ' + marker, marker + marker, marker + 'other\n', marker + '\n',
+                          'worker 1: 1 tests at deadbeef\n'):
+            with self.subTest(prefix=malformed[:60]):
+                bad = self.put('tests.log', malformed + summary)
+                self.assertEqual(self.call(*args, bad)[1]['result']['test_status'], 'unverified')
+        for field in ('skipped=x', 'skipped=1, skipped=0', 'errors=-1'):
+            bad = self.put('tests.log', marker + summary.replace('skipped=1', field))
+            self.assertNotEqual(self.call(*args, bad)[0], 0)
+
     def test_bad_or_multiple_logs_never_pass(self):
         good='Ran 1 test in 0.1s\n\nOK\n'
         for text in ['OK\n',good+'unfinished',good+good,'Ran 1 test in 0.1s\n\nOK (skipped=1)\n','Ran 1 test in 0.1s\n\nOK (errors=1)\n','Ran 0 tests in 0.1s\n\nOK\n','Ran 2 tests in 0.1s\n\nFAILED (errors=1)\n']:

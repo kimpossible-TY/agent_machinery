@@ -15,7 +15,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-VERSION = '0.2.2'
+VERSION = '0.2.3'
 ROOT = Path(__file__).resolve().parent
 
 
@@ -251,25 +251,51 @@ def _only_trailing_node_warnings(tail):
 def unittest_log(args):
     text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace'))
     # Require terminal summary, not a stray OK from an individual test or earlier run.
-    pattern = r'^Ran (\d+) tests? in ([0-9.]+)s\r?\n\s*\r?\n(OK(?: \([^\r\n]*\))?|FAILED(?: \([^\r\n]*\))?)\s*$'
+    # The parallel Runner may report whole-test skips separately from fixture/subTest
+    # skip events directly before the terminal summary.
+    pattern = (
+        r'(?:^unittest-test-skips=(0|[1-9][0-9]{0,17})\r?\n)?'
+        r'(?:^-{70}\r?\n)?'
+        r'^Ran ([0-9]{1,18}) tests? in [0-9]+(?:\.[0-9]+)?s\r?\n[ \t]*\r?\n'
+        r'(OK|FAILED)(?: \(([^()\r\n]+)\))?\s*\Z'
+    )
     match = re.search(pattern, text, re.M)
     all_runs = list(re.finditer(r'^Ran (\d+) tests? in ', text, re.M))
     terminal = match and not text[match.end():].strip() and len(all_runs) == 1
     evidence = 'unverified'
     counts = {}
+    metadata = {}
+    total_tests = None
     if terminal:
-        summary = match.group(3)
-        counts = {k: int(v) for k, v in re.findall(r'(failures|errors|skipped|expected failures|unexpected successes)=(\d+)', summary)}
-        if summary.startswith('FAILED') or args.exit_code not in (None, 0):
+        total_tests = int(match.group(2))
+        # An invalid or detached marker must not fall through to the serial rules.
+        has_marker = match.group(1) is not None
+        metadata_ok = text.count('unittest-test-skips') == int(has_marker)
+        if not has_marker and re.search(r'^worker [12]: [0-9]+ tests at [0-9a-f]+$', text, re.M):
+            metadata_ok = False
+        for item in match.group(4).split(', ') if match.group(4) else ():
+            field = re.fullmatch(
+                r'(failures|errors|skipped|expected failures|unexpected successes)=([0-9]{1,18})', item)
+            if not field or field.group(1) in counts:
+                metadata_ok = False
+                break
+            counts[field.group(1)] = int(field.group(2))
+        skipped_tests = counts.get('skipped', 0)
+        if has_marker:
+            skipped_tests = int(match.group(1))
+            metadata_ok = metadata_ok and skipped_tests <= min(counts.get('skipped', 0), total_tests)
+            if metadata_ok:
+                metadata['test_skips'] = skipped_tests
+        if match.group(3) == 'FAILED' or args.exit_code not in (None, 0):
             evidence = 'failed'
-        elif (args.exit_code == 0 and int(match.group(1)) > counts.get('skipped', 0)
+        elif (args.exit_code == 0 and metadata_ok and total_tests > 0 and total_tests > skipped_tests
               and not any(counts.get(k, 0) for k in ('failures', 'errors', 'unexpected successes'))):
             evidence = 'passed'
     elif args.exit_code not in (None, 0):
         evidence = 'failed'
     return {'file': str(Path(args.file).resolve()), 'format': 'unittest',
             'test_status': evidence, 'exit_code': args.exit_code,
-            'tests': int(match.group(1)) if terminal else None, 'counts': counts,
+            'tests': total_tests, 'counts': counts, **metadata,
             'note': 'One complete unittest run required. Supply its actual exit code; absent/truncated/multiple summaries are unverified.'}, evidence == 'passed'
 
 

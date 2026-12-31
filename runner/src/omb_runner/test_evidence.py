@@ -63,7 +63,10 @@ def passing_totals(stats, fmt):
         return False
     skipped = counts.get("skipped", 0)
     if fmt == "unittest":
-        return skipped < total
+        # A whole invocation can emit multiple skip events. Fixtures and
+        # subtests also contribute to the event count kept by unittest.
+        test_skips = stats.get("test_skips", skipped)
+        return type(test_skips) is int and 0 <= test_skips <= skipped and test_skips < total
     if fmt in ("vitest", "node-test"):
         passed = counts.get("passed" if fmt == "vitest" else "pass", 0)
         return passed > 0 and skipped + counts.get("todo", 0) < total
