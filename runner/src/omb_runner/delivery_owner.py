@@ -228,6 +228,12 @@ def continuation(fn):
     @wraps(fn)
     def wrapped(conn, config, run_id, *, owner_session=None, detached=False, takeover=None, **kwargs):
         run = store.load_run(conn, run_id)
+        # This first read identifies the request the caller saw. A second read
+        # after acquiring ownership must not redirect it to another pause.
+        if fn.__name__ == "approve_run":
+            kwargs["requested_run"] = run
+        elif run["state"] == "PAUSED_QUOTA" and kwargs.get("expected_run") is None:
+            kwargs["expected_run"] = run
         ctx = deepcopy(run["context"])
         if not ctx.get("deliver_mode") or run["state"] in store.TERMINAL_STATES:
             return fn(conn, config, run_id, **kwargs)
@@ -269,6 +275,7 @@ def continuation(fn):
                 raise ownership.OwnershipError("delivery changed before continuation")
             if run["state"] == "DELIVER_PREPUSH" and takeover is not None:
                 store.commit_step(conn, run_id, next_state="DELIVER_PREPUSH", context=ctx,
+                                  expected_run=run, raise_on_mismatch=True,
                                   now=int(kwargs.get("now_fn", time.time)()), reason="prepush_owner_replaced")
             result = fn(conn, config, run_id, **kwargs)
             owner.paused = result["state"] not in store.TERMINAL_STATES

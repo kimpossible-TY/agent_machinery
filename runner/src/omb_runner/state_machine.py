@@ -7696,6 +7696,7 @@ def approve_run(
     config: RunnerConfig,
     run_id: str,
     *,
+    requested_run: dict,
     note: str | None = None,
     allow_spec_successors: bool = False,
     acceptance_plan_path: str | None = None,
@@ -7707,7 +7708,7 @@ def approve_run(
     expected_tests: int | None = None,
     now_fn=time.time,
 ) -> dict:
-    run = store.load_run(conn, run_id)
+    run = requested_run
     if run["state"] != "PAUSED_APPROVAL":
         raise _approval_conflict(run["state"])
     guard = _run_admission(config) if run_now else nullcontext()
