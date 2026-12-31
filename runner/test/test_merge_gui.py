@@ -302,7 +302,7 @@ shot = artifacts_dir / "open.png"
 subprocess.run(["agent-desktop","snapshot","--app","Demo","-i"],check=True)
 if bound_plan["cases"][0]["mode"] == "browser_interaction":
     subprocess.run(["agent-desktop","click","--app","Demo","@1"],check=True)
-subprocess.run(["agent-desktop","screenshot","--app","Demo","-o",str(shot)],check=True)
+subprocess.run(["agent-desktop","screenshot","--app","Demo",str(shot)],check=True)
 row = dict(id="open", status="passed", owner=bound_plan["cases"][0]["owner"], mode=bound_plan["cases"][0]["mode"],
            revision=cur_sha, artifact_id=artifact_id, contract_sha256=contracts["open"],
            assignment_ref="fixture", result_ref="fixture", observed="Page displayed",

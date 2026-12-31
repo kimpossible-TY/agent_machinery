@@ -2352,7 +2352,7 @@ artifact_id = bound_plan["artifact_id"]
                 mode_script="""
 subprocess.run(["agent-desktop", "snapshot", "--app", "Demo", "-i"], check=True)
 shot = artifacts_dir / "c-click.png"
-subprocess.run(["agent-desktop", "screenshot", "--app", "Demo", "-o", str(shot)], check=True)
+subprocess.run(["agent-desktop", "screenshot", "--app", "Demo", str(shot)], check=True)
 case = bound_plan["cases"][0]
 results_out_path.write_text(json.dumps({
     "schema_version": 1,
@@ -2645,7 +2645,7 @@ else:
     assert "c-bg" in prompt and "already PASSED" in prompt
     shot_live = artifacts_dir / "c-live.png"
     subprocess.run(["agent-desktop", "--headed", "drag", "@s1:e1", "@s1:e2"], check=True)
-    subprocess.run(["agent-desktop", "screenshot", "--app", "Demo", "-o", str(shot_live)], check=True)
+    subprocess.run(["agent-desktop", "screenshot", "--app", "Demo", str(shot_live)], check=True)
     results_out_path.write_text(json.dumps({
         "schema_version": 1,
         "project_id": bound_plan["project_id"],
@@ -3080,7 +3080,7 @@ if "You are the independent GUI Verifier" in prompt:
     contracts = dict(re.findall(r"- `([^`]+)` .*?contract_sha256='([0-9a-f]{64})'", prompt))
     artifacts_dir = Path(os.environ["OMB_GUI_ARTIFACTS_DIR"])
     shot = artifacts_dir / "c-home.png"
-    subprocess.run(["agent-desktop", "screenshot", "--app", "Demo", "-o", str(shot)], check=True)
+    subprocess.run(["agent-desktop", "screenshot", "--app", "Demo", str(shot)], check=True)
     case = bound_plan["cases"][0]
     Path(m_out.group(1)).write_text(json.dumps({
         "schema_version": 1,
