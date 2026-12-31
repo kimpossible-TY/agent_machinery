@@ -246,6 +246,8 @@ class GatingEvidenceBoundaryTests(IsolatedRunnerTestCase):
                 ), mock.patch.object(
                     state_machine, "_policy_paths", return_value=[],
                 ), mock.patch.object(
+                    state_machine, "_policy_snapshot", return_value="stable-branch",
+                ), mock.patch.object(
                     state_machine, "run_cli",
                     side_effect=AssertionError("model must not run"),
                 ):

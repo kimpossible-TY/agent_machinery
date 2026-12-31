@@ -30,7 +30,7 @@ def _exit_code_for_state(state: str) -> int:
         return 10
     if state == "PAUSED_APPROVAL":
         return 11
-    if state in ("BLOCKED", "FAILED"):
+    if state in ("BLOCKED", "FAILED", "CANCELLED"):
         return 1
     return 0
 
@@ -480,7 +480,7 @@ def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snaps
                 return 0 if preview else _exit_code_for_state(summary["state"])
 
             if args.command == "review":
-                run_id = args.run_id or _default_run_id("REVIEW")
+                run_id = args.run_id or (None if args.candidate_sha is not None else _default_run_id("REVIEW"))
                 summary = sm.start_review_run(
                     conn,
                     config,
@@ -527,7 +527,7 @@ def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snaps
                 if preview:
                     return 0
                 exit_code = _exit_code_for_state(summary["state"])
-                if args.candidate_sha and summary["state"] != "DONE":
+                if summary["state"] != "DONE":
                     return exit_code or 1
                 return exit_code
 
@@ -563,7 +563,11 @@ def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None, status_snaps
                     now_fn=now_fn,
                 )
                 _emit(summary)
-                return _exit_code_for_state(summary["state"]) if args.run_now else 0
+                if args.run_now:
+                    return _exit_code_for_state(summary["state"])
+                if summary.get("error") or summary.get("state") in ("BLOCKED", "FAILED", "CANCELLED"):
+                    return 2 if summary.get("error") else 1
+                return 0
 
             if args.command == "status":
                 summary = sm.build_summary(conn, args.run_id)

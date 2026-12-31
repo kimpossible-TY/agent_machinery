@@ -14,6 +14,7 @@ import sys
 from ..adapters import CliRequest
 from ..capacity import workload
 from ..config import RunnerConfig
+from .common import load_verifier_profile
 from .common import _matches_revision, _populate_isolated_worktree, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
 from .. import deliver, store
 from .common import retry_provider
@@ -214,7 +215,7 @@ def _run_code_test_isolated(
         return [], "no_candidate", None
 
     try:
-        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
+        profile = load_verifier_profile(config, repo_root, ctx)
     except (ValueError, OSError):
         profile = None
     effective_base_sha, review_base_ref, review_base_err = _pkg()._resolve_effective_review_base(run, ctx, spec, profile)

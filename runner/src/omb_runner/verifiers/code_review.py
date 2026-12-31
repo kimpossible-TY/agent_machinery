@@ -8,6 +8,7 @@ import sys
 from typing import Callable
 
 from ..config import RunnerConfig
+from .common import load_verifier_profile
 from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint, retry_provider
 from ..preflight import review_evidence_lines
 from ..review_scope import (
@@ -340,7 +341,7 @@ def prepare_deep_review(
     }
 
     try:
-        profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+        profile = load_verifier_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
         _record_incomplete_deep_review(
             config,

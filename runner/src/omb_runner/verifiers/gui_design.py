@@ -7,6 +7,7 @@ import sys
 from ..adapters import CliRequest
 from ..capacity import workload
 from ..config import RunnerConfig
+from .common import load_verifier_profile
 from .common import capture_review_diff, _matches_revision, gui_attempt_status
 from .. import store
 from ..design_skills import (
@@ -205,7 +206,7 @@ def _run_gui_design(
                                  else f"gui-design-review-{safe_role}.md")
 
     try:
-        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
+        profile = load_verifier_profile(config, repo_root, ctx)
     except (ValueError, OSError):
         profile = None
     gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}

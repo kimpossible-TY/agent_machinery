@@ -7,6 +7,7 @@ import shlex
 import sys
 
 from ..config import RunnerConfig
+from .common import load_verifier_profile
 from .common import _matches_revision, report_directory, review_fingerprint, retry_provider
 from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
 from ..egm_search import write_reference_report
@@ -326,7 +327,7 @@ def _run_egm_docs(
 
         extended_review = False
         if "codebase-details" in uncompleted:
-            repo_profile = _pkg().repo_profile.load_run_profile(config, repo, ctx) or {}
+            repo_profile = load_verifier_profile(config, repo, ctx) or {}
             paths = repo_profile.get("egm_30min_review_paths", [])
             extended_review = any(_pkg().repo_profile.match_posix_glob(path, paths) for path in spec["target_files"])
 

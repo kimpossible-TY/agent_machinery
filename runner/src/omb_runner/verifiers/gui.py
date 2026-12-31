@@ -9,6 +9,7 @@ from ..adapters import CliRequest
 from ..capacity import workload
 from ..catalog_schema import write_json_atomic
 from ..config import RunnerConfig
+from .common import load_verifier_profile
 from .common import capture_review_diff, _matches_revision, gui_attempt_status
 from .. import gui_backends, store
 
@@ -516,7 +517,7 @@ def _run_gui_verify(
     unified_results_path = reports_dir / "acceptance-results.json"
 
     try:
-        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
+        profile = load_verifier_profile(config, repo_root, ctx)
     except (ValueError, OSError):
         profile = None
     gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}

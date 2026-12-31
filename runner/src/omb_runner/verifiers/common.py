@@ -1,15 +1,18 @@
 """Shared constants, diff capture, worktree mirroring, and CLI/report helpers."""
 import codecs
 from contextlib import nullcontext
+import fnmatch
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 from ..adapters import CliRequest
 from ..atomic_write import write_bytes_atomic
@@ -17,6 +20,7 @@ from ..capacity import workload
 from ..config import RunnerConfig
 from .. import integrations, quota_state, store
 from ..catalog_schema import escape_id_text as escape_path_text
+from .. import review_cache
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
 from ..readiness_schema import note_auth_failure, record_readiness_event
 
@@ -37,6 +41,13 @@ def _matches_revision(report, run, ctx):
 def report_directory(run_dir, run, spec):
     identity = [spec, run.get("base_sha"), run["current_sha"], run.get("retry_count", 0)]
     return run_dir / "reports" / "snapshots" / _pkg().integrations.canonical_digest(identity)
+
+
+def load_verifier_profile(config, repo, context):
+    """Record the profile read during preparation or execution, per worker."""
+    profile = _pkg().repo_profile.load_run_profile(config, repo, context)
+    review_cache.record_consumed_profile_sha256(context, review_cache.profile_sha256(profile))
+    return profile
 
 
 def _pkg():
@@ -998,6 +1009,123 @@ def ignored_snapshot(root, paths):
             raise ValueError("unsupported_ignored_input")
     return result
 
+
+def _is_ignored_by_copy_patterns(name: str) -> bool:
+    return any(fnmatch.fnmatch(name, pat) for pat in WORKTREE_IGNORED_COPY_PATTERNS)
+
+
+def spec_copy_ignored_paths(specs: list[dict] | None) -> list[str]:
+    """Return sorted unique copy_ignored_paths declared across verification specs."""
+    return sorted({
+        rel.strip()
+        for spec in (specs or [])
+        if isinstance(spec, dict)
+        for rel in (spec.get("copy_ignored_paths") or [])
+        if isinstance(rel, str) and rel.strip()
+    })
+
+
+def _digest_ignored_dir(digest, dir_path: Path, rel_prefix: bytes, *, active: set[tuple[int, int]]) -> None:
+    """Hash a directory exactly as `shutil.copytree(symlinks=False)` mirrors it."""
+    with os.scandir(dir_path) as itr:
+        entries = sorted(itr, key=lambda entry: entry.name)
+    for entry in entries:
+        name = entry.name
+        if _is_ignored_by_copy_patterns(name):
+            continue
+        entry_rel = rel_prefix + b"/" + name.encode("utf-8", "surrogateescape")
+        entry_path = Path(entry.path)
+        if entry.is_symlink():
+            try:
+                target_stat = entry.stat(follow_symlinks=True)
+            except OSError:
+                try:
+                    link_target = os.readlink(entry_path)
+                except OSError:
+                    raise
+                digest.update(
+                    b"dangling\0" + entry_rel + b"\0"
+                    + link_target.encode("utf-8", "surrogateescape") + b"\0"
+                )
+                continue
+            mode = f"{stat.S_IMODE(target_stat.st_mode):o}".encode("ascii")
+            if stat.S_ISDIR(target_stat.st_mode):
+                key = (target_stat.st_dev, target_stat.st_ino)
+                if key in active:
+                    raise OSError("symlink cycle in ignored directory")
+                digest.update(b"dir\0" + entry_rel + b"\0" + mode + b"\0")
+                _digest_ignored_dir(digest, entry_path, entry_rel, active=active | {key})
+            elif stat.S_ISREG(target_stat.st_mode):
+                file_hash = _pkg().integrations.sha256_file(entry_path).encode("ascii")
+                digest.update(b"file\0" + entry_rel + b"\0" + mode + b"\0" + file_hash + b"\0")
+            else:
+                digest.update(b"other\0" + entry_rel + b"\0")
+        elif entry.is_dir(follow_symlinks=False):
+            st = entry.stat(follow_symlinks=False)
+            mode = f"{stat.S_IMODE(st.st_mode):o}".encode("ascii")
+            key = (st.st_dev, st.st_ino)
+            if key in active:
+                raise OSError("directory cycle in ignored directory")
+            digest.update(b"dir\0" + entry_rel + b"\0" + mode + b"\0")
+            _digest_ignored_dir(digest, entry_path, entry_rel, active=active | {key})
+        elif entry.is_file(follow_symlinks=False):
+            st = entry.stat(follow_symlinks=False)
+            mode = f"{stat.S_IMODE(st.st_mode):o}".encode("ascii")
+            file_hash = _pkg().integrations.sha256_file(entry_path).encode("ascii")
+            digest.update(b"file\0" + entry_rel + b"\0" + mode + b"\0" + file_hash + b"\0")
+        else:
+            digest.update(b"other\0" + entry_rel + b"\0")
+
+
+def snapshot_ignored_paths(repo_root: Path, ignored_paths: list[str]) -> str | None:
+    """Hash ignored files/directories mirrored by `_mirror_ignored_paths`.
+
+    Returns None when no paths are requested or when a requested file cannot be read.
+    When paths are requested, absent/symlink/non-regular entries are still tagged
+    so creating, deleting, or replacing them changes the digest. File contents,
+    nested symlink targets as copied by `copytree(symlinks=False)`, and preserved
+    permission bits are all bound into the digest.
+    """
+    normalized = sorted({
+        rel.strip() for rel in (ignored_paths or [])
+        if isinstance(rel, str) and rel.strip()
+    })
+    if not normalized:
+        return None
+    repo_resolved = Path(repo_root).resolve()
+    digest = hashlib.sha256()
+    try:
+        for rel in normalized:
+            rel_posix = PurePosixPath(rel)
+            if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+                digest.update(b"skipped\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+                continue
+            src = repo_root / rel_posix
+            rel_bytes = rel_posix.as_posix().encode("utf-8", "surrogateescape")
+            if not src.exists() or src.is_symlink():
+                digest.update(b"absent\0" + rel_bytes + b"\0")
+                continue
+            try:
+                src.resolve().relative_to(repo_resolved)
+            except ValueError:
+                digest.update(b"outside\0" + rel_bytes + b"\0")
+                continue
+            st = src.stat()
+            mode = f"{stat.S_IMODE(st.st_mode):o}".encode("ascii")
+            if stat.S_ISREG(st.st_mode):
+                file_hash = _pkg().integrations.sha256_file(src).encode("ascii")
+                digest.update(b"file\0" + rel_bytes + b"\0" + mode + b"\0" + file_hash + b"\0")
+            elif stat.S_ISDIR(st.st_mode):
+                digest.update(b"dir\0" + rel_bytes + b"\0" + mode + b"\0")
+                _digest_ignored_dir(
+                    digest, src, rel_bytes,
+                    active={(st.st_dev, st.st_ino)},
+                )
+            else:
+                digest.update(b"other\0" + rel_bytes + b"\0")
+        return digest.hexdigest()
+    except OSError:
+        return None
 
 def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
     repo_resolved = repo_root.resolve()
