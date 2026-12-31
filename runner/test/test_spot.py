@@ -1142,7 +1142,8 @@ class SpotTests(IsolatedRunnerTestCase):
             conn.commit()
         resumed = []
 
-        def fake_resume(conn, config, run_id, now_fn=None):
+        def fake_resume(conn, config, run_id, *, expected_run, now_fn=None):
+            self.assertEqual(expected_run, store.load_run(conn, run_id))
             resumed.append(run_id)
             return {"run_id": run_id, "state": "DONE"}
 
@@ -3050,7 +3051,8 @@ class SpotTests(IsolatedRunnerTestCase):
         order = []
         import fcntl
 
-        def fake_resume(conn, config, run_id, now_fn=None):
+        def fake_resume(conn, config, run_id, *, expected_run, now_fn=None):
+            self.assertEqual(expected_run, store.load_run(conn, run_id))
             order.append(("resume", run_id))
             return {"run_id": run_id, "state": "DONE"}
 
@@ -3096,7 +3098,8 @@ class SpotTests(IsolatedRunnerTestCase):
                               pause_reason="quota_exhausted", resume_after=1200, context=ctx, now=1000)
         order = []
 
-        def fail_resume(conn, config, run_id, now_fn=None):
+        def fail_resume(conn, config, run_id, *, expected_run, now_fn=None):
+            self.assertEqual(expected_run, store.load_run(conn, run_id))
             order.append(("resume", run_id))
             raise state_machine.RunnerError("unrelated quota resume error")
 
