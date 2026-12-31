@@ -1,9 +1,12 @@
 """OpenCode (`opencode run`) CLI adapter."""
 from __future__ import annotations
 
+import io
+
 from ..config import MathRunnerConfig
 from ..envelope import extract_json_objects, is_error_envelope
-from ..opencode_stream import parse_envelope_output, worker_output as _worker_output
+from ..json_policy import json_loads_bounded
+from ..opencode_stream import INCOMPLETE_LOG, MAX_PARSE_STDOUT_BYTES, parse_envelope_output, worker_output as _worker_output
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -27,8 +30,60 @@ def _last_response(value):
     return next((obj for obj in reversed(objects) if _matches(obj)), None)
 
 
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("ambiguous legacy record")
+    return obj
+
+
+def _legacy_patch(text, resume_id):
+    """Recover one complete span patch from the old typeless JSONL protocol."""
+    if "\n" not in text or len(text.encode("utf-8", "surrogatepass")) > MAX_PARSE_STDOUT_BYTES:
+        return None
+    identity = None
+    chunks = []
+    try:
+        for line in io.StringIO(text):
+            event = json_loads_bounded(line, object_pairs_hook=_unique)
+            if not isinstance(event, dict) or event.keys() != {"sessionID", "messageID", "part"}:
+                return None
+            current = (event["sessionID"], event["messageID"])
+            if not all(isinstance(v, str) and v.strip() for v in current):
+                return None
+            if (resume_id and current[0] != resume_id) or (identity and current != identity):
+                return None
+            identity = current
+            part = event["part"]
+            if not isinstance(part, dict) or part.keys() != {"text"} or not isinstance(part["text"], str):
+                return None
+            chunks.append(part["text"])
+        if len(chunks) < 2:
+            return None
+        result = json_loads_bounded("".join(chunks), object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        return None
+    if looks_like_span_patch_result(result) and not is_error_envelope(result):
+        return identity[0], result
+    return None
+
+
 def worker_output(path, resume_id=None, *, failed=False):
-    return _worker_output(path, resume_id, failed=failed, candidate_matches=_matches)
+    parent, output, error = _worker_output(path, resume_id, failed=failed, candidate_matches=_matches)
+    if not failed and error == INCOMPLETE_LOG and not output:
+        # Re-read only a bounded legacy log. No typed event, child message,
+        # diagnostic or truncated record can enter this compatibility path.
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_PARSE_STDOUT_BYTES + 1)
+            if len(raw) <= MAX_PARSE_STDOUT_BYTES:
+                text = raw.decode("utf-8")
+                legacy = _legacy_patch(text, resume_id)
+                if legacy:
+                    return legacy[0], text, None
+        except (OSError, UnicodeError):
+            pass
+    return parent, output, error
 
 
 class OpencodeAdapter:
@@ -67,9 +122,12 @@ class OpencodeAdapter:
         stdout_tail: str,
         last_message_path: str | None,
     ) -> tuple[str | None, dict | None]:
-        return parse_envelope_output(
+        parsed = parse_envelope_output(
             stdout_tail,
             resume_session_id=req.resume_session_id,
             try_decode=_last_response,
             matches=_matches,
         )
+        if parsed[1] is None:
+            return _legacy_patch(stdout_tail, req.resume_session_id) or parsed
+        return parsed

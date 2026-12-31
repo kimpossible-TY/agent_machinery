@@ -472,6 +472,19 @@ class SpanSplicingAciTests(unittest.TestCase):
         assert o_struct is not None
         self.assertEqual(normalize_worker_result(o_struct)["patches"], patch_payload["patches"])
 
+        from math_runner.adapters.opencode import worker_output
+        path = self.case_dir / "opencode.jsonl"
+        path.write_text(o_stdout)
+        self.assertEqual(worker_output(path), ("oc-1", o_stdout, None))
+        self.assertFalse(worker_output(path, "other")[1])
+        self.assertFalse(worker_output(path, failed=True)[1])
+        for mixed in (o_stdout.replace("oc-1", "child", 1), o_stdout.replace("m1", "m2", 1),
+                      o_stdout.replace('"part":', '"type": "text", "part":', 1),
+                      o_stdout + '\n{"type":"error"}', o_stdout[:-3]):
+            path.write_text(mixed)
+            self.assertIsNone(oc.parse_output(o_req, mixed, None)[1])
+            self.assertFalse(worker_output(path)[1])
+
     def test_latex_macro_in_math_guard_flags_only_math_spans_in_scope(self) -> None:
         text = (
             "== Intro\n"  # L1
