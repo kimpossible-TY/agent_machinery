@@ -7345,6 +7345,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
 def _drive_locked(conn, config, run, now_fn):
     """Drive an active run while holding its controller lock when required."""
     run_id = run["run_id"]
+    run = deliver.saved_review_source(config.state_dir, run)
     _check_saved_merge_tests(config, run)
     if run["state"] == "DONE" and _is_stale_merge_run(run["context"], completed=True):
         raise RunnerError("stale_merge_review")

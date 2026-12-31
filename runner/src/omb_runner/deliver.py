@@ -312,16 +312,50 @@ def _branch(name: str) -> str:
     return name
 
 
-def ensure_objects_repo(state_dir: Path, repository: str) -> Path:
-    objects_root = _private_dir(state_dir, "objects")
+def _objects_repo(state_dir: Path, repository: str) -> Path:
     key = hashlib.sha256(repository.encode("utf-8")).hexdigest()[:16]
-    objects = objects_root / f"{key}.git"
-    if objects.is_symlink() or (objects / "HEAD").is_symlink() or (objects / "config").is_symlink():
+    objects = state_dir.resolve() / "deliver" / "objects" / f"{key}.git"
+    if (objects.is_symlink() or objects.parent.is_symlink() or objects.parent.parent.is_symlink()
+            or objects.resolve() != objects
+            or any((objects / name).is_symlink() for name in ("HEAD", "config", "objects"))):
         raise DeliverError(f"refusing symlink objects repo: {objects}")
+    return objects
+
+
+def ensure_objects_repo(state_dir: Path, repository: str) -> Path:
+    _private_dir(state_dir, "objects")
+    objects = _objects_repo(state_dir, repository)
     objects.mkdir(mode=0o700, exist_ok=True)
     if not (objects / "HEAD").is_file():
         clean_git(objects, "init", "--bare", "-q")
     return objects
+
+
+def saved_review_source(state_dir: Path, run: dict) -> dict:
+    """Recheck a cleaned candidate from its retained objects without recreating it."""
+    ctx = run["context"]
+    if (run["state"] not in ("DONE", "BLOCKED") or not ctx.get("deliver_mode")
+            or not ctx.get("merge_candidate")):
+        return run
+    if run["repo_root"] != ctx.get("deliver_candidate_worktree"):
+        if run["state"] == "DONE":
+            raise DeliverError("delivery candidate path changed")
+        return run
+    validate_run_id(run["run_id"])
+    candidate = state_dir.resolve() / "deliver" / run["run_id"] / "candidate-ro"
+    if (candidate != Path(run["repo_root"]) or candidate.is_symlink() or candidate.parent.is_symlink()
+            or candidate.parent.parent.is_symlink() or candidate.resolve() != candidate):
+        raise DeliverError("delivery candidate path changed")
+    if candidate.exists():
+        return run
+    repository = ctx.get("deliver_repository")
+    if not isinstance(repository, str) or not repository:
+        raise DeliverError("missing delivery repository")
+    objects = _objects_repo(state_dir, repository)
+    if (ctx.get("deliver_objects_dir") != str(objects)
+            or not (objects / "HEAD").is_file() or not (objects / "objects").is_dir()):
+        raise DeliverError("delivery object store changed")
+    return dict(run, repo_root=str(objects))
 
 
 def load_trusted_policy(objects_dir: Path, base_sha: str) -> tuple[dict[str, Any], dict[str, Any], str]:

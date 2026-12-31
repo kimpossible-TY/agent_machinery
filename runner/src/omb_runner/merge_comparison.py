@@ -499,7 +499,7 @@ def _load(config, repo, identity, plan, root, pin):
                 review_topics=topics, controls=controls)
 
 
-def load(config, repo, identity, plan):
+def load(config, repo, identity, plan, *, selection_root=None):
     """Only a controller selection for this canonical checkout enables the extra input."""
     if not identity or VARIABLE not in os.environ:
         return None
@@ -507,9 +507,10 @@ def load(config, repo, identity, plan):
         selected = json.loads(os.environ[VARIABLE])
         _require(isinstance(selected, dict))
         repo = Path(repo).resolve()
-        if str(repo) not in selected:
+        key = str(Path(selection_root).resolve()) if selection_root is not None else str(repo)
+        if key not in selected:
             return None
-        entry = selected[str(repo)]
+        entry = selected[key]
         return _load(config, repo, identity, plan, entry["directory"], entry["contract_sha256"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
             RecursionError, subprocess.SubprocessError, integrations.IntegrationError) as exc:
@@ -743,7 +744,10 @@ def recheck(config, run, repo_root=None):
         return
     if "comparison_sha256" in identity or "merge_comparison" in ctx:
         repo = run["repo_root"] if repo_root is None else repo_root
-        summary = load(config, repo, identity, ctx.get("verification_plan"))
+        # Cleanup removes the worktree, not the original controller selection.
+        selection = (ctx.get("deliver_candidate_worktree")
+                     if ctx.get("deliver_mode") and repo == ctx.get("deliver_objects_dir") else None)
+        summary = load(config, repo, identity, ctx.get("verification_plan"), selection_root=selection)
         gate = ctx.get("gate_summary")
         state = run.get("state")
         if gate is not None and (not isinstance(gate, dict) or not isinstance(gate.get("checks"), dict)):

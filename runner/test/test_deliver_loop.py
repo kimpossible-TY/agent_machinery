@@ -619,7 +619,26 @@ class DeliverLoopTests(unittest.TestCase):
         self.assertEqual(self.calls.read_bytes(), calls)
         self.assertEqual([r["sha"] for r in gh.statuses], [gh._compute_merge_sha()])
         self.assertFalse(out["deliver_publication"]["merged"] or gh.merged_calls)
-        self.assertEqual(self._run_cli([*self.opts, "resume", "--run-id", out["run_id"]])[0], 0)
+        resume = [*self.opts, "resume", "--run-id", out["run_id"]]
+        with closing(store.connect(self.db)) as conn:
+            run = store.load_run(conn, out["run_id"])
+        worktree = Path(run["repo_root"])
+        objects = Path(run["context"]["deliver_objects_dir"])
+        self.assertFalse(worktree.exists())
+        self.assertEqual(self._run_cli(resume)[0], 0)
+        self.assertFalse(worktree.exists())
+        held = objects.rename(objects.with_suffix(".saved"))
+        try:
+            self.assertNotEqual(self._run_cli(resume)[0], 0)
+            self.assertFalse(objects.exists())
+            objects.symlink_to(held, target_is_directory=True)
+            self.assertNotEqual(self._run_cli(resume)[0], 0)
+        finally:
+            if objects.is_symlink():
+                objects.unlink()
+            held.rename(objects)
+        self.assertEqual(self._run_cli(resume)[0], 0)
+        self.assertEqual(self.calls.read_bytes(), calls)
         self.assertEqual(len(gh.statuses), 1)
 
     def test_actionable_findings_override_pass_in_finders_and_synth(self):
