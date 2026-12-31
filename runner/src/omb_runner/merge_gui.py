@@ -14,7 +14,8 @@ from .verifiers.gui import DEFAULT_GUI_OWNER, capture_digest
 GUI_STRATEGIES = {"gui-external", "gui-background", "gui-live"}
 PUBLISHER_GUI_STRATEGIES = GUI_STRATEGIES | {"gui-design"}
 MAX_GUI_METADATA_BYTES = 1024
-MAX_GUI_RESULTS_BYTES = 2**21
+MAX_GUI_RESULTS_BYTES = gui_backends.MAX_GUI_RESULTS_BYTES
+_MAX_GUI_RESULTS_BYTES = MAX_GUI_RESULTS_BYTES
 
 
 def _read_evidence(path, limit):
@@ -82,11 +83,15 @@ def _runner_report(conn, config, canonical_root, identity, spec, folder, plan):
             or a["profile_id"] != spec["runner_gui_profile"] or not a["finished_at"]):
         raise ValueError("unverified_gui_attempt")
     root = config.state_dir.resolve() / "runs" / source
-    trace = root / "logs" / f"gui-{role}-attempt-{a['attempt']}.audit.jsonl"
-    report = root / "reports" / f"gui-{role}-acceptance-results.json"
+    role_token = gui_backends.gui_role_token(role)
+    trace = root / "logs" / f"gui-{role_token}-attempt-{a['attempt']}.audit.jsonl"
+    report = root / "reports" / f"gui-{role_token}-acceptance-results.json"
     if report.resolve() != report or trace.resolve() != trace:
         raise ValueError("gui_record_changed")
-    data = _read_evidence(report, MAX_GUI_RESULTS_BYTES)
+    try:
+        data = _read_evidence(report, MAX_GUI_RESULTS_BYTES)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"gui_results_unreadable: {exc}") from exc
     trace_bytes = _read_evidence(trace, MAX_GUI_RESULTS_BYTES)
     if (not trace_bytes
             or hashlib.sha256(trace_bytes).hexdigest() != receipt.get("trace_sha256")
@@ -95,7 +100,7 @@ def _runner_report(conn, config, canonical_root, identity, spec, folder, plan):
                 vr.get("gui_backend"), plan["cases"])
             or hashlib.sha256(data).hexdigest() != receipt.get("results_sha256")):
         raise ValueError("gui_record_changed")
-    artifacts = root / "reports" / "gui-artifacts" / role
+    artifacts = root / "reports" / "gui-artifacts" / role_token
     if (artifacts.resolve() != artifacts or not receipt.get("captures_sha256")
             or capture_digest(json.loads(data)["cases"], artifacts) != receipt["captures_sha256"]):
         raise ValueError("gui_capture_changed")

@@ -7,12 +7,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Protocol
 
 from .config import RunnerConfig
 
 VALID_GUI_BACKENDS = frozenset({"auto", "cua", "agent-desktop"})
 VALID_GUI_MODES = frozenset({"background", "live"})
+MAX_GUI_RESULTS_BYTES = 2**21
 LIVE_GUI_FOCUS_RESOURCE = "os:foreground-focus"
 
 GUI_META_FLAGS = ("-h", "--help", "-V", "--version")
@@ -245,9 +247,27 @@ class GuiBackend(Protocol):
         ...
 
 
-def _safe_token(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-")
-    return cleaned[:48] or "gui"
+def gui_role_token(role: str) -> str:
+    """Keep standard report paths stable and isolate custom roles' files."""
+    if role in ("gui-background", "gui-live", "gui-design-reviewer"):
+        return role
+    return "role-" + hashlib.sha256(role.encode("utf-8")).hexdigest()[:40]
+
+
+def _gui_session_id(run_id: str, role: str, attempt: int) -> str:
+    return "omb-" + hashlib.sha256(json.dumps([run_id, role, attempt]).encode()).hexdigest()[:60]
+
+
+def _reset_session_logs(*paths: Path) -> None:
+    """Keep interrupted logs, separate from the new attempt's audit trail."""
+    archive = None
+    for path in dict.fromkeys(paths):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise OSError(f"unsafe GUI session output: {path}")
+        if path.exists():
+            if archive is None:
+                archive = Path(tempfile.mkdtemp(prefix="interrupted-gui-", dir=path.parent))
+            path.rename(archive / path.name)
 
 
 def _parse_last_json_object(text: str) -> dict | None:
@@ -715,8 +735,8 @@ class AgentDesktopBackend:
         run_dir: Path,
         artifacts_dir: Path,
     ) -> GuiSessionHandle:
-        safe_role = _safe_token(role)
-        session_id = f"omb-{_safe_token(run_id)}-{safe_role}-a{attempt}"[:64]
+        safe_role = gui_role_token(role)
+        session_id = _gui_session_id(run_id, role, attempt)
         state_dir = run_dir / "gui-state" / safe_role
         ad_home = state_dir / "agent-desktop-home"
         bin_dir = state_dir / "bin"
@@ -726,6 +746,7 @@ class AgentDesktopBackend:
 
         audit_log_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.audit.jsonl"
         trace_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.trace.jsonl"
+        _reset_session_logs(audit_log_path, trace_path)
         shim_path = bin_dir / "agent-desktop"
         _write_executable_script(
             shim_path,
@@ -902,8 +923,8 @@ class CuaDriverBackend:
         run_dir: Path,
         artifacts_dir: Path,
     ) -> GuiSessionHandle:
-        safe_role = _safe_token(role)
-        session_id = f"omb-{_safe_token(run_id)}-{safe_role}-a{attempt}"[:64]
+        safe_role = gui_role_token(role)
+        session_id = _gui_session_id(run_id, role, attempt)
         state_dir = run_dir / "gui-state" / safe_role
         bin_dir = state_dir / "bin"
         logs_dir = run_dir / "logs"
@@ -912,6 +933,7 @@ class CuaDriverBackend:
 
         audit_log_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.audit.jsonl"
         trace_path = audit_log_path
+        _reset_session_logs(audit_log_path, trace_path)
         shim_path = bin_dir / "cua-driver"
         _write_executable_script(
             shim_path,

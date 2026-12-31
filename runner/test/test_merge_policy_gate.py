@@ -1643,7 +1643,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     roles = ("gui-background", "gui-live", "gui-design", "code-tester")
                     ctx["verification_specs"] = [
                         {"role": role, "strategy": role if role != "code-tester" else "code-test-isolated",
-                         "read_only": True, "resources": []}
+                         "read_only": True, "resources": [], "required": False}
                         for role in roles
                     ]
                     results = {role: {"verdict": "pass", "checked_sha": cand} for role in roles}
@@ -1687,7 +1687,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             roles = ("gui-background", "gui-background-alt", "gui-live")
             ctx["verification_specs"] = [
                 {"role": role, "strategy": "gui-live" if role == "gui-live" else "gui-background",
-                 "read_only": True, "resources": []}
+                 "read_only": True, "resources": [], "required": False}
                 for role in roles
             ]
             current = stamp_verifier_result(ctx, {"role": "gui-background", "verdict": "pass",

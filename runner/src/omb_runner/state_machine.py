@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from . import __version__, deliver, evolution, merge_gui, selection_policy
+from . import __version__, deliver, evolution, gui_backends, merge_gui, selection_policy
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
@@ -588,6 +588,8 @@ def _build_initial_context(
         "verifier_substeps": {},
         "gui_results_submitted": False,
         "live_gui_authorized": bool(authorize_live_gui),
+        "gui_background_scope": None,
+        "gui_background_role": None,
         "gui_background_completed": False,
         "gui_background_results_path": None,
         "gui_passed_cases": {},
@@ -3655,6 +3657,8 @@ def _invalidate_gui_verification_state(ctx):
     """Drop GUI build, bound-plan and passed-case caches tied to old verification."""
     ctx.update({
         "gui_results_submitted": False,
+        "gui_background_scope": None,
+        "gui_background_role": None,
         "gui_background_completed": False,
         "gui_background_failed": False,
         "gui_background_results_path": None,
@@ -3990,6 +3994,12 @@ def _normalized_review_catalog(catalog, *, fixed_specs=()):
         return None
 
 
+def load_gui_config(config, repo_root, ctx):
+    profile = repo_profile.load_run_profile(config, repo_root, ctx)
+    gui_cfg = (profile or {}).get("gui_test")
+    return gui_cfg if isinstance(gui_cfg, dict) else {}
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -4000,6 +4010,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if "verification_results" in ctx and not isinstance(ctx.get("verification_results"), dict):
         ctx["verification_results"] = {}
     _expire_runtime_groups(ctx, now)
+    verifiers.gui.discard_stale_gui_background_state(ctx)
     if ctx.get("verification_results") and verifier_scope_required(ctx):
         specs_by_role = {s["role"]: s for s in ctx.get("verification_specs") or [] if isinstance(s, dict) and s.get("role")}
         for role, result in list(ctx["verification_results"].items()):
@@ -4008,6 +4019,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             spec = specs_by_role.get(role, {})
             if spec.get("strategy") == "code-review-deep":
                 _discard_stale_finder_evidence(ctx, role, current_sha=run["current_sha"])
+            if spec.get("strategy") == "gui-background":
+                if verifiers.gui.gui_background_owner(ctx) == role:
+                    verifiers.gui.clear_gui_background_state(ctx)
+                ctx.get("gui_background_handoffs", {}).pop(role, None)
             ctx["verification_results"].pop(role)
     if _is_stale_merge_run(ctx):
         preserve_exhausted_deep_reviews(
@@ -4236,12 +4251,16 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     completed_roles = set(ctx.get("verification_results", {}))
     if ctx.get("merge_candidate") or ctx.get("deliver_mode"):
         for spec in specs:
-            if spec.get("strategy") in merge_gui.PUBLISHER_GUI_STRATEGIES:
+            # The publisher never runs a GUI. A local review may use an
+            # optional GUI check, but it cannot satisfy a required merge role.
+            if (spec.get("strategy") in merge_gui.PUBLISHER_GUI_STRATEGIES
+                    and (ctx.get("deliver_mode") or spec.get("required", True))):
                 role = spec["role"]
-                ctx.setdefault("verification_results", {})[role] = ctx.get("merge_gui", {}).get(role) or {
+                independent = ctx.get("merge_gui", {}).get(role) or {
                     "role": role, "verdict": "blocked", "checked_sha": run["current_sha"],
                     "findings": ["independent_gui_evidence_required"], "evidence": [], "unverified_items": [role],
                 }
+                ctx.setdefault("verification_results", {})[role] = stamp_verifier_result(ctx, independent)
     pending = [s for s in specs if s["role"] not in ctx.get("verification_results", {})]
     if not pending:
         bind_work_item_evidence()
@@ -4664,20 +4683,18 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         # _run_gui_verify will load, so the foreground-focus lease is
         # released exactly when (and only when) live will actually skip.
         skip_live = False
-        if spec.get("strategy") == "gui-live" and ctx.get("live_gui_authorized") \
-                and not ctx.get("gui_background_failed"):
+        is_live = spec.get("strategy") == "gui-live"
+        force_live_lease = is_live and ctx.get("gui_live_lease_retry_role") == spec["role"]
+        if is_live and ctx.get("live_gui_authorized") and not force_live_lease:
             try:
-                _profile = repo_profile.load_run_profile(
-                    config, Path(run["repo_root"]), ctx)
-            except Exception:
-                # Fail closed on the lease decision: keep the lease and
-                # let _run_gui_verify surface any profile error itself.
-                _profile = None
+                _gui_cfg = load_gui_config(config, Path(run["repo_root"]), ctx)
+            except (ValueError, OSError):
+                # Keep the lease if the profile cannot establish a valid skip.
                 skip_live = False
             else:
-                _gui_cfg = (_profile or {}).get("gui_test") \
-                    if isinstance((_profile or {}).get("gui_test"), dict) else {}
-                skip_live = verifiers.skip_live_after_background(
+                skip_live = verifiers.background_failure_blocks_live(
+                    ctx, spec, repo_root=Path(run["repo_root"]), gui_cfg=_gui_cfg,
+                ) or verifiers.skip_live_after_background(
                     ctx, spec, repo_root=Path(run["repo_root"]), gui_cfg=_gui_cfg,
                     current_sha=run["current_sha"])
         approved_plan_error = verifiers.gui._validate_approved_plan_origin(
@@ -4687,12 +4704,14 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             spec.get("strategy") == "gui-live"
             and (
                 not ctx.get("live_gui_authorized")
-                or bool(ctx.get("gui_background_failed"))
                 or skip_live
                 or approved_plan_error
             )
         )
-        res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
+        lease_resources = list(spec.get("resources") or [])
+        if is_live and gui_backends.LIVE_GUI_FOCUS_RESOURCE not in lease_resources:
+            lease_resources.append(gui_backends.LIVE_GUI_FOCUS_RESOURCE)
+        res_keys = store.build_resource_keys(run["repo_root"], [], lease_resources) if needs_lease else []
         if res_keys:
             ok, conflicts = store.acquire_leases(
                 conn,
@@ -4715,7 +4734,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     now=now,
                 )
 
-        ctx["_gui_live_lease_held"] = bool(res_keys)
+        if is_live:
+            held = f"res:{gui_backends.LIVE_GUI_FOCUS_RESOURCE}" in res_keys
+            ctx["gui_live_foreground_lease_held"] = ctx["_gui_live_lease_held"] = held
         try:
             if res_keys:
                 config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
@@ -4732,9 +4753,21 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             )
         finally:
             ctx.pop("_gui_live_lease_held", None)
+            ctx.pop("gui_live_foreground_lease_held", None)
             if res_keys:
                 store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
 
+        if force_live_lease:
+            ctx.pop("gui_live_lease_retry_role", None)
+        if is_live and outcome_kind == "retry" and pause_reason == verifiers.gui.GUI_LIVE_LEASE_REQUIRED:
+            if needs_lease:
+                outcome_kind = "no_candidate"
+            else:
+                ctx["gui_live_lease_retry_role"] = spec["role"]
+                return store.commit_step(
+                    conn, run_id, next_state="VERIFYING", reason=pause_reason,
+                    context=ctx, attempt_records=attempt_records, now=int(now_fn()),
+                )
         results = ctx.get("verification_results") or {}
         if spec["role"] in results:
             results[spec["role"]] = stamp_verifier_result(ctx, results[spec["role"]])
@@ -5316,11 +5349,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         })
     elif ctx.get("acceptance_plan_path"):
         plan_before = _acceptance_plan_fingerprint(config, run, ctx, profile)
-        rc_ac, ac_out, err_ac = integrations.acceptance_check(
-            config,
-            ctx["acceptance_plan_path"],
-            ctx.get("acceptance_results_path"),
-        )
+        ap, ar = ctx["acceptance_plan_path"], ctx.get("acceptance_results_path")
+        if ar and any(
+                spec.get("strategy") == "gui-external" and (not merge or not spec.get("required", True))
+                for spec in specs):
+            ac_out, error = verifiers.gui.check_external_gui_results(config, ap, ar, revision=cur_sha)
+            rc_ac, err_ac = int(error is not None), error or ""
+        else:
+            rc_ac, ac_out, err_ac = integrations.acceptance_check(config, ap, ar)
         plan_after = _acceptance_plan_fingerprint(config, run, ctx, profile)
         if ctx.get("review_verified_acceptance_plan_sha256") is None:
             ctx["review_verified_acceptance_plan_sha256"] = plan_before
@@ -6749,7 +6785,7 @@ def _approve_run_impl(
             ctx.pop("verification_preflight_invalidated", None)
             ctx["gui_bound_acceptance_plan_path"] = None
             ctx["gui_bound_plan_sha"] = None
-            ctx["gui_background_completed"] = False
+            verifiers.gui.clear_gui_background_state(ctx)
             ctx["gui_background_failed"] = False
             ctx["gui_background_results_path"] = None
             ctx["gui_passed_cases"] = {}

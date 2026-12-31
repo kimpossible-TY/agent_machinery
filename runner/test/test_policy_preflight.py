@@ -232,13 +232,13 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
                     "slice": {},
                     "pr": {},
                     "merge": {"test_commands": ["true"], "verifiers": [
-                        {"role": "gui-design-reviewer", "strategy": "gui-design", "profile": "test-profile"},
+                        {"role": "gui-design-reviewer", "strategy": "gui-design", "profile": "test-profile", "required": False},
                     ]},
                 },
             },
         }), encoding="utf-8")
         self.git("add", ".omb-runner.json")
-        self.git("commit", "-qm", "Configure required GUI design review")
+        self.git("commit", "-qm", "Configure optional local GUI design review")
         base = self.git("rev-parse", "HEAD")
         self.git("switch", "feature")
         self.git("rebase", "main")

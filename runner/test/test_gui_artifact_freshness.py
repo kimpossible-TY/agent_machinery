@@ -257,7 +257,7 @@ class GuiArtifactFreshnessUnitTest(IsolatedRunnerTestCase):
         with patch.object(Path, "open", side_effect=PermissionError("denied")):
             errors = gui_verifier._verify_gui_evidence_files(unreadable, artifacts)
             self.assertTrue(any("unreadable_gui_evidence_file" in error for error in errors), errors)
-        with patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+        with patch.object(gui_verifier.os, "open", side_effect=PermissionError("denied")):
             self.assertIsNone(gui_verifier.capture_digest(unreadable, artifacts))
 
     def test_gui_design_fresh_screenshots_only_credit_contained_current_images(self):

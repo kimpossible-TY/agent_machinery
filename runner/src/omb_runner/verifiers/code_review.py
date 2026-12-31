@@ -514,7 +514,8 @@ def prepare_deep_review(
     # Do not recapture an immutable review while the next provider is cooling down.
     candidates = {}
     if pick_candidate_fn is not None and (not merge or (
-            finders_done and isinstance(_as_dict(ctx.get("verification_plan")).get("changed_paths"), list))):
+            finders_done and not sub.get("stale_finder_defects")
+            and isinstance(_as_dict(ctx.get("verification_plan")).get("changed_paths"), list))):
         candidates = {key: pick_candidate_fn(ctx, {**spec, "substep": key})
                       for key in _FINDERS if key not in finders_done}
         if any(cand is None for cand in candidates.values()):

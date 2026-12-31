@@ -75,16 +75,21 @@ from .code_test import (
     _scope_unittest_discover_commands,
 )
 from .gui import (
+    background_failure_blocks_live,
     skip_live_after_background,
     reuse_background_cases,
     _blocked_plan_result,
     _build_gui_verifier_prompt,
+    _changed_gui_screenshots,
+    _discover_scoped_gui_screenshots,
     _merge_acceptance_results,
     _prepare_bound_acceptance_plan,
     _run_gui_external,
     _run_gui_verify,
     _safe_gui_token,
+    _snapshot_gui_screenshots,
     _verify_gui_evidence_files,
+    _write_gui_capture_manifest,
 )
 from .gui_plan import (
     background_plan_matches_live,

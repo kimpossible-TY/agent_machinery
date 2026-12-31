@@ -1,5 +1,4 @@
 """GUI design review strategy (`gui-design`)."""
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -15,7 +14,8 @@ from ..design_skills import (
     MAX_DESIGN_SKILLS_TOTAL_CHARS,
     resolve_design_skill_docs,
 )
-from .gui import _IMAGE_EXTS, _is_fresh_artifact, _snapshot_gui_artifacts
+from ..review_scope import VERIFIER_SCOPE_ACCEPTANCE, verifier_scope_required, verifier_task
+from .gui import _reset_gui_artifacts, _IMAGE_EXTS, _is_fresh_artifact, _snapshot_gui_artifacts
 
 def _pkg():
     return sys.modules[__package__]
@@ -30,21 +30,15 @@ def _resolve_design_skill_docs(
     return resolve_design_skill_docs(repo_root, canonical_root, skill_refs)
 
 
-def _discover_existing_gui_screenshots(reports_dir: Path) -> list[str]:
-    base = reports_dir / "gui-artifacts"
-    if not base.is_dir():
+def _discover_existing_gui_screenshots(
+    reports_dir: Path, *, run: dict | None = None, ctx: dict | None = None, exclude_role_token: str | None = None,
+) -> list[str]:
+    """Return only captures bound to the current candidate and verifier prompt scope."""
+    if not isinstance(run, dict) or not isinstance(ctx, dict):
         return []
-    exts = (".png", ".jpg", ".jpeg", ".webp")
-    found: list[str] = []
-    for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in exts:
-            try:
-                if p.stat().st_size > 0:
-                    found.append(str(p.resolve()))
-            except OSError:
-                continue
-    return found
-
+    return _pkg()._discover_scoped_gui_screenshots(
+        reports_dir, run=run, ctx=ctx, exclude_role_token=exclude_role_token,
+    )
 
 def _current_attempt_reused_screenshots(reports_dir: Path, ctx: dict) -> list[str]:
     """Collect screenshots explicitly shared by the current verification attempt."""
@@ -189,17 +183,15 @@ def _run_gui_design(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
-    safe_role = _pkg()._safe_gui_token(role)
-    if safe_role != role:
-        safe_role += "-" + hashlib.sha256(role.encode()).hexdigest()[:16]
-    task = ctx["task_snapshot"]
+    safe_role = _pkg().gui_backends.gui_role_token(role)
+    task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     canonical_root = Path(ctx.get("canonical_repo_root") or repo_root)
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     logs_dir = run_dir / "logs"
     artifacts_dir = reports_dir / "gui-artifacts" / safe_role
-    for d in (reports_dir, logs_dir, artifacts_dir):
+    for d in (reports_dir, logs_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     report_path = reports_dir / ("gui-design-review.md" if role == "gui-design-reviewer"
@@ -238,7 +230,9 @@ def _run_gui_design(
         ctx["verification_results"] = results
         return [], "done", None
 
-    reused_screenshots = _current_attempt_reused_screenshots(reports_dir, ctx)
+    reused_screenshots = _pkg()._discover_existing_gui_screenshots(
+        reports_dir, run=run, ctx=ctx, exclude_role_token=safe_role,
+    )
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or "auto"
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
@@ -277,19 +271,26 @@ def _run_gui_design(
 
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
-    session = (
-        backend.prepare_session(
-            config,
-            run_id=run_id,
-            role=role,
-            attempt=attempt,
-            mode="background",
-            run_dir=run_dir,
-            artifacts_dir=artifacts_dir,
+    try:
+        _reset_gui_artifacts(artifacts_dir)
+    except OSError as exc:
+        return _pkg()._blocked_plan_result(ctx, role, run, [f"gui_attempt_reset_failed:{exc}"])
+    try:
+        session = (
+            backend.prepare_session(
+                config,
+                run_id=run_id,
+                role=role,
+                attempt=attempt,
+                mode="background",
+                run_dir=run_dir,
+                artifacts_dir=artifacts_dir,
+            )
+            if backend is not None
+            else None
         )
-        if backend is not None
-        else None
-    )
+    except (OSError, ValueError) as exc:
+        return _pkg()._blocked_plan_result(ctx, role, run, [f"gui_session_prepare_failed:{exc}"])
 
     isolated_env_cfg = gui_cfg.get("isolated_env") if isinstance(gui_cfg.get("isolated_env"), dict) else {}
     env_pairs: list[tuple[str, str]] = list(session.env_overrides) if session is not None else [("OMB_GUI_ARTIFACTS_DIR", str(artifacts_dir))]
@@ -321,6 +322,8 @@ def _run_gui_design(
         f"- Revision SHA: {run['current_sha']}",
         f"- Changed files ({len(changed_files)}): {', '.join(_pkg().escape_paths(changed_files[:30])) or '(working tree snapshot)'}",
     ]
+    if verifier_scope_required(ctx):
+        prompt_lines.extend(["", "## Merge Review Scope", VERIFIER_SCOPE_ACCEPTANCE])
     if launch_cmd:
         prompt_lines.extend(["", "## Isolated Launch Command (if additional state captures are needed)", f"- `{launch_cmd}`"])
 
@@ -360,7 +363,7 @@ def _run_gui_design(
     prompt = "\n".join(prompt_lines)
 
     before_snap = _pkg()._snapshot_worktree_files(repo_root)
-    artifacts_before = _snapshot_gui_artifacts(reports_dir)
+    artifacts_before = _pkg()._snapshot_gui_screenshots(artifacts_dir)
     started_at = int(now_fn())
     res = _pkg().run_cli(
         CliRequest(
@@ -431,7 +434,15 @@ def _run_gui_design(
             findings.append(f"gui_policy_violation:{viol}")
         unverified_items.append(f"{role}:policy_violation")
 
-    new_screenshots = _fresh_gui_screenshots(reports_dir, artifacts_before)
+    new_screenshots = []
+    if not hard_unverified:
+        try:
+            new_screenshots = _pkg()._changed_gui_screenshots(artifacts_dir, artifacts_before)
+            _pkg()._write_gui_capture_manifest(artifacts_dir, run, ctx, new_screenshots)
+        except OSError as exc:
+            hard_unverified = True
+            findings.append(f"gui_capture_manifest_failed:{exc}")
+            unverified_items.append(f"{role}:capture_manifest")
     if (
         not reused_screenshots
         and not new_screenshots

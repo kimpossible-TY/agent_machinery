@@ -4,6 +4,9 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import os
+import stat
+import tempfile
 import sys
 import time
 
@@ -12,7 +15,9 @@ from ..capacity import workload
 from ..atomic_write import write_bytes_atomic
 from ..catalog_schema import write_json_atomic
 from ..config import RunnerConfig
-from .common import load_verifier_profile
+from ..preflight import (stamp_verifier_result, verification_result_current, verifier_scope_id,
+                         verifier_scope_required, verifier_task)
+from .common import load_verifier_profile, _write_text_atomic
 from .common import capture_review_diff, _matches_revision, gui_attempt_status
 from .. import gui_backends, store
 from .gui_plan import (
@@ -29,6 +34,38 @@ from .gui_plan import (
 
 def _pkg():
     return sys.modules[__package__]
+
+GUI_LIVE_LEASE_REQUIRED = "gui_live_foreground_lease_required"
+
+
+def check_gui_results_snapshot(config, plan_path, data, *, directory=None):
+    """Pass the checked bytes to acceptance-check through a private snapshot."""
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        snapshot = Path(tmp) / "results.json"
+        snapshot.write_bytes(data)
+        return _pkg().integrations.acceptance_check(config, str(plan_path), str(snapshot))
+
+
+def check_external_gui_results(config, plan_path, results_path, *, revision):
+    data = _read_regular_file_bounded(Path(results_path), max_bytes=_MAX_GUI_RESULTS_BYTES)
+    if data is None:
+        return None, "acceptance_results_unreadable"
+    try:
+        report = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "acceptance_results_invalid_json"
+    if not isinstance(report, dict) or report.get("revision") != revision:
+        return None, "acceptance_results_revision_mismatch"
+    rc, checked, _ = check_gui_results_snapshot(config, plan_path, data)
+    return checked, "acceptance_check_failed" if rc else None
+
+
+def _check_gui_output(config, plan_path, report_path):
+    raw = _read_regular_file_bounded(report_path, max_bytes=_MAX_GUI_RESULTS_BYTES)
+    if raw is None:
+        return 1, None, "acceptance_results_unreadable"
+    return check_gui_results_snapshot(config, plan_path, raw, directory=report_path.parent)
+
 
 def _run_gui_external(
     config: RunnerConfig,
@@ -54,13 +91,8 @@ def _run_gui_external(
     ap = ctx.get("acceptance_plan_path")
     ar = ctx.get("acceptance_results_path")
 
-    if ap and ar and Path(ap).is_file() and Path(ar).is_file():
-        rev_ok = False
-        try:
-            ar_data = json.loads(Path(ar).read_text(encoding="utf-8"))
-            rev_ok = isinstance(ar_data, dict) and ar_data.get("revision") == run["current_sha"]
-        except ValueError:
-            rev_ok = False
+    if ap and ar and Path(ap).is_file():
+        _, reason = check_external_gui_results(config, ap, ar, revision=run["current_sha"])
         approved_plan_error = _validate_approved_plan_origin(
             ctx, approval_path=ctx.get("acceptance_plan_path"),
             current_sha=run["current_sha"])
@@ -68,15 +100,7 @@ def _run_gui_external(
             return _pkg()._blocked_plan_result(
                 ctx, role, run,
                 [f"gui_approved_plan_identity_invalid:{approved_plan_error}"])
-        rc_ac, ac_out, _ = _pkg().integrations.acceptance_check(config, ap, ar)
-        approved_plan_error = _validate_approved_plan_origin(
-            ctx, approval_path=ctx.get("acceptance_plan_path"),
-            current_sha=run["current_sha"])
-        if approved_plan_error:
-            return _pkg()._blocked_plan_result(
-                ctx, role, run,
-                [f"gui_approved_plan_identity_invalid:{approved_plan_error}"])
-        if rc_ac == 0 and rev_ok:
+        if reason is None:
             results = dict(ctx.get("verification_results") or {})
             results[role] = {
                 "role": role,
@@ -91,7 +115,6 @@ def _run_gui_external(
             return [], "done", None
 
         if ctx.get("gui_results_submitted"):
-            reason = "acceptance_results_revision_mismatch" if not rev_ok else "acceptance_check_failed"
             results = dict(ctx.get("verification_results") or {})
             results[role] = {
                 "role": role,
@@ -119,9 +142,8 @@ def _run_gui_external(
     })
     return [], "paused_approval", "awaiting_external_gui_verification"
 
-def _safe_gui_token(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-")
-    return cleaned[:48] or "gui"
+_safe_gui_token = gui_backends.gui_role_token
+
 
 def _resolve_gui_plan_source(repo_root: Path, ctx: dict, spec: dict, gui_cfg: dict) -> Path | None:
     # Confinement is enforced in gui_plan before any plan bytes are read;
@@ -472,6 +494,13 @@ def _unique_case_ids(values):
     return ordered
 
 
+def _handoff_identity(record):
+    return tuple(value if isinstance(value, str) else None for value in (
+        record.get("plan_source"), record.get("plan_digest"),
+        record.get("plan_bound_digest"), record.get("plan_bound_sha"),
+    ))
+
+
 def _live_handoff_view(
         ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
         current_sha=None):
@@ -556,6 +585,19 @@ def _live_handoff_view(
     owned_record = owned_records[0][0] if owned_records else None
     owned_mismatch = [record for record, matches in owned_records if not matches]
 
+    if ambiguous_records and len({_handoff_identity(r) for r in ambiguous_records}) == 1:
+        # A second role may independently cover the same bound plan. Only
+        # completed, identical contracts can share the most recent receipt.
+        source, digest, bound_digest, sha = _handoff_identity(ambiguous_records[0])
+        if (all((source, digest, bound_digest, sha)) and all(
+                record.get("completed") and not record.get("failed") and not record.get("deferred_cases")
+                and record.get("role") in (ctx.get("verification_results") or {})
+                for record in ambiguous_records)):
+            latest = next((record for record in ambiguous_records
+                           if record.get("role") == gui_background_owner(ctx)), None)
+            if latest is not None:
+                matching_owned = [latest]
+                ambiguous_records = []
     if ambiguous_records:
         selected = None
         passed_cases = {}
@@ -730,12 +772,284 @@ def _prepare_bound_acceptance_plan(
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
+_GUI_CAPTURE_MANIFEST = ".omb-gui-captures.json"
+_MAX_GUI_IMAGE_BYTES = 16 * 1024 * 1024
+_MAX_GUI_MANIFEST_BYTES = 1024 * 1024
+_MAX_GUI_RESULTS_BYTES = gui_backends.MAX_GUI_RESULTS_BYTES
+_HASH_CHUNK_BYTES = 64 * 1024
+
+
+def _read_regular_file_bounded(path: Path, *, max_bytes: int) -> bytes | None:
+    """Read a regular file without following symlinks and strictly bounded by max_bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _hash_regular_file_bounded(path: Path, *, max_bytes: int) -> tuple[str, int] | None:
+    """Stream-hash a non-empty regular file (no symlink follow) within max_bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, _HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            digest.update(chunk)
+        if total <= 0:
+            return None
+        return digest.hexdigest(), total
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _reset_gui_artifacts(artifacts_dir: Path) -> None:
+    """Create an empty capture directory for this role's new invocation."""
+    # Check the role and the path back to the runs directory before deleting anything.
+    for path in (artifacts_dir, *artifacts_dir.parents[:4]):
+        if path.is_symlink():
+            raise OSError(f"unsafe GUI artifact directory: {path}")
+    if artifacts_dir.exists():
+        # Keep interrupted evidence outside all active capture directories.
+        archive = artifacts_dir.parent.parent / "gui-attempt-history"
+        if archive.is_symlink():
+            raise OSError(f"unsafe GUI history directory: {archive}")
+        archive.mkdir(mode=0o700, exist_ok=True)
+        dest = Path(tempfile.mkdtemp(dir=archive))
+        artifacts_dir.rename(dest / artifacts_dir.name)
+    artifacts_dir.mkdir(parents=True, mode=0o700)
+
+
+def _gui_capture_scope(ctx):
+    return verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
+
+
+def _iter_gui_image_files(artifacts_dir: Path):
+    if not artifacts_dir.is_dir():
+        return []
+    base = artifacts_dir.resolve()
+    found = []
+    try:
+        entries = sorted(artifacts_dir.rglob("*"))
+    except OSError:
+        return []
+    for path in entries:
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in _IMAGE_EXTS:
+            continue
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, ValueError):
+            continue
+        if not resolved.is_relative_to(base):
+            continue
+        found.append((resolved.relative_to(base).as_posix(), resolved))
+    return found
+
+
+def _snapshot_gui_screenshots(artifacts_dir: Path) -> dict[str, str]:
+    snapshot: dict[str, str] = {}
+    for rel, path in _iter_gui_image_files(artifacts_dir):
+        hashed = _hash_regular_file_bounded(path, max_bytes=_MAX_GUI_IMAGE_BYTES)
+        if hashed is not None:
+            snapshot[rel] = hashed[0]
+    return snapshot
+
+
+def _changed_gui_screenshots(artifacts_dir: Path, before: dict[str, str]) -> list[str]:
+    changed: list[str] = []
+    for rel, path in _iter_gui_image_files(artifacts_dir):
+        hashed = _hash_regular_file_bounded(path, max_bytes=_MAX_GUI_IMAGE_BYTES)
+        if hashed is None:
+            continue
+        if before.get(rel) != hashed[0]:
+            changed.append(str(path))
+    return changed
+
+
+def _read_gui_capture_manifest(artifacts_dir: Path) -> dict | None:
+    path = artifacts_dir / _GUI_CAPTURE_MANIFEST
+    raw = _read_regular_file_bounded(path, max_bytes=_MAX_GUI_MANIFEST_BYTES)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return None
+    return data
+
+
+def _write_gui_capture_manifest(
+    artifacts_dir: Path,
+    run: dict,
+    ctx: dict,
+    captures,
+) -> None:
+    scope = _gui_capture_scope(ctx)
+    candidate_sha = run.get("current_sha")
+    entries: dict[str, dict] = {}
+    base = artifacts_dir.resolve()
+    for raw in captures or []:
+        try:
+            path = Path(raw).resolve(strict=True)
+        except (OSError, ValueError):
+            continue
+        if (
+            not path.is_relative_to(base)
+            or not path.is_file()
+            or path.suffix.lower() not in _IMAGE_EXTS
+        ):
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > _MAX_GUI_IMAGE_BYTES:
+            raise OSError(f"GUI capture exceeds size limit ({st.st_size} > {_MAX_GUI_IMAGE_BYTES}): {path}")
+        hashed = _hash_regular_file_bounded(path, max_bytes=_MAX_GUI_IMAGE_BYTES)
+        if hashed is None:
+            continue
+        digest, size = hashed
+        entries[path.relative_to(base).as_posix()] = {
+            "sha256": digest,
+            "size": size,
+        }
+    payload = {
+        "schema_version": 1,
+        "run_id": run.get("run_id"),
+        "role_token": artifacts_dir.name,
+        "candidate_sha": candidate_sha,
+        "verifier_scope": scope,
+        "captures": dict(sorted(entries.items())),
+    }
+    _write_text_atomic(
+        artifacts_dir / _GUI_CAPTURE_MANIFEST,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def _discover_scoped_gui_screenshots(
+    reports_dir: Path, *, run: dict, ctx: dict, exclude_role_token: str | None = None,
+) -> list[str]:
+    if not isinstance(run, dict) or not isinstance(ctx, dict):
+        return []
+    candidate_sha = run.get("current_sha")
+    if not isinstance(candidate_sha, str) or not candidate_sha:
+        return []
+    scope = _gui_capture_scope(ctx)
+    base = reports_dir / "gui-artifacts"
+    if base.is_symlink() or not base.is_dir():
+        return []
+    found: list[str] = []
+    try:
+        role_dirs = sorted(p for p in base.iterdir()
+                           if p.name != exclude_role_token and not p.is_symlink() and p.is_dir())
+    except OSError:
+        return []
+    verified_roles = {
+        gui_backends.gui_role_token(role)
+        for role, result in (ctx.get("verification_results") or {}).items()
+        if isinstance(role, str) and isinstance(result, dict)
+        and result.get("role") == role and result.get("verdict") == "pass"
+        and result.get("checked_sha") == candidate_sha and verification_result_current(ctx, result)
+    }
+    for role_dir in role_dirs:
+        if role_dir.name not in verified_roles:
+            continue
+        manifest = _read_gui_capture_manifest(role_dir)
+        if not manifest:
+            continue
+        if (manifest.get("run_id") != run.get("run_id") or manifest.get("role_token") != role_dir.name
+                or manifest.get("candidate_sha") != candidate_sha or manifest.get("verifier_scope") != scope):
+            continue
+        captures = manifest.get("captures")
+        if not isinstance(captures, dict):
+            continue
+        role_base = role_dir.resolve()
+        for rel, meta in sorted(captures.items()):
+            if not isinstance(rel, str) or not isinstance(meta, dict):
+                continue
+            expected_size = meta.get("size")
+            if expected_size is not None and (
+                not isinstance(expected_size, int)
+                or isinstance(expected_size, bool)
+                or expected_size <= 0
+                or expected_size > _MAX_GUI_IMAGE_BYTES
+            ):
+                continue
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                continue
+            try:
+                path = (role_dir / rel_path).resolve(strict=True)
+            except (OSError, ValueError):
+                continue
+            if (
+                not path.is_relative_to(role_base)
+                or not path.is_file()
+                or path.suffix.lower() not in _IMAGE_EXTS
+            ):
+                continue
+            hashed = _hash_regular_file_bounded(path, max_bytes=_MAX_GUI_IMAGE_BYTES)
+            if hashed is None:
+                continue
+            digest, size = hashed
+            if digest != meta.get("sha256"):
+                continue
+            if expected_size is not None and size != expected_size:
+                continue
+            path_str = str(path)
+            if path_str not in found:
+                found.append(path_str)
+    return sorted(found)
+
+
 def _path_signature(path: Path) -> tuple | None:
     try:
         if not path.is_file():
             return None
         st = path.stat()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        hashed = _hash_regular_file_bounded(path, max_bytes=_MAX_GUI_IMAGE_BYTES)
+        if hashed is None:
+            return None
+        digest = hashed[0]
     except OSError:
         return None
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, digest)
@@ -832,6 +1146,10 @@ def _verify_fresh_gui_evidence_files(
                 continue
             try:
                 if not path.is_file():
+                    if str(path) in before:
+                        errors.append(f"stale_gui_evidence_file:{cid}:{ref_s}")
+                    continue
+                if not path.stat().st_size:
                     continue
             except OSError:
                 continue
@@ -867,7 +1185,10 @@ def capture_digest(rows, artifacts_dir):
             try:
                 if not path.is_file() or path.stat().st_size <= 0:
                     return None
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
+                hashed = _hash_regular_file_bounded(path, max_bytes=_MAX_GUI_IMAGE_BYTES)
+                if not hashed:
+                    return None
+                digest.update(bytes.fromhex(hashed[0]))
             except (OSError, ValueError):
                 return None
             found = True
@@ -1041,6 +1362,230 @@ def _build_gui_verifier_prompt(
     ])
     return "\n".join(lines)
 
+def _background_scope_current(ctx) -> bool:
+    """Whether recorded gui-background state belongs to the current verifier scope.
+
+    Background completion/failure flags are scope-bound evidence: state left
+    by a discarded old-scope background result must not skip (or fail) the
+    live tier under a new scope. Legacy unscoped contexts keep old behavior.
+    """
+    if not verifier_scope_required(ctx):
+        return True
+    return ctx.get("gui_background_scope") == verifier_scope_id(ctx)
+
+
+def gui_background_owner(ctx) -> str | None:
+    """Role that produced the singleton background evidence, if identifiable.
+
+    New completions stamp `gui_background_role`. For legacy contexts without
+    the stamp, infer it only when exactly one background result is recorded;
+    with several background roles the evidence cannot be attributed safely.
+    """
+    owner = ctx.get("gui_background_role")
+    if isinstance(owner, str) and owner:
+        return owner
+    specs = {s.get("role"): s for s in (ctx.get("verification_specs") or []) if isinstance(s, dict)}
+    owners = []
+    for role, result in (ctx.get("verification_results") or {}).items():
+        spec = specs.get(role) or {}
+        if spec.get("strategy") == "gui-background" or (
+            isinstance(result, dict) and result.get("gui_mode") == "background"
+        ):
+            owners.append(role)
+    return owners[0] if len(owners) == 1 else None
+
+
+def clear_gui_background_state(ctx) -> None:
+    ctx.update(gui_background_completed=False, gui_background_scope=None,
+               gui_background_role=None,
+               gui_background_failed=False, gui_background_results_path=None,
+               gui_background_plan_source=None, gui_background_plan_digest=None,
+               gui_passed_cases={}, gui_deferred_cases=[])
+
+
+def discard_stale_gui_background_state(ctx) -> None:
+    owner = gui_background_owner(ctx)
+    owner_result = (ctx.get("verification_results") or {}).get(owner)
+    if not _background_scope_current(ctx) or (
+            owner_result is not None and not verification_result_current(ctx, owner_result)):
+        clear_gui_background_state(ctx)
+    records = ctx.get(_GUI_HANDOFFS_KEY)
+    if isinstance(records, dict) and verifier_scope_required(ctx):
+        scope = verifier_scope_id(ctx)
+        ctx[_GUI_HANDOFFS_KEY] = {
+            role: record for role, record in records.items()
+            if (isinstance(record, dict) and record.get("verifier_scope") == scope
+                and (role not in ctx.get("verification_results", {}) or verification_result_current(
+                    ctx, ctx["verification_results"][role])))
+        }
+
+
+def background_failure_blocks_live(ctx, spec=None, *, plan_src=None, repo_root=None, gui_cfg=None) -> bool:
+    if ctx.get("gui_background_failed") and _background_scope_current(ctx):
+        if spec is None or _background_plan_matches_live(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        ):
+            return True
+    results = ctx.get("verification_results") or {}
+    for spec in ctx.get("verification_specs") or []:
+        if spec.get("strategy") != "gui-background" or not spec.get("required", True):
+            continue
+        result = results.get(spec["role"])
+        if not isinstance(result, dict) or result.get("verdict") != "fail" or not verification_result_current(ctx, result):
+            continue
+        if "gui_failed_cases" in result:
+            if result["gui_failed_cases"]:
+                return True
+        elif result.get("gui_mode") == "background" and any(
+            isinstance(finding, str) and finding.startswith("gui_cases_failed:")
+            for finding in result.get("findings") or []
+        ):
+            # Older scoped results stored the deterministic failure marker only in findings.
+            return True
+    return False
+
+
+def _load_validated_background_results(ctx: dict, *, current_sha: str | None = None) -> tuple[dict, dict | None] | None:
+    """Validate persisted background results against candidate SHA, scope, owner, and case contracts."""
+    results_path = ctx.get("gui_background_results_path")
+    if not isinstance(results_path, str) or not results_path.strip():
+        return None
+    raw = _read_regular_file_bounded(Path(results_path), max_bytes=_MAX_GUI_RESULTS_BYTES)
+    expected_digest = ctx.get("handoff_results_sha256")
+    if raw is None or (expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest):
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    revision = data.get("revision")
+    if not isinstance(revision, str) or not revision:
+        return None
+    expected_sha = (
+        current_sha
+        or (ctx.get("merge_candidate") or {}).get("candidate_sha")
+        or ctx.get("gui_bound_plan_sha")
+    )
+    if expected_sha is not None and revision != expected_sha:
+        return None
+    cases = data.get("cases")
+    if not isinstance(cases, list) or not all(isinstance(row, dict) for row in cases):
+        return None
+
+    owner = gui_background_owner(ctx)
+    owner_result = (ctx.get("verification_results") or {}).get(owner) if owner else None
+    if owner_result is not None:
+        if (
+            not isinstance(owner_result, dict)
+            or not verification_result_current(ctx, owner_result)
+            or owner_result.get("verdict") != "pass"
+            or owner_result.get("gui_failed_cases")
+        ):
+            return None
+        if expected_sha is not None and owner_result.get("checked_sha") != expected_sha:
+            return None
+
+    passed_cases = ctx.get("gui_passed_cases")
+    if passed_cases is None:
+        passed_cases = {}
+    if not isinstance(passed_cases, dict):
+        return None
+
+    bound_plan: dict | None = None
+    plans = ctx.get("gui_bound_acceptance_plans")
+    if ctx.get("handoff_bound_plan") is not None:
+        bound_path = ctx["handoff_bound_plan"]
+    elif isinstance(plans, dict):
+        entry = plans.get(owner) if owner is not None else None
+        bound_path = entry.get("path") if isinstance(entry, dict) and entry.get("sha") == revision else None
+    else:
+        bound_path = (
+            ctx.get("gui_bound_acceptance_plan_path")
+            if ctx.get("gui_bound_plan_sha") == revision else None
+        )
+    if isinstance(bound_path, str) and bound_path:
+        plan_raw = _read_regular_file_bounded(Path(bound_path), max_bytes=_MAX_GUI_RESULTS_BYTES)
+        if plan_raw is None:
+            return None
+        try:
+            loaded_plan = json.loads(plan_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(loaded_plan, dict) or not isinstance(loaded_plan.get("cases"), list):
+            return None
+        bound_plan = loaded_plan
+        for key in ("artifact_id", "plan_id", "task_id"):
+            if bound_plan.get(key) is not None and data.get(key) != bound_plan.get(key):
+                return None
+
+    file_cases_by_id = {
+        row["id"]: row for row in cases if isinstance(row.get("id"), str) and row["id"]
+    }
+    if len(file_cases_by_id) != len(cases):
+        return None
+    plan_cases_by_id = (
+        {
+            c["id"]: c
+            for c in bound_plan["cases"]
+            if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"]
+        }
+        if bound_plan is not None
+        else None
+    )
+    for cid, cached_row in passed_cases.items():
+        if not isinstance(cid, str) or not isinstance(cached_row, dict):
+            return None
+        file_row = file_cases_by_id.get(cid)
+        if file_row is None or file_row.get("status") != "passed":
+            return None
+        if file_row.get("revision") != revision:
+            return None
+        if bound_plan is not None and bound_plan.get("artifact_id") is not None:
+            if file_row.get("artifact_id") != bound_plan.get("artifact_id"):
+                return None
+        cached_artifact = cached_row.get("artifact_id")
+        if cached_artifact is not None and file_row.get("artifact_id") != cached_artifact:
+            return None
+        cached_contract = cached_row.get("contract_sha256")
+        file_contract = file_row.get("contract_sha256")
+        if cached_contract is not None or file_contract is not None:
+            if not cached_contract or file_contract != cached_contract:
+                return None
+        if plan_cases_by_id is not None:
+            pcase = plan_cases_by_id.get(cid)
+            if pcase is None:
+                return None
+            for field in ("owner", "mode"):
+                if pcase.get(field) is not None and file_row.get(field) != pcase.get(field):
+                    return None
+    return data, bound_plan
+
+
+def _verified_handoff(ctx, view, current_sha):
+    record = view.get("selected_record")
+    if not record or not record.get("completed") or record.get("failed"):
+        return False
+    if record.get("legacy"):
+        if not _background_scope_current(ctx):
+            return False
+        owner = gui_background_owner(ctx)
+    else:
+        if verifier_scope_required(ctx) and record.get("verifier_scope") != verifier_scope_id(ctx):
+            return False
+        owner = record.get("role")
+    # Unbound legacy lookups have no candidate to check. Never take that
+    # compatibility path when dispatching a real run or resuming a merge.
+    if current_sha is None and not ctx.get("merge_candidate") and not ctx.get("verification_results"):
+        return True
+    projected = {**ctx, "gui_background_role": owner, "gui_passed_cases": view["passed_cases"],
+                 "gui_background_results_path": record.get("results_path"),
+                 "handoff_bound_plan": record.get("plan_bound_path"),
+                 "handoff_results_sha256": record.get("results_sha256")}
+    return _load_validated_background_results(projected, current_sha=current_sha) is not None
+
+
 def reuse_background_cases(
         ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None,
         current_sha=None):
@@ -1054,7 +1599,8 @@ def reuse_background_cases(
     view = _live_handoff_view(
         ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
         current_sha=current_sha)
-    return bool(view["decision"] == "unique" and view["matches_background"])
+    return bool(view["decision"] == "unique" and view["matches_background"]
+                and _verified_handoff(ctx, view, current_sha))
 
 
 def _bound_plan_cache_key(source, digest, sha):
@@ -1515,6 +2061,7 @@ def _confirmed_skip_live_view(
         view["decision"] == "unique"
         and view["matches_background"]
         and view["background_completed"]
+        and _verified_handoff(ctx, view, current_sha)
         and not view["deferred_cases"]
         and not view["mismatch_deferred"]
     ):
@@ -1609,18 +2156,20 @@ def _run_gui_verify(
     strategy = spec["strategy"]
     mode = "background" if strategy == "gui-background" else "live"
     safe_role = _pkg()._safe_gui_token(role)
-    task = ctx["task_snapshot"]
+    task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     logs_dir = run_dir / "logs"
     artifacts_dir = reports_dir / "gui-artifacts" / safe_role
-    for d in (reports_dir, logs_dir, artifacts_dir):
+    for d in (reports_dir, logs_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     report_path = reports_dir / f"gui-{safe_role}-report.md"
     tier_results_path = reports_dir / f"gui-{safe_role}-acceptance-results.json"
-    unified_results_path = reports_dir / "acceptance-results.json"
+    unified_results_path = reports_dir / f"gui-{safe_role}-checked-acceptance-results.json"
+    shared_results_path = reports_dir / "acceptance-results.json" if role == strategy == "gui-live" else None
+    discard_stale_gui_background_state(ctx)
 
     try:
         profile = load_verifier_profile(config, repo_root, ctx)
@@ -1637,7 +2186,7 @@ def _run_gui_verify(
         return _pkg()._blocked_plan_result(ctx, role, run, findings)
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already found a product failure, skip live screen interruption so FIX_LOOP/GATING runs immediately.
-    if mode == "live" and ctx.get("gui_background_failed"):
+    if mode == "live" and background_failure_blocks_live(ctx, spec, repo_root=repo_root, gui_cfg=gui_cfg):
         report_path.write_text(
             "\n".join([
                 "# GUI Live Verification Report",
@@ -1677,12 +2226,9 @@ def _run_gui_verify(
             updated = dict(handoffs)
             updated.pop(role, None)
             ctx[_GUI_HANDOFFS_KEY] = updated
-        ctx["gui_background_completed"] = False
-        ctx["gui_background_results_path"] = None
-        ctx["gui_passed_cases"] = {}
-        ctx["gui_deferred_cases"] = []
-        ctx["gui_background_plan_source"] = None
-        ctx["gui_background_plan_digest"] = None
+        owner = gui_background_owner(ctx)
+        if owner == role or (owner is None and role == "gui-background" and not handoffs):
+            clear_gui_background_state(ctx)
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
     if skip_live_after_background(
@@ -1787,6 +2333,8 @@ def _run_gui_verify(
             ctx, role, run,
             [f"gui_deferred_cases_plan_mismatch:{deferred}"])
 
+    if mode == "live" and ctx.get("gui_live_foreground_lease_held") is False:
+        return [], "retry", GUI_LIVE_LEASE_REQUIRED
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
         requested_backend=requested_backend,
@@ -1952,7 +2500,6 @@ def _run_gui_verify(
         if (
             mode == "live"
             and ctx.get("live_gui_authorized")
-            and not ctx.get("gui_background_failed")
             and not ctx.get("_gui_live_lease_held")
         ):
             lease_resources = list(spec.get("resources") or [])
@@ -1992,15 +2539,28 @@ def _run_gui_verify(
         if diff_bundle is None:
             return [], "done", None
         changed_files = diff_bundle["changed_files"]
-        session = backend.prepare_session(
-            config,
-            run_id=run_id,
-            role=role,
-            attempt=attempt,
-            mode=mode,
-            run_dir=run_dir,
-            artifacts_dir=artifacts_dir,
-        )
+        try:
+            previous_artifacts = _snapshot_files(artifacts_dir)
+            _reset_gui_artifacts(artifacts_dir)
+            for output in (tier_results_path, unified_results_path):
+                if output.is_symlink() or (output.exists() and not output.is_file()):
+                    raise OSError(f"unsafe GUI output: {output}")
+            previous_tier_results = _set_aside_previous_output(tier_results_path, attempt)
+            _set_aside_previous_output(unified_results_path, attempt)
+        except OSError as exc:
+            return _pkg()._blocked_plan_result(ctx, role, run, [f"gui_attempt_reset_failed:{exc}"])
+        try:
+            session = backend.prepare_session(
+                config,
+                run_id=run_id,
+                role=role,
+                attempt=attempt,
+                mode=mode,
+                run_dir=run_dir,
+                artifacts_dir=artifacts_dir,
+            )
+        except (OSError, ValueError) as exc:
+            return _pkg()._blocked_plan_result(ctx, role, run, [f"gui_session_prepare_failed:{exc}"])
 
         isolated_env_cfg = gui_cfg.get("isolated_env") if isinstance(gui_cfg.get("isolated_env"), dict) else {}
         env_pairs: list[tuple[str, str]] = list(session.env_overrides)
@@ -2049,39 +2609,35 @@ def _run_gui_verify(
 
         before_snap = _pkg()._snapshot_worktree_files(repo_root)
         frontmost_before = _pkg().gui_backends.probe_frontmost_app()
-        artifacts_before = _snapshot_gui_artifacts(reports_dir)
-        previous_tier_results = _set_aside_previous_output(tier_results_path, attempt)
+        artifacts_before = {**previous_artifacts, **_snapshot_files(artifacts_dir)}
+        before_captures = _snapshot_gui_screenshots(artifacts_dir)
         tier_written = False
 
         started_at = int(now_fn())
-        try:
-            res = _pkg().run_cli(
-                CliRequest(
-                    workload=workload(run),
-                    run_id=run_id,
-                    step_name=step_name,
-                    repo_root=str(repo_root),
-                    executor=cand["executor"],
-                    model=cand["model"],
-                    effort=cand.get("effort"),
-                    prompt=prompt,
-                    resume_session_id=None,
-                    output_schema_path=str(config.verifier_schema_path),
-                    timeout_sec=config.default_gui_timeout_sec,
-                    read_only=False,
-                    log_dir=str(logs_dir),
-                    attempt=attempt,
-                    result_kind="verifier",
-                    require_final_report=True,
-                    quota_group=cand.get("quota_group"),
-                    env_overrides=tuple(env_pairs),
-                ),
-                config,
-            )
-            tier_written = tier_results_path.is_file()
-        finally:
-            if not tier_results_path.exists() and previous_tier_results is not None:
-                previous_tier_results.replace(tier_results_path)
+        res = _pkg().run_cli(
+            CliRequest(
+                workload=workload(run),
+                run_id=run_id,
+                step_name=step_name,
+                repo_root=str(repo_root),
+                executor=cand["executor"],
+                model=cand["model"],
+                effort=cand.get("effort"),
+                prompt=prompt,
+                resume_session_id=None,
+                output_schema_path=str(config.verifier_schema_path),
+                timeout_sec=config.default_gui_timeout_sec,
+                read_only=False,
+                log_dir=str(logs_dir),
+                attempt=attempt,
+                result_kind="verifier",
+                require_final_report=True,
+                quota_group=cand.get("quota_group"),
+                env_overrides=tuple(env_pairs),
+            ),
+            config,
+        )
+        tier_written = tier_results_path.is_file()
         finished_at = int(now_fn())
         frontmost_after = _pkg().gui_backends.probe_frontmost_app()
         after_snap = _pkg()._snapshot_worktree_files(repo_root)
@@ -2165,10 +2721,19 @@ def _run_gui_verify(
                 hard_unverified = True
             else:
                 try:
-                    loaded_tier = json.loads(tier_results_path.read_text(encoding="utf-8"))
+                    tier_raw = _read_regular_file_bounded(tier_results_path, max_bytes=_MAX_GUI_RESULTS_BYTES)
+                    if tier_raw is None:
+                        raise ValueError("results missing, unreadable or too large")
+                    loaded_tier = json.loads(tier_raw.decode("utf-8"))
                     if not isinstance(loaded_tier, dict) or not isinstance(loaded_tier.get("cases"), list):
                         raise ValueError("expected a results object with a cases list")
-                    tier_data = loaded_tier
+                    if not all(isinstance(row, dict) for row in loaded_tier["cases"]):
+                        raise ValueError("expected case objects")
+                    if loaded_tier.get("revision") != run["current_sha"]:
+                        findings.append("acceptance_results_revision_mismatch")
+                        hard_unverified = True
+                    else:
+                        tier_data = loaded_tier
                 except (OSError, ValueError) as exc:
                     findings.append(f"gui_acceptance_results_invalid_json:{exc}")
                     hard_unverified = True
@@ -2208,6 +2773,9 @@ def _run_gui_verify(
                             deferred_case_ids.append(cid)
 
                     ctx["gui_background_completed"] = True
+                    ctx["gui_background_role"] = role
+                    ctx["gui_background_scope"] = _gui_capture_scope(ctx)
+                    ctx["gui_background_failed"] = bool(failed_case_ids)
                     ctx["gui_background_results_path"] = str(tier_results_path)
                     ctx["gui_passed_cases"] = passed_map
                     ctx["gui_deferred_cases"] = deferred_case_ids
@@ -2222,11 +2790,13 @@ def _run_gui_verify(
                     handoffs = dict(handoffs) if isinstance(handoffs, dict) else {}
                     record = {
                         "role": role,
+                        "verifier_scope": _gui_capture_scope(ctx),
                         "plan_source": record_source,
                         "plan_digest": record_digest,
                         "completed": True,
                         "failed": bool(failed_case_ids),
                         "results_path": str(tier_results_path),
+                        "results_sha256": hashlib.sha256(tier_raw).hexdigest(),
                         "passed_cases": dict(passed_map),
                         "deferred_cases": list(deferred_case_ids),
                         "target_roles": _matching_pending_gui_live_roles(
@@ -2262,11 +2832,7 @@ def _run_gui_verify(
                         # All required cases passed in Tier 1 -> run full acceptance-check immediately.
                         write_json_atomic(unified_results_path, tier_data)
                         unified_written = True
-                        rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
-                            config,
-                            str(bound_plan_path),
-                            str(unified_results_path),
-                        )
+                        rc_ac, ac_out, ac_err = _check_gui_output(config, bound_plan_path, unified_results_path)
                         rev_ok = tier_data.get("revision") == run["current_sha"]
                         acceptance_check_ok = (rc_ac == 0 and rev_ok)
                         if not acceptance_check_ok:
@@ -2305,11 +2871,7 @@ def _run_gui_verify(
                     for row in merged.get("cases") or []:
                         if isinstance(row, dict) and row.get("status") == "failed":
                             failed_case_ids.append(str(row.get("id")))
-                    rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
-                        config,
-                        str(bound_plan_path),
-                        str(unified_results_path),
-                    )
+                    rc_ac, ac_out, ac_err = _check_gui_output(config, bound_plan_path, unified_results_path)
                     rev_ok = merged.get("revision") == run["current_sha"]
                     acceptance_check_ok = (rc_ac == 0 and rev_ok)
                     if failed_case_ids:
@@ -2324,8 +2886,23 @@ def _run_gui_verify(
                     elif not hard_unverified:
                         final_verdict = "pass"
 
+        if not hard_unverified:
+            try:
+                captures = _changed_gui_screenshots(artifacts_dir, before_captures)
+                _write_gui_capture_manifest(artifacts_dir, run, ctx, captures)
+            except OSError as exc:
+                hard_unverified = True
+                findings.append(f"gui_capture_manifest_failed:{exc}")
+                unverified_items.append(f"{role}:capture_manifest")
         if hard_unverified:
+            if mode == "background" and gui_background_owner(ctx) == role:
+                ctx.get(_GUI_HANDOFFS_KEY, {}).pop(role, None)
+                clear_gui_background_state(ctx)
             final_verdict = "fail" if failed_case_ids else "unverified"
+        if unified_written and shared_results_path is not None:
+            checked_raw = _read_regular_file_bounded(unified_results_path, max_bytes=_MAX_GUI_RESULTS_BYTES)
+            if checked_raw is not None:
+                write_bytes_atomic(shared_results_path, checked_raw)
 
         approved_plan_error = _validate_approved_plan_origin(
             ctx, approval_path=ctx.get("acceptance_plan_path"),
@@ -2386,19 +2963,22 @@ def _run_gui_verify(
             "next_action": out.get("next_action") or ("fix failed GUI cases and re-run" if final_verdict != "pass" else None),
             "gui_backend": backend.name,
             "gui_mode": mode,
+            "gui_failed_cases": failed_case_ids,
         }
         if (mode == "background" and final_verdict == "pass" and acceptance_check_ok is True
                 and artifact_rel and gui_backends.trace_supports_receipt(
                     trace_audit.raw_events, backend.name, bound_plan["cases"])
-                and out.get("checked_sha") == run["current_sha"] and not unverified_items):
+                and out.get("checked_sha") == run["current_sha"] and not unverified_items
+                and (trace_hash := _hash_regular_file_bounded(session.audit_log_path, max_bytes=_MAX_GUI_RESULTS_BYTES))):
             # Stored by the verifier, never taken from model-supplied proof fields.
             results[role]["gui_receipt"] = {
                 "artifact_id": artifact_id, "target_surface": bound_plan.get("target_surface"),
-                "results_sha256": hashlib.sha256(tier_results_path.read_bytes()).hexdigest(),
+                "results_sha256": hashlib.sha256(tier_raw).hexdigest(),
                 "captures_sha256": capture_digest(tier_data["cases"], artifacts_dir),
-                "trace_sha256": hashlib.sha256(session.audit_log_path.read_bytes()).hexdigest(),
+                "trace_sha256": trace_hash[0],
                 "attempt": attempt,
             }
+        results[role] = stamp_verifier_result(ctx, results[role])
         ctx["verification_results"] = results
         return attempt_records, "done", None
     finally:

@@ -81,6 +81,13 @@ class GuiPlanConfinementTests(unittest.TestCase):
             self.assertEqual(err, f"acceptance_plan_unreadable:{link}")
 
 
+def _persist_background_passes(root, ctx, sha):
+    results = root / "legacy-background.json"
+    rows = [dict(row, id=cid, revision=sha) for cid, row in ctx["gui_passed_cases"].items()]
+    results.write_text(json.dumps({"revision": sha, "cases": rows}), encoding="utf-8")
+    ctx["gui_background_results_path"] = str(results)
+
+
 class GuiPlanHandoffTests(unittest.TestCase):
     def _ctx(self, root, plan, digest=None, deferred=(), passed=None):
         return {
@@ -141,6 +148,7 @@ class GuiPlanHandoffTests(unittest.TestCase):
             ctx.pop("acceptance_plan_path")  # background-only plan
             ctx["task_snapshot"] = {}
             run = {"run_id": "r1", "task_id": "t", "current_sha": "a" * 40, "repo_root": str(root)}
+            _persist_background_passes(root, ctx, run["current_sha"])
             cfg = SimpleNamespace(state_dir=root / "state")
             with patch.object(repo_profile, "load_run_profile", return_value={}):
                 result = gui_mod._run_gui_verify(
@@ -463,7 +471,7 @@ class _FakeGuiRunner:
         bound_plan = json.loads(bound_path.read_text(encoding="utf-8"))
         contracts = dict(re.findall(
             r"- `([^`]+)` .*?contract_sha256='([0-9a-f]{64})'", req.prompt))
-        artifacts_dir = results_path.parent / "gui-artifacts" / role
+        artifacts_dir = results_path.parent / "gui-artifacts" / gui_backends.gui_role_token(role)
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         shot = artifacts_dir / f"shot-{len(self_sentinel.calls)}.png"
         shot.write_bytes(b"\x89PNG\r\n\x1a\nmock")
@@ -1025,7 +1033,7 @@ class GuiMultiPlanDeferredRegressionTests(unittest.TestCase):
                 ["b1"])
             merged_b = json.loads(
                 (root / "state" / "runs" / "r-multi-live-b" / "reports"
-                 / "acceptance-results.json").read_text(encoding="utf-8"))
+                 / f"gui-{gui_backends.gui_role_token('gui-live-b')}-checked-acceptance-results.json").read_text(encoding="utf-8"))
             self.assertEqual([c["id"] for c in merged_b["cases"]], ["b1"])
             # A's pending obligation remains attributed and un-dropped.
             self.assertEqual(ctx["gui_deferred_cases"], ["c2"])
@@ -1048,7 +1056,7 @@ class GuiMultiPlanDeferredRegressionTests(unittest.TestCase):
             self.assertEqual(str(runner.calls[-1]["bound_path"]), bg_a_bound)
             merged_a = json.loads(
                 (root / "state" / "runs" / "r-multi-live-a" / "reports"
-                 / "acceptance-results.json").read_text(encoding="utf-8"))
+                 / f"gui-{gui_backends.gui_role_token('gui-live-a')}-checked-acceptance-results.json").read_text(encoding="utf-8"))
             self.assertEqual([c["id"] for c in merged_a["cases"]], ["c1", "c2"])
             self.assertTrue(all(c["status"] == "passed" for c in merged_a["cases"]))
 
@@ -1178,7 +1186,7 @@ class GuiHandoffAttributionRegressionTests(unittest.TestCase):
             self.assertNotIn(str(bg_b_results), live_result["evidence"])
             report = (
                 root / "state" / "runs" / "r-skip-live-a" / "reports"
-                / "gui-gui-live-a-report.md"
+                / f"gui-{gui_backends.gui_role_token('gui-live-a')}-report.md"
             ).read_text(encoding="utf-8")
             self.assertIn(f"background_results={bg_a_results}", report)
             self.assertNotIn(bg_b_results, report)
@@ -1506,6 +1514,12 @@ class GuiHandoffDecisionRegressionTests(unittest.TestCase):
 
 class GuiLiveLeaseRegressionTests(unittest.TestCase):
     def test_changed_plan_after_skip_selection_acquires_foreground_lease(self):
+        self._test_plan_change(pin_plan=False)
+
+    def test_pinned_plan_change_on_live_redispatch_blocks_before_foreground(self):
+        self._test_plan_change(pin_plan=True)
+
+    def _test_plan_change(self, pin_plan):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             repo, base_sha, sha = _candidate_git_repo(root)
@@ -1534,6 +1548,9 @@ class GuiLiveLeaseRegressionTests(unittest.TestCase):
                 "gui_background_plan_digest": plan_source_digest(plan),
                 "acceptance_plan_path": str(plan),
             }
+            if not pin_plan:
+                ctx.pop("acceptance_plan_path")
+            _persist_background_passes(root, ctx, sha)
             config = RunnerConfig(state_dir=root / "state", db_path=root / "runner.sqlite3")
             conn, run = _real_verifying_run(
                 root, repo, base_sha, sha, ctx,
@@ -1582,8 +1599,18 @@ class GuiLiveLeaseRegressionTests(unittest.TestCase):
                     patch.object(state_machine.store, "acquire_leases",
                                  wraps=store.acquire_leases) as acquire,
                 ):
+                    result = state_machine._handle_verifying(conn, config, run, lambda: 1000)
+                    self.assertEqual(result["state"], "VERIFYING")
+                    self.assertEqual(result["context"]["gui_live_lease_retry_role"], "gui-live")
+                    if pin_plan:
+                        stopped = state_machine._handle_verifying(conn, config, result, lambda: 1001)
+                        self.assertEqual(stopped["state"], "BLOCKED")
+                        self.assertEqual(observed.get("initial_skip"), [True])
+                        self.assertNotIn("prepare_calls", observed)
+                        acquire.assert_not_called()
+                        return
                     with self.assertRaisesRegex(RuntimeError, "stop_at_prepare"):
-                        state_machine._handle_verifying(conn, config, run, lambda: 1000)
+                        state_machine._handle_verifying(conn, config, result, lambda: 1001)
                 self.assertEqual(observed.get("prepare_calls"), 1)
                 self.assertEqual(observed.get("initial_skip"), [True])
                 self.assertEqual(observed.get("source_plan_cases"), ["c1", "c2"])
@@ -1986,6 +2013,16 @@ class GuiPlanSourceLifecycleRegressionTests(unittest.TestCase):
                 record["failed"] = False
                 record.setdefault("passed_cases", {})["c2"] = {
                     "id": "c2", "status": "passed"}
+                # Seed both the cached case and the revision-bound file.
+                results_path = Path(record["results_path"])
+                report = json.loads(results_path.read_text())
+                bound = json.loads(Path(record["plan_bound_path"]).read_text())
+                case = next(row for row in bound["cases"] if row["id"] == "c2")
+                report["cases"] = [row for row in report["cases"] if row["id"] != "c2"]
+                report["cases"].append({**case, "revision": approved["current_sha"],
+                                        "artifact_id": bound["artifact_id"], "status": "passed"})
+                results_path.write_text(json.dumps(report))
+                record["results_sha256"] = hashlib.sha256(results_path.read_bytes()).hexdigest()
                 ctx["gui_deferred_cases"] = []
                 store.commit_step(
                     fixture["conn"], fixture["run_id"], next_state="VERIFYING",
