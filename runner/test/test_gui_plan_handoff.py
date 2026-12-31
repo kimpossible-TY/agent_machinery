@@ -1753,6 +1753,8 @@ class GuiLiveLeaseRegressionTests(unittest.TestCase):
                 root, repo, base_sha, sha, ctx,
                 run_id="r-vm-retry", config=config)
             try:
+                store.claim_run_owner(conn, "r-vm-retry", pid=os.getpid(), now=1000)
+                run = store.load_run(conn, "r-vm-retry")
                 task_keys = store.build_resource_keys(
                     str(repo), task["write_paths"], task["resources"])
                 ok, _ = store.acquire_leases(
@@ -1809,7 +1811,7 @@ class GuiLiveLeaseRegressionTests(unittest.TestCase):
                         ("r-vm-retry",))),
                     sorted(task_keys))
                 self.assertTrue(store.renew_run_leases(
-                    conn, "r-vm-retry", task_keys, now=1001,
+                    conn, "r-vm-retry", task_keys, now=1001, pid=os.getpid(),
                     ttl_sec=config.default_lease_ttl_sec, state="VERIFYING"))
             finally:
                 conn.close()

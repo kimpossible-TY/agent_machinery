@@ -2534,7 +2534,7 @@ def _run_gui_verify(
                 key for key in fallback_lease_keys if key not in preexisting_leases
             ]
             config = _guard_fallback_verifier_leases(
-                conn, config, run, fallback_lease_keys, now_fn)
+                conn, config, {**run, "context": ctx}, fallback_lease_keys, now_fn)
         diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir)
         if diff_bundle is None:
             return [], "done", None
