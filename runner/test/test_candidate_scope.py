@@ -2583,9 +2583,15 @@ class CandidateScopeIsolationTests(CandidateScopeTestCase):
                 else:
                     import test_capacity_policy
                     import test_candidate_scope
-                assert os.environ.get("AGENT_MACHINERY_ROOT") == expected_root
+                assert os.environ.get("AGENT_MACHINERY_ROOT") == alternate_root
                 for key, value in {**host_env, **selector_env}.items():
                     assert os.environ.get(key) == value, (key, os.environ.get(key))
+                # The test context pins this checkout. Importing either test
+                # module, or leaving a suite, must restore the caller's root.
+                from runner_test_case import _isolated_host_tuning
+                with _isolated_host_tuning():
+                    assert os.environ.get("AGENT_MACHINERY_ROOT") == expected_root
+                assert os.environ.get("AGENT_MACHINERY_ROOT") == alternate_root
                 loader = unittest.TestLoader()
                 suite = unittest.TestSuite([
                     loader.loadTestsFromName(
@@ -2600,7 +2606,7 @@ class CandidateScopeIsolationTests(CandidateScopeTestCase):
                 result = unittest.TextTestRunner(verbosity=0).run(suite)
                 if not result.wasSuccessful():
                     raise SystemExit(1)
-                assert os.environ.get("AGENT_MACHINERY_ROOT") == expected_root
+                assert os.environ.get("AGENT_MACHINERY_ROOT") == alternate_root
                 for key, value in {**host_env, **selector_env}.items():
                     assert os.environ.get(key) == value, (key, os.environ.get(key))
             """
