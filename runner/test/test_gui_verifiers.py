@@ -70,11 +70,28 @@ if "permissions" in args:
     print(json.dumps({{"ok": True, "data": {{"accessibility": {{"state": {state!r}}}, "screen_recording": {{"state": {state!r}}}}}}}))
     raise SystemExit(0)
 if "screenshot" in args:
-    for i, tok in enumerate(args):
+    shot_path = None
+    value_opts = {{"--app", "--window-id", "--screen", "--session", "--trace", "--agent-id", "--screenshot", "--wait-for", "-w", "--wait-for-gone", "--wait-timeout"}}
+    i = args.index("screenshot") + 1
+    while i < len(args):
+        tok = args[i]
         if tok in ("-o", "--output") and i + 1 < len(args):
-            p = Path(args[i + 1])
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(b"\\x89PNG\\r\\n\\x1a\\nfakepngdata")
+            shot_path = Path(args[i + 1])
+            break
+        if tok in value_opts:
+            i += 2
+            continue
+        if any(tok.startswith(opt + "=") for opt in value_opts):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        shot_path = Path(tok)
+        break
+    if shot_path is not None:
+        shot_path.parent.mkdir(parents=True, exist_ok=True)
+        shot_path.write_bytes(b"\\x89PNG\\r\\n\\x1a\\nfakepngdata")
     print(json.dumps({{"ok": True, "command": "screenshot", "data": {{"saved": True}}}}))
     raise SystemExit(0)
 print(json.dumps({{"ok": True, "command": args[-1] if args else "noop", "data": {{"argv": args}}}}))
@@ -3152,6 +3169,51 @@ print(json.dumps({
             self.assertEqual(c_miss, 1, msg=r_miss)
             self.assertEqual(r_miss["verification_results"]["gui-design-reviewer"]["verdict"], "blocked")
             self.assertTrue(any("design_skill_not_found" in f for f in r_miss["verification_results"]["gui-design-reviewer"]["findings"]))
+
+    def test_agent_desktop_tool_instructions_fast_patterns_and_screenshot_syntax(self):
+        backend = gui_backends.AgentDesktopBackend()
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            artifacts = base / "artifacts"
+            bg_handle = gui_backends.GuiSessionHandle(
+                backend="agent-desktop",
+                mode="background",
+                session_id="sess-bg",
+                state_dir=base / "bg",
+                bin_dir=base / "bg" / "bin",
+                audit_log_path=base / "bg.audit.jsonl",
+                trace_path=base / "bg.trace.jsonl",
+                env_overrides=(),
+            )
+            live_handle = gui_backends.GuiSessionHandle(
+                backend="agent-desktop",
+                mode="live",
+                session_id="sess-live",
+                state_dir=base / "live",
+                bin_dir=base / "live" / "bin",
+                audit_log_path=base / "live.audit.jsonl",
+                trace_path=base / "live.trace.jsonl",
+                env_overrides=(),
+            )
+            bg_text = backend.build_tool_instructions(bg_handle, artifacts_dir=artifacts)
+            live_text = backend.build_tool_instructions(live_handle, artifacts_dir=artifacts)
+
+            for text in (bg_text, live_text):
+                self.assertNotIn("screenshot --app <App> -o", text)
+                self.assertIn("screenshot --app <App> <path>", text)
+                self.assertIn("list-windows --app", text)
+                self.assertIn("find", text)
+                self.assertIn("--skeleton", text)
+                self.assertIn("--max-depth", text)
+                self.assertIn("get", text)
+                self.assertIn("is", text)
+
+            self.assertIn("FORBIDDEN in background mode: `--headed`", bg_text)
+            self.assertIn("batch", bg_text)
+            self.assertIn("opaque", bg_text)
+
+            self.assertIn("--headed", live_text)
+            self.assertIn("disposition.retry", live_text)
 
 
 class GuiVerifierFreshnessTest(IsolatedRunnerTestCase):
