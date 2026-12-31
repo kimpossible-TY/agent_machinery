@@ -138,6 +138,8 @@ def main(argv=None):
     commands.add_parser("status", help="Report capture coverage and the stream cursor")
     reviews = commands.add_parser("reviews", help="Summarize local Deep Review measurements and Shadow results")
     reviews.add_argument("--run-id", help="Limit the comparison and all model attempts to one OMB run")
+    reviews.add_argument("--receipts", action="store_true", help="Include local per-candidate closure observations")
+    reviews.add_argument("--links", type=Path, help="Optional cause links for --receipts, grouped by round ID")
     history = commands.add_parser("backfill", help="Audit historical data or publish a separate history snapshot")
     history.add_argument("--output", type=Path, help="Parent directory for immutable snapshots (default: audit only)")
     history.add_argument("--with-usage", action="store_true", help="Read bounded native accounting logs under DB-adjacent runs/")
@@ -166,7 +168,13 @@ def main(argv=None):
             else:
                 if args.command == "reviews":
                     from . import review_report
+                    if args.links and not args.receipts:
+                        raise ValueError("--links requires --receipts")
                     result = review_report.report(conn, run_id=args.run_id)
+                    if args.receipts:
+                        from . import review_receipt
+                        result["receipts"] = review_receipt.build(
+                            conn, [r["id"] for r in result["rounds"]], review_receipt.read_links(args.links))
                 elif args.command == "backfill":
                     from . import history_snapshot
                     result = history_snapshot.build(conn, args.db, _source(conn), _stream(conn),
