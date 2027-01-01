@@ -128,12 +128,12 @@ def run(argv):
 
 
 def git(repo, *args):
-    return run(['git', '--no-optional-locks', '-C', str(repo), *args])
+    return run(['git', '--no-optional-locks', '--no-replace-objects', '-C', str(repo), *args])
 
 
 def repository(path):
     path = Path(path).resolve(strict=True)
-    root = Path(os.fsdecode(git(path, 'rev-parse', '--show-toplevel')).strip()).resolve()
+    root = Path(os.fsdecode(git(path, 'rev-parse', '--show-toplevel').removesuffix(b'\n'))).resolve()
     if root != path:
         raise ToolError('repo_must_be_worktree_root')
     return root
@@ -178,10 +178,11 @@ def verify_files(args):
         if not local.resolve().is_relative_to(repo):
             raise ToolError('path_outside_repo')
         # Only compare regular tracked blobs, not trees, submodules or symlink targets.
-        info = git(repo, 'ls-tree', '-z', sha, '--', value).split(b'\0')[0]
-        if not info or info.split(b' ', 1)[0] not in (b'100644', b'100755'):
+        info = git(repo, '--literal-pathspecs', 'ls-tree', '-z', sha, '--', value).split(b'\0')[0]
+        meta, _, name = info.partition(b'\t')
+        if name != os.fsencode(value) or meta.split(b' ', 1)[0] not in (b'100644', b'100755'):
             raise ToolError('expected_regular_tracked_file')
-        committed = git(repo, 'show', sha + ':' + value)
+        committed = git(repo, 'cat-file', 'blob', meta.split()[-1].decode('ascii'))
         actual = read_bytes(local)
         rows.append({'path': value, 'matches': actual == committed,
                      'actual_sha256': hashlib.sha256(actual).hexdigest(),

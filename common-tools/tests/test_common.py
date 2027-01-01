@@ -85,6 +85,34 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(self.call(*args)[0],1)
         self.assertEqual((self.root/'file.txt').read_text(),'changed')
 
+    def test_verify_bytes_is_bound_to_requested_commit(self):
+        git, sha = self.repo()
+        self.put('file.txt', 'replacement')
+        git('commit', '-am', 'later edit')
+        git('replace', sha, git('rev-parse', 'HEAD'))
+        args = ('verify-files', '--repo', str(self.root), '--revision', sha, '--path', 'file.txt')
+        self.assertEqual(self.call(*args)[0], 1)
+        self.put('file.txt', 'original\n')
+        self.assertEqual(self.call(*args)[0], 0)
+
+    def test_git_preserves_literal_worktree_and_file_names(self):
+        original = self.root
+        for name, filename in (('with space ', 'file.txt'), ('other', ':draft.txt')):
+            with self.subTest(root=name, path=filename):
+                self.root = original / name
+                self.root.mkdir()
+                git, sha = self.repo()
+                if filename != 'file.txt':
+                    self.put(filename, 'literal path')
+                    git('--literal-pathspecs', 'add', '--', filename)
+                    git('commit', '-m', 'literal path')
+                    sha = git('rev-parse', 'HEAD')
+                self.assertEqual(self.call('repo-status', '--repo', str(self.root))[0], 0)
+                args = ('verify-files', '--repo', str(self.root), '--revision', sha, '--path', filename)
+                self.assertEqual(self.call(*args)[0], 0)
+                self.put(filename, 'changed')
+                self.assertEqual(self.call(*args)[0], 1)
+
     def test_missing_and_traversal_files_rejected(self):
         _,sha = self.repo()
         for path in ['missing','../file.txt','/etc/passwd','./file.txt']:
