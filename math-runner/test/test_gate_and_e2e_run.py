@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-import textwrap
+import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 from unittest import mock
 import unittest
@@ -34,6 +36,22 @@ class GateAndEndToEndRunTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         cleanup_tree_with_unlink(self.case_dir)
+
+    def test_gate_json_streams_are_utf8_in_the_c_locale(self):
+        probe = textwrap.dedent(r'''
+            import sys
+            from math_runner.gate import _run_json_command
+
+            child = "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read());sys.stderr.buffer.write(b'\\xed\\x95\\x9c')"
+            result = _run_json_command([sys.executable, "-B", "-c", child], stdin_text='{"v":"\u03b1"}')
+            assert result == (0, {"v": "\u03b1"}, '{"v":"\u03b1"}', "\ud55c")
+        ''')
+        subprocess.run(
+            [sys.executable, "-B", "-c", probe], check=True, timeout=10,
+            env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        )
+        with self.assertRaisesRegex(gate.GateInputError, "UTF-8"):
+            gate._run_json_command([sys.executable, "-B", "-c", "import sys;sys.stdout.buffer.write(b'\\xff')"])
 
     def test_simultaneous_initial_connections_share_the_new_database(self):
         from concurrent.futures import ThreadPoolExecutor

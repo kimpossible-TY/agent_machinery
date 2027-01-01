@@ -131,10 +131,12 @@ def _run_json_command(
             env=env,
             input=stdin_text,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=timeout_sec,
             check=False,
         )
+    except UnicodeError as exc:
+        raise GateInputError(f"Invalid UTF-8 in linter input or output: {argv[0]}") from exc
     except FileNotFoundError as exc:
         raise GateInputError(f"Required linter executable not found: {argv[0]}") from exc
     except subprocess.TimeoutExpired as exc:
