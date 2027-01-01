@@ -70,6 +70,8 @@ uv run python test/benchmark/runner.py \
 
 ## Running Benchmark Unit Tests
 
+The bundled fixtures exercise both scoring modes, the command line, all four perturbations and all 17 labels offline. Set `PDE_REPO_ROOT` to run the additional comparisons against the original chapters. The three-way split test also uses the separate Typst linter candidate sources. Pytest reports unavailable corpora as skips. A partial corpus still fails on missing inputs.
+
 ```bash
-uv run pytest test/test_benchmark.py -v
+uv run pytest test/test_benchmark.py test/test_conjunctive_gate_and_split.py -v -rs
 ```

@@ -625,23 +625,28 @@ def test_fit_conjunctive_thresholds_class_balanced_and_three_way_dry_run() -> No
     assert m_synth.negative_fail_rate == 1.0
     assert m_synth.balanced_accuracy == 1.0
 
-    # 2. Full 3-way dry-run calibration check across train, dev_val, sealed_test
-    if DEFAULT_PDE_CORPUS_ROOT.is_dir() and DEFAULT_CANDIDATE_SOURCES_ROOT.is_dir():
-        cal = run_split_calibration(
-            modes=("section-check", "reader-check"),
-            live=False,
-        )
-        assert cal["train"]["gold_fpr"] == 0.0
-        assert cal["train"]["negative_fail_rate"] == 1.0
-        assert cal["dev_val"]["gold_fpr"] == 0.0
-        assert cal["dev_val"]["negative_fail_rate"] == 1.0
-        assert cal["sealed_test"]["negative_fail_rate"] == 1.0
-        # 1.15 S00 is legitimately quantitatively compressed (6 theorems, 2 short proofs)
-        assert cal["sealed_test"]["gold_pass_rate"] >= 0.90
 
-        sec_dev_targets = get_split_targets("dev_val", modes=("section-check",))
-        assert len(sec_dev_targets) == 17
-        sec_sealed_targets = get_split_targets("sealed_test", modes=("section-check",))
-        assert len(sec_sealed_targets) == 19  # 15 unseen gold subsections + 4 perturbations
-        sealed_exs = collect_split_examples("sealed_test", modes=("section-check",), live=False)
-        assert len(sealed_exs) == 19
+def test_real_corpus_three_way_dry_run() -> None:
+    targets = [target for group in BENCHMARK_SPLITS.values() for target in group]
+    for kind, root in (("pde_repo", DEFAULT_PDE_CORPUS_ROOT),
+                       ("candidate_sources", DEFAULT_CANDIDATE_SOURCES_ROOT)):
+        if not any((root / t.relative_path).is_file() for t in targets if t.source_kind == kind):
+            pytest.skip(f"Three-way calibration needs external {kind} documents in {root}")
+    cal = run_split_calibration(
+        modes=("section-check", "reader-check"),
+        live=False,
+    )
+    assert cal["train"]["gold_fpr"] == 0.0
+    assert cal["train"]["negative_fail_rate"] == 1.0
+    assert cal["dev_val"]["gold_fpr"] == 0.0
+    assert cal["dev_val"]["negative_fail_rate"] == 1.0
+    assert cal["sealed_test"]["negative_fail_rate"] == 1.0
+    # 1.15 S00 is legitimately quantitatively compressed (6 theorems, 2 short proofs)
+    assert cal["sealed_test"]["gold_pass_rate"] >= 0.90
+
+    sec_dev_targets = get_split_targets("dev_val", modes=("section-check",))
+    assert len(sec_dev_targets) == 17
+    sec_sealed_targets = get_split_targets("sealed_test", modes=("section-check",))
+    assert len(sec_sealed_targets) == 19  # 15 unseen gold subsections + 4 perturbations
+    sealed_exs = collect_split_examples("sealed_test", modes=("section-check",), live=False)
+    assert len(sealed_exs) == 19
