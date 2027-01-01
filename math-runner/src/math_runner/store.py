@@ -172,6 +172,10 @@ class InvalidTransitionError(StoreError):
     pass
 
 
+class StaleRunError(InvalidTransitionError):
+    """A paused run changed after the caller selected it."""
+
+
 class LeaseConflictError(StoreError):
     def __init__(self, conflicts):
         super().__init__("target is already in use")
@@ -440,7 +444,7 @@ def commit_step(
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {run_id}")
         if expected_run is not None and _row_to_run(row) != expected_run:
-            raise InvalidTransitionError("run changed while paused; check status again")
+            raise StaleRunError("run changed while paused; check status again")
         from_state = row["state"]
         if next_state not in ALL_STATES:
             raise InvalidTransitionError(f"unknown target state {next_state!r}")

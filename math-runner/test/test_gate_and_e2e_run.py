@@ -298,6 +298,57 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                 self.assertEqual(self._invoke_cli(["cancel", *args])[0], 0)
                 self.assertEqual(self._invoke_cli(["resume", *args], extra_env=env)[0], 2)
 
+    def test_due_snapshot_cannot_launch_a_deferred_approval_or_stop_after_a_cancel(self):
+        from math_runner import store
+
+        ready = self.case_dir / "ready"
+        calls = self.case_dir / "worker-calls"
+        worker = _write_executable(self.bin_dir / "quota", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            sys.stdin.read()
+            if not Path({str(ready)!r}).exists():
+                sys.stderr.write("429 quota exhausted, try again in 3m\\n")
+                sys.exit(1)
+            with open({str(calls)!r}, "a") as log:
+                print("called", file=log)
+            Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps(dict(
+                status="needs_input", changed_files=[], summary="Confirm text", question="Proceed?",
+                remaining_issues=[])))
+        """))
+        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        for i, name in enumerate(("hold", "stop", "next")):
+            target = self.repo_dir / (name + ".typ")
+            target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+            rc, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--prompt", "Explain", "--authorize", "--run-id", name, "--json"],
+                extra_env=env, now_fn=lambda: 1700000000 + i)
+            self.assertEqual(rc, 10, out)
+        ready.touch()
+        with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as db:
+            scheduled = store.list_due_quota_runs(db, now=1700001000)
+        self.assertEqual([row["run_id"] for row in scheduled], ["hold", "stop", "next"])
+
+        def invoke(*args):
+            rc, out, _ = self._invoke_cli([*args, "--json"], extra_env=env, now_fn=lambda: 1700001000)
+            return rc, json.loads(out)
+
+        self.assertEqual(invoke("resume", "--run-id", "hold")[1]["pause_reason"], "needs_input")
+        self.assertEqual(invoke("approve", "--run-id", "hold")[1]["pause_reason"], "approved_pending_execution")
+        self.assertEqual(invoke("cancel", "--run-id", "stop")[0], 0)
+        # Supply only the earlier selection. Actual transitions use the current database.
+        with mock.patch.object(store, "list_due_quota_runs", return_value=scheduled):
+            rc, batch = invoke("resume", "--due")
+        self.assertEqual(rc, 0, batch)
+        self.assertEqual([r["run_id"] for r in batch["runs"]], ["next"])
+        self.assertEqual(batch["resumed_count"], 1)
+        self.assertEqual([r["run_id"] for r in batch["skipped"]], ["hold", "stop"])
+        self.assertEqual(invoke("status", "--run-id", "hold")[1]["pause_reason"], "approved_pending_execution")
+        self.assertEqual(invoke("status", "--run-id", "stop")[1]["state"], "CANCELLED")
+        self.assertEqual(calls.read_text().splitlines(), ["called", "called"])
+
     def test_due_resume_stops_before_writing_a_manuscript_edited_during_cooldown(self):
         target = self.repo_dir / "task.typ"
         target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())

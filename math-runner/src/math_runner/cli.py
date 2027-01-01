@@ -423,20 +423,17 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     return 0
                 with closing(store.connect(config.db_path)) as conn:
                     due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                    results = [
-                        sm.resume_run(
-                            conn,
-                            config,
-                            r["run_id"],
-                            cli=args.cli,
-                            model=args.model,
-                            profile_id=args.profile_id,
-                            readiness_path=args.readiness,
-                            live_selector=args.live_selector,
-                            now_fn=now_fn,
-                        )
-                        for r in due_runs
-                    ]
+                    results, skipped = [], []
+                    for run in due_runs:
+                        try:
+                            results.append(sm.resume_run(
+                                conn, config, run["run_id"], scheduled_run=run,
+                                cli=args.cli, model=args.model, profile_id=args.profile_id,
+                                readiness_path=args.readiness, live_selector=args.live_selector,
+                                now_fn=now_fn,
+                            ))
+                        except store.StaleRunError:
+                            skipped.append({"run_id": run["run_id"], "reason": "run_changed"})
                 payload = {
                     "schema_version": 1,
                     "tool_version": __version__,
@@ -445,6 +442,9 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     "runs": results,
                 }
                 human = f"math-runner resume --due: resumed {len(results)} run(s)"
+                if skipped:
+                    payload["skipped"] = skipped
+                    human += f", skipped {len(skipped)} changed run(s)"
                 _emit(payload, as_json=args.as_json, human_text=human)
                 return 0
             finally:

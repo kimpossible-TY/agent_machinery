@@ -2870,10 +2870,18 @@ def resume_run(
     profile_id: str | None = None,
     readiness_path: str | None = None,
     live_selector: bool = False,
+    scheduled_run: dict | None = None,
     now_fn=time.time,
 ) -> dict[str, Any]:
     now = int(now_fn())
     run = store.load_run(conn, run_id)
+    if scheduled_run is not None and (
+        run != scheduled_run or run["state"] != "PAUSED_QUOTA"
+        or (run["resume_after"] is not None and run["resume_after"] > now)
+    ):
+        # --due may only take the exact quota pause it selected. commit_step
+        # checks this snapshot a second time under the SQLite write lock.
+        raise store.StaleRunError("scheduled quota pause changed")
     if (run["state"] == "PAUSED_APPROVAL" and run["authorized"]
             and run["pause_reason"] == "approved_pending_execution"):
         if any(x is not None for x in (cli, model, profile_id, readiness_path)) or live_selector:

@@ -34,6 +34,25 @@ class StoreAndInvariantsTests(unittest.TestCase):
                         pass
                 self.assertEqual(db.read_bytes(), before)
 
+    def test_stale_pause_cannot_claim_a_lease_or_replace_a_newer_approval(self):
+        with closing(store.connect(self.db_path)) as first, closing(store.connect(self.db_path)) as second:
+            store.create_run(first, run_id="p", target_file="/repo/sec.typ", repo_root="/repo",
+                             scope_mode="subsection", base_sha256="a", context={}, now=100)
+            for state in ("SCOPE_VALIDATED", "MODEL_SELECTED", "PAUSED_APPROVAL"):
+                store.commit_step(first, "p", next_state=state, reason="test", context={}, now=101)
+            paused = store.load_run(first, "p")
+            store.commit_step(second, "p", next_state="PAUSED_APPROVAL", reason="approved_by_operator",
+                              pause_reason="approved_pending_execution", context={"answer": "yes"},
+                              authorized=True, expected_run=paused, now=101)
+            history = store.list_transition_events(second, "p")
+            with self.assertRaises(store.StaleRunError):
+                store.commit_step(first, "p", next_state="AUTHORING", reason="stale",
+                                  context={"answer": "no"}, expected_run=paused,
+                                  resume_lease=("RESUME", 60), now=101)
+            self.assertEqual(store.load_run(second, "p")["context"], {"answer": "yes"})
+            self.assertEqual(store.list_transition_events(second, "p"), history)
+            self.assertIsNone(second.execute("SELECT 1 FROM resource_leases").fetchone())
+
     def test_authoring_architect_rewrite_and_scoped_fix_cannot_transition_directly_to_done(self) -> None:
         self.assertIn("ARCHITECT_REWRITE", store.ALL_STATES)
         self.assertIn(("ARCHITECT_REWRITE", "DONE"), store.FORBIDDEN_SKIP_TRANSITIONS)
