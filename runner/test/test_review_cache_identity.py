@@ -11,17 +11,6 @@ from unittest.mock import patch
 
 from runner_test_case import IsolatedRunnerTestCase
 
-# Fixture runs create isolated state; host selector path overrides must not leak
-# into tests that pass an explicit catalog without a --readiness override.
-for _host_selector_var in (
-    "OMB_DEFAULT_CATALOG",
-    "OMB_DEFAULT_READINESS",
-    "OMB_DEFAULT_SELECTOR_STATE",
-    "OMB_MODEL_SELECTOR_ROOT",
-):
-    os.environ.pop(_host_selector_var, None)
-del _host_selector_var
-
 from omb_runner import cli, integrations, repo_profile, review_cache, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig

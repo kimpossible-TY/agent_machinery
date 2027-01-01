@@ -223,6 +223,8 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
             "    'after_context_present': 'AGENT_MACHINERY_ROOT' in os.environ,\n"
             "    'unrelated_after_context': os.environ.get('OMB_UNRELATED_TEST_SENTINEL'),\n"
             "})\n"
+            "import test_merge_snapshot_compatibility, test_review_cache_identity, test_work_item_entry_points\n"
+            f"result['after_discovery'] = {{k: os.environ.get(k) for k in {_SELECTOR_ENV_KEYS!r}}}\n"
             "print(json.dumps(result))\n"
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -238,6 +240,7 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
         self.assertEqual(result["root_after_import"], external["AGENT_MACHINERY_ROOT"])
         self.assertTrue(result["after_import_present"])
         self.assertEqual(result["unrelated_after_import"], "keep")
+        self.assertEqual(result["after_discovery"], {k: external[k] for k in _SELECTOR_ENV_KEYS})
         self.assertEqual(Path(result["root_after_import"]), Path(external["AGENT_MACHINERY_ROOT"]))
         self.assertEqual(Path(result["hub_root"]).resolve(), _REPO_ROOT.resolve())
         self.assertEqual(Path(result["model_selector_root"]), _REPO_ROOT / "model-selector")
