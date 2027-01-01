@@ -221,6 +221,24 @@ class VisualStudy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"disjoint measured"):
             vt.plan(p)
 
+    def test_text_tokens_crossing_sentence_boundaries_preserve_scoped_cues(self):
+        from math_runner.study.visual_cues import suggest
+
+        for first in ("The boundary term vanishes.", "경계항이 사라진다."):
+            part=first.encode()
+            prose=part+b" The remaining expression follows."
+            raw=prose+b"\n$ f(x) = 0 $"
+            graph={"source_sha256":digest(raw),"nodes":[{"kind":"equation","display":True,
+                   "evidence":{"start":len(prose)+1,"end":len(raw),"line":2,"end_line":2}}]}
+            def cues(words,start,end):
+                rows=[{"nearby":[{"target":0}],"evidence":{"start":start,"end":end}}]
+                return suggest(raw,[("Text",a,b,False) for a,b in words],graph,{"sentences":rows})["counts"]
+            joined=[(0,len(prose))]
+            split=[(0,len(part)),(len(part)+1,len(prose))]
+            self.assertEqual(cues(split,0,len(part)),{"mark_cancellation":1})
+            self.assertEqual(cues(joined,0,len(part)),cues(split,0,len(part)))
+            self.assertEqual(cues(joined,len(part)+1,len(prose)),{})
+
     def test_different_estimands_and_heldout_exclusion(self):
         p=pool()
         a=vt.plan(p)
