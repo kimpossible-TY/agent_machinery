@@ -9,7 +9,9 @@ from .review_locations import ACTIONABLE
 
 _IDENTITY = ("project_key", "pr", "base_sha", "head_sha", "candidate_sha", "policy_sha256", "contract_sha256")
 _SCOPE = ("project_key", "pr", "role", "lineage_key", "base_sha")
-_CONFIRM = re.compile(r"verified-fix/v1 (\S+) (.+):[1-9][0-9]* (.+)")
+# The explanation can quote other file:line sites. Only the primary
+# citation is evidence of a change for this cause.
+_CONFIRM = re.compile(r"verified-fix/v1 (\S+) (.+?):[1-9][0-9]* (.+)")
 
 
 def _unique(pairs):

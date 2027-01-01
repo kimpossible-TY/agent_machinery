@@ -14,11 +14,13 @@ class ReceiptTest(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         cli = fixture.cli
         self.evidence = []
+        self.advisories = []
 
         def respond(req, cfg):
             reply = cli(req, cfg)
             if req.step_name.endswith(":synth"):
                 reply.structured_output["evidence"].extend(self.evidence)
+                reply.structured_output["findings"].extend(self.advisories)
             return reply
 
         fixture.cli = respond
@@ -41,6 +43,24 @@ class ReceiptTest(unittest.TestCase):
 
     def receipt(self, n):
         return review_receipt.build(self.db, [n], self.links)["rounds"][0]
+
+    def test_follow_up_does_not_disqualify_an_otherwise_verified_round(self):
+        self.advisories = ["FOLLOW_UP: finder1.2 | independent path and behavior check"]
+        receipt = self.receipt(self.record("second", []))
+        self.assertTrue(receipt["sample"])
+        self.assertEqual(receipt["observations"][-1]["severity"], "FOLLOW_UP")
+        self.assertFalse(receipt["authorizes_merge"])
+        self.advisories = ["UNRECOGNIZED: follow up later"]
+        self.assertFalse(self.receipt(self.record("third", []))["sample"])
+
+    def test_confirmation_keeps_the_first_path_when_explanation_cites_more_files(self):
+        item = f"verified-fix/v1 {SURFACE} service.py:1 fixed via helper.py:17 validation"
+        second = self.record("second", [], evidence=[item])
+        self.assertEqual(self.receipt(second)["comparison"]["prior"], {SURFACE: "closed"})
+        self.assertFalse(list(review_receipt._checks({"helper.py"}, {"evidence": [item]}, {SURFACE})))
+        spaced = item.replace("service.py", "path with spaces/service.py")
+        self.assertTrue(list(review_receipt._checks(
+            {"path with spaces/service.py"}, {"evidence": [spaced]}, {SURFACE})))
 
     def test_checked_closure_is_revalidated_and_reopened(self):
         second = self.record("second", [], evidence=[f"verified-fix/v1 {SURFACE} service.py:1 guard added"])
