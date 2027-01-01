@@ -244,6 +244,11 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                      dict(role="gui-live", strategy="gui-live"),
                                      pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
             self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
+            ctx.update(live_gui_authorized=True, gui_live_foreground_lease_held=False)
+            result = _run_gui_verify(None, SimpleNamespace(state_dir=Path(tmp)), run, ctx,
+                                     dict(role="gui-live", strategy="gui-live"),
+                                     pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
+            self.assertEqual(result, ([], "retry", "gui_live_foreground_lease_required"))
 
     def test_stale_background_failed_flag_does_not_skip_required_live(self):
         from types import SimpleNamespace
@@ -2861,15 +2866,38 @@ print(json.dumps({
 
     def test_required_live_merge_after_background_respects_foreground_lock(self):
         from unittest.mock import patch
-        verify = sm._handle_verifying
+        from omb_runner.preflight import verifier_scope_id
+        verify = sm.HANDLERS["VERIFYING"]
+        can_skip = sm.verifiers.skip_live_after_background
+        checked = []
 
         def with_background_pass(conn, config, run, now_fn):
-            ctx = dict(run["context"], merge_candidate={"candidate_sha": run["current_sha"]},
-                       gui_background_completed=True, gui_deferred_cases=[])
+            sha = run["current_sha"]
+            original = run["context"]
+            passed = dict(id="open", status="passed", owner="omb-runner-gui", mode="headless_interaction",
+                          revision=sha, artifact_id="sha256:" + "1" * 64, contract_sha256="c" * 64)
+            evidence = config.state_dir / "background.json"
+            evidence.write_text(json.dumps(dict(revision=sha, cases=[passed])), encoding="utf-8")
+            ctx = dict(original, task_snapshot={**original["task_snapshot"], "task_id": sm.BRANCH_REVIEW_TASK_ID},
+                       merge_candidate=dict(candidate_sha=sha, merge_findings_version=sm.MERGE_FINDINGS_VERSION),
+                       gui_background_completed=True, gui_deferred_cases=[], gui_passed_cases={"open": passed},
+                       gui_background_role="gui-background", gui_background_results_path=str(evidence))
+            scope = ctx["gui_background_scope"] = verifier_scope_id(ctx)
+            ctx["verification_results"] = {"gui-background": dict(
+                role="gui-background", verdict="pass", checked_sha=sha, verifier_scope=scope)}
+            spec = next(s for s in ctx["verification_specs"] if s["role"] == "gui-live")
+            kwargs = dict(repo_root=Path(run["repo_root"]), gui_cfg={}, current_sha=sha)
+            self.assertTrue(spec.get("required", True))
+            self.assertTrue(can_skip(ctx, dict(spec, required=False), **kwargs))
+            self.assertFalse(can_skip(ctx, spec, **kwargs))
+            checked.append(spec["role"])
             return verify(conn, config, dict(run, context=ctx), now_fn)
 
-        with patch.object(sm, "_handle_verifying", with_background_pass):
-            self._check_foreground_conflict()
+        with patch.dict(sm.HANDLERS, VERIFYING=with_background_pass), \
+                patch.object(sm.verifiers, "run_specialized_verifier",
+                             side_effect=AssertionError("live verifier ran without the foreground lease")):
+            self._check_foreground_conflict(required_merge=True)
+        self.assertIn("gui-live", checked)
 
     def test_live_merge_with_stale_background_failure_respects_foreground_lock(self):
         from unittest.mock import patch
@@ -2890,7 +2918,7 @@ print(json.dumps({
         ):
             self._check_foreground_conflict()
 
-    def _check_foreground_conflict(self):
+    def _check_foreground_conflict(self, *, required_merge=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
@@ -2940,6 +2968,13 @@ raise AssertionError("gui-live should not execute while os:foreground-focus is l
                     "--verify-gui-live", "--authorize", "--authorize-live-gui",
                     "--max-retries", "0", "--run-id", "run-lease-conflict",
                 ])
+            if required_merge:
+                # The publisher must block before dispatch even with a valid background pass.
+                self.assertEqual((c_lc, r_lc["state"]), (1, "BLOCKED"), r_lc)
+                results = r_lc["verification_results"]
+                self.assertEqual(results["gui-background"]["verdict"], "pass")
+                self.assertEqual(results["gui-live"]["findings"], ["independent_gui_evidence_required"])
+                return
             self.assertEqual(c_lc, 11, msg=r_lc)
             self.assertEqual(r_lc["state"], "PAUSED_APPROVAL")
             self.assertEqual(r_lc["pause_reason"], "verifier_resource_conflict")
