@@ -26,7 +26,8 @@ from math_agent_linter.parser.blocks import (
 )
 
 EXCERPT_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
-    {".typ", ".bib", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".svg"}
+    {".typ", ".bib", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".svg",
+     ".csv", ".json", ".toml", ".yaml", ".yml", ".xml", ".txt"}
 )
 
 EXCERPT_SKIP_DIRS: frozenset[str] = frozenset(
@@ -3124,10 +3125,8 @@ def render_section_excerpt(
                             str(exc), fork_root, target_files
                         ):
                             raise
-                        # Clean any partial outputs before full-book fallback.
-                        for partial in (light_out, dark_out):
-                            if partial is not None and partial.exists():
-                                partial.unlink()
+                        # Each attempt stages its PDFs under work_root. The
+                        # destinations may still contain the user's last good copy.
                         resolved_range, total_book_pages = _compile_and_slice(
                             fork_entry, is_section_mode=False
                         )

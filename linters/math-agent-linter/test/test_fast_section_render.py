@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -123,6 +124,60 @@ def _make_multichapter_book_repo(base_dir: Path) -> tuple[Path, Path]:
 # ---------------------------------------------------------------------------
 # 1. Symlink-based fork_typst_sources isolation & fallback
 # ---------------------------------------------------------------------------
+
+
+def test_failed_section_and_book_attempts_preserve_user_pdfs(tmp_path, monkeypatch):
+    repo, target = _make_multichapter_book_repo(tmp_path)
+    light, dark = tmp_path / "kept.pdf", tmp_path / "kept-dark.pdf"
+    light.write_bytes(b"prior light")
+    dark.write_bytes(b"prior dark")
+    attempts = []
+
+    def fail(entry, output_pdf, **kwargs):
+        attempts.append(Path(entry).name)
+        raise RenderError(f"compile failed in {Path(entry).name}")
+
+    monkeypatch.setattr("math_agent_linter.engine.renderer.compile_typst_to_pdf", fail)
+    with pytest.raises(RenderError, match="main.typ"):
+        render_section_excerpt(target, repo, compile_mode="auto", theme="both",
+                               output_pdf=light, output_dark_pdf=dark, include_page_images=False)
+    assert "_fast_section_entry.typ" in attempts and "main.typ" in attempts
+    assert light.read_bytes() == b"prior light"
+    assert dark.read_bytes() == b"prior dark"
+
+
+@pytest.mark.skipif(not HAS_RENDER_TOOLS, reason="Typst and PDF tools required")
+@pytest.mark.parametrize("single", [False, True])
+def test_book_fork_includes_data_sources_and_tracks_their_bytes(tmp_path, single):
+    repo = tmp_path / "book"
+    repo.mkdir()
+    target = repo / "chapter.typ"
+    (repo / "main.typ").write_text('#include "chapter.typ"\n')
+    inputs = {
+        "Data.csv": "source,TableValue\n",
+        "text.json": '{"label": "NamedValue"}',
+        "input.toml": 'text = "AnotherValue"',
+        "key.yaml": "text: SheetValue",
+        "key.yml": "text: OtherValue",
+        "name.txt": "TextValue",
+        "tag.xml": "<node>NodeValue</node>",
+    }
+    for name, text in inputs.items():
+        (repo / name).write_text(text, encoding="utf-8")
+    target.write_text(
+        '= Data\n\n#csv("Data.csv").first().last() #json("text.json").label\n'
+        '#toml("input.toml").text #yaml("key.yaml").text #yaml("key.yml").text\n'
+        '#read("name.txt") #xml("tag.xml").first().children.first()\n'
+    )
+    output = tmp_path / "excerpt.pdf"
+    with render_section_excerpt(
+        target, repo, compile_mode="book", output_pdf=output, include_page_images=False,
+        verify_input=True, verify_single_include=single,
+    ) as art:
+        for name, text in inputs.items():
+            assert art.compiled_inputs[name] == hashlib.sha256(text.encode()).hexdigest()
+        content = subprocess.check_output(["pdftotext", str(output), "-"], text=True)
+        assert "TableValue" in content and "NamedValue" in content and "NodeValue" in content
 
 
 def test_fork_typst_sources_symlinks_unmodified_and_isolates_target(tmp_path: Path):
