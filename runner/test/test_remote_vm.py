@@ -152,6 +152,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             (local / ".gitignore").write_text("state/\n")
             (local / "a").write_text("base\n")
             (local / "gone").write_text("base\n")
+            (local / "tracked-link").symlink_to("a")
             git("add", ".")
             git("commit", "-qm", "base")
             git("config", "diff.noprefix", "true")
@@ -195,6 +196,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 self.assertTrue((locks / "admission.lock").is_file())
                 self.assertTrue((locks / "transfer.activity").is_file())
                 self.assertEqual((dst / "a").read_text(), "working\n")
+                self.assertEqual(os.readlink(dst / "tracked-link"), "a")
                 self.assertEqual(subprocess.check_output(["git", "-C", dst, "show", ":a"]), b"index\n")
                 self.assertFalse((dst / "gone").exists())
                 self.assertFalse((dst / "state").exists())
@@ -3707,6 +3709,34 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             start.assert_called_once_with(self.cfg)
             transfer.assert_not_called()
             self.assertEqual(vm.integrations.policy_snapshot(str(repo), head), before)
+
+    def test_vm_transfer_compares_raw_tracked_bytes_after_git_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            git("config", "core.autocrlf", "true")
+            (repo / "a.txt").write_bytes(b"base\r\n")
+            self.assertEqual(git("diff", "HEAD"), b"")
+            cfg = RemoteVmConfig(enabled=True, project="test", remote_worktrees_root=str(root / "remote"),
+                                 remote_machinery_root=str(root / "tools"))
+            _install_offline_runner_source(root / "tools")
+
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_COUNT="2",
+                           GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+                           GIT_CONFIG_VALUE_0="https://example.invalid/team/project.git",
+                           GIT_CONFIG_KEY_1="core.autocrlf", GIT_CONFIG_VALUE_1="false")
+                return subprocess.run(["/bin/sh", "-ec", command.replace(
+                    "remote get-url origin", "config remote.origin.url")],
+                    input=kwargs.get("stdin_data"), env=env, capture_output=True)
+
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                with self.assertRaisesRegex(RuntimeError, "VM checkout does not match local inputs"):
+                    vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo))
+            remote, = (root / "remote").glob("task-*")
+            self.assertEqual(git("diff", "HEAD", cwd=remote), b"")
+            self.assertEqual((remote / "a.txt").read_bytes(), b"base\n")
+            self.assertEqual((repo / "a.txt").read_bytes(), b"base\r\n")
 
     def test_filemode_false_change_during_sync_rejected_before_return(self):
         with tempfile.TemporaryDirectory() as tmp:

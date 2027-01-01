@@ -48,6 +48,11 @@ require a verification policy. The host checks these inputs before startup.
 An SSH readiness probe may time out during boot. The dispatcher retries
 within the original deadline.
 
+VM sync compares raw tracked file contents and symlink targets along with
+the Git changes and visible untracked inputs. If Git checks out different
+bytes on the two hosts, for example because of line-ending conversion,
+sync stops before the remote run starts. Use a local run for such a tree.
+
 VM staging remaps absolute plan and verifier paths by directory component.
 Verification commands remap literal absolute arguments and option values, including
 quoted paths and backslash-escaped spaces. Unquoted filename globs still expand,

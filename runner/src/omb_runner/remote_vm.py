@@ -1426,7 +1426,7 @@ def _dispatch_blocker_reason(
             return filemode_reason
     head = _resolve_ref_sha(repo, "HEAD") if repo is not None and (repo / ".git").exists() else None
     if head and prepared is not None:
-        prepared["git_snapshot"] = integrations.policy_snapshot(str(repo), head)
+        prepared["git_snapshot"] = _vm_policy_snapshot(repo, head)
     subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
     verify_gui_background = "--verify-gui-background" in flags
     verify_gui_design = "--verify-gui-design" in flags
@@ -2047,6 +2047,44 @@ def _remote_locked_command(base: str, lock_path: str, body: str) -> str:
     )
 
 
+def _vm_policy_snapshot(repo: str | Path, head: str) -> str | None:
+    """Include the tracked bytes read by tools, even when Git normalizes them."""
+    root = Path(repo).resolve()
+    policy = integrations.policy_snapshot(str(root), head)
+    if not policy:
+        return None
+    digest = hashlib.sha256(policy.encode("ascii"))
+    checked_parents = set()
+    try:
+        entries = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(root), "ls-files", "--cached", "-z"],
+            env=integrations.review_patch_env(repo_profile.clean_git_env()), timeout=30,
+        )
+        for name in entries.split(b"\0"):
+            if not name:
+                continue
+            digest.update(name + b"\0")
+            path = root / os.fsdecode(name)
+            if path.parent not in checked_parents:
+                if path.parent.resolve() != path.parent:
+                    return None
+                checked_parents.add(path.parent)
+            try:
+                mode = path.lstat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                digest.update(b"absent")
+                continue
+            if stat.S_ISREG(mode):
+                digest.update(b"file" + integrations.sha256_file(path, no_follow=True).encode("ascii"))
+            elif stat.S_ISLNK(mode):
+                digest.update(b"link" + hashlib.sha256(os.fsencode(os.readlink(path))).digest())
+            else:
+                return None
+        return digest.hexdigest()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
 def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
                     preserve_refs=(), *, screened_repo=None) -> str:
     """Create an isolated detached checkout, including deletions and the separate index.
@@ -2074,7 +2112,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     def git(*args, env=None):
         return _local_git(local_dir, *args, env=env)
 
-    snapshot = integrations.policy_snapshot(str(local_dir), head)
+    snapshot = _vm_policy_snapshot(local_dir, head)
     if not snapshot:
         raise ValueError("cannot fingerprint local checkout")
     if screened_repo is not None and snapshot != screened_repo[1]:
@@ -2085,7 +2123,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
         staged = subprocess.check_output([*command, "--cached", head, "--"], env=env, timeout=30)
         working = subprocess.check_output([*command, "--"], env=env, timeout=30)
     untracked = _untracked_archive(local_dir, others) if others else None
-    if integrations.policy_snapshot(str(local_dir), head) != snapshot:
+    if _vm_policy_snapshot(local_dir, head) != snapshot:
         raise ValueError("local checkout changed during VM transfer preparation; use --local")
     key = hashlib.sha256(origin.encode()).hexdigest()[:16]
     base = cfg.remote_worktrees_root
@@ -2202,9 +2240,9 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     if untracked:
         restore = shlex.join(["python3", "-I", "-B", "-c", _RESTORE_UNTRACKED, target])
         _remote_checked(cfg, ip, restore, untracked)
-    check = f"from omb_runner.integrations import policy_snapshot; print(policy_snapshot({target!r}, {head!r}))"
+    check = f"from omb_runner.remote_vm import _vm_policy_snapshot; print(_vm_policy_snapshot({target!r}, {head!r}))"
     verified = _remote_checked(cfg, ip, f"PYTHONPATH={cfg.remote_machinery_root}/runner/src python3 -B -P -c {shlex.quote(check)}")
-    if verified != snapshot or integrations.policy_snapshot(str(local_dir), head) != snapshot:
+    if verified != snapshot:
         raise RuntimeError("VM checkout does not match local inputs")
     # Sparse omissions are intentionally absent from policy_snapshot, so a
     # checkout can become sparse during the transfer while the fingerprint
@@ -2232,7 +2270,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
         raise ValueError("cannot inspect tracked file modes for VM transfer; use --local") from exc
     if filemode_reason:
         raise ValueError(f"{filemode_reason}; use --local")
-    if integrations.policy_snapshot(str(local_dir), head) != snapshot:
+    if _vm_policy_snapshot(local_dir, head) != snapshot:
         raise RuntimeError("VM checkout does not match local inputs")
     return target
 
@@ -2332,7 +2370,7 @@ def _validate_local_inputs(
         repo, head, _, _ = repo_info
         git_snapshot = snapshot.get("git_snapshot")
         if (not git_snapshot or head != snapshot["data"]["head"]
-                or integrations.policy_snapshot(str(repo), head) != git_snapshot):
+                or _vm_policy_snapshot(repo, head) != git_snapshot):
             raise ValueError("cannot preserve VM repository inputs; use --local")
         snapshot["screened_repo"] = repo_info, git_snapshot
     else:
