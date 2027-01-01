@@ -143,11 +143,14 @@ def _analyze(request, timeout):
 
 
 def _prior(conn, lineage, now):
-    # Exclude incomplete results and duplicate evaluations of the same head.
+    # A skipped synthesis is a fallback only. Keep the first complete result
+    # per head so later repeats cannot replace its evidence in a child's history.
     return [tuple(r) for r in conn.execute("""
         SELECT id, head_sha FROM (
           SELECT id,head_sha,finished_at,
-                 row_number() OVER (PARTITION BY head_sha ORDER BY finished_at,id) AS occurrence
+                 row_number() OVER (
+                     PARTITION BY head_sha ORDER BY status='synth_skipped',finished_at,id
+                 ) AS occurrence
           FROM review_rounds WHERE lineage_key=? AND snapshot_matched=1 AND finished_at<=?
           AND status IN ('complete','synth_skipped')
         ) WHERE occurrence=1 ORDER BY finished_at DESC,id DESC LIMIT 1024""", (lineage, now))]

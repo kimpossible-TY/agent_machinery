@@ -122,6 +122,39 @@ class ReceiptTest(unittest.TestCase):
         self.assertFalse(replay["same_result"])
         self.assertFalse(replay["sample"])
 
+    def skipped_synthesis(self):
+        f = self.fixture
+        f.head = f.commit({"service.py": "value = 0\n"})
+        f.findings = []
+        f.verify(f.start("fast", specs=[test_review_capture.SPEC],
+                         deliver_pr=14, deliver_repository="org/repo"))
+        self.assertEqual(f.latest()["status"], "synth_skipped")
+        return f.latest()["id"]
+
+    def test_child_inherits_first_completed_review_after_skipped_synthesis(self):
+        initial = dict(self.links)
+        self.skipped_synthesis()
+        proof = f"verified-fix/v1 {SURFACE} service.py:1 guard added"
+        completed = self.record("full", [], advance=False, evidence=[proof])
+        self.assertEqual(self.receipt(completed)["comparison"]["prior"], {SURFACE: "closed"})
+        self.record("retry", [], advance=False)
+        child = self.record("child", [], evidence=[proof])
+        # Links for other rounds are deliberately excluded from a filtered receipt.
+        result = review_receipt.build(self.db, [child], initial)["rounds"][0]
+        self.assertEqual(self.fixture.latest()["previous_id"], completed)
+        self.assertTrue(result["comparable"])
+        self.assertEqual(result["comparison"]["prior"], {SURFACE: "closed"})
+        self.assertFalse(result["authorizes_merge"])
+
+    def test_skipped_synthesis_alone_preserves_history_without_closing_a_cause(self):
+        skipped = self.skipped_synthesis()
+        proof = f"verified-fix/v1 {SURFACE} service.py:1 guard added"
+        child = self.record("child", [], evidence=[proof])
+        result = self.receipt(child)
+        self.assertEqual(self.fixture.latest()["previous_id"], skipped)
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["comparison"]["prior"], {SURFACE: "unclear"})
+
     def test_cli_is_opt_in_read_only_and_deterministic_even_after_bad_links(self):
         self.record("second", [])
         f = self.fixture
