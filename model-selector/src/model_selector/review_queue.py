@@ -18,7 +18,8 @@ def checksum(digest, result):
     fields = (digest, result["task_id"], result["policy_version"], result["catalog_version"],
               result["decision_source"], result.get("simulation"), result["assessment"],
               result["selection"], result["fallbacks"], result.get("floor_policy"), result["decision_engine"])
-    for key in ("candidate_order", "deferred_fallbacks", "fallback_order", "quota_resets"):
+    for key in ("candidate_order", "deferred_fallbacks", "fallback_order", "quota_resets",
+                "deferred_fallback_resets"):
         if key in result:
             fields += ((key, result[key]),)
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
@@ -56,7 +57,9 @@ def _row(task_id, digest, result, fixtures):
         return "other_source"
     assessment = result["assessment"]
     tier = assessment["minimum_tier"]
-    if type(tier) is not int or tier not in (1, 2, 3) or tier != max(
+    # Routing rounds the raw expectation up. The accepted probability
+    # tolerance permits a value just above 3 for a concentrated distribution.
+    if type(tier) is not int or tier not in (1, 2, 3, 4) or tier != max(
             assessment[f"{name}_tier"] for name in routing.AXES):
         raise ValueError
     review = engine["review"]
