@@ -640,6 +640,45 @@ print(json.dumps({
                 else:
                     os.environ["OMB_AGY_BIN"] = old_agy
 
+    def test_resume_due_continues_after_changed_checkout(self):
+        from unittest.mock import patch
+        from omb_runner import state_machine as sm
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            before = sm._coding_checkpoint(str(repo))
+            (repo / "a.txt").write_text("changed during cooldown")
+            state = root / "state"
+            database = state / "runner.sqlite3"
+            with closing(store.connect(database)) as conn:
+                for now, rid in enumerate(("stale", "ready"), 1):
+                    ctx = {"task_snapshot": {"write_paths": ["a.txt"], "resources": []},
+                           "paused_from_state": "EXECUTING",
+                           "coding_checkpoint": before if rid == "stale" else sm._coding_checkpoint(str(repo))}
+                    store.create_run(conn, run_id=rid, plan_id="p", task_id=rid, repo_root=str(repo),
+                                     base_sha=before["head"], context=ctx, authorized=True, now=now)
+                    for step in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "PAUSED_QUOTA"):
+                        store.commit_step(conn, rid, next_state=step, reason="fixture", context=ctx, now=now)
+
+            def advance(next_state):
+                def handle(conn, config, run, now_fn):
+                    store.commit_step(conn, run["run_id"], next_state=next_state, reason="fixture",
+                                      context=run["context"], now=now_fn())
+                return handle
+
+            with patch.dict(sm.HANDLERS, EXECUTING=advance("GATING"), GATING=advance("DONE")):
+                code, result = self._run_cli(["--db", str(database), "--state-dir", str(state), "resume", "--due"])
+            self.assertEqual((code, result["status"]), (2, "error"))
+            self.assertEqual(result["error"], "coding_checkout_changed_during_quota_pause")
+            with closing(store.connect(database)) as conn:
+                self.assertEqual(store.load_run(conn, "stale")["state"], "PAUSED_QUOTA")
+                self.assertEqual(store.load_run(conn, "ready")["state"], "DONE")
+            self.assertEqual(result["errors"], [{"run_id": "stale", "error": result["error"]}])
+            self.assertEqual(result["resumed_count"], 1)
+            self.assertEqual([r["run_id"] for r in result["runs"]], ["ready"])
+
     def test_resume_due_no_db_and_lock_skip(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

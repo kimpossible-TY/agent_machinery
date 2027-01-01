@@ -1002,6 +1002,8 @@ PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
 
 ## LaunchAgent (`resume --due` 자동 복구, macOS)
 
+개별 실행에서 체크아웃 변경 같은 Runner 오류가 발생해도 나머지 재개 대상은 계속 처리합니다. 이때 종료 코드는 2이고, JSON의 `error`에는 첫 오류, `errors`에는 실행 ID별 오류, `runs`에는 정상적으로 처리한 결과가 들어갑니다. DB 오류나 미완료 트랜잭션이 있으면 일괄 처리를 중단합니다.
+
 독립 LaunchAgent(`com.omb.runner-resume`, 환경변수 `OMB_LAUNCHAGENT_LABEL`로 재정의 가능, 매시 2·7·12…분 실행)가 `PAUSED_QUOTA` 중 `resume_after`가 지난 작업을 재개합니다. `resume-due.lock`으로 중복 실행을 방지하며 DB가 없으면 즉시 종료합니다.
 
 ```sh

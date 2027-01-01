@@ -450,6 +450,7 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
             skipped_locked = False
             should_sweep_spot = False
             results = []
+            errors = []
             try:
                 with sm._run_admission(config), file_lock(lock_path) as acquired:
                     if not acquired:
@@ -475,6 +476,10 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                                     results.append(sm.resume_run(conn, config, entry["run_id"], expected_run=entry, now_fn=now_fn))
                                 except pr_ownership.OwnershipError:
                                     continue
+                                except sm.RunnerError as exc:
+                                    if conn.in_transaction:
+                                        raise
+                                    errors.append({"run_id": entry["run_id"], "error": str(exc)})
             except BaseException as exc:
                 if should_sweep_spot:
                     with suppress(Exception):
@@ -486,8 +491,12 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                 _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
                 return 0
             cleanup = spot_pool.release_due(now_fn=now_fn) if should_sweep_spot else {}
-            _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results, **cleanup})
-            return 0
+            report = {"schema_version": 1, "tool_version": __version__, "status": "ok",
+                      "resumed_count": len(results), "runs": results, **cleanup}
+            if errors:
+                report.update(status="error", error=errors[0]["error"], errors=errors)
+            _emit(report)
+            return 2 if errors else 0
 
         preview = getattr(args, "preview_policy", False)
         inspect_handoff = args.command in ("inspect-prepush", "inspect-timeout", "inspect-reviewed-failure")
