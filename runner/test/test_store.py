@@ -192,6 +192,41 @@ class StoreTests(IsolatedRunnerTestCase):
                 self.assertEqual(marker["project_root"], str(Path(directory).resolve()))
                 self.assertEqual(len(marker["marker"]), 32)
 
+    def test_directory_and_child_claims_conflict_in_either_order_without_partial_leases(self):
+        with tempfile.TemporaryDirectory() as root, closing(store.connect(Path(root) / "state.db")) as conn:
+            for rid in ("a", "b"):
+                store.create_run(conn, run_id=rid, plan_id="p", task_id=rid, repo_root=root,
+                                 base_sha="abc", context={}, authorized=True, now=100)
+
+            def claim(rid, paths, resources=(), now=100):
+                keys = store.build_resource_keys(root, paths, list(resources))
+                return store.acquire_leases(conn, run_id=rid, owner_step="EXECUTING",
+                                            resource_keys=keys, now=now, ttl_sec=50)
+
+            for parent, child in [
+                ("runner", "runner/src/store.py"),
+                ("runner/src/store.py", "runner/src/"),
+                ("run%_/.", "run%_/file"),
+                (".", "runner/README.md"),
+            ]:
+                with self.subTest(held=parent, requested=child):
+                    store.release_run_leases(conn, "a")
+                    store.release_run_leases(conn, "b")
+                    self.assertTrue(claim("a", [parent])[0])
+                    ok, blocked = claim("b", [child, "other"], ["gui"])
+                    self.assertFalse(ok)
+                    self.assertEqual([r["run_id"] for r in blocked], ["a"])
+                    self.assertIsNone(conn.execute(
+                        "SELECT 1 FROM resource_leases WHERE run_id='b'"
+                    ).fetchone())
+                    self.assertTrue(claim("a", [child])[0])
+                    self.assertTrue(claim("b", [parent], now=150)[0])
+
+            store.release_run_leases(conn, "b")
+            self.assertTrue(claim("a", ["src/a", "other"], ["device"])[0])
+            self.assertTrue(claim("b", ["src/alpha", "other-2"], ["device/1"])[0])
+            self.assertFalse(claim("b", ["src/a/file"])[0])
+
     def test_leases_conflict_expiry_and_release_on_pause_or_done(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "runner.sqlite3"

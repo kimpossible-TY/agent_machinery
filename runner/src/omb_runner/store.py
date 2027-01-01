@@ -3,7 +3,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sqlite3
 import time
 
@@ -1099,16 +1099,30 @@ def _acquire_leases_in_tx(
     expires_at = now + ttl_sec
     safe_run_id = sanitize_utf8_text(run_id)
     safe_owner_step = sanitize_utf8_text(owner_step)
-    ordered_keys = sorted({sanitize_utf8_text(k) for k in resource_keys})
-    placeholders = ",".join("?" for _ in ordered_keys)
+    requested = {sanitize_utf8_text(k) for k in resource_keys}
     conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (now,))
-    conflicts = conn.execute(
-        f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
-        (*ordered_keys, safe_run_id),
-    ).fetchall()
+    # Write scopes include descendants even when the directory doesn't exist yet.
+    # Compare complete path components, keeping non-file resources exact.
+    def write_path(key: str) -> PurePosixPath:
+        return PurePosixPath(os.path.normpath(key.removeprefix("write:")))
+
+    writes = {write_path(key) for key in requested if key.startswith("write:")}
+    parents = {parent for path in writes for parent in path.parents}
+    conflicts = []
+    for row in conn.execute(
+        "SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases "
+        "WHERE run_id != ? ORDER BY resource_key", (safe_run_id,),
+    ):
+        key = row["resource_key"]
+        if key in requested:
+            conflicts.append(dict(row))
+        elif writes and key.startswith("write:"):
+            held = write_path(key)
+            if held in writes or held in parents or not writes.isdisjoint(held.parents):
+                conflicts.append(dict(row))
     if conflicts:
-        return False, [dict(c) for c in conflicts]
-    for key in ordered_keys:
+        return False, conflicts
+    for key in sorted(requested):
         conn.execute(
             """
             INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
