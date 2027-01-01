@@ -241,6 +241,42 @@ class StoreTests(IsolatedRunnerTestCase):
             context=ctx, pause_reason="quota_exhausted", resume_after=now, now=now,
         )
 
+    def test_stale_cancel_cannot_erase_concurrent_approval_and_owner(self):
+        from omb_runner import state_machine
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "runner.sqlite3"
+            with closing(store.connect(db)) as conn, closing(store.connect(db)) as peer:
+                queued = self._create_paused_quota(conn, root, "shared")
+                paused = store.commit_step(
+                    conn, "shared", next_state="PAUSED_APPROVAL", reason="approval",
+                    context=queued["context"], now=1001, pause_reason="permission",
+                )
+                keys = store.build_resource_keys(root, ["a.py"], [])
+                commit = store.commit_step
+
+                def approve_before_cancel(connection, run_id, **kwargs):
+                    if connection is conn and kwargs["next_state"] == "CANCELLED":
+                        _, resumed, _ = store.resume_with_leases(
+                            peer, run_id, expected_run=paused, next_state="EXECUTING",
+                            reason="approved", context=dict(paused["context"], approval_note="continue"),
+                            resource_keys=keys, ttl_sec=30, now=1002,
+                        )
+                        self.assertTrue(resumed)
+                        store.claim_run_owner(peer, run_id, pid=4321, now=1002)
+                    return commit(connection, run_id, **kwargs)
+
+                with mock.patch.object(store, "commit_step", side_effect=approve_before_cancel):
+                    with self.assertRaisesRegex(state_machine.RunnerError, "cancel_state_changed:EXECUTING"):
+                        state_machine.cancel_run(conn, "shared", reason="cancel", now_fn=lambda: 1002)
+                saved = store.load_run(conn, "shared")
+                self.assertEqual((saved["state"], saved["owner_pid"]), ("EXECUTING", 4321))
+                self.assertEqual(saved["context"]["approval_note"], "continue")
+                held = conn.execute("SELECT resource_key FROM resource_leases WHERE run_id='shared'")
+                self.assertEqual([row[0] for row in held], keys)
+                self.assertFalse(conn.execute(
+                    "SELECT 1 FROM transition_events WHERE run_id='shared' AND to_state='CANCELLED'"
+                ).fetchone())
+
     def test_resume_with_leases_atomic_rollback_conflict_and_single_winner(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "runner.sqlite3"

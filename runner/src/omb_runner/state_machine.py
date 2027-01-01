@@ -7994,16 +7994,21 @@ def cancel_run(conn, run_id: str, *, reason: str, now_fn=time.time, config=None)
         raise RunnerError(f"cannot_cancel_terminal_state:{run['state']}")
     if run["state"] not in store.PAUSED_STATES:
         raise RunnerError(f"cancel_requires_paused_state:{run['state']}")
-    store.commit_step(
-        conn,
-        run_id,
-        next_state="CANCELLED",
-        reason=reason,
-        context=dict(run["context"]),
-        pause_reason=None,
-        resume_after=None,
-        now=now,
-    )
+    try:
+        store.commit_step(
+            conn,
+            run_id,
+            expected_run=run,
+            raise_on_mismatch=True,
+            next_state="CANCELLED",
+            reason=reason,
+            context=dict(run["context"]),
+            pause_reason=None,
+            resume_after=None,
+            now=now,
+        )
+    except store.StateConflictError as exc:
+        raise RunnerError(f"cancel_state_changed:{exc.actual_state}") from exc
     if config is not None and (run.get("context") or {}).get("deliver_mode"):
         try:
             deliver.cleanup_deliver_worktrees(
