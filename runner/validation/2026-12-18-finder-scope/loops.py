@@ -58,17 +58,13 @@ def get_data():
                 or not ancestor("lg", prior[-1].head, r.head)
             ):
                 prior = []
-            gate = next(
-                (
-                    gid
-                    for gid, head in gates[run]
-                    if head == r.head
-                    and gid > r.id
-                    and (i + 1 == len(rs) or gid < rs[i + 1].id)
-                ),
-                None,
-            )
-            if gate is None:
+            # A gate can pause for approval and be retried before the next synthesis.
+            attempts = {
+                gid for gid, head in gates[run]
+                if head == r.head and gid > r.id
+                and (i + 1 == len(rs) or gid < rs[i + 1].id)
+            }
+            if not attempts:
                 prior = []
                 continue
             refs[r.id] = citations(r, snap.load(r.head, r.files))
@@ -77,7 +73,7 @@ def get_data():
                 t = transition(snap, prior, r, refs, changes)
                 t["matched_now"] = r.matched == "match"
                 records.append(t)
-            prior = prior + [r] if gate in fix[run] else []
+            prior = prior + [r] if attempts & fix[run] else []
     (CACHE / "loops.json").write_text(json.dumps(records, sort_keys=True))
     return records
 

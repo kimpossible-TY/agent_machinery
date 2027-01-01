@@ -1,4 +1,5 @@
 import csv
+import json
 import sqlite3
 import unittest
 from contextlib import closing
@@ -26,6 +27,35 @@ from study import BUDGETS, RESULTS, hard, labels, mid_score, read
 
 
 class Inputs(unittest.TestCase):
+    def test_fix_after_approval_pause_stays_in_the_same_review_window(self):
+        import loops
+
+        def gate(head):
+            return json.dumps({"checks": {
+                "repo_status": {"dirty": False, "head": head},
+                "verifying": {"code-reviewer": {"checked_sha": head}},
+            }})
+
+        reviews = [SimpleNamespace(run="r", id=i, head=h, base="b", started=i, finished=i,
+                                   files=[], matched="match") for i, h in [(10, "a"), (20, "c")]]
+        for fix_id, expected_count in [(12, 1), (22, 0)]:
+            db = sqlite3.connect(":memory:")
+            db.executescript("""
+                CREATE TABLE step_attempts(run_id, id, step_name, result_json);
+                CREATE TABLE transition_events(run_id, attempt_id, to_state);
+                INSERT INTO transition_events VALUES('r', 11, 'PAUSED_APPROVAL');
+            """)
+            db.executemany("INSERT INTO step_attempts VALUES('r', ?, 'gate', ?)",
+                           [(11, gate("a")), (12, gate("a")), (21, gate("c")), (22, gate("a"))])
+            db.execute("INSERT INTO transition_events VALUES('r', ?, 'FIX_LOOP')", (fix_id,))
+            with patch.object(loops.sqlite3, "connect", return_value=db), \
+                 patch.object(loops, "CACHE"), patch.object(loops, "Snapshot"), \
+                 patch.object(loops, "reviews", return_value=reviews), \
+                 patch.object(loops, "ancestor", return_value=True), \
+                 patch.object(loops, "citations"), patch.object(loops, "paths", return_value=[]), \
+                 patch.object(loops, "transition", return_value={}):
+                self.assertEqual(len(loops.get_data()), expected_count)
+
     def test_capture_preserves_unverified_items_and_excludes_the_round_from_history(self):
         import replay_capture as capture
 
