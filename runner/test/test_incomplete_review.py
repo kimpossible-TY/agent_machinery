@@ -95,6 +95,28 @@ class TimeoutTests(unittest.TestCase):
         self.assertFalse(any(e["event"] in ("request", "admitted", "sending", "confirmed")
                              for e in self.scope.inspect(history=True)["history"]))
 
+    def test_interrupted_confirmation_accepts_only_the_already_recorded_count(self):
+        self.interrupt()
+        with patch.object(timeout, "activate", side_effect=OSError("lost checkpoint")):
+            error = self.call("approve", *self.approval, rc=2)
+        self.assertIn("lost checkpoint", error["error"])
+        self.assertEqual(self.row()["context"]["pending_preflight_recheck"], self.item)
+        self.assertEqual(self.phase(), "parked")
+
+        def retry(count, rc):
+            owner = self.scope.inspect()
+            self.assertEqual(owner["state"], "stopped")
+            return self.call("approve", *self.approval[:-1], count, "--takeover",
+                             str(owner["generation"]), "--run-now", rc=rc)
+
+        self.succeed.touch()
+        retry("2", 2)
+        self.assertEqual(self.phase(), "parked")
+        self.assertEqual(retry("1", 0)["state"], "DONE")
+        events = self.scope.inspect(history=True)["history"]
+        self.assertEqual(sum(e["event"] == "preflight_timeout_approved" for e in events), 1)
+        self.assert_read_only()
+
     def test_no_credit_and_complete_review_once(self):
         with po._transaction() as db:
             funds.initialize_pr_budget(db, scope=funds.SqliteScope("777", 14), pr_limit=0, authorized=True)
