@@ -24,7 +24,7 @@ class ReaderInvariants(IsolatedRunnerTestCase):
     def check(self, script, *args, ok, diff_base=None):
         # The parent runner's base is not a commit in this temporary repo.
         env = None
-        if script in ("check-task-evidence.py", "check-findings.py"):
+        if script in ("check-task-evidence.py", "check-findings.py", "check-workflows.py"):
             env = {key: value for key, value in os.environ.items()
                    if key != "OMB_DIFF_BASE"}
             if diff_base is not None:
@@ -350,6 +350,12 @@ jobs:
             self.check("check-workflows.py", ok=True)
         write(guard, "")
         self.assertIn("RUSTC_WRAPPER", self.check("check-workflows.py", ok=False))
+        # The candidate still differs from a release branch even if main has caught up.
+        _commit_file(self.repo, ".github/workflows/build.yml", path.read_text())
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.check("check-workflows.py", ok=True)
+        self.assertIn("RUSTC_WRAPPER", self.check("check-workflows.py", ok=False, diff_base=self.base))
+        self.check("check-workflows.py", "--base", "origin/main", ok=True, diff_base=self.base)
 
     def test_linux_rust_check_and_flow_engine_workflows(self):
         workflows = self.repo / ".github/workflows"
