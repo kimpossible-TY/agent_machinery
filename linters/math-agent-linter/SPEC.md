@@ -10,6 +10,7 @@
 * **`typst-linter`와의 엄격한 경계** (`../typst-linter`):
   * 괄호 스크립트(`$X^(i)$`), `#paragraph_tab` 빈 줄·위치·대문자화 규칙, `#proof[...]` 뒤 공백, `#dots_space #footnote`, `#highlight` / `#highlighted` 내부 수식 배제(`pde.text-only-highlight`), `#project-ref("...", <label>)` 인자·카탈로그 검증, 그리고 **`#proof[...]` 내 불릿/번호 리스트 금지(`authoring.no-list-in-proof`), 기계적 청사진 라벨(`Given:`, `Gap:`, `Check 1:`) 금지(`authoring.no-scaffolding-label`), 블록 `title:` 내 세미콜론·교과서 출처 번호 금지(`authoring.clean-block-title`)** 등 모든 결정론적 Typst 코드·구문·구조 불변식은 `typst-linter`가 전담한다.
   * `math-agent-linter`는 기계적 규칙을 중복 검사하지 않고 오직 **수학적 신뢰성, 논리 입자도(Zero-Gap), 서사 밀도(Tail Collapse 방지), 독자의 인지·시선 피로 최소화, 참조 재연결성, 시각화의 의미적 명확성**에만 집중한다.
+  * 문서 검사에서 `B_title_purity`는 제목이 수학적 대상이나 주장을 제대로 설명하는지 평가한다. 통용되는 사람 이름을 포함한 정리명도 설명이 충분하면 허용한다. 제목 판단의 신뢰도가 기준보다 낮으면 검토 표시와 원래 응답을 남기고 자동 차단에서 제외한다.
 
 ---
 
@@ -207,6 +208,7 @@
    * 소절별 점수 집계 시 단순 산술평균 대신 **`0.5 * mean(S) + 0.3 * p20(S) + 0.2 * min(S)`** 구조를 사용하여, 초반 소절이 만점이어도 후반 소절이 요약체로 무너지면 문서 점수가 통과선 아래로 떨어지게 한다.
 3. **코드 기반 정량 지표 결합**:
    * `decisions-api` 권장사항에 따라 줄 수·비율 계산은 파이썬 AST 파서가 직접 수행한다(소절별 명제당 산문·수식 줄 수 비율, 전반부 대비 후반부 밀도 급락률 등).
+   * `document-check --lines`는 문서 전체의 후반부 밀도 경고를 유지한다. 지정 범위의 통과 여부에는 후반부 소절의 절반 이상 또는 그 안의 수학 블록과 겹칠 때만 이 경고를 적용한다. 소절 자체의 압축 판정은 지정 범위에서 별도로 확인한다.
 4. **`confidence` 분리**:
    * `answer.confidence`가 기준치(예: `0.65`) 미만인 문항은 자동 감점 폭을 완화하는 대신 `low_confidence_review_flags`로 분리 보고한다.
 

@@ -327,6 +327,47 @@ def test_minor_polish_and_low_confidence_core_flags_do_not_falsely_block_gate() 
 # ---------------------------------------------------------------------------
 
 
+def test_low_confidence_title_is_flagged_without_a_rendering_veto() -> None:
+    doc = _build_large_subsection_doc(mode="document-check", prose_count=4)
+    mock = MockGenAIClient(
+        overrides={"B01__B_title_purity": {"type": "noul", "noul": 0.55, "confidence": 0.01}}
+    )
+    report = evaluate_document(
+        doc, decision_client=DecisionClient(client=mock), include_multimodal=True, line_range=(5, 35)
+    )
+    assert any(d["template_id"] == "B_title_purity" for d in report.low_confidence_review_flags)
+    assert report.passed and report.scoped_passed
+    assert report.gate_verdict["rendered_legibility_passed"]
+    assert report.gate_verdict["scoped"]["rendered_legibility_passed"]
+    assert not any(d.template_id == "B_title_purity" for d in report.defects)
+    # Mechanical punctuation and numbering rules belong to the Typst pass.
+    spec = next(q for q in build_questions(doc, include_multimodal=True) if q.template_id == "B_title_purity")
+    assert "semicolon" not in (spec.instructions + str(spec.criteria)).lower()
+
+
+def test_document_cli_keeps_tail_warning_out_of_the_clean_head_range(monkeypatch, capsys):
+    import json
+    from math_agent_linter import cli
+    from math_agent_linter.engine import RenderedArtifact
+
+    monkeypatch.setattr(cli, "DecisionClient", lambda **kw: DecisionClient(client=MockGenAIClient(), **kw))
+    monkeypatch.setattr(cli, "render_typst_document",
+                        lambda *a, **kw: RenderedArtifact(page_images_base64=["YQ=="]))
+    args = ["document-check", str(FIXTURES_DIR / "compressed_tail.typ"), "--no-cache", "--json"]
+    assert cli.main([*args, "--lines", "4:35"]) == 0
+    head = json.loads(capsys.readouterr().out)
+    assert head["quantitative_signals"]["tail_collapse_warning"] is True
+    assert head["passed"] is False and head["scoped_passed"] is True
+    assert head["scoped_defects"] == []
+    assert head["gate_verdict"]["scoped"]["quantitative_density_passed"]
+    assert cli.main([*args, "--lines", "37:60"]) == 1
+    tail = json.loads(capsys.readouterr().out)
+    assert tail["scoped_passed"] is False
+    assert not tail["gate_verdict"]["scoped"]["quantitative_density_passed"]
+    assert cli.main(args) == 1
+    assert not json.loads(capsys.readouterr().out)["passed"]
+
+
 def test_conjunctive_predicates_tail_collapse_legibility_and_reader_floor() -> None:
     doc_tail = _build_large_subsection_doc(
         mode="document-check", prose_count=4, tail_collapse_warning=True

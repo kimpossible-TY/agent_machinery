@@ -600,29 +600,21 @@ QUESTION_TEMPLATES: tuple[QuestionTemplate, ...] = (
         document_only=True,
         instructions_template=(
             "In mathematical block [{block_id}], does a theorem, proposition, "
-            "lemma, definition, or note header omit a descriptive `title:` "
-            "argument altogether, or embed semicolons, author/book citations, or "
-            "external textbook theorem/proposition/section numbers inside `title:` "
-            "instead of a clean standalone mathematical noun phrase?"
+            "lemma, definition, or note lack a title that identifies its mathematical "
+            "content? Judge the meaning of the heading. Ignore formatting and syntax."
         ),
         criteria={
             "true_description": (
-                "Block [{block_id}] either omits `title:` on a `#definition`, "
-                "`#lemma`, `#proposition`, `#theorem`, or `#note` call, or "
-                "places semicolons, bibliographic/author names, or textbook "
-                "numbering (such as 'Proposition 1.2' or 'Chapter 3') inside "
-                "the `title:` argument."
+                "Block [{block_id}] has no descriptive title, gives only a source "
+                "reference, or describes a different mathematical object or claim."
             ),
             "false_description": (
-                "Block [{block_id}] provides a clean, standalone mathematical "
-                "noun-phrase `title:` (keeping any literature citations in "
-                "prose or `#footnote[...]`), or is a standalone `#proof` block."
+                "Block [{block_id}] has an informative mathematical title, "
+                "including a conventional named result, or is a standalone proof."
             ),
         },
         prescription=(
-            "Supply a concise mathematical noun-phrase `title:` free of "
-            "semicolons, author names, and textbook numbering; move source "
-            "citations into prose or `#footnote[...]`."
+            "Give the block a concise mathematical title that identifies its object or claim."
         ),
     ),
     # ------------------------------------------------------------------

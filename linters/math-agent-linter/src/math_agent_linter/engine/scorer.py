@@ -21,6 +21,7 @@ from math_agent_linter.models import (
     QuestionSpec,
     ResolvedReference,
 )
+from math_agent_linter.parser.density import density_subsection_ids
 
 CORE_MAJOR_TEMPLATES: frozenset[str] = frozenset(
     {
@@ -921,7 +922,11 @@ def score_document(
             router_w >= cfg.router_defect_min_weight
             or defect_prob * router_w >= threshold
         ):
-            if is_tier1 and answer.confidence < cfg.low_confidence_threshold:
+            # Both checks trigger hard gates downstream. The low-confidence
+            # review flag above keeps the evidence without turning it into a veto.
+            if (is_tier1 or spec.template_id == "B_title_purity") and (
+                answer.confidence < cfg.low_confidence_threshold
+            ):
                 continue
             if is_tier1 and not is_tier1_veto:
                 low_confidence_flags.append(
@@ -1308,10 +1313,19 @@ def score_document(
         )
         scoped_concentration_passed = bool(scoped_conc["passed"])
         scoped_concentrated_blocks = scoped_conc["concentrated_defect_blocks"]
+        scoped_tail_collapse = False
+        if effective_tail_collapse:
+            ids = density_subsection_ids(doc.blocks, doc.quantitative_signals.subsection_metrics)
+            tail = set(ids[len(ids) // 2:])
+            scoped_tail_collapse = any(
+                block.subsection_id in tail and block.kind in ("S", "B")
+                and _in_line_range(block.kind, block.line_start, block.line_end, line_range)
+                for block in doc.blocks
+            )
         scoped_quant_passed = (
             True
             if is_reader_mode
-            else (not scoped_quant_compressed and not effective_tail_collapse)
+            else (not scoped_quant_compressed and not scoped_tail_collapse)
         )
         scoped_legibility_passed = (
             True
