@@ -17,6 +17,62 @@ from math_runner.study.active import plans
 
 
 class PublicationRace(unittest.TestCase):
+    def _live_pair(self, root, on_second):
+        from math_runner.study import experiment
+        files = [root / "first.typ", root / "second.typ"]
+        for f in files:
+            f.write_text("= Example\n")
+        args = SimpleNamespace(
+            study_command="compare", files=files, bundle=None, seed=1, repeats=1,
+            show_input=False, decision_file=None, live=True, expect_request_sha256="req",
+            ledger=root / "ledger", max_calls=2, cost_per_call_usd=None, max_cost_usd=None,
+            output=root / "out.json",
+        )
+        plan = {"model": "m", "request_sha256": "req", "request_count": 2, "call_count": 0,
+                "packets": [{"request_sha256": key} for key in ("a", "b")]}
+
+        def respond(batch, **_kw):
+            key = batch[0]["expected"]
+            if key == "b":
+                on_second(args.output)
+            return [{"model": "m", "request_sha256": key, "status": "evaluated", "call_count": 1,
+                     "decision_source": "gemini_api", "answers": [key]}]
+
+        with patch.object(experiment, "prepare", return_value=(plan, [{}, {}])), \
+             patch.object(experiment, "review", side_effect=respond) as calls, \
+             patch.object(experiment, "validate"):
+            with self.assertRaises(OSError):
+                experiment.evaluate(args)
+            self.assertEqual(calls.call_count, 2)
+        self.assertEqual(json.loads(args.ledger.read_text())["reserved_total"], 2)
+        self.assertEqual(set(root.iterdir()), {*files, args.ledger, args.output})
+        return args.output
+
+    def test_interrupted_live_checkpoint_keeps_last_decision(self):
+        dump = json.dump
+
+        def interrupt(report, stream, **kwargs):
+            if report["call_count"] == 2:
+                stream.write("broken")
+                raise OSError("disk full")
+            dump(report, stream, **kwargs)
+
+        with TemporaryDirectory() as tmp, patch.object(json, "dump", side_effect=interrupt):
+            path = self._live_pair(Path(tmp), lambda _: None)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["status"], "incomplete")
+            self.assertEqual(saved["results"], [["a"]])
+            self.assertEqual(saved["call_count"], 1)
+
+    def test_live_checkpoint_respects_replaced_output(self):
+        def replace(path):
+            other = path.with_suffix(".new")
+            other.write_text("another result")
+            other.replace(path)
+
+        with TemporaryDirectory() as tmp:
+            self.assertEqual(self._live_pair(Path(tmp), replace).read_text(), "another result")
+
     def test_interrupted_search_serialization_leaves_output_available_for_retry(self):
         with TemporaryDirectory() as tmp:
             dest = Path(tmp) / "report.json"

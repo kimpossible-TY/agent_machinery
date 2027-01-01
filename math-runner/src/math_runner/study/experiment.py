@@ -12,8 +12,9 @@ import shlex
 import shutil
 import stat
 import subprocess
+from uuid import uuid4
 
-from .._publish import open_directory, sync_directory
+from .._publish import _new_file, open_directory, sync_directory
 from ..config import MathRunnerConfig
 from .design import schedule
 from .metrics import validate
@@ -178,31 +179,26 @@ def evaluate(args, config=None):
         raise ValueError("Use a fresh output path separate from the budget ledger")
     out_path = Path(args.output)
     with open_directory(out_path.parent) as dir_fd:
-        fd = os.open(out_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
-    created_st = os.fstat(fd)
-    try:
-        reservation = reserve(args.ledger, report, args.max_calls, args.cost_per_call_usd, args.max_cost_usd)
-    except BaseException:
+        name = out_path.name
+        expected = None
         try:
-            with open_directory(out_path.parent) as dir_fd:
-                cur_st = os.lstat(out_path.name, dir_fd=dir_fd)
-                if (cur_st.st_dev, cur_st.st_ino) == (created_st.st_dev, created_st.st_ino):
-                    os.unlink(out_path.name, dir_fd=dir_fd)
-        except OSError:
-            pass
-        finally:
-            os.close(fd)
-        raise
-    report.update(status="incomplete", decision_source="gemini_api", reservation=reservation,
-                  usage_reported={}, results=[])
-    usage = Counter()
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
+            with _new_file(out_path, dir_fd=dir_fd) as placeholder:
+                expected = os.fstat(placeholder.fileno())
+            reservation = reserve(args.ledger, report, args.max_calls, args.cost_per_call_usd, args.max_cost_usd)
+        except BaseException:
+            try:
+                if expected is not None and _unchanged(os.lstat(name, dir_fd=dir_fd), expected):
+                    os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        report.update(status="incomplete", decision_source="gemini_api", reservation=reservation,
+                      usage_reported={}, results=[])
+        usage = Counter()
+
         def checkpoint():
-            out.seek(0)
-            json.dump(report, out, ensure_ascii=False, allow_nan=False)
-            out.truncate()
-            out.flush()
-            os.fsync(fd)
+            nonlocal expected
+            expected = _checkpoint(dir_fd, name, expected, report)
 
         checkpoint()
         for packet, payload in zip(report["packets"], inputs, strict=True):
@@ -227,3 +223,32 @@ def evaluate(args, config=None):
             validate(report)
         checkpoint()
     return report
+
+
+def _unchanged(current, expected):
+    return (os.path.samestat(current, expected) and current.st_nlink == 1
+            and current.st_size == expected.st_size and current.st_mtime_ns == expected.st_mtime_ns)
+
+
+def _checkpoint(dir_fd, name, expected, report):
+    """Keep the last confirmed decisions readable until the next snapshot is durable."""
+    stage = Path(f".study-{uuid4().hex}")
+    created = None
+    try:
+        with _new_file(stage, dir_fd=dir_fd, encoding="utf-8") as stream:
+            created = os.fstat(stream.fileno())
+            json.dump(report, stream, ensure_ascii=False, allow_nan=False)
+        saved = os.lstat(stage, dir_fd=dir_fd)
+        if not os.path.samestat(saved, created) or not _unchanged(os.lstat(name, dir_fd=dir_fd), expected):
+            raise OSError("Study output changed during evaluation")
+        os.replace(stage, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created = None
+        os.fsync(dir_fd)
+        return saved
+    finally:
+        if created is not None:
+            try:
+                if os.path.samestat(os.lstat(stage, dir_fd=dir_fd), created):
+                    os.unlink(stage, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
