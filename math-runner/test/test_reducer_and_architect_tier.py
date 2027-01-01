@@ -69,6 +69,17 @@ SAMPLE_TYPST_DOC = """\
 
 
 class PureReducerAndInvariantsTests(unittest.TestCase):
+    def test_inserted_or_deleted_heading_cannot_transfer_completion_by_number(self):
+        from math_runner.reducer import compute_kept_completed_subsections as retained
+
+        old = "== Book\n=== A\nOne\n=== B\nTwo\n=== C\nThree\n"
+        new = old.replace("=== B", "=== New\nDraft\n=== B")
+        self.assertEqual(retained(old, new, ["S01", "S03"]), ["S01"])
+        self.assertEqual(retained(new, old, ["S03"]), [])
+        self.assertEqual(retained(old, old.replace("One", "One\nMore"), ["S03"]), ["S03"])
+        repeated = old.replace("=== C", "=== B")
+        self.assertEqual(retained(repeated, repeated.replace("=== B", "=== X\n=== B", 1), ["S03"]), [])
+
     def test_shared_macro_boundary_reaches_a_balanced_window(self):
         for first, second, line in (("block", "align(left)", 8), ("align(left)", "block", 3)):
             text = f"== Topic\n#{first}[\n  first\n  block\n] #{second}[\n  other\n  second\n  line\n]\n"

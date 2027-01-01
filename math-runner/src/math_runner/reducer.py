@@ -1216,12 +1216,24 @@ def compute_kept_completed_subsections(
     chg_spans = changed_new_line_spans(old_text, new_text)
     if not chg_spans:
         return list(completed_subsections)
+    old_subs, _ = extract_structure(old_text)
     new_subs, _ = extract_structure(new_text)
+    old_subs_map = {s.subsection_id: s for s in old_subs}
     new_subs_map = {s.subsection_id: s for s in new_subs}
+    old_lines, new_lines = old_text.splitlines(), new_text.splitlines()
+    structure_changed = ([(s.heading_level, s.title) for s in old_subs] !=
+                         [(s.heading_level, s.title) for s in new_subs])
     kept: list[str] = []
     for c_sid in completed_subsections:
         sp = new_subs_map.get(c_sid)
-        if sp is None:
+        previous = old_subs_map.get(c_sid)
+        if sp is None or previous is None:
+            continue
+        # IDs are ordinal. A heading insertion can give a previously verified
+        # number to an untouched but entirely different subsection. Compare
+        # the content too, since multiple headings may have the same title.
+        if ((structure_changed or remapped_lines is None)
+                and old_lines[previous.line_start-1:previous.line_end] != new_lines[sp.line_start-1:sp.line_end]):
             continue
         c_lo, c_hi = sp.line_start, sp.line_end
         if remapped_lines is not None:
