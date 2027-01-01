@@ -5,10 +5,6 @@ run-name: >-
 
 on:
   pull_request:
-    paths:
-      - "runner/**"
-      - "common-tools/**"
-      - ".github/workflows/runner-test.yml"
   status:
 
 permissions:
