@@ -1089,6 +1089,8 @@ def _handle_model_selected(conn, config: MathRunnerConfig, run: dict[str, Any], 
         )
 
     next_state = "AUTHORING" if ctx.get("authoring_prompt") else "GATING"
+    if not ctx.get("personalization"):
+        ctx["execution_lease_step"] = "EXECUTION"
     return store.commit_step(
         conn,
         run_id,
@@ -2757,16 +2759,22 @@ def drive(conn, config: MathRunnerConfig, run_id: str, *, now_fn=time.time) -> d
             _handle_scope_validated(conn, config, run, now_fn)
         elif st == "MODEL_SELECTED":
             _handle_model_selected(conn, config, run, now_fn)
-        elif st == "AUTHORING":
-            _handle_authoring(conn, config, run, now_fn)
-        elif st == "GATING":
-            _handle_gating(conn, config, run, now_fn)
-        elif st == "ARCHITECT_REWRITE":
-            _handle_architect_rewrite(conn, config, run, now_fn)
-        elif st == "SCOPED_FIX_LOOP":
-            _handle_scoped_fix_loop(conn, config, run, now_fn)
         else:
-            raise RunnerError(f"unexpected_run_state:{st}")
+            handler = {"AUTHORING": _handle_authoring, "GATING": _handle_gating,
+                       "ARCHITECT_REWRITE": _handle_architect_rewrite,
+                       "SCOPED_FIX_LOOP": _handle_scoped_fix_loop}.get(st)
+            if handler is None:
+                raise RunnerError(f"unexpected_run_state:{st}")
+            lease = store.TargetLease(conn, config, run, now_fn,
+                                      owner_step=run["context"].get("execution_lease_step", "EXECUTION"))
+            try:
+                with store.transaction(conn):
+                    lease.renew(conn)
+                with lease.heartbeat():
+                    handler(conn, config, run, now_fn)
+            except store.LeaseLost:
+                store.commit_step(conn, run_id, next_state="BLOCKED", reason="target_lease_lost",
+                                  context=run["context"], now=int(now_fn()), expected_run=run)
 
 
 def _paused_target_changed(run):
@@ -2795,6 +2803,8 @@ def _continue_paused(conn, config, run, ctx, next_state, reason, now, now_fn):
     lease = None
     if next_state in ("AUTHORING", "GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
         lease = ("RESUME", config.default_lease_ttl_sec)
+        if not ctx.get("personalization"):
+            ctx["execution_lease_step"] = "RESUME"
     ctx.pop("lease_conflicts", None)
     try:
         store.commit_step(

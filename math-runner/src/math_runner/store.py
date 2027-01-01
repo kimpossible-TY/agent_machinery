@@ -1,13 +1,14 @@
 """SQLite WAL state store, strict transition invariants, and resource leases for math-runner."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import sqlite3
 import time
+from threading import Event, Thread
 
 from . import harness_capture
 from .catalog_schema import json_text
@@ -436,7 +437,7 @@ def commit_step(
                    WHERE resource_key = ? AND run_id = ? AND owner_step = ? AND expires_at > ?""",
                 (key, run_id, owner_step, lease_now),
             ).fetchone() is None:
-                raise InvalidTransitionError("Target lease lost")
+                raise LeaseLost("Target lease lost")
 
         ts = _current_ts()
         _check_required_lease()
@@ -446,6 +447,13 @@ def commit_step(
         if expected_run is not None and _row_to_run(row) != expected_run:
             raise StaleRunError("run changed while paused; check status again")
         from_state = row["state"]
+        # A long check can finish after another run acquired the manuscript.
+        # Verify its original claim under the same write lock as the result.
+        if (required_lease is None and from_state in ("GATING", "AUTHORING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP")
+                and next_state not in ("BLOCKED", "FAILED") and context.get("execution_lease_step")):
+            key, = build_target_lease_keys(row["target_file"], canonical=True)
+            required_lease = key, context["execution_lease_step"]
+            _check_required_lease()
         if next_state not in ALL_STATES:
             raise InvalidTransitionError(f"unknown target state {next_state!r}")
         if (from_state, next_state) in FORBIDDEN_SKIP_TRANSITIONS:
@@ -646,6 +654,72 @@ def renew_lease(conn: sqlite3.Connection, *, resource_key: str, run_id: str, own
         (now + ttl_sec, resource_key, run_id, owner_step, now),
     )
     return updated.rowcount == 1
+
+
+class LeaseLost(InvalidTransitionError):
+    pass
+
+
+class TargetLease:
+    """Keep an exclusive manuscript lease during work outside the database."""
+
+    def __init__(self, conn, config, run, now_fn, *, owner_step):
+        self.owner_step = owner_step
+        self.conn = conn
+        self.config = config
+        self.run_id = run["run_id"]
+        self.now = now_fn
+        # The bound path is already canonical. Resolve it only during
+        # binding so a later editor save cannot move us to a different key.
+        self.key, = build_target_lease_keys(run["target_file"], canonical=True)
+        self.lost = Event()
+
+    def acquire(self):
+        ok, _ = acquire_leases(self.conn, run_id=self.run_id, owner_step=self.owner_step,
+                               resource_keys=[self.key], now=int(self.now()),
+                               ttl_sec=self.config.default_lease_ttl_sec)
+        if not ok:
+            raise LeaseLost("Target lease lost")
+
+    def renew(self, conn):
+        if self.lost.is_set() or not renew_lease(
+                conn, resource_key=self.key, run_id=self.run_id, owner_step=self.owner_step,
+                now=int(self.now()), ttl_sec=self.config.default_lease_ttl_sec):
+            self.lost.set()
+            raise LeaseLost("Target lease lost")
+
+    @contextmanager
+    def fenced(self):
+        # Serialize filesystem mutations with acquisition by other runs.
+        with transaction(self.conn):
+            self.renew(self.conn)
+            yield
+
+    @contextmanager
+    def heartbeat(self):
+        stop = Event()
+
+        def maintain():
+            interval = self.config.default_lease_ttl_sec / 4
+            while not stop.wait(interval):
+                try:
+                    with closing(connect(self.config.db_path)) as conn:
+                        with transaction(conn):
+                            self.renew(conn)
+                except LeaseLost:
+                    return
+                except (OSError, sqlite3.Error):
+                    # Retry transient DB access failures. Both publication
+                    # and rollback still verify ownership under the DB lock.
+                    continue
+
+        worker = Thread(target=maintain, name="math-target-lease")
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
 
 
 def gc_expired_leases(conn: sqlite3.Connection, *, now: int | None = None) -> int:

@@ -439,6 +439,83 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), edited)
         self.assertEqual(self._invoke_cli(["cancel", "--run-id", "busy"])[0], 0)
 
+    def _manuscript_contenders(self):
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        env = {"MATH_RUNNER_MATH_LINTER_BIN": str(self._build_mock_math_linter())}
+        clock = 1000
+        for name in ("owner", "other"):
+            code, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--dry-run", "--run-id", name, "--json"],
+                extra_env=env, now_fn=lambda: clock)
+            self.assertEqual(code, 11, out)
+        return target, env
+
+    def test_long_gate_retains_target_until_verification_finishes(self):
+        from dataclasses import replace
+        from threading import Event
+        from math_runner import state_machine as sm, store
+
+        target, env = self._manuscript_contenders()
+        clock = 1000
+        load, gate_call, renew = MathRunnerConfig.from_env, sm.run_gate, store.renew_lease
+        renewed = Event()
+        claims = []
+
+        def watched(*args, **kwargs):
+            ok = renew(*args, **kwargs)
+            if ok and kwargs["now"] == 1003:
+                renewed.set()
+            return ok
+
+        def long_gate(*args, **kwargs):
+            nonlocal clock
+            clock = 1003
+            renewed.wait(4)
+            clock = 1005
+            with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as other:
+                claims.append(store.acquire_leases(
+                    other, run_id="other", owner_step="EXECUTION",
+                    resource_keys=store.build_target_lease_keys(str(target)), now=clock, ttl_sec=4)[0])
+            return gate_call(*args, **kwargs)
+
+        with mock.patch.object(MathRunnerConfig, "from_env",
+                               side_effect=lambda **kw: replace(load(**kw), default_lease_ttl_sec=4)), \
+                mock.patch.object(store, "renew_lease", side_effect=watched), \
+                mock.patch.object(sm, "run_gate", side_effect=long_gate):
+            code, out, _ = self._invoke_cli(
+                ["approve", "--run-id", "owner", "--run-now", "--json"], extra_env=env, now_fn=lambda: clock)
+        self.assertEqual(claims, [False])
+        self.assertEqual((code, json.loads(out)["state"]), (0, "DONE"), out)
+
+    def test_lost_lease_cannot_certify_a_superseded_gate(self):
+        from math_runner import state_machine as sm, store
+        target, env = self._manuscript_contenders()
+        clock = 1000
+        gate_call = sm.run_gate
+        db = self.state_dir / "math_runner.sqlite3"
+
+        def superseded(*args, **kwargs):
+            nonlocal clock
+            report = gate_call(*args, **kwargs)
+            clock += 3600
+            with closing(store.connect(db)) as other:
+                self.assertTrue(store.acquire_leases(
+                    other, run_id="other", owner_step="EXECUTION",
+                    resource_keys=store.build_target_lease_keys(str(target)), now=clock)[0])
+            return report
+
+        with mock.patch.object(sm, "run_gate", side_effect=superseded):
+            code, out, err = self._invoke_cli(
+                ["approve", "--run-id", "owner", "--run-now", "--json"], extra_env=env, now_fn=lambda: clock)
+        self.assertEqual(code, 1, out[:150] + err[:150])
+        with closing(store.connect(db)) as conn:
+            run = store.load_run(conn, "owner")
+            self.assertEqual(run["state"], "BLOCKED")
+            self.assertIsNone(run["verified_gate_sha256"])
+            self.assertEqual(conn.execute("SELECT run_id FROM resource_leases").fetchone()[0], "other")
+
     def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
         from math_runner import store
 
