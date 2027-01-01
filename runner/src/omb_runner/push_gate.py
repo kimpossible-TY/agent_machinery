@@ -168,8 +168,7 @@ def _is_dirty_review_only_run(run: dict) -> bool:
     ctx = run.get("context") or {}
     if not ctx.get("review_only"):
         return False
-    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
-    return gate_repo.get("dirty") is True
+    return spec_successors.recorded_checkout(run).get("dirty") is True
 
 
 def _has_passing_branch_deep_review(done_run: dict, branch_merge_base: str) -> bool:
@@ -245,10 +244,17 @@ def verify_push(
 
     runs = _store.list_runs_for_canonical_repo(conn, str(canonical_root), str(repo_path))
     all_done_runs = [r for r in runs if r["state"] == "DONE" and r["current_sha"] == resolved_sha]
-    done_runs = [r for r in all_done_runs if not _is_dirty_ro(r)]
+    # A worker may finish with local edits. Its checks describe those bytes,
+    # even if the operator has since restored a clean working tree.
+    done_runs = [r for r in all_done_runs if spec_successors.clean_checkout(r)]
     if not done_runs:
         if all_done_runs:
-            reason = "review_only_run_was_dirty"
+            if all(_is_dirty_ro(r) for r in all_done_runs):
+                reason = "review_only_run_was_dirty"
+            elif all(spec_successors.recorded_checkout(r).get("dirty") is True for r in all_done_runs):
+                reason = "done_run_was_dirty"
+            else:
+                reason = "done_run_checkout_unverified"
         else:
             other_runs = [r for r in runs if r["current_sha"] == resolved_sha]
             reason = f"non_done_run_sha:{other_runs[0]['state']}" if other_runs else "missing_done_run_for_sha"

@@ -762,6 +762,7 @@ class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
                     repo_root=str(repo),
                     base_sha=c1,
                     context={
+                        "gate_summary": {"checks": {"repo_status": {"head": c2, "dirty": False}}},
                         "canonical_repo_root": str(repo.resolve()),
                         "task_snapshot": {"write_paths": ["src/b.py"], "verification": []},
                         "verification_specs": [],
@@ -787,6 +788,7 @@ class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
                     repo_root=str(repo),
                     base_sha=c2,
                     context={
+                        "gate_summary": {"checks": {"repo_status": {"head": c3, "dirty": False}}},
                         "canonical_repo_root": str(repo.resolve()),
                         "task_snapshot": {"write_paths": ["openspec/changes/opt/proposal.md"], "verification": []},
                         "verification_specs": [],

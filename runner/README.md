@@ -949,7 +949,8 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 
 ### `verify-push` 및 `install-hook`
 
-- **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, dirty 상태에서 수행된 `review` 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
+- **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, 작업 트리에 미커밋 변경이 남은 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
+  - 일반 코딩과 검수 모두 완료 당시 `gate_summary.checks.repo_status`에 `dirty=false`와 요청한 커밋의 `head`가 기록되어야 합니다. 변경을 나중에 되돌려도 이전 실행이 해당 커밋의 검증 근거가 되지는 않습니다. 같은 SHA에 조건을 만족하는 다른 완료 기록이 있으면 그 기록을 사용합니다. 상태나 SHA 근거가 누락된 경우 깨끗한 커밋에서 검수를 다시 실행하세요.
 - **`omb-runner install-hook --repo <PATH> [--force]`** 명령은 `<git-common-dir>/hooks/pre-push`에 관리형 훅을 설치합니다. 훅은 `git push` 시 삭제하는 ref를 제외하고 각 `local_sha`에 대해 `verify-push`를 실행합니다. 기존 비관리 훅을 덮어쓰려면 `--force`가 필요합니다. 심볼릭 링크는 거부합니다.
 - Git이 `core.hooksPath`로 다른 경로를 사용하면 `--force`를 줘도 `install-hook`은 종료 코드 2로 중단합니다. `init`은 프로필을 생성하고 훅을 `skipped`로 표시합니다. `init --dry-run`으로 먼저 확인할 수 있습니다. 기존 훅을 관리하는 저장소에서는 `--no-hook`으로 프로필을 만들고 현재 훅에서 `verify-push`를 호출할 수 있습니다.
 

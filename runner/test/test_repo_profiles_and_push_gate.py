@@ -86,12 +86,16 @@ def _record_run(
     final_state: str,
     canonical_repo_root: Path | None = None,
     write_paths: list[str] | None = None,
+    checkout: dict | None = None,
 ) -> dict:
     ctx = {
         "schema_version": 1,
         "task_snapshot": {"write_paths": write_paths or ["src/app.py"], "verification": []},
         "verification_specs": [],
         "verification_results": {},
+        "gate_summary": {"checks": {"repo_status": (
+            {"head": current_sha, "dirty": False} if checkout is None else checkout
+        )}},
     }
     if canonical_repo_root is not None:
         ctx["canonical_repo_root"] = str(canonical_repo_root)
@@ -541,6 +545,41 @@ class RepoProfilesAndPushGateTests(IsolatedRunnerTestCase):
             self.assertEqual(inv_failures[0]["rule"], "must-have-header")
             self.assertEqual(inv_failures[0]["exit_code"], 1)
             self.assertFalse(inv_failures[0]["timed_out"])
+
+    def test_verify_push_requires_clean_gate_evidence_for_an_ordinary_done_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runs.db")
+            with closing(store.connect(config.db_path)) as conn:
+                def record(name, checkout):
+                    _record_run(conn, run_id=name, repo_root=repo, base_sha=sha, current_sha=sha,
+                                final_state="DONE", canonical_repo_root=repo.resolve(), checkout=checkout)
+
+                def verify():
+                    return state_machine.verify_push(conn, config, repo_root=str(repo), sha=sha)
+
+                file = repo / "src" / "app.py"
+                clean = file.read_bytes()
+                file.write_text("def value():\n    return 2\n", encoding="utf-8")
+                record("uncommitted", {"head": sha, "dirty": True})
+                file.write_bytes(clean)
+                self.assertFalse(verify()["passed"])
+                self.assertEqual(verify()["reason"], "done_run_was_dirty")
+
+                for name, status in (
+                    ("missing", {}),
+                    ("wrong-head", {"head": "1" * 40, "dirty": False}),
+                    ("unknown", {"head": sha, "dirty": None}),
+                ):
+                    record(name, status)
+                    self.assertFalse(verify()["passed"], name)
+                record("checked", {"head": sha, "dirty": False})
+                record("newer-dirty", {"head": sha, "dirty": True})
+                result = verify()
+                self.assertTrue(result["passed"], result)
+                self.assertEqual(result["matched_done_run_id"], "checked")
 
     def test_verify_push_reports_warn_rules_without_masking_block(self):
         with tempfile.TemporaryDirectory() as tmp:

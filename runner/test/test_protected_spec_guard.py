@@ -294,6 +294,7 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                     base_sha=base_sha,
                     current_sha=sha2,
                     write_paths=[spec_rel],
+                    extra_ctx={"gate_summary": {"checks": {"repo_status": {"head": sha2, "dirty": False}}}},
                 )
                 run_row = store.load_run(conn, "run-unapproved-done")
                 store.commit_step(
