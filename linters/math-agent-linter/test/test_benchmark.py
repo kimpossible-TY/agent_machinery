@@ -186,6 +186,18 @@ def gold_3_6_text() -> str:
 
 
 class TestSyntheticPerturbations:
+    def test_annotation_inline_math_does_not_break_display(self) -> None:
+        text = (
+            '#local-scope-annotations(m => [\n$\n'
+            '  mark(x, tag: #(m.tag)("x")) = y\n'
+            '  #annot((m.tag)("x"))[input in $Omega$]\n'
+            '$ #(s.tag)("identity")\n], parent: s, name: "example")'
+        )
+        variant = inject_spatial_deixis(text)
+        assert "[input in" not in variant
+        assert variant.count("$") == 2
+        assert 'x = y\n$ #(s.tag)("identity")' in variant
+
     def test_inject_spatial_deixis_strips_mannot_and_adds_prose(
         self, gold_3_6_text: str
     ) -> None:
