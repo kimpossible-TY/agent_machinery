@@ -155,6 +155,7 @@
       "scope": "both",
       "when_paths": [
         "tools/flow-reader/**",
+        "tools/reader-common/**",
         "tools/typst-preview-frontend/src/**"
       ],
       "commands": [
