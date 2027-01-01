@@ -22,6 +22,21 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(IsolatedRunnerTestCase):
+    def test_large_codex_stream_keeps_session_from_thread_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = _write_exec(root / "codex", """
+import json
+print(json.dumps(dict(type="thread.started", thread_id="original")))
+print(json.dumps(dict(type="tool", output="x" * 4096)))
+""")
+            cfg = RunnerConfig(state_dir=root / "state", codex_bin=binary)
+            req = CliRequest(run_id="large", step_name="exec", repo_root=str(root),
+                             executor="codex", model="test", effort=None, prompt="work")
+            with patch("omb_runner.cli_runner.MAX_PARSE_STDOUT_BYTES", 1024):
+                result = run_cli(req, cfg)
+            self.assertEqual(result.session_id, "original")
+
     def test_single_error_record_uses_current_diagnostic_for_verifier(self):
         error = dict(status="error", message="authentication failed",
                      metadata={"previous_error": "HTTP 429 quota exceeded"})

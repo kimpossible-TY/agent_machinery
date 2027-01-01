@@ -31,7 +31,7 @@ from .opencode_stream import (
 from .utf8_safe import sanitize_utf8_value
 from .config import RunnerConfig
 from .state_locks import ensure_locks_dir
-from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS
+from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS, initial_session_id
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
 from .provider_diagnostics import parse_retry_after_sec, provider_failure
@@ -734,6 +734,8 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
     else:
         stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
         session_id, structured = adapter.parse_output(req_with_schema, stdout_for_parse, cmd.last_message_path)
+        if req.executor in ("codex", "agy") and not session_id and stdout_path.stat().st_size > MAX_PARSE_STDOUT_BYTES:
+            session_id = initial_session_id(stdout_path)
 
     if review_deadline_detail:
         return CliResult(

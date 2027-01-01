@@ -69,7 +69,9 @@ def _legacy_patch(text, resume_id):
 
 
 def worker_output(path, resume_id=None, *, failed=False):
-    parent, output, error = _worker_output(path, resume_id, failed=failed, candidate_matches=_matches)
+    parent, output, error = _worker_output(
+        path, resume_id, failed=failed, candidate_matches=lambda value: _matches(_last_response(value))
+    )
     if not failed and error == INCOMPLETE_LOG and not output:
         # Re-read only a bounded legacy log. No typed event, child message,
         # diagnostic or truncated record can enter this compatibility path.

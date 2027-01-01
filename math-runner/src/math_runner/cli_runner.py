@@ -12,7 +12,8 @@ from . import harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
 from .adapters.opencode import worker_output
-from .opencode_stream import INCOMPLETE_LOG
+from .envelope import initial_session_id
+from .opencode_stream import INCOMPLETE_LOG, MAX_PARSE_STDOUT_BYTES
 from .opencode_stream import diagnostic_tail as _diagnostic_tail, read_tail as _read_tail
 from .config import MathRunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
@@ -127,13 +128,14 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
             )
 
         try:
+            deadline = time.monotonic() + req.timeout_sec
             if cmd.stdin_text is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8", "surrogateescape"))
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
-            exit_code = _wait_group(proc, req.timeout_sec)
+                # communicate enforces the timeout even when the reader stops
+                # draining stdin. Descendants share the remaining deadline.
+                with proc.stdin:
+                    data = cmd.stdin_text.encode("utf-8", "surrogateescape")
+                    proc.communicate(input=data, timeout=max(0, deadline - time.monotonic()))
+            exit_code = _wait_group(proc, max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate_process_group(proc)
@@ -152,7 +154,11 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
             (req.resume_session_id, "", None) if timed_out else
             worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
         )
-    session_id, raw_structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    output = (stdout_tail if req.executor == "opencode"
+              else _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES))
+    session_id, raw_structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
+    if req.executor in ("codex", "agy") and not session_id and stdout_path.stat().st_size > MAX_PARSE_STDOUT_BYTES:
+        session_id = initial_session_id(stdout_path)
     session_id = parent or session_id
     structured = normalize_worker_result(raw_structured) if raw_structured is not None else None
 
@@ -169,12 +175,12 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
         )
 
     now_ts = int(now_fn())
-    if req.executor == "opencode" and exit_code != 0:
-        plain = _diagnostic_tail(stdout_path)
-        combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
-    if req.executor == "opencode" and exit_code == 0 and structured is None:
-        diagnostic = _diagnostic_tail(stdout_path) + "\n" + stderr_tail
-        if provider_failure(diagnostic, now=now_ts):
+    if req.executor == "opencode" and (exit_code != 0 or structured is None):
+        plain = _diagnostic_tail(stdout_path, parent_session_id=parent, from_reduced_log=True)
+        diagnostic = plain + "\n" + stderr_tail
+        if exit_code != 0:
+            combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
+        elif provider_failure(diagnostic, now=now_ts):
             failure = (failure or "") + "\n" + diagnostic
     if exit_code == 0 and structured is not None:
         failure = None

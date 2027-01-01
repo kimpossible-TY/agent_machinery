@@ -1,10 +1,10 @@
 """Codex CLI adapter (`codex exec` / `codex exec resume`)."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from ..config import MathRunnerConfig
+from ..envelope import iter_jsonl_objects
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -67,15 +67,8 @@ class CodexAdapter:
     ) -> tuple[str | None, dict | None]:
         session_id = None
         fallback_struct = None
-        for raw_line in stdout_tail.splitlines():
-            line = raw_line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
+        for event in iter_jsonl_objects(stdout_tail):
+            if event is None:
                 continue
             sid = extract_session_id_from_obj(event)
             if sid:

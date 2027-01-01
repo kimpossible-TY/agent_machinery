@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from ..config import MathRunnerConfig
+from ..envelope import iter_jsonl_objects
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -61,20 +62,12 @@ class AgyAdapter:
         objects = []
         try:
             whole = json.loads(stdout_tail.strip())
-        except ValueError:
+        except (ValueError, RecursionError):
             whole = None
         if isinstance(whole, dict):
             objects.append(whole)
         else:
-            for raw_line in stdout_tail.splitlines():
-                line = raw_line.strip()
-                if line.startswith("{"):
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        objects.append(obj)
+            objects.extend(obj for obj in iter_jsonl_objects(stdout_tail) if obj is not None)
 
         for obj in objects:
             sid = extract_session_id_from_obj(obj)

@@ -1,4 +1,5 @@
 """Regression: math cli_runner must terminate the process group on BaseException."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,72 @@ from math_runner.config import MathRunnerConfig
 
 
 class CliRunnerProcessGroupTests(unittest.TestCase):
+    def test_codex_not_reading_prompt_cannot_outlive_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "codex"
+            binary.write_text(f"#!{sys.executable} -B\nimport time\ntime.sleep(2)\n")
+            binary.chmod(0o755)
+            req = CliRequest(run_id="deadline", step_name="exec", repo_root=str(root),
+                             executor="codex", model="test", effort=None, prompt="x" * 1_000_000,
+                             timeout_sec=1)
+            result = run_cli(req, MathRunnerConfig(state_dir=root / "state", codex_bin=str(binary)))
+            self.assertEqual(result.status, "timed_out")
+            self.assertNotEqual(result.exit_code, 0)
+
+    def _run_events(self, executor, events, code=0):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stream = root / "events"
+            stream.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events))
+            binary = root / executor
+            binary.write_text(f"#!/bin/sh\ncat events\nexit {code}\n")
+            binary.chmod(0o755)
+            cfg = MathRunnerConfig(state_dir=root / "state", **{f"{executor}_bin": str(binary)})
+            req = CliRequest(run_id="events", step_name="exec", repo_root=str(root),
+                             executor=executor, model="test/model", effort=None, prompt="work")
+            return run_cli(req, cfg)
+
+    def test_codex_prompt_session_survives_large_tool_output(self):
+        events = [dict(type="thread.started", thread_id="parent"),
+                  dict(type="tool", output="x" * 70000),
+                  dict(status="needs_input", question="scope?")]
+        result = self._run_events("codex", events)
+        self.assertEqual(result.status, "needs_input")
+        self.assertEqual(result.session_id, "parent")
+        with patch("math_runner.cli_runner.MAX_PARSE_STDOUT_BYTES", 1024, create=True):
+            result = self._run_events("codex", events)
+        self.assertEqual(result.session_id, "parent")
+        self.assertEqual(result.status, "needs_input")
+
+    def test_jsonl_questions_keep_unicode_line_separators(self):
+        for executor in ("agy", "codex"):
+            with self.subTest(executor=executor):
+                result = self._run_events(executor, [
+                    dict(session_id="one"),
+                    dict(status="needs_input", summary="first\u2028second", question="a\u2029b")])
+                self.assertEqual(result.status, "needs_input")
+                self.assertEqual(result.structured_output["question"], "a\u2029b")
+
+    def test_opencode_child_error_is_not_a_parent_cooldown(self):
+        for code in (1, 0):
+            with self.subTest(code=code):
+                result = self._run_events("opencode", [
+                    dict(type="step_start", sessionID="parent"),
+                    dict(status="error", sessionID="child", message="429 Retry-After: 10s")], code)
+                self.assertEqual(result.session_id, "parent")
+                self.assertEqual(result.status, "nonzero_exit" if code else "invalid_output")
+                self.assertIsNone(result.retry_after_sec)
+
+    def test_opencode_serialized_structured_question_reaches_worker(self):
+        question = dict(status="needs_input", question="which file?")
+        result = self._run_events("opencode", [
+            dict(type="step_start", sessionID="parent"),
+            dict(type="text", sessionID="parent", structured_output=json.dumps(question)),
+            dict(type="step_finish", sessionID="parent", part={"reason": "stop"})])
+        self.assertEqual(result.status, "needs_input")
+        self.assertEqual(result.structured_output["question"], "which file?")
+
     def test_reused_attempt_ignores_previous_worker_result(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
