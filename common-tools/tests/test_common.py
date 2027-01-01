@@ -135,11 +135,12 @@ class CommonTests(unittest.TestCase):
     def test_json_check_exact_decimal_comparison_and_selection(self):
         from decimal import Decimal
         value = '0.10000000000000001'
-        src = self.put('actual.json', '{"v":[0.1,{"n":' + value + '}],"small":1e-400}')
+        src = self.put('actual.json', '{"v":[0.1,{"n":' + value + '}],"small":1e-400,"large":9007199254740992.0}')
         for expected, rc in (
             ('{"/v/0":' + value + '}', 1),
             ('{"/v":[0.1,{"n":0.1}]}', 1),
             ('{"/small":0.0}', 1),
+            ('{"/large":9007199254740993.0}', 1),
             ('{"/v":[1e-1,{"n":' + value + '0}],"/small":10e-401}', 0),
         ):
             with self.subTest(expected=expected):
@@ -349,7 +350,8 @@ class CommonTests(unittest.TestCase):
                                 vitest.replace('1 todo', '1 unknown'),
                                 vitest.replace('   Start at', '   Errors  incomplete\n   Start at')]),
         ):
-            for value, want in [(body, 'passed'), (body.replace('\n', '\r\n'), 'passed'),
+            crlf = body.replace('\n', '\r\n')
+            for value, want in [(body, 'passed'), (crlf, 'passed'), (crlf + body, 'unverified'),
                                 *[(bad, 'unverified') for bad in invalid]]:
                 with self.subTest(fmt=fmt, value=value):
                     p = self.put('js.log', value)
