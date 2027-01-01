@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Route coding or exact merge review to a pinned Linux host. Only the Mac publishes and merges."""
 import argparse
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import fcntl
 import hashlib
 import json
@@ -20,6 +20,32 @@ import time
 from types import SimpleNamespace
 
 ORIGIN = "https://github.com/kimpossible-TY/agent_machinery.git"
+_VM_AUTOSTOP = Path("/usr/local/sbin/omb-idle-autostop")
+_VM_LIB = Path("/usr/local/lib/omb-runner")
+
+
+@contextmanager
+def vm_admission():
+    """Protect setup before the trusted checkout and its runner exist."""
+    if not _VM_AUTOSTOP.is_file():
+        yield
+        return
+    # The standalone SSH launcher shares the timer's installed path and
+    # marker policy. Neither the PR nor the new checkout supplies these.
+    import pwd
+    paths = runpy.run_path(str(_VM_LIB / "machinery_root.py"))
+    locks = runpy.run_path(str(_VM_LIB / "state_locks.py"))
+    state = paths["resolve_vm_state_dir"](home_dir=pwd.getpwuid(os.getuid()).pw_dir)
+    if state is None:
+        raise ValueError("cannot resolve VM admission directory")
+    fd = locks["open_admission_lock"](state, require_uid=os.getuid())
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        if locks["admission_shutdown_pending"](fd):
+            raise ValueError("vm_shutdown_pending")
+        yield
+    finally:
+        os.close(fd)
 
 
 def publisher(root):
@@ -67,13 +93,14 @@ def trusted_runtime(job, base):
 def execute(request, root):
     """Only the trusted base supplies the runner. No GitHub API calls on this path."""
     job = root / request["merge"]
-    runtime = trusted_runtime(job, request["base"])
-    gate = publisher(runtime)
-    candidate = gate.Candidate(request["base"], request["head"], request["merge"])
-    if gate.trusted_policy_digest(runtime, candidate) != request["policy"]:
-        raise ValueError("different policy on VM")
-    with gate.candidate_checkout(root, request["pr"], candidate, persistent=job / "checkout") as checkout:
-        code, result = review_or_resume(gate, runtime, root, checkout, candidate)
+    with vm_admission():
+        runtime = trusted_runtime(job, request["base"])
+        gate = publisher(runtime)
+        candidate = gate.Candidate(request["base"], request["head"], request["merge"])
+        if gate.trusted_policy_digest(runtime, candidate) != request["policy"]:
+            raise ValueError("different policy on VM")
+        with gate.candidate_checkout(root, request["pr"], candidate, persistent=job / "checkout") as checkout:
+            code, result = review_or_resume(gate, runtime, root, checkout, candidate)
     return {"request": request, "exit_code": code, "result": result}
 
 
@@ -439,7 +466,7 @@ def start_remote(root, request):
     digest = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
     run_id = coding_id(request["plan"], request["task"])
     job = root / run_id
-    with (root / (run_id + ".lock")).open("a") as lock:
+    with vm_admission(), (root / (run_id + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         runtime = trusted_runtime(job, request["base"])
         gate = publisher(runtime)

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -271,6 +272,47 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
             self.assertIn("DRY-RUN would poweroff", self._main_output)
             self.assertTrue((state / "locks" / "admission.lock").is_file())
             self.assertEqual((state / "locks").stat().st_mode & 0o777, 0o700)
+
+    def test_vm_worker_protects_checkout_before_runner_admission(self):
+        vm = runpy.run_path(str(_SCRIPT.parents[1] / "bin/omb-vm-merge-gate"))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        state = root / "runner/state"
+        state.mkdir(parents=True)
+        pw = Mock(pw_name="svc", pw_gid=os.getgid(), pw_uid=os.getuid(), pw_dir=str(root))
+        self.enterContext(patch.object(autostop.pwd, "getpwnam", return_value=pw))
+        self.enterContext(patch.object(autostop, "_drop_privileges", return_value=True))
+        self.enterContext(patch.object(autostop, "_uptime_sec", return_value=999999.0))
+        self.enterContext(patch.object(autostop, "_recent_pty_activity", return_value=False))
+        self.enterContext(patch.object(sys, "argv", ["autostop", "--user", "svc",
+                                                     "--state-dir", str(state), "--dry-run"]))
+        self.enterContext(patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(root)))
+        self.enterContext(patch("platform.system", return_value="Linux"))
+        self.enterContext(patch("platform.machine", return_value="x86_64"))
+        request = dict(base="a"*40, head="b"*40, merge="c"*40, pr=1, policy="d"*64)
+        coding = dict(base="a"*40, task="t", authorize=True, plan=dict(
+            plan_id="plan", tasks=[dict(task_id="t", write_paths=["runner/src/example.py"])]))
+        gate = Mock()
+        gate.trusted_policy_digest.return_value = request["policy"]
+        self.enterContext(patch.dict(vm["execute"].__globals__, {
+            "_VM_AUTOSTOP": _SCRIPT, "_VM_LIB": _SCRIPT.parents[1] / "src/omb_runner",
+            "publisher": lambda runtime: gate, "trusted_runtime": Mock(),
+        }))
+        observations = []
+
+        def during_checkout(*args, **kwargs):
+            self.assertEqual(self._run_main(), 0)
+            observations.append("would poweroff" in self._main_output)
+            raise TimeoutError("fixture checkout interrupted")
+
+        gate.candidate_checkout.side_effect = during_checkout
+        with self.assertRaises(TimeoutError):
+            vm["execute"](request, root)
+        vm["execute"].__globals__["trusted_runtime"].side_effect = during_checkout
+        with self.assertRaises(TimeoutError):
+            vm["start_remote"](root, coding)
+        self.assertEqual(self._run_main(), 0)
+        self.assertIn("would poweroff", self._main_output)
+        self.assertEqual(observations, [False, False])
 
     def test_machinery_root_policy_unified(self):
         from omb_runner import state_machine as sm
