@@ -59,18 +59,22 @@ def spec_signal(answers):
     return signal
 
 
+def review_category(signal, threshold):
+    """Prefer a confident individual choice, then aggregate related choices."""
+    if (signal.get("confidence") or 0) >= threshold:
+        return signal["choice"]
+    if signal.get("context_mass", 0) >= threshold:
+        return "implementation_context"
+    if signal.get("product_mass", 0) >= threshold:
+        return "product_decision"
+    return "unclear"
+
+
 def diagnostic(axes, *, action=None, signal=None, threshold=0.8):
     """Return only fixed labels/questions. Never copy free-form provider output."""
     detail = {"advisory_only": True, "axes": list(axes)}
     if action is None:
-        signal = signal or {}
-        category = "unclear"
-        if (signal.get("confidence") or 0) >= threshold:
-            category = signal["choice"]
-        elif signal.get("context_mass", 0) >= threshold:
-            category = "implementation_context"
-        elif signal.get("product_mass", 0) >= threshold:
-            category = "product_decision"
+        category = review_category(signal or {}, threshold)
         detail["category"] = category
         action = ACTIONS[category]
         if category in QUESTIONS:

@@ -119,6 +119,37 @@ class PolicyV4Tests(unittest.TestCase):
         self.answers["spec_gap"] = choice("conflicting_requirements", .60)
         self.assertIn("handoff", self.route()["clarification_question"])
 
+    def test_calibration_follows_specific_advice_before_group_mass(self):
+        cases = json.loads((EXAMPLES / "calibration-v4.json").read_text())
+        case = next(row for row in cases["cases"] if row["id"] == "unspecified_policy")
+        cases["cases"] = [case]
+        self.answers["spec_sufficient"].update(confidence=.65)
+        missing = "missing_product_requirement"
+        for label, other, expected, action in (
+                (missing, "sufficient", "product", "clarify_product_behavior"),
+                ("repository_lookup", missing, "context", "inspect_existing_contract"),
+                ("unclear", missing, "unclear", "review_specification")):
+            with self.subTest(label=label):
+                signal = choice(label, .805)
+                signal["probabilities"] = dict.fromkeys(SPEC_GAP["criteria"], 0.)
+                signal["probabilities"].update({label: .805, other: .21})
+                self.answers["spec_gap"] = signal
+                report = calibration.run(cases, self.catalog, fixtures={case["id"]: self.response})
+                row, = report["rows"]
+                self.assertEqual(row["action"], action)
+                self.assertEqual(row["suggested_review"], expected)
+                group = report["metrics"][case["group"]]
+                self.assertEqual(group["suggested_review_count"], int(expected != "unclear"))
+                self.assertEqual(group["suggested_review_accuracy"],
+                                 {"product": 1., "context": 0., "unclear": None}[expected])
+        signal = choice(missing, .55)
+        signal["probabilities"] = dict.fromkeys(SPEC_GAP["criteria"], 0.)
+        signal["probabilities"].update({missing: .55, "conflicting_requirements": .30, "unclear": .15})
+        self.answers["spec_gap"] = signal
+        row, = calibration.run(cases, self.catalog, fixtures={case["id"]: self.response})["rows"]
+        self.assertEqual((row["action"], row["suggested_review"]), ("review_product_decision", "product"))
+        self.assertFalse(row["has_question"])
+
     def test_calibration_labels_never_enter_request_and_hold_is_not_accuracy(self):
         cases = json.loads((EXAMPLES / "calibration-v4.json").read_text())
         with patch.object(calibration, "read_api_key", side_effect=AssertionError):

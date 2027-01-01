@@ -10,7 +10,7 @@ import sys
 from . import core, decision
 from .catalog_schema import json_loads_bounded
 from .credentials import read_api_key
-from .diagnostics import CONTEXT_OPTIONS, QUESTIONS, SPEC_GAP
+from .diagnostics import CONTEXT_OPTIONS, QUESTIONS, SPEC_GAP, review_category
 
 MAX_CASES = 16
 
@@ -33,6 +33,14 @@ def prepare(cases, catalog):
             raise ValueError("case cannot be evaluated")
         jobs[row["id"]] = (task, row["group"], row["expected_gap"])
     return jobs
+
+
+def _direction(category):
+    if category in CONTEXT_OPTIONS or category == "implementation_context":
+        return "context"
+    if category in QUESTIONS or category == "product_decision":
+        return "product"
+    return "unclear"
 
 
 def metrics(rows):
@@ -93,10 +101,8 @@ def run(cases, catalog, *, live=False, fixtures=None):
             "confidence": signal["confidence"], "confident": signal["confidence"] >= core.SPEC_SUFFICIENT_MIN_NOUL,
             "status": result["status"], "reason": result["reason_codes"][0],
             "axes": detail.get("axes", []), "action": detail.get("action"),
-            "expected_review": ("context" if expected in CONTEXT_OPTIONS else
-                                "product" if expected in QUESTIONS else "unclear"),
-            "suggested_review": ("context" if signal["context_mass"] >= core.SPEC_SUFFICIENT_MIN_NOUL else
-                                 "product" if signal["product_mass"] >= core.SPEC_SUFFICIENT_MIN_NOUL else "unclear"),
+            "expected_review": _direction(expected),
+            "suggested_review": _direction(review_category(signal, core.SPEC_SUFFICIENT_MIN_NOUL)),
             "has_question": bool(result.get("clarification_question") or detail.get("suggested_question")),
         })
     return {**report, "status": "evaluated", "usage_reported": dict(totals),
