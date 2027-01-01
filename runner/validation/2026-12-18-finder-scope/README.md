@@ -140,5 +140,6 @@ export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONHASHSEED=0
 - 위 명령으로 `results/`에 생성하는 상세 CSV: `transitions`, `dev_grid`, `budgets`, `density`, `adjusted`, `repeated`, `finder_overlap`, `shuffle`, `fresh`, `masked_history`, `next_change`, `fail_only`, `temperature`, `loop_steps`.
 - `replay_shadow.py`는 고정한 `.cache/replay.json`만으로도 실행할 수 있다. 경로 인덱스는 Git 순서다. 각 전환의 잔여 파일 순서와 25/50/75/90% 선택 집합을 같은 경로 동점 규칙으로 비교하고 대표 파일·BLOCKER 수를 검증한다. 과거 표의 동점 무작위화와 구분한다.
 - `replay_capture.py`는 원본 DB·로그·Git 객체와 토큰 사전이 필요하다. 실제 분석 프로세스와 메모리 SQLite로 선행 회차를 포함한 150개 스냅샷을 재생한다. 시도 입력은 저장된 Synth 출력이며 새 모델 요청은 없다. 127개 전환, 6,027개 경로의 직전 회차·패치 비용·이력·PPR·순위와 네 예산의 선택 집합을 대조한다. 원본 DB에 관측 행을 추가하지 않는다.
+  미확인 항목이 남은 통과 판정은 현재 기준으로 선행 근거가 될 수 없다. 그 회차와 영향을 받은 후속 전환은 각각 `unverified`와 `unverified_ancestor`로 집계한다. 이때 `complete=false`, `comparison=null`과 비교 가능한 부분집합만 출력하고 실패로 종료한다. 고정 자료 전체의 수치 재생은 `replay_shadow.py`에서 확인한다.
 
 실제 크레딧과 결함 검출률은 이번 오프라인 실험에서 측정하지 않았다. 우선순위만 바꿔 끝까지 같은 양을 읽으면 직접 절약되는 토큰은 없다. 비용 절감 여부는 같은 revision·모델·검토 관점·예산에서 기존 방식과 새 순서를 독립 실행하고, 발견한 고유 결함과 PR 통과까지의 총비용으로 판정해야 한다.

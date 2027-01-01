@@ -27,6 +27,21 @@ from study import BUDGETS, RESULTS, hard, labels, mid_score, read
 
 
 class Inputs(unittest.TestCase):
+    def test_replay_gap_excludes_descendants_without_hiding_independent_rounds(self):
+        import replay_capture as capture
+
+        a, b, c, d = [SimpleNamespace(id=i) for i in range(4)]
+        series = [([], a), ([a], b), ([a, b], c), ([], d)]
+        counts = capture.Counter()
+        with patch.object(capture, "project", side_effect=[
+            {"status": "unverified"}, {"status": "complete"},
+            {"status": "complete"}, {"status": "complete"},
+        ]):
+            rows = list(capture.project_series(None, None, series, {0, 1, 2, 3}, counts))
+        self.assertEqual([(r.id, reason) for r, _, reason in rows], [
+            (0, "unverified"), (1, "unverified_ancestor"), (2, "unverified_ancestor"), (3, None)
+        ])
+
     def test_fix_after_approval_pause_stays_in_the_same_review_window(self):
         import loops
 
