@@ -21,6 +21,7 @@ from ..opencode_stream import (
     normalize_session_id,
     parse_envelope_output,
     parse_single_envelope,
+    single_diagnostic_text,
     seek_tail_records,
 )
 from ..utf8_safe import sanitize_utf8_value
@@ -372,7 +373,7 @@ def read_verifier_output(
         if kind == "diagnostic":
             if not foreign:
                 progress.provider_error = sanitize_utf8_value(
-                    json.dumps(envelope, ensure_ascii=False)
+                    single_diagnostic_text(envelope, json.dumps(envelope, ensure_ascii=False), failed=exit_code != 0)
                 )[-TAIL_BYTES:]
         elif kind == "incomplete":
             if not foreign:

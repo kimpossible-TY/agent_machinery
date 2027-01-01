@@ -43,7 +43,7 @@ __all__ = [
     "response_message_id", "message_id_string",
     "part_id_of", "response_key", "find_structured_payload",
     "finishes_response", "is_diagnostic_event",
-    "classify_single_envelope", "parse_single_envelope",
+    "classify_single_envelope", "parse_single_envelope", "single_diagnostic_text",
     "extract_single_json_object", "StreamStepResult", "OpenCodeStreamReducer",
     "parse_envelope_output", "worker_output",
     "plain_diagnostics", "read_tail", "diagnostic_tail", "is_child_line",
@@ -142,6 +142,14 @@ def _part_diagnostic_text(event, part, nonstring_error, format_diagnostic, *, fa
             pieces.append(json.dumps(safe, ensure_ascii=False))
     pieces.append(nonstring_error)
     return "\n".join(pieces)
+
+
+def single_diagnostic_text(envelope, text, *, failed=False):
+    """Use the same explicit part error for standalone and streamed output."""
+    part = as_object(envelope.get("part"))
+    return _part_diagnostic_text(
+        envelope, part, _nonstring_text_error(part.get("text")), lambda: text, failed=failed,
+    )
 
 
 def _assembled_text_error(text: str, *, incomplete_is_error: bool = True) -> str | None:
@@ -796,11 +804,7 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
                 if kind == "diagnostic":
                     # A standalone startup failure can describe the process,
                     # but its scope alone cannot authorize a resume session.
-                    part = as_object(envelope.get("part"))
-                    nonstring_error = _nonstring_text_error(part.get("text"))
-                    diagnostic_text = _part_diagnostic_text(
-                        envelope, part, nonstring_error, lambda: text, failed=failed,
-                    )
+                    diagnostic_text = single_diagnostic_text(envelope, text, failed=failed)
                     return session_result(parent), "", diagnostic_text
                 if kind == "incomplete":
                     if event_kind(envelope) == "step_start":

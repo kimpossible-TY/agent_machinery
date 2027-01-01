@@ -22,6 +22,21 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(IsolatedRunnerTestCase):
+    def test_single_error_record_uses_current_diagnostic_for_verifier(self):
+        error = dict(status="error", message="authentication failed",
+                     metadata={"previous_error": "HTTP 429 quota exceeded"})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for payload in (error, [error]):
+                with self.subTest(payload=payload):
+                    event = json.dumps(dict(type="text", part={"text": payload}))
+                    mock = _write_exec(root / "opencode", f"print({event!r})\nraise SystemExit(1)\n")
+                    req = CliRequest(run_id="error", step_name="verify", repo_root=str(root),
+                                     executor="opencode", model="test/model", effort=None, prompt="verify",
+                                     result_kind="verifier", read_only=True)
+                    result = run_cli(req, RunnerConfig(state_dir=root / "state", opencode_bin=mock))
+                    self.assertEqual(result.status, "auth_error", result)
+
     def test_repeated_attempt_without_final_message_cannot_reuse_verdict(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
