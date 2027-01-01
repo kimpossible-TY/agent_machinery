@@ -149,6 +149,36 @@ class ReviewConvergence(unittest.TestCase):
         self.assertIn("budget_increased_without_amendment", report.undetermined_reasons)
         self.assertIsNone(report.observations[-1].proposed_action)
 
+    def test_budget_history_cannot_be_replaced_or_refunded(self):
+        spent = Budget(2, 2).reserve("old")
+        amended = spent.amend("first", 2, authorized=True).amend("second", 1, authorized=True)
+        for before, after, reason in (
+            (spent, replace(spent, reservations=frozenset({"new"})), "reservation_lost"),
+            (spent, replace(spent, reservations=frozenset({"b", "c"})), "reservation_lost"),
+            (amended, replace(amended, amendments=amended.amendments[::-1]), "amendment_conflict"),
+            (spent, replace(spent, run_remaining=2), "run_budget_increased"),
+            (spent, replace(spent, reservations=spent.reservations | {"unbilled"}), "unaccounted_reservation"),
+        ):
+            with self.subTest(reason=reason):
+                report = observe(SCOPE, (rnd(0, "a", "x", budget=before, new_fix=False),
+                                         rnd(1, "b", "x", budget=after)))
+                self.assertIn(reason, report.undetermined_reasons)
+                self.assertIsNone(report.observations[-1].proposed_action)
+
+        resumed = replace(spent, run_remaining=3)
+        report = observe(SCOPE, (rnd(0, "a", "x", budget=spent, new_fix=False),
+                                 rnd(1, "b", "x", run="other", budget=resumed),
+                                 rnd(2, "c", "x", budget=resumed)))
+        self.assertIn("run_budget_increased", report.undetermined_reasons)
+
+    def test_amendment_and_reservation_between_observations(self):
+        before = Budget(3, 1)
+        after = before.amend("approved", 4, authorized=True).reserve("next")
+        rows = (rnd(0, "a", "x", budget=before, new_fix=False), rnd(1, "b", "x", budget=after))
+        report = observe(SCOPE, rows)
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(report.observations[-1].proposed_action, Action.REPAIR)
+
     def test_budget_exhausted_last_verified_candidate(self):
         empty = Budget(0, 0)
         good = observe(SCOPE, (rnd(0, "a", "", evidence=GOOD, budget=empty,
