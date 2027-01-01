@@ -90,6 +90,9 @@ PAUSE_KINDS = {
     "awaiting_external_verification": "external",
 }
 AUTHORIZATION_PAUSE_REASONS = frozenset({
+    "preflight_recheck_required",
+    "prepush_checks_incomplete",
+    "spot_budget_approval",
     "needs_approval",
     "dry_run_ready",
     "awaiting_authorization",
@@ -98,6 +101,9 @@ AUTHORIZATION_PAUSE_REASONS = frozenset({
     "control_plane_change_requires_approval",
 })
 PAUSE_ACTIONS = {
+    "preflight_recheck_required": "confirm_preflight_recheck",
+    "prepush_checks_incomplete": "retry_prepush_checks",
+    "spot_budget_approval": "approve_spot_budget",
     "awaiting_live_gui_authorization": "authorize_live_gui",
     "spec_change_requires_approval": "approve_spec_change",
     "control_plane_change_requires_approval": "approve_control_plane_change",
@@ -287,6 +293,35 @@ def _safe_sha(value: Any) -> str | None:
     if not isinstance(value, str) or not SHA_RE.fullmatch(value):
         return None
     return value
+
+
+def _trusted_spec_request(context: dict, row: sqlite3.Row) -> dict:
+    """Project the paused worker's request only for this delivery and plan."""
+    result = context.get("trusted_result")
+    preview = context.get("trusted_preview")
+    worker = context.get("trusted_paused_run")
+    if not (context.get("deliver_mode") is True and context.get("pending_approval_step") == "VERIFYING"
+            and context.get("trusted_exit_code") == 11 and isinstance(worker, str) and worker
+            and isinstance(result, dict) and result.get("run_id") == worker
+            and result.get("state") == "PAUSED_APPROVAL"
+            and result.get("pause_reason") == "spec_change_requires_approval"
+            and row["current_sha"]
+            and all(result.get(key) == row[key] for key in ("current_sha", "base_sha", "repo_root"))
+            and isinstance(preview, dict)
+            and all(isinstance(preview.get(key), dict) and result.get(key) == preview[key]
+                    for key in ("merge_candidate", "verification_plan"))
+            and preview["merge_candidate"].get("candidate_sha") == row["current_sha"]):
+        return {}
+    item = result
+    for key in ("gate_summary", "checks", "protected_spec_paths"):
+        item = item.get(key)
+        if not isinstance(item, dict):
+            return {}
+    paths = item.get("paths")
+    if (item.get("decision") != "requires_approval" or item.get("approved") is not False
+            or not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths)):
+        return {}
+    return {"sha": row["current_sha"], "fingerprint": item.get("fingerprint")}
 
 
 def _safe_fingerprint(value: Any) -> str | None:
@@ -901,12 +936,12 @@ class Reader:
         verdict = self._project_verdict(attempts, context)
         last = self._project_event(last_event)
         pause = self._project_pause(
+            row=row,
             state=state,
             reason=pause_reason,
             occurrence=last["seq"] if last and last["to_state"] == state else None,
             context=context,
             attempts=attempts,
-            current_sha=current_sha,
         )
         liveness = self._liveness(
             state=state,
@@ -1155,17 +1190,17 @@ class Reader:
     def _project_pause(
         self,
         *,
+        row: sqlite3.Row,
         state: str,
         reason: str | None,
         occurrence: int | None,
         context: dict,
         attempts: list[sqlite3.Row],
-        current_sha: str | None,
     ) -> dict | None:
         if state not in PAUSED_STATES:
             return None
         kind = PAUSE_KINDS.get(reason or "", "authorization" if reason in AUTHORIZATION_PAUSE_REASONS else "unknown")
-        actionable = kind == "authorization" and occurrence is not None
+        actionable = state == "PAUSED_APPROVAL" and kind == "authorization" and occurrence is not None
         action = PAUSE_ACTIONS.get(reason, "approve_run") if actionable else None
         pause: dict[str, Any] = {
             "reason": reason,
@@ -1187,6 +1222,8 @@ class Reader:
             }
         if field := APPROVAL_FIELDS.get(PAUSE_ACTIONS.get(reason)):
             pending = context.get(field + "_approval")
+            if field == "pending_spec" and "trusted_paused_run" in context:
+                pending = _trusted_spec_request(context, row)
             pending = pending if isinstance(pending, dict) else {}
             pending_sha = _safe_sha(pending.get("sha")) if pending.get("sha") is not None else None
             fingerprint = (
