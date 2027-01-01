@@ -121,6 +121,22 @@ except ValueError as error:
         self.log.reconcile([self.entry], self.reg.policy, report=report)
         self.assertNotIn(b"untrusted-sensitive-field", self.db.read_bytes())
 
+    def test_bulk_refresh_keeps_old_revisions_available_for_history_only(self):
+        from omb_runner.experiments.registry import validate_policy
+        self.log.reconcile([self.entry], self.reg.policy)
+        saved = self.log.inspect(self.entry, history=True)
+        control = dict(self.reg.policy["review_control_only"], processing_p95_target_ms=950)
+        new_policy = validate_policy(dict(self.reg.policy, review_control_only=control))
+        current = dict(self.entry, revision=2)
+        entries = {(e["project"], e["id"], e["revision"]): e for e in (current, self.entry)}
+        with patch.object(Registry, "load", return_value=Registry(entries, new_policy)):
+            result = self.invoke("reconcile", "--project", "agent_machinery")
+            self.assertEqual((result["count"], result["changed"]), (1, 1))
+            self.assertEqual(result["local"]["revision"], 2)
+            self.assertEqual(self.invoke("reconcile")["changed"], 0)
+            old = self.invoke("status", "--id", "finder-ranking", "--revision", "1", "--history")
+            self.assertEqual({key: old[key] for key in saved}, saved)
+
     def test_bucket_rollback_on_definition_drift(self):
         self.log.reconcile([self.entry], self.reg.policy)
         unseen = self.reg.resolve("agent_machinery", "review-control")

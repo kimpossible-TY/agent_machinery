@@ -95,7 +95,13 @@ def _reconcile(args, registry):
     if args.id is None:
         if args.revision is not None or args.report or args.start_calendar or args.missing:
             raise ValueError("a single experiment id is required")
-        entries = [row for row in registry.entries.values() if row["project"] == args.project]
+        # Superseded definitions remain addressable in the journal. Applying
+        # today's policy to them would invalidate an otherwise valid batch.
+        current = {}
+        for (project, key, revision), entry in registry.entries.items():
+            if project == args.project and (key not in current or revision > current[key]["revision"]):
+                current[key] = entry
+        entries = list(current.values())
     else:
         entries = [registry.resolve(args.project, args.id, args.revision)]
     states, changed = Journal().reconcile(
