@@ -95,7 +95,10 @@ def _obligations(conn, config, run, ctx, expected_candidate):
                                                    review_base=base) for stage in ("slice", "pr")}
     commands = list(dict.fromkeys(cmd for stage in checks.values() for cmd in stage.get("test_commands", [])))
     required = {}
-    cp = deliver.check_control_plane_changes(tree, base, sha, ctx.get("initial_pr_changed_paths", []), None)
+    # Tests cover the whole PR. Approval covers the repair, including edits
+    # to control files that the original PR already touched.
+    repair_base = base if ctx.get("deliver_pending_base_merge_sha") else target["before"]
+    cp = deliver.check_control_plane_changes(tree, repair_base, sha, [], None)
     if cp["paths"]:
         required["control_plane"] = dict(paths=cp["paths"], fingerprint=cp["fingerprint"], sha=sha)
     guard = spec_successors.guard_profile(config, tree, run, profile)

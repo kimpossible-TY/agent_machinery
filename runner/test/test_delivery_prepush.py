@@ -16,6 +16,36 @@ import test_deliver_loop as fixtures
 from merge_evidence_fixture import packet
 
 
+class RepairScopeTests(unittest.TestCase):
+    def test_repair_of_an_original_control_file_needs_a_new_approval(self):
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        fixtures._git(tree, "init", "-q")
+        fixtures._git(tree, "config", "user.name", "Fixture")
+        fixtures._git(tree, "config", "user.email", "fixture@example.invalid")
+        controls = ["runner/src/omb_runner/deliver.py", ".github/workflows/check.yml"]
+        for path in controls:
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+
+        def revision(label, files):
+            for path in files:
+                (tree / path).write_text(label)
+            fixtures._git(tree, "add", ".")
+            fixtures._git(tree, "commit", "-qm", label)
+            return fixtures._git(tree, "rev-parse", "HEAD")
+
+        base = revision("base", controls)
+        before = revision("pull", controls)
+        after = revision("repair", controls[:1])
+        target = dict(base=base, before=before, after=after)
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        with patch.object(pre, "_target", return_value=(tree, {}, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}):
+            _, result, _ = pre._obligations(None, None, {}, {"initial_pr_changed_paths": controls}, None)
+        self.assertEqual(result["paths"], sorted(controls))
+        self.assertEqual(result["required"]["control_plane"]["paths"], controls[:1])
+        self.assertEqual(result["required"]["control_plane"]["sha"], after)
+
+
 class PrepushTests(unittest.TestCase):
     def setUp(self):
         self.runner = fixtures.DeliverLoopTests()
