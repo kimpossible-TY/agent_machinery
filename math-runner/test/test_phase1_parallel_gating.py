@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sys
 import textwrap
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as make_executable  # noqa: E402
@@ -29,7 +31,7 @@ def make_config(
     return MathRunnerConfig(
         state_dir=state_dir,
         db_path=state_dir / "math_runner.sqlite3",
-        typst_lint_bin=base.typst_lint_bin,
+        typst_lint_bin=os.environ.get("MATH_RUNNER_TYPST_LINT_BIN", base.typst_lint_bin),
         math_agent_linter_bin=math_agent_linter_bin,
         codex_bin=codex_bin or base.codex_bin,
         max_gate_workers=max_gate_workers,
@@ -245,6 +247,13 @@ class TestPhase1ParallelGating(unittest.TestCase):
         d = make_case_dir(prefix)
         self._case_dirs.append(d)
         return d
+
+    def test_parallel_config_honors_the_typst_lint_override(self) -> None:
+        root = self._new_case_dir("par-config")
+        override = str(root / "custom-typst-lint")
+        with patch.dict(os.environ, MATH_RUNNER_TYPST_LINT_BIN=override):
+            cfg = make_config(root, math_agent_linter_bin=str(root / "fake-linter"))
+        self.assertEqual(cfg.typst_lint_bin, override)
 
     def test_single_subsection_runs_stage2_and_stage3_concurrently(self) -> None:
         root = self._new_case_dir("par-s2s3")
