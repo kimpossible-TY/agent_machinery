@@ -3,7 +3,7 @@
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .assessment import evidence, iso, reasons, utc
+from .assessment import evidence, iso, reasons, unscheduled_reasons, utc
 from .common import digest
 from .registry import positive
 
@@ -137,7 +137,6 @@ def reconcile(old, entry, policy, now, *, report=None, start_calendar=None, miss
         )
     choice = state["choice"]
     state["triage_due"] = not state["local_owner"] and now >= state["triage_at"]
-    state["reasons"] = []
     if state["started_at"]:
         hold = choice and choice["action"] == "hold"
         if not hold and obs["target_reached"] and now < state["review_at"]:
@@ -148,8 +147,10 @@ def reconcile(old, entry, policy, now, *, report=None, start_calendar=None, miss
         state["reasons"] = reasons(
             obs, due=now >= state["review_at"], overdue=now >= state["decision_due_at"]
         )
-    elif choice and choice["action"] == "hold" and now >= choice["until"]:
-        state["triage_due"] = True
+    else:
+        state["reasons"] = unscheduled_reasons(obs)
+        if choice and choice["action"] == "hold" and now >= choice["until"]:
+            state["triage_due"] = True
     return _finish(old, state, now)
 
 
