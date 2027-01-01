@@ -188,10 +188,11 @@ class ClockValidationTests(unittest.TestCase):
                       "--catalog", "c", "--now", "-1"],
                      ["recommend", "--task", "t", "--catalog", "c", "--now", "-1"]):
             with self.subTest(argv=argv[0]), \
-                    patch.dict("os.environ", {}, clear=False), \
+                    patch.object(cli, "load", side_effect=FileNotFoundError) as load_input, \
                     redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cli.main(argv), 1, argv)
-            self.assertEqual(json.loads(output.getvalue())["status"], "error")
+                self.assertEqual(json.loads(output.getvalue())["status"], "error")
+                load_input.assert_not_called()
 
 
 class MathOrderTests(unittest.TestCase):
