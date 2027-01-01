@@ -3604,6 +3604,21 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
             self.assertIn("refusing symlink database", result.stderr)
             self.assertEqual(result.stdout, "")
 
+    def test_followup_run_id_abbreviations_match_cli(self):
+        for args in (["status", "--run-i", "known-spot"],
+                     ["resume", "--r=known-spot"],
+                     ["approve", "--run-i=known-spot", "--run-now"],
+                     ["cancel", "--ru", "known-spot", "--reason", "operator request"],
+                     ["revoke-spec-successors", "--ru=known-spot", "--reason", "operator request"],
+                     ["watch", "--run-id", "ordinary-run", "--r=known-spot", "--once"],
+                     ["recover", "--run-", "known-spot", "--dry-run"]):
+            with self.subTest(args=args):
+                self.assert_delegated(self.dispatch(*args), "spot", args)
+        for args in (["approve", "--run", "known-spot"], ["cancel", "--r", "known-spot"],
+                     ["status", "--run-i=known-spot", "--run-id", "ordinary-run"]):
+            with self.subTest(args=args):
+                self.assert_delegated(self.dispatch(*args), "legacy", args)
+
     def test_dispatch_known_run_followups_read_existing_db_without_writing(self):
         before = self.db.read_bytes()
         for args in (["resume", "--run-id", "known-spot"],

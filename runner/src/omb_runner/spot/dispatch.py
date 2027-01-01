@@ -28,13 +28,18 @@ def _has_flag(args, flag):
     return any(arg == flag or arg.startswith(flag + "=") for arg in args)
 
 
-def _option_value(args, flag):
+def _follow_up_run_id(command, args):
+    # Match the CLI's unambiguous argparse prefixes, including --flag=value.
+    # --run-now and --reason compete with --run-id on these subcommands.
+    competing = {"approve": "--run-now", "cancel": "--reason", "revoke-spec-successors": "--reason"}
     value = None
     for index, arg in enumerate(args):
-        if arg.startswith(flag + "="):
-            value = arg.split("=", 1)[1]
-        elif arg == flag:
-            value = args[index + 1] if index + 1 < len(args) else None
+        flag, equals, item = arg.partition("=")
+        if not flag.startswith("--r") or not "--run-id".startswith(flag):
+            continue
+        if competing.get(command, "").startswith(flag):
+            continue
+        value = item if equals else (args[index + 1] if index + 1 < len(args) else None)
     return value
 
 
@@ -238,7 +243,7 @@ def main(argv=None):
         if not explicit_vm:
             index, overrides = _command_and_overrides(flags)
             run_id = (
-                _option_value(flags[index + 1:], "--run-id")
+                _follow_up_run_id(flags[index], flags[index + 1:])
                 if index < len(flags) and flags[index] in FOLLOW_UPS else None
             )
             if explicit_spot or run_id:
