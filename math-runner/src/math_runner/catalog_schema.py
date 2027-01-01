@@ -3,7 +3,9 @@ import errno
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
+import unicodedata
 
 from .json_policy import (
     InvalidInput, MAX_JSON_DEPTH, canonical_json_bytes, check_json_depth,
@@ -396,10 +398,17 @@ def _volume_case_insensitive(path: Path) -> bool:
     return False
 
 
-def _case_alias(first: Path, second: Path) -> bool:
-    """True when two (possibly not yet existing) paths alias solely by case
-    on a case-insensitive volume, e.g. ``Out.json`` vs ``out.json``."""
-    if str(first).casefold() != str(second).casefold():
+def _spelling_alias(first: Path, second: Path) -> bool:
+    """Compare paths that may not exist yet, before either output is written."""
+    left, right = str(first), str(second)
+    if sys.platform == "darwin":
+        # APFS aliases canonically equivalent spellings even on case-sensitive
+        # volumes. Do not collapse compatibility characters or remove accents.
+        left = unicodedata.normalize("NFD", left)
+        right = unicodedata.normalize("NFD", right)
+        if left == right:
+            return True
+    if left.casefold() != right.casefold():
         return False
     return _volume_case_insensitive(first) or _volume_case_insensitive(second)
 
@@ -425,7 +434,7 @@ def paths_conflict(candidate, sources) -> bool:
                 if (item_resolved == member_resolved
                         or _samefile(item_resolved, member_resolved)
                         or _samefile(item, member)
-                        or _case_alias(item_resolved, member_resolved)):
+                        or _spelling_alias(item_resolved, member_resolved)):
                     return True
     return False
 
