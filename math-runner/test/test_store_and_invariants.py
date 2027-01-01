@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import os
+import sqlite3
 import unittest
 
 from math_runner import store
@@ -17,6 +18,21 @@ class StoreAndInvariantsTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         cleanup_tree_with_unlink(self.case_dir)
+
+    def test_omb_and_unrelated_databases_are_unchanged(self):
+        for index, schema in enumerate((
+            "CREATE TABLE runs (run_id TEXT, task_id TEXT, current_sha TEXT)",
+            "CREATE TABLE assignments (task_id TEXT PRIMARY KEY)",
+        )):
+            db = self.case_dir / f"archive-{index}.db"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute(schema)
+            before = db.read_bytes()
+            for read_only in (True, False):
+                with self.assertRaisesRegex(store.StoreError, "not a Math Runner"):
+                    with closing(store.connect(db, read_only=read_only)):
+                        pass
+                self.assertEqual(db.read_bytes(), before)
 
     def test_authoring_architect_rewrite_and_scoped_fix_cannot_transition_directly_to_done(self) -> None:
         self.assertIn("ARCHITECT_REWRITE", store.ALL_STATES)

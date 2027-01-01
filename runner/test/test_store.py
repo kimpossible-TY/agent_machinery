@@ -11,6 +11,22 @@ from omb_runner import store
 
 
 class StoreTests(IsolatedRunnerTestCase):
+    def test_math_and_unrelated_databases_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            for index, schema in enumerate((
+                "CREATE TABLE runs (run_id TEXT, target_file TEXT, current_sha256 TEXT)",
+                "CREATE TABLE assignments (task_id TEXT PRIMARY KEY)",
+            )):
+                db = Path(root) / f"archive-{index}.db"
+                with closing(sqlite3.connect(db)) as conn:
+                    conn.execute(schema)
+                before = db.read_bytes()
+                for read_only in (True, False):
+                    with self.assertRaisesRegex(store.StoreError, "not an OMB Runner"):
+                        with closing(store.connect(db, read_only=read_only)):
+                            pass
+                    self.assertEqual(db.read_bytes(), before)
+
     def test_non_utf8_git_path_survives_sqlite_checkpoint(self):
         import os
 

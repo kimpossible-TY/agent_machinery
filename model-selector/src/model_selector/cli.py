@@ -333,8 +333,6 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     # cannot bypass verified-math readiness evidence or timer handling.
     catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
-    if resolved_output:
-        write_json_atomic(Path(resolved_output), catalog)
     # A task_id derived from a non-UTF-8 file name cannot be bound in
     # SQLite; escape it once (same scheme for every caller) so the
     # stored key, digest and returned identity agree.
@@ -362,6 +360,13 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     if fd is not None:
         os.close(fd)
     with closing(sqlite3.connect(state, timeout=35)) as db, db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(assignments)")}
+            if "runs" in tables or not {"task_id", "digest", "result"} <= columns:
+                raise InvalidInput("not a Model Selector assignments database")
+        if resolved_output:
+            write_json_atomic(Path(resolved_output), catalog)
         db.execute("CREATE TABLE IF NOT EXISTS assignments (task_id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
         old = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (storage_key,)).fetchone()

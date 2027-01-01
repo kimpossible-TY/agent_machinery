@@ -204,21 +204,25 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         # Keep committed WAL entries visible and read the run and history together.
         conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True,
                                isolation_level=None)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("BEGIN")
-        except BaseException:
-            conn.close()
-            raise
-        return conn
-    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not db_path.exists():
-        fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
+    else:
+        db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not db_path.exists():
+            fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
+        if read_only:
+            conn.execute("BEGIN")
+        # Both runners have a runs table. Check its original, pre-migration
+        # columns before changing journal mode or installing any schema.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+            if not {"run_id", "state", "context_json", "target_file", "current_sha256"} <= columns:
+                raise StoreError("not a Math Runner database")
+        if read_only:
+            return conn
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA)
