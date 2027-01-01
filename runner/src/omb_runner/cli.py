@@ -376,12 +376,11 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
             return 2
         print(json_text(result, indent=2))
         return 2 if review.get("status") in ("unavailable", "input_too_large") else 0
-    config = RunnerConfig.from_env(
-        state_dir=Path(args.state_dir) if args.state_dir else None,
-        db_path=Path(args.db) if args.db else None,
-    )
-
     try:
+        config = RunnerConfig.from_env(
+            state_dir=Path(args.state_dir) if args.state_dir else None,
+            db_path=Path(args.db) if args.db else None,
+        )
         if args.command == "merge-verified":
             _emit(delivery_owner.merge_verified(args))
             return 0

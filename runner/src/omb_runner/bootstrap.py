@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import time
@@ -149,10 +150,17 @@ def _detect_node_test_command(package_json_path: Path) -> str:
     scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
     dev_deps = data.get("devDependencies") if isinstance(data.get("devDependencies"), dict) else {}
     test_script = scripts.get("test") if isinstance(scripts.get("test"), str) else ""
-    if "vitest" in test_script.lower() or "vitest" in dev_deps:
+    test_script = test_script.strip()
+    if scripts.get("pretest") or scripts.get("posttest"):
+        return "npm test"
+    # Keep simple runner invocations visible to test-log. Let the package
+    # manager handle quoting, compound commands and other test runners.
+    if re.fullmatch(r"node --test(?: [\w@./*+:=-]+)*", test_script):
+        return test_script
+    if re.fullmatch(r"vitest run(?: [\w@./*+:=-]+)*", test_script):
+        return "npx " + test_script
+    if test_script == "vitest" or (not test_script and "vitest" in dev_deps):
         return "npx vitest run"
-    if "node --test" in test_script:
-        return "node --test"
     return "npm test"
 
 

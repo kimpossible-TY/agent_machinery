@@ -39,6 +39,29 @@ def _write_exec(path: Path, body: str = "exit 0\n") -> str:
 
 
 class BootstrapInitDoctorTests(IsolatedRunnerTestCase):
+    def test_invalid_environment_is_a_structured_input_error(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, OMB_IGNORE_HOST_ENV="1", OMB_MAX_PARALLEL_VERIFIERS="0"), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(runner_main(["doctor"]), 2)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["status"], "error")
+        self.assertIn("OMB_MAX_PARALLEL_VERIFIERS", result["error"])
+
+    def test_declared_node_test_targets_take_priority_over_auto_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for script, command in (
+                ("node --test checks/smoke.mjs", "node --test checks/smoke.mjs"),
+                ("vitest run checks/one.spec.ts", "npx vitest run checks/one.spec.ts"),
+                ("node --test checks/foo.mjs && node --test checks/bar.mjs", "npm test"),
+                ("jest", "npm test"),
+            ):
+                with self.subTest(script=script):
+                    (repo / "package.json").write_text(json.dumps({
+                        "scripts": {"test": script}, "devDependencies": {"vitest": "1.0.0"}}))
+                    self.assertEqual(bootstrap.detect_repo_defaults(repo)["test_commands"], [command])
+
     def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):
