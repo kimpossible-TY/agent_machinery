@@ -89,6 +89,32 @@ class StagedTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_CANARY", json.dumps(response))
         self.assertNotIn(str(self.root), json.dumps(response))
 
+    def test_legacy_root_under_adapter_workspace_uses_its_own_contract(self):
+        legacy = self.root / ".staged-test-work" / ".staged-test-legacy"
+        legacy.mkdir(parents=True)
+        shutil.copytree(self.root / "fixtures", legacy / "fixtures")
+        shutil.copyfile(self.request_file, legacy / "request.json")
+        with Client(staged_root=legacy) as client:
+            client.initialize()
+            self.valid(self.read(client), "not_started")
+
+    def test_explicit_missing_inputs_fail_the_requested_suite(self):
+        for module, option in (
+            ("test_staged_adapter_coupling", "REVMUX_STAGED_COUPLING_DIR"),
+            ("test_integration", "REVMUX_MANUAL_RUNNER_DIR"),
+            ("test_approved_isolation", "REVMUX_BASELINE_SERVER"),
+        ):
+            with self.subTest(module=module):
+                missing = self.root / "deliberately-missing"
+                run = subprocess.run(
+                    [sys.executable, "-I", "-B", "-m", "unittest", "discover",
+                     "-s", "tests", "-p", module + ".py"],
+                    cwd=ROOT, env={**os.environ, option: str(missing)},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(run.returncode, 0, run.stderr)
+                self.assertIn(str(missing), run.stderr)
+
     def test_same_stdio_process_none_then_new_atomic_result_and_mapping(self):
         before = self.request_file.read_bytes()
         with self.client() as client:

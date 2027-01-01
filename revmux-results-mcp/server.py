@@ -579,7 +579,7 @@ class AdapterStagedReader(StagedReader):
 
 def staged_reader(root):
     path = Path(root)
-    if path.parent.name == ".staged-test-work":
+    if path.parent.name == ".staged-test-work" and path.name.startswith("session-"):
         return AdapterStagedReader(path)
     return StagedReader(path)
 

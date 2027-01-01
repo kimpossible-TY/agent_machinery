@@ -76,16 +76,18 @@ result: 기존 10필드 결과
 
 ## 다음 연결 확인
 
-정식 MCP 폴더에서 실행한다.
+정식 MCP 폴더에서 검증에 쓸 외부 사본을 명시하고 실행한다.
 
 ```sh
+export REVMUX_STAGED_COUPLING_DIR="$HOME/Developer/revmux-staged-coupling-20261115"
+export REVMUX_BASELINE_SERVER="$REVMUX_STAGED_COUPLING_DIR/baseline-server.py"
 python3 -I -B -m unittest discover -s tests -p test_staged_adapter_coupling.py -v
 python3 -I -B -m unittest discover -s tests -v
 ```
 
 결합 시험은 이미 독립 검증한 `~/Developer/revmux-staged-coupling-20261115/revmux-manual-runner-staged` 사본을 사용한다. 실행 전에 producer 코드의 SHA-256을 초기 manifest와 대조한다. **새 정식 MCP `server.py`를 실제 subprocess로 시작**한 다음 producer의 기존 `new_stage()`와 `StagedSession.run(..., _test_transport=TestDouble(...))`를 실행한다. root를 유지한 채 동일 stdio PID의 `not_started → incomplete → pending alias 거부 → terminal`과 원본 envelope 바이트를 비교한다. 정상·무발견·실패·timeout·모의 EPERM 및 ID/hash/파일 거부를 검증한다. fixture를 교체하거나 성공 봉투를 손으로 만들지 않는다. 별도 root를 만들고 종료 때 지우는 standalone harness CLI를 먼저 실행해 그 뒤 다른 root를 조회하는 것은 이 연결 시험을 대체하지 않는다.
 
-외부 개발 사본 의존성은 시험 전용이다. 서버는 그 경로나 코드를 import하지 않는다. 사본이 없거나 pin이 다르면 결합 시험은 실패하며 조용히 skip하지 않는다. 병행 실행기 변경을 검증할 때는 새 코드·고정 입력·스키마를 먼저 대조하고 독립 시험 사본의 pin을 검토해야 한다. 결과가 잘 맞게 보이도록 임의로 marker/hash를 변경하지 않는다.
+외부 개발 사본은 시험에서만 사용한다. 서버는 그 경로나 코드를 import하지 않는다. 위와 같이 입력을 명시하면 사본이나 manifest가 없거나 pin이 다를 때 해당 시험이 실패한다. 공개 저장소의 일반 시험에서는 환경 변수를 지정하지 않고 기본 경로에 외부 사본도 없는 경우에만 해당 외부 시험을 건너뛴다. 건너뛴 시험은 검증 실적에 포함하지 않는다. 병행 실행기 변경을 검증할 때는 새 코드·고정 입력·스키마를 먼저 대조하고 독립 시험 사본의 pin을 검토해야 한다. 결과가 잘 맞게 보이도록 임의로 marker/hash를 변경하지 않는다.
 
 ## 실제 모델 결과와의 남은 경계
 

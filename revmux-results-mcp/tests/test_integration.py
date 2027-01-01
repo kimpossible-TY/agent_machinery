@@ -47,7 +47,7 @@ class OfflineIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not PRODUCER.is_dir():
-            raise unittest.SkipTest(f'External producer directory not found: {PRODUCER}')
+            raise AssertionError(f'Producer directory not found: {PRODUCER}')
         # Missing or changed producer inputs fail this integration check explicitly.
         cls.original_tree = fingerprint(PRODUCER)
         cls.inputs = {name: (PRODUCER / name).read_bytes() for name in PINS}
