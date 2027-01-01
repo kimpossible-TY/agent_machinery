@@ -459,6 +459,23 @@ def check_saved_checkout(gate, checkout, result):
         raise ValueError("VM coding checkout changed; inspect it before proceeding")
 
 
+def prepare_coding_checkout(gate, runtime, checkout, base):
+    if checkout.exists() or checkout.is_symlink():
+        # Older launchers may have stopped between clone, set-url and issue.
+        # Preserve any local work. Reuse only a clean clone of this base.
+        check_saved_checkout(gate, checkout, {"current_sha": base})
+        if (not (checkout / ".git").is_dir() or (checkout / ".git").is_symlink()
+                or gate.git(checkout, "remote", "get-url", "origin") not in (str(runtime), ORIGIN)):
+            raise ValueError("unexpected unissued coding checkout")
+        gate.git(checkout, "remote", "set-url", "origin", ORIGIN)
+        return
+    with tempfile.TemporaryDirectory(dir=checkout.parent) as tmp:
+        fresh = Path(tmp) / "checkout"
+        gate.git(checkout.parent, "clone", "--quiet", "--no-local", str(runtime), str(fresh))
+        gate.git(fresh, "remote", "set-url", "origin", ORIGIN)
+        fresh.rename(checkout)
+
+
 def start_remote(root, request):
     if (request.get("authorize") is not True or (platform.system(), platform.machine()) != ("Linux", "x86_64")
             or target_for(request["plan"], request["task"]) != "vm"):
@@ -493,9 +510,11 @@ def start_remote(root, request):
             else:
                 code = {"DONE": 0, "PAUSED_APPROVAL": 11, "PAUSED_QUOTA": 10}.get(state, 1)
         else:
-            gate.git(job, "clone", "--quiet", "--no-local", str(runtime), str(checkout))
-            gate.git(checkout, "remote", "set-url", "origin", ORIGIN)
-            plan.write_text(json.dumps(expected_plan))
+            prepare_coding_checkout(gate, runtime, checkout, request["base"])
+            with tempfile.TemporaryDirectory(dir=job) as tmp:
+                prepared = Path(tmp) / plan.name
+                prepared.write_text(json.dumps(expected_plan))
+                prepared.replace(plan)
             with issued.open("x") as marker:
                 marker.write(digest)
             code, result = gate.run_runner(runtime, root, [

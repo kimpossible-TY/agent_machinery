@@ -236,12 +236,63 @@ class CodingDispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.schedule()
 
+    def prepare_local_runtime(self):
+        job = self.root / VM["coding_id"](self.plan, "t")
+        runtime = job / "trusted"
+        runtime.mkdir(parents=True)
+        GATE.git(runtime, "init", "-q", "-b", "main")
+        GATE.git(runtime, "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+                 "commit", "-qm", "base", "--allow-empty")
+        self.req["base"] = GATE.git(runtime, "rev-parse", "HEAD")
+        self.gate.git.side_effect = GATE.git
+        status = dict(run_id=job.name, task_id="t", base_sha=self.req["base"], state="PAUSED_APPROVAL",
+                      repo_root=str(job / "checkout"))
+        self.gate.run_runner.side_effect = lambda _, root, argv: (11 if argv[0] == "start" else 0, status)
+        return job
+
+    def test_interruption_before_coding_can_retry_setup_only(self):
+        job = self.prepare_local_runtime()
+
+        def fail_setting_origin(repo, *args):
+            if args[:2] == ("remote", "set-url"):
+                raise TimeoutError("interrupted after clone")
+            return GATE.git(repo, *args)
+
+        self.gate.git.side_effect = fail_setting_origin
+        with self.assertRaises(TimeoutError):
+            VM["start_remote"](self.root, self.req)
+        self.assertFalse((job / "issued").exists())
+        self.gate.run_runner.assert_not_called()
+        self.gate.git.side_effect = GATE.git
+        for _ in range(2):
+            self.assertEqual(VM["start_remote"](self.root, self.req)["exit_code"], 11)
+        self.assertEqual(GATE.git(job / "checkout", "remote", "get-url", "origin"), VM["ORIGIN"])
+        self.assertEqual([call.args[2][0] for call in self.gate.run_runner.call_args_list], ["start", "status"])
+
+    def test_unissued_checkout_preserves_work_and_only_reuses_the_approved_base(self):
+        job = self.prepare_local_runtime()
+        checkout = job / "checkout"
+        GATE.git(job, "clone", "--quiet", "--no-local", str(job / "trusted"), str(checkout))
+        note = checkout / "unsaved.txt"
+        note.write_text("pending work")
+        with self.assertRaisesRegex(ValueError, "checkout changed"):
+            VM["start_remote"](self.root, self.req)
+        self.assertEqual(note.read_text(), "pending work")
+        self.gate.run_runner.assert_not_called()
+        note.unlink()
+        self.assertEqual(VM["start_remote"](self.root, self.req)["exit_code"], 11)
+        self.gate.run_runner.assert_called_once()
+
     def test_disconnected_writer_reuses_status_not_start(self):
         with patch.dict(self.req, authorize=False), self.assertRaises(ValueError):
             VM["start_remote"](self.root, self.req)
         def runtime(job, base):
             job.mkdir(exist_ok=True)
             return job / "trusted"
+        def git(repo, *args):
+            if args[0] == "clone":
+                Path(args[-1]).mkdir()
+        self.gate.git.side_effect = git
         results = {}
         def run(trusted, root, argv):
             if argv[0] == "start":
