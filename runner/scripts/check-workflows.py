@@ -1,6 +1,7 @@
 """Lint changed GitHub workflow jobs using Ruby's standard YAML parser."""
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -89,7 +90,8 @@ def lint(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", default="origin/main")
+    parser.add_argument("--base", default=os.environ.get("OMB_DIFF_BASE", "origin/main"),
+                        help="base git ref to compare (default: OMB_DIFF_BASE or origin/main)")
     args = parser.parse_args()
     errors = [error for path in changed_files(args.base, ".github/workflows")
               if path.suffix.lower() in {".yaml", ".yml"} for error in lint(path)]

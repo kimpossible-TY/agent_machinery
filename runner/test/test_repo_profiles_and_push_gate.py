@@ -142,14 +142,21 @@ class RepoProfilesAndPushGateTests(IsolatedRunnerTestCase):
             _commit_file(repo, "scripts/stage-native-reader-delivery.py",
                          "def integrated_sources(root):\n    return {'files': {'registered': 'digest'}}\n")
             _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-            _commit_file(repo, "registered", "good")
+            release = _commit_file(repo, "registered", "good")
             command = [sys.executable, "-B", RUNNER_ROOT / "scripts/check-delivery.py"]
-            subprocess.run(command, cwd=repo, check=True)
+            env = {k: v for k, v in os.environ.items() if k != "OMB_DIFF_BASE"}
+            subprocess.run(command, cwd=repo, check=True, env=env)
             _commit_file(repo, "unexpected", "missing from inventory")
             _commit_file(repo, "registered", "later")
-            result = subprocess.run(command, cwd=repo, capture_output=True, text=True)
+            result = subprocess.run(command, cwd=repo, capture_output=True, text=True, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("unexpected", result.stderr)
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            env["OMB_DIFF_BASE"] = release
+            result = subprocess.run(command, cwd=repo, capture_output=True, text=True, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unexpected", result.stderr)
+            subprocess.run([*command, "--base", "origin/main"], cwd=repo, check=True, env=env)
 
     def test_version_is_0_6_0(self):
         self.assertEqual(omb_runner.__version__, "0.6.0")

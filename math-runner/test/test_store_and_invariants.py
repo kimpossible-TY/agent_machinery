@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import os
+import sqlite3
 import unittest
 
 from math_runner import store
@@ -17,6 +18,40 @@ class StoreAndInvariantsTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         cleanup_tree_with_unlink(self.case_dir)
+
+    def test_omb_and_unrelated_databases_are_unchanged(self):
+        for index, schema in enumerate((
+            "CREATE TABLE runs (run_id TEXT, task_id TEXT, current_sha TEXT)",
+            "CREATE TABLE assignments (task_id TEXT PRIMARY KEY)",
+        )):
+            db = self.case_dir / f"archive-{index}.db"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute(schema)
+            before = db.read_bytes()
+            for read_only in (True, False):
+                with self.assertRaisesRegex(store.StoreError, "not a Math Runner"):
+                    with closing(store.connect(db, read_only=read_only)):
+                        pass
+                self.assertEqual(db.read_bytes(), before)
+
+    def test_stale_pause_cannot_claim_a_lease_or_replace_a_newer_approval(self):
+        with closing(store.connect(self.db_path)) as first, closing(store.connect(self.db_path)) as second:
+            store.create_run(first, run_id="p", target_file="/repo/sec.typ", repo_root="/repo",
+                             scope_mode="subsection", base_sha256="a", context={}, now=100)
+            for state in ("SCOPE_VALIDATED", "MODEL_SELECTED", "PAUSED_APPROVAL"):
+                store.commit_step(first, "p", next_state=state, reason="test", context={}, now=101)
+            paused = store.load_run(first, "p")
+            store.commit_step(second, "p", next_state="PAUSED_APPROVAL", reason="approved_by_operator",
+                              pause_reason="approved_pending_execution", context={"answer": "yes"},
+                              authorized=True, expected_run=paused, now=101)
+            history = store.list_transition_events(second, "p")
+            with self.assertRaises(store.StaleRunError):
+                store.commit_step(first, "p", next_state="AUTHORING", reason="stale",
+                                  context={"answer": "no"}, expected_run=paused,
+                                  resume_lease=("RESUME", 60), now=101)
+            self.assertEqual(store.load_run(second, "p")["context"], {"answer": "yes"})
+            self.assertEqual(store.list_transition_events(second, "p"), history)
+            self.assertIsNone(second.execute("SELECT 1 FROM resource_leases").fetchone())
 
     def test_authoring_architect_rewrite_and_scoped_fix_cannot_transition_directly_to_done(self) -> None:
         self.assertIn("ARCHITECT_REWRITE", store.ALL_STATES)

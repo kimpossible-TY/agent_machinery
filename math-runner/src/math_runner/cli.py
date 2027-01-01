@@ -242,7 +242,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON.")
 
     # 5. approve
-    p_approve = sub.add_parser("approve", help="Authorize or answer a PAUSED_APPROVAL run.")
+    p_approve = sub.add_parser("approve", help="Authorize a paused run for later resume or --run-now.")
     _add_shared_state_flags(p_approve)
     p_approve.add_argument("--run-id", required=True, help="Run ID to approve.")
     p_approve.add_argument("--note", default=None, help="Optional operator note or answer to worker question.")
@@ -250,10 +250,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON.")
 
     # 6. resume
-    p_resume = sub.add_parser("resume", help="Resume a PAUSED_QUOTA run (by --run-id or all --due runs).")
+    p_resume = sub.add_parser("resume", help="Resume a quota pause or an explicitly deferred approval.")
     _add_shared_state_flags(p_resume)
     g_res = p_resume.add_mutually_exclusive_group(required=True)
-    g_res.add_argument("--run-id", default=None, help="Specific PAUSED_QUOTA run ID to resume.")
+    g_res.add_argument("--run-id", default=None, help="Run ID waiting on quota or approved for later execution.")
     g_res.add_argument("--due", action="store_true", help="Resume all PAUSED_QUOTA runs whose resume_after has elapsed.")
     p_resume.add_argument("--cli", choices=("codex", "agy", "opencode"), default=None, help="Override CLI on resume.")
     p_resume.add_argument("--model", default=None, help="Override model ID on resume.")
@@ -423,20 +423,19 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     return 0
                 with closing(store.connect(config.db_path)) as conn:
                     due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                    results = [
-                        sm.resume_run(
-                            conn,
-                            config,
-                            r["run_id"],
-                            cli=args.cli,
-                            model=args.model,
-                            profile_id=args.profile_id,
-                            readiness_path=args.readiness,
-                            live_selector=args.live_selector,
-                            now_fn=now_fn,
-                        )
-                        for r in due_runs
-                    ]
+                    results, skipped = [], []
+                    for run in due_runs:
+                        try:
+                            results.append(sm.resume_run(
+                                conn, config, run["run_id"], scheduled_run=run,
+                                cli=args.cli, model=args.model, profile_id=args.profile_id,
+                                readiness_path=args.readiness, live_selector=args.live_selector,
+                                now_fn=now_fn,
+                            ))
+                        except store.StaleRunError:
+                            skipped.append({"run_id": run["run_id"], "reason": "run_changed"})
+                        except sm.ChangedModelError:
+                            skipped.append({"run_id": run["run_id"], "reason": "model_identity_changed"})
                 payload = {
                     "schema_version": 1,
                     "tool_version": __version__,
@@ -445,6 +444,11 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     "runs": results,
                 }
                 human = f"math-runner resume --due: resumed {len(results)} run(s)"
+                if skipped:
+                    payload["skipped"] = skipped
+                    human += f", skipped {len(skipped)} run(s)"
+                    for item in skipped:
+                        human += f"\n{item['run_id']}: {item['reason']}"
                 _emit(payload, as_json=args.as_json, human_text=human)
                 return 0
             finally:
@@ -454,7 +458,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     pass
                 os.close(lock_fd)
 
-        if args.command == "list" and not config.db_path.exists():
+        if args.command == "list" and not config.db_path.exists() and not config.db_path.is_symlink():
             payload = {
                 "schema_version": 1,
                 "tool_version": __version__,
@@ -465,7 +469,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
             _emit(payload, as_json=args.as_json, human_text="math-runner list: 0 runs")
             return 0
 
-        with closing(store.connect(config.db_path)) as conn:
+        inspect_only = args.command in {"status", "list"}
+        with closing(store.connect(config.db_path, read_only=inspect_only)) as conn:
             if args.command == "run":
                 run_id = args.run_id or _default_run_id(args.file)
                 summary = sm.start_run(

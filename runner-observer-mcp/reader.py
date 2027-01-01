@@ -28,6 +28,8 @@ import sqlite3
 import time
 from typing import Any, Callable, Iterator
 
+from sqlite_readonly import open_reader
+
 SCHEMA_VERSION = 1
 
 DEFAULT_PAGE_SIZE = 25
@@ -513,7 +515,7 @@ class Reader:
             raise ObserverError("source_unavailable")
         timeout = max(0.001, min(deadline.remaining(), CALL_BUDGET_SECONDS))
         try:
-            conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)
+            conn = open_reader(path, timeout=timeout)
         except (sqlite3.Error, OSError):
             raise ObserverError("source_unavailable")
         try:

@@ -21,16 +21,14 @@ class ReaderInvariants(IsolatedRunnerTestCase):
         self.base = _init_git_repo(self.repo)
         _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
 
-    def check(self, script, *args, ok):
-        # check-task-evidence.py defaults --base to $OMB_DIFF_BASE, which in
-        # operational runs names a commit of the enclosing repo. That value
-        # must not leak into this test's temporary repo, whose origin/main is
-        # the intended base; drop it only for that script's subprocess (an
-        # explicit --base argument still wins). Parent env is untouched.
+    def check(self, script, *args, ok, diff_base=None):
+        # The parent runner's base is not a commit in this temporary repo.
         env = None
-        if script == "check-task-evidence.py":
+        if script in ("check-task-evidence.py", "check-findings.py", "check-workflows.py"):
             env = {key: value for key, value in os.environ.items()
                    if key != "OMB_DIFF_BASE"}
+            if diff_base is not None:
+                env["OMB_DIFF_BASE"] = diff_base
         result = subprocess.run([sys.executable, "-B", RUNNER_ROOT / "scripts" / script, *args],
                                 cwd=self.repo, capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
@@ -58,6 +56,20 @@ class ReaderInvariants(IsolatedRunnerTestCase):
         ledger.write_text('{"findings":[]}')
         self.assertIn("removed", self.check("check-findings.py", ok=False))
 
+    def test_findings_honors_the_push_base_even_when_main_has_no_findings(self):
+        ledger = ".omb/open-findings.json"
+        row = dict(id="release-1", status="open", path="src/app.py",
+                   pattern="required", command="require-match")
+        release = _commit_file(self.repo, ledger, json.dumps({"findings": [row]}))
+        _commit_file(self.repo, ledger, '{"findings":[]}')
+        error = self.check("check-findings.py", ok=False, diff_base=release)
+        self.assertIn("release-1: historical assertion removed", error)
+        self.check("check-findings.py", ok=True)
+        self.check("check-findings.py", "--base", "origin/main", ok=True, diff_base=release)
+        error = self.check("check-findings.py", ok=False, diff_base="missing-branch")
+        self.assertIn("--base", error)
+        self.assertNotIn("Traceback", error)
+
     def test_missing_findings_ledger_policy(self):
         for policy, ok in (("warn", True), ("pass", True), ("block", False)):
             with patch.dict(os.environ, {"OMB_MISSING_LEDGER": policy}):
@@ -65,6 +77,25 @@ class ReaderInvariants(IsolatedRunnerTestCase):
                 self.assertIn("missing findings ledger: .omb/open-findings.json", message)
                 self.assertEqual("OMB_WARNING" in message, policy == "warn")
                 self.assertNotIn("Traceback", message)
+
+        ledger = ".omb/open-findings.json"
+        empty = _commit_file(self.repo, ledger, '{"findings":[]}')
+        row = dict(id="keep-1", status="open", path="src/app.py",
+                   command="require-match", pattern="return 1")
+        release = _commit_file(self.repo, ledger, json.dumps({"findings": [row]}))
+        _git(self.repo, "rm", "--", ledger)
+        _git(self.repo, "commit", "-m", "Drop ledger")
+        for policy in ("warn", "pass"):
+            with self.subTest(policy=policy), patch.dict(os.environ, {"OMB_MISSING_LEDGER": policy}):
+                self.check("check-findings.py", ok=True, diff_base=empty)
+                error = self.check("check-findings.py", ok=False, diff_base=release)
+                self.assertIn("keep-1: historical assertion removed", error)
+                self.check("check-findings.py", ok=False, diff_base="missing-branch")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", release)
+        self.assertIn("keep-1", self.check("check-findings.py", ok=False))
+        _git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+        with patch.dict(os.environ, {"OMB_MISSING_LEDGER": "warn"}):
+            self.assertIn("OMB_WARNING", self.check("check-findings.py", ok=True))
 
     def test_checked_tasks_validate_each_reference(self):
         task = self.repo / "openspec/changes/change/tasks.md"
@@ -319,6 +350,12 @@ jobs:
             self.check("check-workflows.py", ok=True)
         write(guard, "")
         self.assertIn("RUSTC_WRAPPER", self.check("check-workflows.py", ok=False))
+        # The candidate still differs from a release branch even if main has caught up.
+        _commit_file(self.repo, ".github/workflows/build.yml", path.read_text())
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.check("check-workflows.py", ok=True)
+        self.assertIn("RUSTC_WRAPPER", self.check("check-workflows.py", ok=False, diff_base=self.base))
+        self.check("check-workflows.py", "--base", "origin/main", ok=True, diff_base=self.base)
 
     def test_linux_rust_check_and_flow_engine_workflows(self):
         workflows = self.repo / ".github/workflows"

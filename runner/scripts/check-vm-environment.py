@@ -689,8 +689,10 @@ def _probe_typst_lint_fixture(runner, exe, root, filename, content, exp, observe
 def check_typst_lint(runner, which, tc):
     exe = which("typst-lint")
     exp = tc["tools"]["typst-lint"]["version"]
+    # The offline CLI prints the version alone. Require a single complete
+    # banner in either form, then verify both authoring fixtures below.
     base = _simple_version_check("typst-lint", "typst-lint",
-                                 _release_version_pattern("typst-lint"), exp,
+                                 rf"\A(?:typst-lint )?({_VERSION_TOKEN})\s*\Z", exp,
                                  runner, which)
     if base["status"] != "ok":
         base["unverified"] = sorted(set(base["unverified"]) |

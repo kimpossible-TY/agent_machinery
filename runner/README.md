@@ -74,6 +74,10 @@ pip install -e .
 ln -sf /path/to/agent_machinery/runner/bin/omb-runner ~/.local/bin/omb-runner
 ```
 
+일반 설치(`python3 -m pip install .`)에도 `omb-runner check`에 등록된 검사
+5개가 포함됩니다. 별도로 설치한 경우 `--state-dir`로 쓰기 가능한 상태
+디렉터리를 지정하고 `doctor`로 함께 사용하는 도구와 모델 설정을 확인하세요.
+
 ### 2. 환경 진단 (`doctor`)
 
 설치된 코딩 CLI, 동반 도구, readiness 상태를 한 번에 점검합니다.
@@ -92,7 +96,7 @@ omb-runner doctor
 # 변경 내용을 쓰지 않고 생성될 프로필·훅만 미리 확인
 omb-runner init --repo /path/to/repo --dry-run
 
-# 최소 경고 모드(minimal, 기본값)로 온보딩 — 기존 개발 흐름을 막지 않고 경고로 시작
+# minimal(기본값)은 불변식 위반을 경고합니다. 설치된 훅은 DONE 기록이 없는 SHA를 차단합니다.
 omb-runner init --repo /path/to/repo --preset minimal
 
 # 엄격 차단 모드(strict)로 온보딩 — 불변식·브랜치 리뷰를 즉시 block으로 강제
@@ -195,6 +199,16 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 ## 운영 수명주기 관리
 
+`status`, `list`, `verify-push`, `recover --dry-run`, `gc-runs --dry-run`과
+인계 조회 명령 `inspect-prepush`, `inspect-timeout`, `inspect-reviewed-failure`는
+실행 DB를 만들거나 스키마를 갱신하지 않습니다. 상태와 이력은 같은 시점의
+기록을 읽습니다. 쓰기 가능한 DB는 인계 조회 중에도 다시 읽을 때 그 사이
+확정된 변경을 확인합니다. 실행 기록이 없으면 전송을 허용하지 않습니다.
+
+쓰기 권한 비트가 모두 꺼진 보관본은 DB와 WAL을 비공개 임시 디렉터리에
+함께 복사해 읽습니다. 조회가 끝나면 사본을 정리합니다. 복사 중 원본이
+바뀌면 조회를 중단합니다. `work-item`과 `harness-data`의 조회에도 적용합니다.
+
 장기간 운영 시 좀비 런 정리, 디스크 용량 회수, 내장 범용 불변식 체크를 CLI에서 직접 수행할 수 있습니다.
 
 ### 좀비·중단 런 감지 및 회수 (`recover`)
@@ -237,7 +251,7 @@ omb-runner check <name> [extra args...]
 
 | 체크 이름 | 설명 |
 | --- | --- |
-| `findings` | `.omb/open-findings.json` 원장의 `require-match` / `forbid-match` 단언 및 해결 커밋 이력 검증 |
+| `findings` | `.omb/open-findings.json` 원장의 `require-match` / `forbid-match` 단언 및 해결 커밋 이력 검증. 비교 기준은 `--base`, Runner가 전달한 `OMB_DIFF_BASE`, `origin/main` 순서로 결정합니다. 병합 기준에 지적이 있으면 원장 파일 전체를 지워도 검사가 실패합니다. 지적이 없었다면 원장 누락에 `missing_ledger` 설정을 적용합니다. |
 | `test-deletions` | diff에서 기존 테스트 파일·테스트 케이스 무단 삭제 감지 |
 | `task-evidence` | `openspec/changes/**/tasks.md`의 체크된 항목에 대한 `<!-- evidence: file=... test=... commit=... -->` 검증 |
 | `openspec-conflicts` | OpenSpec 변경 문서 간 스펙 충돌 검사 |

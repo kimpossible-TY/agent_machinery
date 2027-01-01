@@ -1,6 +1,7 @@
 """Deterministic state machine for math-runner (`run`, `approve`, `resume`, `cancel`, `status`, `list`)."""
 from __future__ import annotations
 
+from copy import deepcopy
 import difflib
 import json
 from pathlib import Path
@@ -54,6 +55,10 @@ from .workspace_guard import (
 
 class RunnerError(RuntimeError):
     """Input, usage, or invalid lifecycle operation error (exit code 2)."""
+
+
+class ChangedModelError(RunnerError):
+    """The saved catalog route cannot be used until its identity is restored."""
 
 
 def _refresh_deferred_candidates(ctx: dict, now: int) -> None:
@@ -2764,6 +2769,50 @@ def drive(conn, config: MathRunnerConfig, run_id: str, *, now_fn=time.time) -> d
             raise RunnerError(f"unexpected_run_state:{st}")
 
 
+def _paused_target_changed(run):
+    # Reviewed versions have their own source/bundle checks and rollback path.
+    if run["context"].get("personalization"):
+        return False
+    target = Path(run["target_file"])
+    try:
+        if target.is_symlink() or target.resolve() != target or (target.exists() and not target.is_file()):
+            return True
+        current = sha256_file(target) if target.is_file() else "UNCREATED"
+        return current != run["current_sha256"]
+    except (OSError, RuntimeError):
+        return True
+
+
+def _require_unchanged_target(run):
+    if run["pause_reason"] == "target_changed" or _paused_target_changed(run):
+        raise RunnerError("target changed while paused; cancel and start a new run")
+
+
+def _continue_paused(conn, config, run, ctx, next_state, reason, now, now_fn):
+    run_id = run["run_id"]
+    # MODEL_SELECTED takes the lease itself. A question or quota pause may
+    # return directly to an editing step, after releasing the previous lease.
+    lease = None
+    if next_state in ("AUTHORING", "GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
+        lease = ("RESUME", config.default_lease_ttl_sec)
+    ctx.pop("lease_conflicts", None)
+    try:
+        store.commit_step(
+            conn, run_id, next_state=next_state, reason=reason, context=ctx,
+            authorized=run["authorized"] or run["state"] == "PAUSED_APPROVAL",
+            pause_reason=None, resume_after=None, now=now, expected_run=run, resume_lease=lease,
+        )
+    except store.LeaseConflictError as exc:
+        ctx["pending_approval_step"] = next_state
+        ctx["lease_conflicts"] = exc.conflicts
+        store.commit_step(
+            conn, run_id, next_state="PAUSED_APPROVAL", reason="resume_resource_lease_conflict",
+            context=ctx, pause_reason="resource_conflict", resume_after=None, now=now, expected_run=run,
+        )
+        return build_summary(conn, config, run_id)
+    return drive(conn, config, run_id, now_fn=now_fn)
+
+
 def approve_run(
     conn,
     config: MathRunnerConfig,
@@ -2777,9 +2826,12 @@ def approve_run(
     run = store.load_run(conn, run_id)
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run {run_id} is in state {run['state']}, expected PAUSED_APPROVAL")
+    if run.get("pause_reason") == "approved_pending_execution":
+        raise RunnerError("already approved; use resume --run-id to execute")
 
     if _simulation_pending(conn, run):
         raise RunnerError("simulation_assignment: start a new run without --decision-file")
+    _require_unchanged_target(run)
     ctx = dict(run["context"])
     ctx["dry_run"] = False
     if note is not None:
@@ -2787,6 +2839,17 @@ def approve_run(
         if ctx.get("question_worker") and ctx.get("question"):
             ctx["human_note"] = f"Worker question: {ctx['question']}\nOperator answer: {note}"
     ctx["question"] = None
+    if not run_now:
+        store.commit_step(
+            conn, run_id, next_state="PAUSED_APPROVAL", reason="approved_by_operator",
+            context=ctx, authorized=True, pause_reason="approved_pending_execution",
+            resume_after=None, now=now, expected_run=run,
+        )
+        return build_summary(conn, config, run_id)
+    return _execute_approval(conn, config, run, ctx, "approved_by_operator", now, now_fn)
+
+
+def _execute_approval(conn, config, run, ctx, reason, now, now_fn):
     target_step = ctx.get("pending_approval_step") or "MODEL_SELECTED"
     if target_step not in (
         "SCOPE_VALIDATED",
@@ -2798,21 +2861,7 @@ def approve_run(
     ):
         target_step = "MODEL_SELECTED"
     ctx["pending_approval_step"] = None
-
-    store.commit_step(
-        conn,
-        run_id,
-        next_state=target_step,
-        reason="approved_by_operator",
-        context=ctx,
-        authorized=True,
-        pause_reason=None,
-        resume_after=None,
-        now=now,
-    )
-    if run_now:
-        return drive(conn, config, run_id, now_fn=now_fn)
-    return build_summary(conn, config, run_id)
+    return _continue_paused(conn, config, run, ctx, target_step, reason, now, now_fn)
 
 
 def resume_run(
@@ -2825,14 +2874,30 @@ def resume_run(
     profile_id: str | None = None,
     readiness_path: str | None = None,
     live_selector: bool = False,
+    scheduled_run: dict | None = None,
     now_fn=time.time,
 ) -> dict[str, Any]:
     now = int(now_fn())
     run = store.load_run(conn, run_id)
+    if scheduled_run is not None and (
+        run != scheduled_run or run["state"] != "PAUSED_QUOTA"
+        or (run["resume_after"] is not None and run["resume_after"] > now)
+    ):
+        # --due may only take the exact quota pause it selected. commit_step
+        # checks this snapshot a second time under the SQLite write lock.
+        raise store.StaleRunError("scheduled quota pause changed")
+    if (run["state"] == "PAUSED_APPROVAL" and run["authorized"]
+            and run["pause_reason"] == "approved_pending_execution"):
+        if any(x is not None for x in (cli, model, profile_id, readiness_path)) or live_selector:
+            raise RunnerError("a deferred approval cannot switch workers on resume")
+        if _simulation_pending(conn, run):
+            raise RunnerError("simulation_assignment: start a new run without --decision-file")
+        _require_unchanged_target(run)
+        return _execute_approval(conn, config, run, dict(run["context"]), "resumed_after_approval", now, now_fn)
     if run["state"] != "PAUSED_QUOTA":
         raise RunnerError(f"run {run_id} is in state {run['state']}, expected PAUSED_QUOTA")
 
-    ctx = dict(run["context"])
+    ctx = deepcopy(run["context"])
     rreq = dict(ctx.get("routing_request") or {})
     override_routing = bool(cli or model or profile_id or live_selector)
     if ctx.get("personalization") and (override_routing or readiness_path is not None):
@@ -2864,11 +2929,28 @@ def resume_run(
     ctx["blocked_quota_groups"] = sorted(ctx["runtime_cooldowns"])
     ctx["active_candidate_idx"] = 0
 
-    if not override_routing and ctx.get("routing_mode") == "catalog_default":
+    refresh_defaults = not override_routing and ctx.get("routing_mode") == "catalog_default"
+    if refresh_defaults:
         _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now, target_file=run["target_file"])
 
-        if ctx.get("prior_default_routes") and not ctx.get("candidates"):
-            raise RunnerError("Assigned model identity changed. Restore the catalog or specify an explicit routing override.")
+    changed_model = refresh_defaults and bool(ctx.get("prior_default_routes")) and not ctx.get("candidates")
+    # Reject an invalid manual route before touching the paused run. Scheduled
+    # recovery must still remove an edited manuscript from the due queue.
+    if (scheduled_run is not None or not changed_model) and _paused_target_changed(run):
+        # Keep the last authorized routing in the record, even if the catalog
+        # also changed while this manuscript was waiting.
+        original = dict(run["context"])
+        original["question"] = "Target changed during cooldown. Cancel and start a new run."
+        store.commit_step(
+            conn, run_id, next_state="PAUSED_APPROVAL", reason="target_changed_during_quota_pause",
+            context=original, authorized=False, pause_reason="target_changed", resume_after=None,
+            now=now, expected_run=run,
+        )
+        return build_summary(conn, config, run_id)
+    if changed_model:
+        raise ChangedModelError(
+            "Assigned model identity changed. Restore the catalog or specify an explicit routing override."
+        )
 
     if override_routing or not ctx.get("candidates"):
         next_state = "SCOPE_VALIDATED"
@@ -2886,42 +2968,7 @@ def resume_run(
             else "GATING"
         )
     ctx["paused_from_state"] = None
-
-    # Re-acquire lease before resuming execution
-    if next_state in ("AUTHORING", "GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
-        ok, conflicts = store.acquire_leases(
-            conn,
-            run_id=run_id,
-            owner_step="RESUME",
-            resource_keys=store.build_target_lease_keys(run["target_file"]),
-            now=now,
-            ttl_sec=config.default_lease_ttl_sec,
-        )
-        if not ok:
-            ctx["pending_approval_step"] = next_state
-            ctx["lease_conflicts"] = conflicts
-            store.commit_step(
-                conn,
-                run_id,
-                next_state="PAUSED_APPROVAL",
-                reason="resume_resource_lease_conflict",
-                context=ctx,
-                pause_reason="resource_conflict",
-                now=now,
-            )
-            return build_summary(conn, config, run_id)
-
-    store.commit_step(
-        conn,
-        run_id,
-        next_state=next_state,
-        reason="resumed_from_quota_pause",
-        context=ctx,
-        pause_reason=None,
-        resume_after=None,
-        now=now,
-    )
-    return drive(conn, config, run_id, now_fn=now_fn)
+    return _continue_paused(conn, config, run, ctx, next_state, "resumed_from_quota_pause", now, now_fn)
 
 
 def cancel_run(
@@ -2944,6 +2991,7 @@ def cancel_run(
         conn,
         run_id,
         next_state="CANCELLED",
+        expected_run=run,
         reason=reason,
         context=ctx,
         pause_reason=None,

@@ -9,6 +9,7 @@ import time
 
 from . import evolution, harness_capture, review_capture, work_items
 from .catalog_schema import json_text
+from .sqlite_readonly import open_reader
 from .repo_profile import resolve_canonical_repo_root
 from .utf8_safe import sanitize_utf8_text, sanitize_utf8_value
 
@@ -317,25 +318,41 @@ def connect_snapshot(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
+def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if db_path.is_symlink():
         raise StoreError("refusing symlink database path")
-    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if read_only:
+        if not db_path.is_file():
+            raise StoreError("database does not exist or is not a regular file")
+        conn = open_reader(db_path)
+    else:
+        db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not db_path.exists():
+            fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
     try:
-        os.chmod(db_path.parent, 0o700)
-    except OSError:
-        pass
-    if not db_path.exists():
-        fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
-    _migrate_schema(conn)
-    review_capture.install(conn)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        if read_only:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+        # Both runners have a runs table. Check its original, pre-migration
+        # columns before changing journal mode or installing any schema.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+            if not {"run_id", "state", "context_json", "task_id", "current_sha"} <= columns:
+                raise StoreError("not an OMB Runner database")
+        if read_only:
+            return conn
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
+        _migrate_schema(conn)
+        review_capture.install(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -601,7 +618,10 @@ def list_runs_for_canonical_repo(
     seen_ids: set[str] = set()
     matched: list[dict] = []
 
-    if canon_matches:
+    # Pre-migration read-only snapshots store canonical paths in context_json.
+    # They use the same fallback as unindexed runs without a canonical path.
+    has_canonical = any(row[1] == "canonical_repo_root" for row in conn.execute("PRAGMA table_info(runs)"))
+    if has_canonical and canon_matches:
         c_ph = ",".join("?" for _ in canon_matches)
         for row in conn.execute(
             f"SELECT * FROM runs WHERE canonical_repo_root IN ({c_ph}) ORDER BY updated_at DESC",
@@ -623,9 +643,10 @@ def list_runs_for_canonical_repo(
                 matched.append(run)
 
     resolved_cache: dict[str, str] = {}
-    for row in conn.execute(
-        "SELECT * FROM runs WHERE canonical_repo_root IS NULL ORDER BY updated_at DESC"
-    ).fetchall():
+    fallback = "SELECT * FROM runs"
+    if has_canonical:
+        fallback += " WHERE canonical_repo_root IS NULL"
+    for row in conn.execute(fallback + " ORDER BY updated_at DESC").fetchall():
         if row["run_id"] in seen_ids:
             continue
         run = _row_to_run(row)

@@ -74,6 +74,18 @@ class PolicyResumeTests(unittest.TestCase):
         self.catalog = json.loads((ROOT / "examples/catalog.json").read_text())
         self.decision = json.loads((ROOT / "examples/decision.json").read_text())
 
+    def test_runner_database_cannot_be_used_as_selector_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "runner.sqlite3"
+            out = Path(directory) / "resolved.json"
+            with closing(sqlite3.connect(state)) as db:
+                db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, task_id TEXT)")
+            before = state.read_bytes()
+            with self.assertRaisesRegex(InvalidInput, "not a Model Selector"):
+                cli.recommend(self.task, self.catalog, self.decision, state, resolved_output=out)
+            self.assertFalse(out.exists())
+            self.assertEqual(state.read_bytes(), before)
+
     def test_v1_fixture_reused_without_calls_or_db_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "assignments.sqlite3"

@@ -62,7 +62,8 @@ Docker 이미지
 
 ## 도구별 주의
 
-- **typst-lint**: 버전 문자열만으로 통과시키지 않습니다. 공개 `6840f3e`
+- **typst-lint**의 `--version` 출력은 `typst-lint 0.4.0-rules` 또는
+  `0.4.0-rules` 한 줄만 허용합니다. 공개 `6840f3e`
   버전과 Mac 도구는 버전 문자열이 같아도 기능이 다릅니다. 격리된 임시
   디렉터리(`0700`)에서 실제 도구로
   `check-authoring <절대경로 파일> --root <임시 디렉터리> --format json`을

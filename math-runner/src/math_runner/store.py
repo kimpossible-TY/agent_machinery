@@ -11,6 +11,7 @@ import time
 
 from . import harness_capture
 from .catalog_schema import json_text
+from .sqlite_readonly import open_reader
 
 ALL_STATES = frozenset({
     "INIT",
@@ -87,6 +88,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
         "CANCELLED",
     },
     "PAUSED_APPROVAL": {
+        "PAUSED_APPROVAL",
         "SCOPE_VALIDATED",
         "MODEL_SELECTED",
         "AUTHORING",
@@ -171,6 +173,16 @@ class InvalidTransitionError(StoreError):
     pass
 
 
+class StaleRunError(InvalidTransitionError):
+    """A paused run changed after the caller selected it."""
+
+
+class LeaseConflictError(StoreError):
+    def __init__(self, conflicts):
+        super().__init__("target is already in use")
+        self.conflicts = conflicts
+
+
 class RunNotFoundError(StoreError):
     pass
 
@@ -195,21 +207,33 @@ class AttemptRecord:
     request_metadata: tuple[dict, ...] = ()
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
+def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if db_path.is_symlink():
         raise StoreError("refusing symlink database path")
-    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(db_path.parent, 0o700)
-    except OSError:
-        pass
-    if not db_path.exists():
-        fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
+    if read_only:
+        if not db_path.is_file():
+            raise StoreError("database does not exist or is not a regular file")
+        conn = open_reader(db_path)
+    else:
+        db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not db_path.exists():
+            fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
+        if read_only:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+        # Both runners have a runs table. Check its original, pre-migration
+        # columns before changing journal mode or installing any schema.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+            if not {"run_id", "state", "context_json", "target_file", "current_sha256"} <= columns:
+                raise StoreError("not a Math Runner database")
+        if read_only:
+            return conn
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA)
@@ -392,6 +416,8 @@ def commit_step(
     now_fn=None,
     required_lease: tuple[str, str] | None = None,
     commit_guard=None,
+    expected_run: dict | None = None,
+    resume_lease: tuple[str, int] | None = None,
 ) -> dict:
     encoded_ctx = json_text(context)
     with transaction(conn):
@@ -417,6 +443,8 @@ def commit_step(
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {run_id}")
+        if expected_run is not None and _row_to_run(row) != expected_run:
+            raise StaleRunError("run changed while paused; check status again")
         from_state = row["state"]
         if next_state not in ALL_STATES:
             raise InvalidTransitionError(f"unknown target state {next_state!r}")
@@ -427,6 +455,13 @@ def commit_step(
         allowed = VALID_TRANSITIONS.get(from_state, set())
         if next_state not in allowed:
             raise InvalidTransitionError(f"transition {from_state} -> {next_state} is not allowed")
+
+        if resume_lease is not None:
+            owner, ttl = resume_lease
+            keys = build_target_lease_keys(row["target_file"])
+            ok, conflicts = _claim_leases(conn, run_id, owner, keys, ts, ttl)
+            if not ok:
+                raise LeaseConflictError(conflicts)
 
         new_current_sha = row["current_sha256"] if current_sha256 is _UNSET else current_sha256
         new_verified_sha = (
@@ -571,29 +606,34 @@ def acquire_leases(
     if not resource_keys:
         return True, []
     ts = int(time.time()) if now is None else now
+    with transaction(conn):
+        return _claim_leases(conn, run_id, owner_step, resource_keys, ts, ttl_sec)
+
+
+def _claim_leases(conn, run_id, owner_step, resource_keys, ts, ttl_sec):
+    """The caller holds the write transaction, including the paused-run check."""
     expires_at = ts + ttl_sec
     ordered_keys = sorted(set(resource_keys))
     placeholders = ",".join("?" for _ in ordered_keys)
-    with transaction(conn):
-        conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
-        conflicts = conn.execute(
-            f"""
-            SELECT resource_key, run_id, owner_step, expires_at
-            FROM resource_leases
-            WHERE resource_key IN ({placeholders}) AND run_id != ?
+    conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
+    conflicts = conn.execute(
+        f"""
+        SELECT resource_key, run_id, owner_step, expires_at
+        FROM resource_leases
+        WHERE resource_key IN ({placeholders}) AND run_id != ?
+        """,
+        (*ordered_keys, run_id),
+    ).fetchall()
+    if conflicts:
+        return False, [dict(c) for c in conflicts]
+    for key in ordered_keys:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (*ordered_keys, run_id),
-        ).fetchall()
-        if conflicts:
-            return False, [dict(c) for c in conflicts]
-        for key in ordered_keys:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (key, run_id, owner_step, ts, expires_at),
-            )
+            (key, run_id, owner_step, ts, expires_at),
+        )
     return True, []
 
 

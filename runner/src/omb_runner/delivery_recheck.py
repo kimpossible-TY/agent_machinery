@@ -13,6 +13,7 @@ import time
 
 from . import deliver, delivery_owner, integrations, merge_contract as contract, pr_ownership as ownership
 from . import pr_publication, review_budget_store as budgets, store, trusted_review
+from .sqlite_readonly import open_reader
 
 REASON = "preflight_recheck_required"
 
@@ -96,7 +97,7 @@ def _prior_pass(config, run, ctx):
         if not path.exists():
             continue
         _need(path.is_file() and not path.is_symlink(), "unexpected prior review database")
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(open_reader(path)) as db:
             db.execute("PRAGMA query_only=ON")
             db.row_factory = sqlite3.Row
             worker = ctx["trusted_result"]["run_id"]

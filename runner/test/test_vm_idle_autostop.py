@@ -420,8 +420,8 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
             yield
             events.append("admission_exit")
 
-        def fake_connect(_path):
-            events.append("connect")
+        def fake_connect(_path, *, read_only=False):
+            events.append("read" if read_only else "connect")
             raise ValueError("stop-before-db")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -435,7 +435,11 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                 events.clear()
                 rc = cli.main(["--state-dir", str(state), "status", "--run-id", "r"])
                 self.assertEqual(rc, 2)
-                self.assertEqual(events[:2], ["admission", "connect"])
+                self.assertEqual(events[:2], ["admission", "read"])
+                events.clear()
+                rc = cli.main(["--state-dir", str(state), "list"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(events[:2], ["admission", "read"])
                 # resume --due also acquires admission before opening/migrating the DB.
                 events.clear()
                 rc = cli.main(["--state-dir", str(state), "resume", "--due"])

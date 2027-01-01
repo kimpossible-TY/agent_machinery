@@ -48,10 +48,19 @@ def _emit(payload: dict) -> None:
 
 
 @contextmanager
-def _admitted_db_connection(config: RunnerConfig):
-    """Open (and prepare WAL/schema for) the DB only under the shared admission fence."""
+def _admitted_db_connection(config: RunnerConfig, *, read_only=False):
+    """Open the DB under the shared admission fence. Only writers prepare the schema."""
     with sm._run_admission(config):
-        with closing(store.connect(config.db_path)) as conn:
+        if read_only and not config.db_path.exists() and not config.db_path.is_symlink():
+            # On a new installation, preserve the no-history result without
+            # leaving a database or migrating a later writer's new file.
+            with closing(sqlite3.connect(":memory:")) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(store.SCHEMA_SQL)
+                conn.execute("PRAGMA query_only=ON")
+                yield conn
+            return
+        with closing(store.connect(config.db_path, read_only=read_only)) as conn:
             yield conn
 
 
@@ -481,11 +490,26 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
             return 0
 
         preview = getattr(args, "preview_policy", False)
+        inspect_handoff = args.command in ("inspect-prepush", "inspect-timeout", "inspect-reviewed-failure")
         if args.command == "status" and status_snapshot is not None:
             connection = nullcontext(status_snapshot)
+        elif args.command == "list":
+            # The dashboard opens its own read transaction. Do not migrate first.
+            if config.db_path.is_symlink():
+                raise store.StoreError("refusing symlink database path")
+            connection = sm._run_admission(config) if config.db_path.exists() else nullcontext()
+        elif inspect_handoff or args.command in ("status", "verify-push") or (
+            args.command in ("gc-runs", "recover") and args.dry_run
+        ):
+            connection = _admitted_db_connection(config, read_only=True)
         else:
             connection = nullcontext() if preview else _admitted_db_connection(config)
         with connection as conn:
+            if inspect_handoff:
+                # End the schema check's read snapshot. Unlike a status page,
+                # inspection must observe changes across successive source
+                # reads under the PR driver. The connection remains read-only.
+                conn.rollback()
             if args.command == "start":
                 run_id = args.run_id or _default_run_id(args.task_id)
                 summary = sm.start_run(

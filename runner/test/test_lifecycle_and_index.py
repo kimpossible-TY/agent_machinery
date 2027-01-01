@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
@@ -41,6 +42,84 @@ CREATE TABLE runs (
 
 
 class LifecycleAndIndexTests(IsolatedRunnerTestCase):
+    def test_maintenance_previews_and_push_checks_do_not_prepare_the_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "commit", "--allow-empty", "-qm", "Base"], cwd=repo, check=True)
+            sha = "a" * 40
+            pins = ["--run-id", "unknown", "--pr", "1", "--repo-id", "1",
+                    "--expected-base", sha, "--expected-head", sha, "--expected-candidate", sha]
+            review = pins + ["--expected-generation", "1", "--expected-review", "review",
+                             "--expected-log-sha256", "a" * 64]
+            for command, rc in (
+                (["gc-runs", "--dry-run"], 0), (["recover", "--dry-run"], 0),
+                (["verify-push", "--repo", str(repo)], 1),
+                (["inspect-prepush", *pins, "--takeover", "1", "--expected-pr-version", "1",
+                  "--expected-proposal", sha, "--expected-tree", sha], 2),
+                (["inspect-timeout", *review, "--expected-tests", "5"], 2),
+                (["inspect-reviewed-failure", *review, "--expected-pr-version", "1",
+                  "--expected-review-sha256", "a" * 64], 2),
+            ):
+                for source in ("missing", "old", "read-only"):
+                    with self.subTest(source=source, command=command[0]), redirect_stdout(io.StringIO()) as out:
+                        db = root / f"{source}-{command[0]}.sqlite3"
+                        opts = ["--state-dir", str(root / "state"), "--db", str(db)]
+                        if source != "missing":
+                            with closing(sqlite3.connect(db)) as raw:
+                                raw.executescript("PRAGMA journal_mode=WAL;" + LEGACY_RUNS_SQL)
+                        if source == "read-only":
+                            db.chmod(0o400)
+                        before = db.read_bytes() if db.exists() else None
+                        self.assertEqual(runner_cli.main(opts + command), rc, out.getvalue())
+                        result = json.loads(out.getvalue())
+                        if command[0] == "verify-push":
+                            self.assertEqual(result["reason"], "missing_done_run_for_sha")
+                        elif command[0].startswith("inspect-"):
+                            self.assertIn("unknown run_id", result["error"])
+                        else:
+                            self.assertTrue(result["dry_run"])
+                        self.assertEqual(db.read_bytes() if db.exists() else None, before)
+                        if source == "read-only":
+                            for suffix in ("-wal", "-shm"):
+                                self.assertFalse(Path(str(db) + suffix).exists())
+                            db.chmod(0o600)
+                            with closing(sqlite3.connect(db)) as writer:
+                                writer.execute("BEGIN IMMEDIATE")
+                                writer.execute("DELETE FROM runs")
+                                writer.rollback()
+
+    def test_handoff_inspection_reads_new_commits_but_cannot_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = "b" * 40
+
+            # Inspectors re-read the source after acquiring the PR driver.
+            def inspect(conn, config, args):
+                self.assertEqual(conn.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
+                with closing(sqlite3.connect(config.db_path)) as writer, writer:
+                    writer.execute("INSERT INTO runs (run_id,plan_id,task_id,repo_root,base_sha,"
+                                   "state,context_json,created_at,updated_at) VALUES "
+                                   "('concurrent','p','t','repo','base','BLOCKED','{}',1,1)")
+                self.assertEqual(conn.execute("SELECT count(*) FROM runs").fetchone()[0], 1)
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("DELETE FROM runs")
+                return {"recorded": False}
+
+            db = root / "concurrent.sqlite3"
+            with closing(sqlite3.connect(db)) as writer:
+                writer.executescript("PRAGMA journal_mode=WAL;" + LEGACY_RUNS_SQL)
+            with mock.patch("omb_runner.delivery_supplement.command", inspect), redirect_stdout(io.StringIO()):
+                self.assertEqual(runner_cli.main([
+                    "--state-dir", str(root / "state"), "--db", str(db), "inspect-prepush",
+                    "--run-id", "unknown", "--pr", "1", "--repo-id", "1",
+                    "--expected-base", sha, "--expected-head", sha, "--expected-candidate", sha,
+                    "--takeover", "1", "--expected-pr-version", "1", "--expected-proposal", sha,
+                    "--expected-tree", sha,
+                ]), 0)
+
     def test_legacy_db_migration_is_idempotent_and_indexed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -92,6 +171,13 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
             )
             raw.commit()
             raw.close()
+
+            # Inspection must also find canonical worktree matches before a writer migrates.
+            before = db_path.read_bytes()
+            with closing(store.connect(db_path, read_only=True)) as conn:
+                hits = store.list_runs_for_canonical_repo(conn, str(repo_a), str(repo_a))
+                self.assertEqual([r["run_id"] for r in hits], ["legacy-with-ctx"])
+            self.assertEqual(db_path.read_bytes(), before)
 
             # Connect twice to confirm migration is idempotent.
             with closing(store.connect(db_path)) as conn:

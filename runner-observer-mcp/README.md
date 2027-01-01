@@ -10,6 +10,11 @@ and does not push or merge. The shadow evaluator does **no real wake**; every
 decision says `real_wake_claimed` is false. Receiver receipt and supervisor
 refetch are local milestones only.
 
+For databases with all write bits cleared, Observer reads a private temporary
+copy including the WAL. It rejects a source change during copying and removes
+the copy when the reader closes. This prevents a query from leaving read-only
+sidecars that could block later writes. Live writable stores use SQLite directly.
+
 Delivery runs can report `DELIVER_SYNC`, `DELIVER_PUSH`, and `DELIVER_PUBLISH`.
 These states track candidate preparation, repair checks and push, and GitHub
 publication respectively. A paused publication needs operator reconciliation.

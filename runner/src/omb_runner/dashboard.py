@@ -55,9 +55,7 @@ def format_timestamp(ts: int | None, *, now: int | None = None) -> str:
 def _connect_ro(db_path: Path) -> sqlite3.Connection | None:
     if not db_path.is_file() or db_path.is_symlink():
         return None
-    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return store.connect(db_path, read_only=True)
 
 
 def _infer_verifiers(state: str, ctx: dict, attempts: list[dict]) -> list[dict]:
