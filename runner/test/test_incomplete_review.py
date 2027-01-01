@@ -100,6 +100,26 @@ class TimeoutTests(unittest.TestCase):
         with patch.object(timeout, "activate", side_effect=OSError("lost checkpoint")):
             error = self.call("approve", *self.approval, rc=2)
         self.assertIn("lost checkpoint", error["error"])
+        self.check_repeated_confirmation()
+
+    def test_confirmation_recovers_once_after_real_lease_conflict(self):
+        self.interrupt()
+        resources = self.ctx["task_snapshot"]["resources"]
+        self.assertTrue(resources)
+        with closing(store.connect(self.db)) as db:
+            store.create_run(db, run_id="holder", plan_id="lease", task_id="other",
+                             repo_root=self.paused["repo_root"], base_sha="a" * 40,
+                             authorized=True, context={})
+            self.assertTrue(store.acquire_leases(
+                db, run_id="holder", owner_step="EXECUTING", resource_keys=resources,
+            )[0])
+            error = self.call("approve", *self.approval, rc=2)
+            self.assertIn("resource_lease_conflict_on_approve", error["error"])
+            self.assertEqual(self.row()["state"], "PAUSED_APPROVAL")
+            self.assertGreater(store.release_run_leases(db, "holder"), 0)
+        self.check_repeated_confirmation()
+
+    def check_repeated_confirmation(self):
         self.assertEqual(self.row()["context"]["pending_preflight_recheck"], self.item)
         self.assertEqual(self.phase(), "parked")
 
