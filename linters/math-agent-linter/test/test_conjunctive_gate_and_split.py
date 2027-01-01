@@ -25,6 +25,7 @@ from benchmark.splits import (
     LEGACY_EXCLUDED,
     SplitExample,
     SplitLeakageError,
+    _fast_core_outcome,
     assert_zero_held_out_leakage,
     evaluate_split,
     fit_conjunctive_thresholds,
@@ -529,6 +530,31 @@ def test_fit_conjunctive_thresholds_rejects_dev_val_and_sealed_test_leakage() ->
         )
         with pytest.raises(SplitLeakageError):
             fit_conjunctive_thresholds([disguised])
+
+
+def test_fit_respects_local_block_concentration() -> None:
+    doc = _build_large_subsection_doc(prose_count=3)
+    questions = tuple(build_questions(doc))
+    config = ScoringConfig()
+
+    def example(key, p, second=None, span=None):
+        data = {"P01__P_fuzzy_metaphor_verb": {"type": "noul", "noul": p, "confidence": 0.9}}
+        if second is not None:
+            data["P01__P_lexical_drift"] = {"type": "noul", "noul": second, "confidence": 0.9}
+        answers = DecisionClient(client=MockGenAIClient(overrides=data)).evaluate(doc, list(questions))
+        return SplitExample(key, "train", key == "good", doc, questions, answers, span)
+
+    for span, passed in ((None, False), ((48, 53), False), ((56, 61), True)):
+        item = example("good", 0.70, 0.70, span)
+        report = score_document(doc, questions, item.answers, config=config, line_range=span)
+        assert (report.passed if span is None else report.scoped_passed) is passed
+        assert _fast_core_outcome(report, item, config) is passed
+        failures = evaluate_split([item]).per_example[0]["failing_predicates"]
+        assert failures == ([] if passed else ["local_block_concentration_passed"])
+
+    train = [example("good", 0.84, 0.65), example("bad1", 0.80), example("bad2", 0.90)]
+    fitted = fit_conjunctive_thresholds(train)
+    assert evaluate_split(train, fitted).balanced_accuracy >= evaluate_split(train).balanced_accuracy
 
 
 def test_fit_conjunctive_thresholds_class_balanced_and_three_way_dry_run() -> None:
