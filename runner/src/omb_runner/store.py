@@ -79,7 +79,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "PAUSED_APPROVAL": {"DELIVER_PREPUSH", "BLOCKED", "PLAN_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "DELIVER_PUSH", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUBLISH", "CANCELLED"},
 }
 
-SCHEMA_SQL = """
+_RUNS_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
   run_id                TEXT PRIMARY KEY,
   plan_id               TEXT NOT NULL,
@@ -103,7 +103,9 @@ CREATE TABLE IF NOT EXISTS runs (
   created_at            INTEGER NOT NULL,
   updated_at            INTEGER NOT NULL
 );
+"""
 
+SCHEMA_SQL = _RUNS_SQL + """
 CREATE TABLE IF NOT EXISTS work_items (
   work_item_id         TEXT NOT NULL PRIMARY KEY CHECK(length(trim(work_item_id)) > 0),
   project_id           TEXT NOT NULL,
@@ -318,6 +320,31 @@ def connect_snapshot(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _has_schema(conn: sqlite3.Connection) -> bool:
+    """Reject other databases before journal changes and before taking ownership."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+        return False
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+    if not {"run_id", "state", "context_json", "task_id", "current_sha"} <= columns:
+        raise StoreError("not an OMB Runner database")
+    return True
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    # Two first writers can both hold read locks. SQLite may return BUSY
+    # immediately for a journal upgrade even with a busy timeout installed.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+            _has_schema(conn)
+
+
 def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if db_path.is_symlink():
         raise StoreError("refusing symlink database path")
@@ -328,8 +355,13 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     else:
         db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not db_path.exists():
-            fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
+            try:
+                fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if db_path.is_symlink() or not db_path.is_file():
+                    raise StoreError("database path must be a regular file")
+            else:
+                os.close(fd)
         conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
@@ -337,16 +369,17 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         if read_only:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
-        # Both runners have a runs table. Check its original, pre-migration
-        # columns before changing journal mode or installing any schema.
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
-            if not {"run_id", "state", "context_json", "task_id", "current_sha"} <= columns:
-                raise StoreError("not an OMB Runner database")
+        initialized = _has_schema(conn)
         if read_only:
             return conn
-        conn.execute("PRAGMA journal_mode=WAL")
+        _enable_wal(conn)
         conn.execute("PRAGMA foreign_keys=ON")
+        if not initialized:
+            # Both runners have a runs table. The first writer determines its
+            # type, even when two different runners initially saw an empty DB.
+            with transaction(conn):
+                if not _has_schema(conn):
+                    conn.execute(_RUNS_SQL)
         conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
         _migrate_schema(conn)
         review_capture.install(conn)

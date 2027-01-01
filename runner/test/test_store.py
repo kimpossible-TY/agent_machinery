@@ -5,12 +5,66 @@ import stat
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import store
 
 
 class StoreTests(IsolatedRunnerTestCase):
+    def test_simultaneous_initial_connections_share_the_new_database(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "shared.db"
+            ready = threading.Barrier(2)
+            exists = Path.exists
+
+            def together(path):
+                present = exists(path)
+                if path == db and not present:
+                    ready.wait(timeout=5)
+                return present
+
+            def open_first():
+                with closing(store.connect(db)) as conn:
+                    conn.execute("SELECT * FROM runs LIMIT 1")
+                    return conn.execute("PRAGMA journal_mode").fetchone()[0]
+
+            with mock.patch.object(Path, "exists", together), ThreadPoolExecutor(2) as pool:
+                workers = [pool.submit(open_first) for _ in range(2)]
+                self.assertEqual([f.result() for f in workers], ["wal", "wal"])
+            self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o600)
+
+    def test_initialization_rechecks_ownership_after_a_busy_wal_switch(self):
+        connect = sqlite3.connect
+
+        class PeerWins(sqlite3.Connection):
+            busy = True
+
+            def execute(self, sql, *args):
+                if sql == "PRAGMA journal_mode=WAL" and self.busy:
+                    self.busy = False
+                    with closing(connect(db)) as other:
+                        other.execute("CREATE TABLE other_runs (id INTEGER)")
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+                return super().execute(sql, *args)
+
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "shared.db"
+
+            def open_peer(*args, **kwargs):
+                return connect(*args, factory=PeerWins, **kwargs)
+
+            with mock.patch.object(sqlite3, "connect", open_peer), self.assertRaises(store.StoreError):
+                with closing(store.connect(db)):
+                    pass
+            with closing(connect(db)) as conn:
+                names = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                self.assertEqual(names, [("other_runs",)])
+
     def test_math_and_unrelated_databases_are_unchanged(self):
         with tempfile.TemporaryDirectory() as root:
             for index, schema in enumerate((

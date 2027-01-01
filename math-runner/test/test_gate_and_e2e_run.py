@@ -9,6 +9,8 @@ from pathlib import Path
 import sqlite3
 import stat
 import textwrap
+import tempfile
+import threading
 from unittest import mock
 import unittest
 
@@ -32,6 +34,62 @@ class GateAndEndToEndRunTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         cleanup_tree_with_unlink(self.case_dir)
+
+    def test_simultaneous_initial_connections_share_the_new_database(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from math_runner import store
+
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "shared.db"
+            ready = threading.Barrier(2)
+            exists = Path.exists
+
+            def together(path):
+                present = exists(path)
+                if path == db and not present:
+                    ready.wait(timeout=5)
+                return present
+
+            def open_first():
+                with closing(store.connect(db)) as conn:
+                    conn.execute("SELECT * FROM runs LIMIT 1")
+                    return conn.execute("PRAGMA journal_mode").fetchone()[0]
+
+            with mock.patch.object(Path, "exists", together), ThreadPoolExecutor(2) as pool:
+                workers = [pool.submit(open_first) for _ in range(2)]
+                self.assertEqual([f.result() for f in workers], ["wal", "wal"])
+            self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o600)
+
+    def test_initialization_rechecks_ownership_after_a_busy_wal_switch(self):
+        from math_runner import store
+
+        connect = sqlite3.connect
+
+        class PeerWins(sqlite3.Connection):
+            busy = True
+
+            def execute(self, sql, *args):
+                if sql == "PRAGMA journal_mode=WAL" and self.busy:
+                    self.busy = False
+                    with closing(connect(db)) as other:
+                        other.execute("CREATE TABLE other_runs (id INTEGER)")
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+                return super().execute(sql, *args)
+
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "shared.db"
+
+            def open_peer(*args, **kwargs):
+                return connect(*args, factory=PeerWins, **kwargs)
+
+            with mock.patch.object(sqlite3, "connect", open_peer), self.assertRaises(store.StoreError):
+                with closing(store.connect(db)):
+                    pass
+            with closing(connect(db)) as conn:
+                names = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                self.assertEqual(names, [("other_runs",)])
 
     def test_inspection_does_not_initialize_or_upgrade_an_archive(self):
         from math_runner import store
