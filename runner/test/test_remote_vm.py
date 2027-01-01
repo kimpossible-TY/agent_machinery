@@ -1364,14 +1364,19 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                                for s in ("slice", "pr", "merge")},
                 },
             }
-            # Slice-only copy_ignored_paths blocks `start` (stage=slice), NOT `review` (stage=pr).
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({"tasks": [{"task_id": "t1", "write_paths": ["src/app.py"]}]}))
+            start = ["start", "--repo", str(repo), "--plan", str(plan), "--task-id", "t1"]
+            (repo / ".omb-runner.json").write_text(json.dumps(base_profile))
+            self.assertEqual(self._dispatch(start, db), "vm")
+            # Only the slice-stage copy requirement should change this decision.
             slice_profile = json.loads(json.dumps(base_profile))
             slice_profile["verification_policy"]["stages"]["slice"]["verifiers"] = [
                 {"role": "c", "strategy": "code-test-isolated", "profile": "p",
                  "copy_ignored_paths": ["vendor/x"]}]
             (repo / ".omb-runner.json").write_text(json.dumps(slice_profile))
-            self.assertEqual(self._dispatch(
-                ["start", "--repo", str(repo), "--plan", "p.json", "--task-id", "t1"], db), "local")
+            self.assertEqual(self._dispatch(start, db), "local")
+            self.assertIn("copy_ignored_paths", vm._dispatch_blocker_reason(start) or "")
             self.assertEqual(self._dispatch(["review", "--repo", str(repo)], db), "vm")
             # PR stage copy_ignored_paths blocks `review`.
             pr_profile = json.loads(json.dumps(base_profile))
