@@ -203,6 +203,8 @@ class DocumentDependencyIndex:
         self._light_page_digests: list[str] = []
         self._dark_page_digests: list[str] = []
         self._fallback_media_digests: list[str] = []
+        self._image_formats: dict[str, list[tuple[str, str]]] = {}
+        self._other_media: list[str] = []
         self._rendered_theme: str = ""
         self._build_multimodal_digests(rendered=rendered, media_blocks=media_blocks)
 
@@ -355,6 +357,7 @@ class DocumentDependencyIndex:
                 )
 
         if media_blocks:
+            rendered_images = set(self._light_page_digests + self._dark_page_digests)
             for part in media_blocks:
                 if not isinstance(part, Mapping):
                     continue
@@ -367,9 +370,13 @@ class DocumentDependencyIndex:
                     if digest is not None:
                         mime = str(part.get("mime_type") or "")
                         res = str(part.get("resolution") or "")
-                        self._fallback_media_digests.append(
-                            f"{ptype}:{mime}:{res}:{digest}"
-                        )
+                        fingerprint = f"{ptype}:{mime}:{res}:{digest}"
+                        self._fallback_media_digests.append(fingerprint)
+                        if ptype == "image" and digest in rendered_images:
+                            self._image_formats.setdefault(digest, []).append((mime, res))
+                        else:
+                            # PDFs and unrecognized images cannot be scoped to a single page.
+                            self._other_media.append(fingerprint)
 
     def _peer_neighbor_text(self, peer: BlockSpan) -> str:
         if peer.kind == "B":
@@ -390,7 +397,7 @@ class DocumentDependencyIndex:
         has_page_pngs = bool(self._light_page_digests or self._dark_page_digests)
         if has_page_pngs and block_id in self._page_map:
             p_start, p_end = self._page_map[block_id]
-            mapped_pages: list[dict[str, str | int | None]] = []
+            mapped_pages: list[dict[str, Any]] = []
             for rel_idx, page_num in enumerate(range(p_start, p_end + 1), start=1):
                 p_idx = page_num - 1
                 l_sha = (
@@ -405,13 +412,16 @@ class DocumentDependencyIndex:
                 )
                 if l_sha is not None or d_sha is not None:
                     mapped_pages.append(
-                        {"rel_page": rel_idx, "light_sha256": l_sha, "dark_sha256": d_sha}
+                        {"rel_page": rel_idx, "light_sha256": l_sha, "dark_sha256": d_sha,
+                         "light_formats": self._image_formats.get(l_sha or "", []),
+                         "dark_formats": self._image_formats.get(d_sha or "", [])}
                     )
             if mapped_pages:
                 return {
                     "mode": "mapped_pages",
                     "theme": self._rendered_theme,
                     "pages": mapped_pages,
+                    "other_media": self._other_media,
                 }
 
         if has_page_pngs:
@@ -420,6 +430,7 @@ class DocumentDependencyIndex:
                 "theme": self._rendered_theme,
                 "light_sha256": list(self._light_page_digests),
                 "dark_sha256": list(self._dark_page_digests),
+                "request_media": list(self._fallback_media_digests),
             }
 
         return {

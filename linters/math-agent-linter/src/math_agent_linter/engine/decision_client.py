@@ -268,6 +268,7 @@ class DecisionClient:
         no_cache: bool = False,
     ) -> None:
         self._client = client
+        self._injected_client = client is not None
         self._api_key = api_key
         self.model = model
         self.max_per_request = max_per_request
@@ -296,7 +297,7 @@ class DecisionClient:
             return resolve_decision_cache(cache=explicit_cache, no_cache=False)
         # Keep injected offline mocks isolated unless an explicit DecisionCache is supplied;
         # enable default SQLite WAL cache automatically for live API evaluations.
-        if self._client is not None:
+        if self._injected_client:
             return None
         return resolve_decision_cache(no_cache=False)
 
@@ -368,6 +369,24 @@ class DecisionClient:
             return {}
 
         active_cache = self._resolve_active_cache(cache=cache, no_cache=no_cache)
+        try:
+            return self._evaluate_questions(
+                doc, question_list, active_cache, media_blocks, glossary_text, page_index_text, rendered
+            )
+        finally:
+            if active_cache is not None and cache is None and self._cache is None:
+                active_cache.close()
+
+    def _evaluate_questions(
+        self,
+        doc: ParsedDocument,
+        question_list: list[QuestionSpec],
+        active_cache: DecisionCache | None,
+        media_blocks: Sequence[Mapping[str, Any]] | None,
+        glossary_text: str | None,
+        page_index_text: str | None,
+        rendered: Any | None,
+    ) -> dict[str, DecisionAnswer]:
         effective_rendered = rendered if rendered is not None else self._rendered
 
         cache_keys: dict[str, str] = {}
