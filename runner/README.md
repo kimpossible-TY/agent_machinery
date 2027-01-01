@@ -74,6 +74,10 @@ pip install -e .
 ln -sf /path/to/agent_machinery/runner/bin/omb-runner ~/.local/bin/omb-runner
 ```
 
+일반 설치(`python3 -m pip install .`)에도 `omb-runner check`에 등록된 검사
+5개가 포함됩니다. 별도로 설치한 경우 `--state-dir`로 쓰기 가능한 상태
+디렉터리를 지정하고 `doctor`로 함께 사용하는 도구와 모델 설정을 확인하세요.
+
 ### 2. 환경 진단 (`doctor`)
 
 설치된 코딩 CLI, 동반 도구, readiness 상태를 한 번에 점검합니다.
@@ -92,7 +96,7 @@ omb-runner doctor
 # 변경 내용을 쓰지 않고 생성될 프로필·훅만 미리 확인
 omb-runner init --repo /path/to/repo --dry-run
 
-# 최소 경고 모드(minimal, 기본값)로 온보딩 — 기존 개발 흐름을 막지 않고 경고로 시작
+# minimal(기본값)은 불변식 위반을 경고합니다. 설치된 훅은 DONE 기록이 없는 SHA를 차단합니다.
 omb-runner init --repo /path/to/repo --preset minimal
 
 # 엄격 차단 모드(strict)로 온보딩 — 불변식·브랜치 리뷰를 즉시 block으로 강제

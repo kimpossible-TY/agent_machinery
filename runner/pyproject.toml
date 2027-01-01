@@ -26,3 +26,13 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 omb_runner = ["schemas/*.json"]
+
+[tool.setuptools.data-files]
+"share/omb-runner/checks" = [
+    "scripts/check-findings.py",
+    "scripts/check-openspec-conflicts.py",
+    "scripts/check-task-evidence.py",
+    "scripts/check-test-deletions.py",
+    "scripts/check-workflows.py",
+    "scripts/reader_paths.py",
+]

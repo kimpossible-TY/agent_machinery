@@ -156,6 +156,34 @@ def _detect_node_test_command(package_json_path: Path) -> str:
     return "npm test"
 
 
+def _check_directory(config: RunnerConfig, filename: str) -> Path:
+    source = config.runner_root / "scripts"
+    module = Path(__file__).resolve()
+    if module == (config.runner_root / "src/omb_runner/bootstrap.py").resolve():
+        return source
+
+    # Wheel data lives outside site-packages. Follow this installation's
+    # RECORD, including for --user installs, never another runner on PATH.
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    try:
+        installed = distribution("omb-runner")
+    except PackageNotFoundError:
+        return source
+    if Path(installed.locate_file("omb_runner/bootstrap.py")).resolve() != module:
+        return source
+    relative = "share/omb-runner/checks"
+    for entry in installed.files or ():
+        if entry.match(f"{relative}/{filename}"):
+            # pip --target relocates share/ next to the package, but the
+            # RECORD path can still refer to pip's temporary install tree.
+            adjacent = Path(installed.locate_file(relative))
+            if adjacent.exists() or adjacent.is_symlink():
+                return adjacent
+            return Path(entry.locate()).parent
+    raise FileNotFoundError(f"built-in check script missing from installation: {filename}")
+
+
 def run_builtin_check(
     config: RunnerConfig,
     check_name: str,
@@ -166,7 +194,7 @@ def run_builtin_check(
         valid = ", ".join(sorted(BUILTIN_CHECKS))
         raise ValueError(f"unknown built-in check {check_name!r}; valid checks: {valid}")
 
-    scripts_dir = config.runner_root / "scripts"
+    scripts_dir = _check_directory(config, BUILTIN_CHECKS[check_name])
     _ensure_not_symlink(scripts_dir)
     script_path = scripts_dir / BUILTIN_CHECKS[check_name]
     _ensure_not_symlink(script_path)

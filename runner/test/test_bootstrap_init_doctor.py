@@ -380,6 +380,45 @@ class BootstrapInitDoctorTests(IsolatedRunnerTestCase):
             self.assertEqual(diag_bad["readiness"]["available_profiles"], 0)
             self.assertGreaterEqual(len(diag_bad["hints"]), 4)
 
+    def test_wheel_includes_builtin_checks_and_uses_its_own_install_record(self):
+        # The normal wheel must ship the same scripts as the editable checkout.
+        # Both workflows and task-evidence import reader_paths next to the script.
+        import tomllib
+        from importlib.metadata import Distribution
+        from unittest.mock import patch
+
+        source = Path(__file__).resolve().parents[1]
+        config = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+        data = config["tool"]["setuptools"]["data-files"]["share/omb-runner/checks"]
+        self.assertEqual(set(data), {"scripts/" + name for name in bootstrap.BUILTIN_CHECKS.values()}
+                         | {"scripts/reader_paths.py"})
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            site = prefix / "lib" / "site-packages"
+            metadata = site / "omb_runner-0.6.0.dist-info"
+            metadata.mkdir(parents=True)
+            recorded = "../../share/omb-runner/checks/check-findings.py"
+            (metadata / "RECORD").write_text(recorded + ",,\n", encoding="utf-8")
+            checks = prefix / "share/omb-runner/checks"
+            checks.mkdir(parents=True)
+            (checks / "check-findings.py").write_text("raise SystemExit(17)\n")
+            wheel = RunnerConfig(runner_root=site.parent)
+            with patch("importlib.metadata.distribution", return_value=Distribution.at(metadata)):
+                # Installation metadata from another copy cannot supply a check.
+                with self.assertRaises(FileNotFoundError):
+                    bootstrap.run_builtin_check(wheel, "findings")
+                with patch.object(bootstrap, "__file__", str(site / "omb_runner/bootstrap.py")):
+                    # An unrelated scripts directory above a --target install
+                    # must not shadow the copy that shipped in this wheel.
+                    (site.parent / "scripts").mkdir()
+                    (site.parent / "scripts/check-findings.py").write_text("raise SystemExit(42)\n")
+                    self.assertEqual(bootstrap.run_builtin_check(wheel, "findings"), 17)
+                    (site / "share/omb-runner").mkdir(parents=True)
+                    checks.rename(site / "share/omb-runner/checks")
+                    self.assertEqual(bootstrap.run_builtin_check(wheel, "findings"), 17)
+                    with self.assertRaises(FileNotFoundError):
+                        bootstrap.run_builtin_check(wheel, "workflows")
+
     def test_cli_init_doctor_and_check_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
