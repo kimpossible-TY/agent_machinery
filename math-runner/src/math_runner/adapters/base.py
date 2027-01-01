@@ -151,14 +151,14 @@ def try_decode_json_dict(value) -> dict | None:
     if not text:
         return None
     if text.startswith("```"):
-        lines = text.splitlines()
+        lines = text.split("\n")
         if len(lines) >= 3 and lines[-1].strip().startswith("```"):
             text = "\n".join(lines[1:-1]).strip()
     try:
         parsed = json.loads(text)
         if isinstance(parsed, dict):
             return parsed
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(text):
@@ -168,6 +168,6 @@ def try_decode_json_dict(value) -> dict | None:
             obj, _ = decoder.raw_decode(text, idx)
             if isinstance(obj, dict):
                 return obj
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     return None

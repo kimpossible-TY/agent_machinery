@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from ..config import MathRunnerConfig
-from ..envelope import iter_jsonl_objects
+from ..envelope import is_error_envelope, iter_jsonl_objects
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -73,11 +73,14 @@ class AgyAdapter:
             sid = extract_session_id_from_obj(obj)
             if sid:
                 session_id = sid
-            if looks_like_span_patch_result(obj) or looks_like_worker_result(obj):
+            if is_error_envelope(obj) or looks_like_span_patch_result(obj) or looks_like_worker_result(obj):
                 structured = obj
                 continue
             for key in ("structured_output", "structuredOutput", "result", "response", "output", "message", "data"):
                 candidate = try_decode_json_dict(obj.get(key))
+                if is_error_envelope(candidate):
+                    structured = candidate
+                    break
                 if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
                     structured = candidate
         return session_id, structured

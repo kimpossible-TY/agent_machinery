@@ -12,7 +12,7 @@ from . import harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
 from .adapters.opencode import worker_output
-from .envelope import initial_session_id
+from .envelope import initial_session_id, is_error_envelope
 from .opencode_stream import INCOMPLETE_LOG, MAX_PARSE_STDOUT_BYTES
 from .opencode_stream import diagnostic_tail as _diagnostic_tail, read_tail as _read_tail
 from .config import MathRunnerConfig
@@ -160,6 +160,12 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
     if req.executor in ("codex", "agy") and not session_id and stdout_path.stat().st_size > MAX_PARSE_STDOUT_BYTES:
         session_id = initial_session_id(stdout_path)
     session_id = parent or session_id
+    if is_error_envelope(raw_structured):
+        # Never turn a provider's error into an approval request, a patch, or
+        # implicit success. Ignore historical or nested worker payloads.
+        failure = " ".join(str(raw_structured[k]) for k in ("code", "message", "detail", "error")
+                           if isinstance(raw_structured.get(k), (int, str))) or "invalid_provider_response"
+        raw_structured = None
     structured = normalize_worker_result(raw_structured) if raw_structured is not None else None
 
     if timed_out:

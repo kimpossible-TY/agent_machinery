@@ -4,15 +4,30 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..config import MathRunnerConfig
-from ..envelope import iter_jsonl_objects
+from ..envelope import is_error_envelope, iter_jsonl_objects
 from .base import (
     AdapterCommand,
     CliRequest,
     extract_session_id_from_obj,
-    looks_like_span_patch_result,
     looks_like_worker_result,
     try_decode_json_dict,
 )
+
+
+def _event_outputs(event):
+    yield event
+    item = event.get("item")
+    if isinstance(item, dict):
+        if is_error_envelope(item):
+            yield item
+        yield try_decode_json_dict(item.get("text")) or try_decode_json_dict(item.get("message"))
+        blocks = item.get("content")
+        if isinstance(blocks, list):
+            for block in blocks:
+                if isinstance(block, dict):
+                    yield block if is_error_envelope(block) else try_decode_json_dict(block.get("text"))
+    for key in ("structured_output", "last_message", "result", "message", "text"):
+        yield try_decode_json_dict(event.get(key))
 
 
 class CodexAdapter:
@@ -73,32 +88,20 @@ class CodexAdapter:
             sid = extract_session_id_from_obj(event)
             if sid:
                 session_id = sid
-            if looks_like_span_patch_result(event) or looks_like_worker_result(event):
-                fallback_struct = event
-            item = event.get("item")
-            if isinstance(item, dict):
-                candidate = try_decode_json_dict(item.get("text")) or try_decode_json_dict(item.get("message"))
-                if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
+            for candidate in _event_outputs(event):
+                if is_error_envelope(candidate):
                     fallback_struct = candidate
-                content_blocks = item.get("content")
-                if isinstance(content_blocks, list):
-                    for block in content_blocks:
-                        if isinstance(block, dict):
-                            bcand = try_decode_json_dict(block.get("text"))
-                            if bcand and (looks_like_span_patch_result(bcand) or looks_like_worker_result(bcand)):
-                                fallback_struct = bcand
-            for key in ("structured_output", "last_message", "result", "message", "text"):
-                candidate = try_decode_json_dict(event.get(key))
-                if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
+                    break
+                if looks_like_worker_result(candidate):
                     fallback_struct = candidate
 
+        if is_error_envelope(fallback_struct):
+            return session_id, fallback_struct
         structured = None
         if last_message_path and Path(last_message_path).is_file():
             raw = Path(last_message_path).read_text(encoding="utf-8", errors="replace")
             candidate = try_decode_json_dict(raw)
-            if candidate is not None and (
-                looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)
-            ):
+            if is_error_envelope(candidate) or looks_like_worker_result(candidate):
                 structured = candidate
         if structured is None:
             structured = fallback_struct

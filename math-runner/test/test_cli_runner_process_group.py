@@ -61,6 +61,28 @@ class CliRunnerProcessGroupTests(unittest.TestCase):
                 self.assertEqual(result.status, "needs_input")
                 self.assertEqual(result.structured_output["question"], "a\u2029b")
 
+    def test_explicit_error_cannot_request_approval_or_report_success(self):
+        question = dict(status="needs_input", question="continue?")
+        for executor in ("agy", "codex"):
+            for error in (dict(is_error=True, result=question),
+                          dict(status="error", structured_output=json.dumps(question)),
+                          dict(is_error=True, status="completed", summary="obsolete"),
+                          dict(result=dict(is_error=True, **question))):
+                with self.subTest(executor=executor, error=error):
+                    result = self._run_events(executor, [question, error])
+                    self.assertEqual(result.status, "invalid_output")
+                    self.assertIsNone(result.structured_output)
+            result = self._run_events(executor, [dict(status="error", message="429 Retry-After: 40", result=question)])
+            self.assertEqual(result.status, "quota_429")
+            self.assertIsNone(result.structured_output)
+
+    def test_codex_item_error_takes_precedence_over_sibling_result(self):
+        error = json.dumps(dict(status="error", message="authentication failed"))
+        event = dict(item=dict(content=[dict(text=error)]), result=dict(status="needs_input", question="retry?"))
+        result = self._run_events("codex", [event])
+        self.assertEqual(result.status, "auth_error")
+        self.assertIsNone(result.structured_output)
+
     def test_opencode_child_error_is_not_a_parent_cooldown(self):
         for code in (1, 0):
             with self.subTest(code=code):
