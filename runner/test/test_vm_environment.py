@@ -1105,7 +1105,9 @@ class MathLinterTest(unittest.TestCase):
                     self.assertEqual(math["detail"], "math_excerpts_unsupported")
 
     def _metadata_check(self, metadata_value, version_output="math-agent-linter 0.1.0\n"):
-        with tempfile.TemporaryDirectory() as td:
+        # A shebang cannot contain an unescaped space in the interpreter path.
+        from runner_test_case import vm_workspace
+        with vm_workspace() as td:
             root = Path(td)
             interp = root / "fake-python"
             interp.write_text("", encoding="utf-8")

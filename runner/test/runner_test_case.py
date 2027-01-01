@@ -15,6 +15,7 @@ import io
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -50,6 +51,17 @@ def _pin_checkout_configuration() -> None:
 
 
 _pin_checkout_configuration()
+
+
+def vm_workspace():
+    """Use a VM-compatible root for simulated remote paths and interpreter lines."""
+    from omb_runner.machinery_root import normalize_remote_directory
+
+    parent = Path(tempfile.gettempdir()).resolve()
+    if normalize_remote_directory(str(parent / "fixture")) is None:
+        parent = Path("/tmp").resolve()
+    return tempfile.TemporaryDirectory(dir=parent)
+
 
 _ISOLATION_ENV_KEYS: frozenset[str] | None = None
 

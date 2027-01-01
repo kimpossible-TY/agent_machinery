@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from runner_test_case import IsolatedRunnerTestCase
+from runner_test_case import IsolatedRunnerTestCase, vm_workspace
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "vm-idle-autostop.py"
 _spec = importlib.util.spec_from_file_location("vm_idle_autostop", _SCRIPT)
@@ -95,7 +95,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
         seteuid.assert_called_once_with(4321)
 
     def test_main_drops_privileges_before_touching_state(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with vm_workspace() as tmp:
             root = Path(tmp)
             state = root / "state"
             (state / "locks").mkdir(parents=True)
@@ -124,7 +124,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
 
 
     def test_main_default_state_dir_uses_pw_dir_not_home_literal(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with vm_workspace() as tmp:
             root = Path(tmp)
             pw_dir = root / "actual-home"
             state = pw_dir / "Developer/agent_machinery/runner/state"
@@ -151,7 +151,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
             self.assertNotIn("/home/svc", str(captured["db"]))
 
     def test_persisted_machinery_root_discovery_and_state_dir_validation(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with vm_workspace() as tmp:
             root = Path(tmp)
             pw_dir = root / "actual-home"
             custom_root = root / "custom-machinery"
@@ -256,7 +256,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
             self.assertTrue(autostop._transfer_activity_recent(locks, _time.time(), 2700))
 
     def test_main_fresh_vm_without_lock_or_db_powers_off(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with vm_workspace() as tmp:
             root = Path(tmp)
             state = root / "state"
             state.mkdir()
@@ -275,7 +275,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
 
     def test_vm_worker_protects_checkout_before_runner_admission(self):
         vm = runpy.run_path(str(_SCRIPT.parents[1] / "bin/omb-vm-merge-gate"))
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = Path(self.enterContext(vm_workspace())).resolve()
         state = root / "runner/state"
         state.mkdir(parents=True)
         pw = Mock(pw_name="svc", pw_gid=os.getgid(), pw_uid=os.getuid(), pw_dir=str(root))
@@ -336,7 +336,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
 
     def test_runner_and_autostop_share_machinery_root_resolution(self):
         from omb_runner import machinery_root, state_machine as sm
-        with tempfile.TemporaryDirectory() as tmp:
+        with vm_workspace() as tmp:
             root = Path(tmp).resolve()
             custom_root = root / "custom_machinery"
             persisted = root / "machinery-root"
@@ -429,7 +429,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
 
     def test_publisher_state_db_blocks_poweroff(self):
         import time as _time
-        with tempfile.TemporaryDirectory() as tmp:
+        with vm_workspace() as tmp:
             root = Path(tmp)
             state = root / "state"
             (state / "locks").mkdir(parents=True)
