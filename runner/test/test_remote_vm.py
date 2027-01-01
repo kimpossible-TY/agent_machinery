@@ -1205,30 +1205,45 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         self.assertTrue(pull.call_args.kwargs.get("blocking"))
 
     def test_pull_mirror_blocking_waits_for_lock_but_quiet_does_not(self):
-        import fcntl as _fcntl
-        import threading
         import time as _time
         from dataclasses import replace as _replace
         cfg = _replace(self.cfg, project="test-project")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lock = root / "pull.lock"
-            fd = lock.open("w+b")
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
-            def release():
-                _time.sleep(0.6)
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
-                fd.close()
-            with (patch.object(vm, "LOCAL_STATE_ROOT", root),
+            real_flock = fcntl.flock
+            attempts = []
+
+            def checked_flock(fd, flags):
+                if flags != fcntl.LOCK_UN:
+                    self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    attempts.append(flags)
+                return real_flock(fd, flags)
+
+            with (lock.open("w+b") as held,
+                  patch.object(vm, "LOCAL_STATE_ROOT", root),
                   patch.object(vm, "LOCAL_MIRROR_DIR", root / "mirror"),
                   patch.object(vm, "LOCAL_PULL_LOCK", lock),
-                  patch.object(vm, "_read_instance_cache", return_value={}),
+                  patch.object(fcntl, "flock", side_effect=checked_flock),
+                  patch.object(vm, "time", wraps=_time) as clock,
+                  patch.object(vm, "_read_instance_cache", return_value={}) as cache,
                   patch.object(vm, "_describe_instance",
-                               return_value={"status": "TERMINATED", "nat_ip": ""})):
-                threading.Thread(target=release, daemon=True).start()
-                t0 = _time.monotonic()
+                               return_value={"status": "TERMINATED", "nat_ip": ""}) as describe):
+                real_flock(held, fcntl.LOCK_EX)
+                clock.sleep.side_effect = AssertionError("quiet pull waited for the lock")
+                self.assertEqual(vm.pull_mirror(cfg, quiet=True, cache_ttl_sec=0), 0)
+                self.assertEqual(len(attempts), 1)
+                clock.sleep.assert_not_called()
+                cache.assert_not_called()
+                describe.assert_not_called()
+
+                # Release the real lock only on a retry, independent of scheduler timing.
+                attempts.clear()
+                clock.sleep.side_effect = lambda _: real_flock(held, fcntl.LOCK_UN)
                 self.assertEqual(vm.pull_mirror(cfg, quiet=True, cache_ttl_sec=0, blocking=True), 0)
-                self.assertGreaterEqual(_time.monotonic() - t0, 0.5)
+                self.assertEqual(len(attempts), 2)
+                clock.sleep.assert_called_once()
+                describe.assert_called_once()
 
     def _fake_ssh_run(self, argv, **kwargs):
         from subprocess import CompletedProcess as _CP
