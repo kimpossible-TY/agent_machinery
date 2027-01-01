@@ -417,6 +417,29 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                 self.assertTrue(outside_file.exists())
                 self.assertTrue((runs_root / "run-symlink").is_symlink())
 
+    def test_recover_does_not_count_another_operators_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdir = Path(directory) / "state"
+            cfg = RunnerConfig(state_dir=sdir, db_path=sdir / "runner.sqlite3")
+            with closing(store.connect(cfg.db_path)) as conn, closing(store.connect(cfg.db_path)) as other:
+                store.create_run(conn, run_id="busy", plan_id="p", task_id="t", repo_root=directory,
+                                 base_sha="s", context={}, now=1000)
+                for i, state in enumerate(("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"), 1):
+                    store.commit_step(conn, "busy", next_state=state, reason="fixture", context={}, now=1000+i)
+                find = lifecycle.find_stalled_runs
+                def cancel_after_find(*args, **kwargs):
+                    runs = find(*args, **kwargs)
+                    store.commit_step(other, "busy", next_state="CANCELLED", reason="operator_cancelled",
+                                      context={}, now=1599)
+                    return runs
+
+                with mock.patch.object(lifecycle, "find_stalled_runs", side_effect=cancel_after_find):
+                    result = lifecycle.recover_stalled_runs(conn, cfg, action="cancel", dry_run=False, now=1600)
+                self.assertEqual(store.list_transition_events(conn, "busy")[-1]["reason"], "operator_cancelled")
+                self.assertEqual(result["recovered_count"], 0)
+                self.assertEqual(result["skipped"], [
+                    {"run_id": "busy", "state": "CANCELLED", "reason": "run_changed"}])
+
     def test_recover_stalled_runs_cancel_and_mark_blocked_and_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
