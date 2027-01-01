@@ -146,11 +146,15 @@ def merge(repository, pr, *, base, head, candidate, method, validate, transmit, 
     detail = dict(repo=repository, pr=pr, base=base, head=head, candidate=candidate, method=method, **record)
 
     def check():
+        status_ids = [pair["candidate_status"], pair["head_status"]]
         if repository == PROJECT:
             proof = require_final_ci(repository, pr, head, base, candidate, github,
-                                     status_ids=[pair["candidate_status"], pair["head_status"]])
+                                     status_ids=status_ids)
             require_strict_main(repository, github)
             owner.record("final_ci", proof)
+        else:
+            for sha, expected in zip((candidate, head), status_ids):
+                _latest_success(repository, pr, sha, github, expected)
         validate()
 
     def do_merge(_):
@@ -208,19 +212,27 @@ def require_strict_main(repository, github):
     raise ownership.OwnershipError("merge requires strict main checks without bypass actors")
 
 
+def _latest_success(repository, number, sha, github, expected_id):
+    statuses = github(f"repos/{repository}/commits/{sha}/statuses?per_page=100")
+    row = next((entry for entry in statuses if entry.get("context") == CONTEXT), None)
+    if not (row and row.get("state") == "success" and row.get("sha", sha) == sha
+            and row.get("target_url") == _pull_url(repository, number)):
+        raise ownership.OwnershipError("missing trusted merge status")
+    if expected_id is not None and row.get("id") != expected_id:
+        raise ownership.OwnershipError("merge status changed after publication")
+    return row
+
+
 def require_final_ci(repository, number, head, base, candidate, github, *, status_ids=None):
     """Match status-triggered workflow to the PR head AND its trusted main commit."""
     root = f"repos/{repository}"
     login = repository.split("/")[0]
     pair = []
     for sha in (candidate, head):
-        statuses = github(f"{root}/commits/{sha}/statuses?per_page=100")
-        row = next((entry for entry in statuses if entry["context"] == CONTEXT), None)
-        if not (row and row["state"] == "success" and row["creator"]["login"] == login
-                and row["target_url"] == _pull_url(repository, number)):
+        row = _latest_success(repository, number, sha, github,
+                              status_ids[len(pair)] if status_ids is not None else None)
+        if row["creator"]["login"] != login:
             raise ownership.OwnershipError("missing trusted merge status")
-        if status_ids is not None and row.get("id") != status_ids[len(pair)]:
-            raise ownership.OwnershipError("merge status changed after publication")
         pair.append(row["created_at"])
     if pair[0] > pair[1]:
         raise ownership.OwnershipError("status order changed")

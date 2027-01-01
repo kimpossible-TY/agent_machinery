@@ -211,6 +211,22 @@ class PublicationTest(unittest.TestCase):
                 # Independent registry for the second crash point.
                 self.enterContext(patch.object(own, "root", return_value=own.root().parent / "fresh"))
 
+    def test_other_repo_rechecks_both_status_ids_before_merge(self):
+        with self.claim():
+            self.bind()
+            self.publish(self.c.merge)
+            self.publish(self.c.head)
+        for index, state in ((0, "failure"), (1, "success")):
+            self.statuses.append(dict(self.statuses[index], id=3, state=state))
+            with self.subTest(index=index), self.claim(), self.assertRaises(own.OwnershipError):
+                pub.merge(self.repo, 28, **self.target, method="merge", validate=lambda: None,
+                          transmit=lambda: self.fail("replaced status"), github=self.github)
+            self.statuses.pop()
+        with self.claim():
+            result = pub.merge(self.repo, 28, **self.target, method="merge", validate=lambda: None,
+                               transmit=lambda: {"merged": True, "sha": "e"*40}, github=self.github)
+            self.assertTrue(result["merged"])
+
     def test_merge_verifies_persisted_receipt_and_latest_ci_attempt(self):
         with self.claim():
             self.bind()
