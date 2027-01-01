@@ -48,6 +48,11 @@ def _normalize(signal, remaining):
     return {p: value / mean if mean else 0.0 for p, value in signal.items()}
 
 
+def ranking_value(value):
+    """Keep solver roundoff below the 1e-11 comparison tolerance out of path ties."""
+    return float(format(value, ".12g"))
+
+
 def score(files, citations, walk):
     """`files` contains only cumulative paths. Reverts are mandatory extras."""
     remaining = [p for p, f in files.items() if not f["mandatory"]]
@@ -64,7 +69,7 @@ def score(files, citations, walk):
         # The published "mix/none-cited" control uses a constant field of one.
         scores[p] = {
             "weight": weight, "history": history[p], "history_norm": h[p],
-            "ppr": walk[p], "ppr_norm": z[p], "score": scale * (1 + z[p] + h[p]),
+            "ppr": walk[p], "ppr_norm": z[p], "score": ranking_value(scale * (1 + z[p] + h[p])),
             "history_score": scale * (2 + h[p]), "rank": None,
         }
     for rank, path in enumerate(sorted(remaining, key=lambda p: (-scores[p]["score"], p)), 1):

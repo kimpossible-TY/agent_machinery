@@ -188,6 +188,34 @@ class Inputs(unittest.TestCase):
 
 
 class Methods(unittest.TestCase):
+    def test_symmetric_priority_uses_same_path_tie_in_solver_and_replay(self):
+        import replay_shadow as replay
+
+        features = dict(kind="code", cost=100, age=0, evidence=0, recent=0, prior=0,
+                        cited=0, previous=0, source=0, hot=0, directory=0)
+        row = dict(group="tie", id=1, delta_out=0,
+                   files=[dict(features, delta=int(i == 0)) for i in range(8)],
+                   edges=[(0, 1, .25), (0, 2, .25), (0, 3, .25), (1, 2, .5)])
+        frame = Frame(row)
+        files = {i: dict(kind="code", patch_tokens=100, mandatory=i == 0) for i in range(8)}
+        edges = {(i, j): weight for i, j, weight in row["edges"]}
+        walk = replay.shadow.ppr(files, edges, [0])
+        scores = replay.shadow.score(files, {}, walk)
+        primary = replay.shadow.VERSION.split("@")[0]
+        values = dict(frame.rules())[primary]
+        # BLAS versions can differ by a single floating-point step for symmetric nodes.
+        values[2] = np.nextafter(values[1], np.inf)
+        with patch.object(frame, "rules", return_value=[(primary, values)]):
+            replay.compare_order(row, frame, files, scores, primary)
+        walk[2] = np.nextafter(walk[1], np.inf)
+        scores = replay.shadow.score(files, {}, walk)
+        order = replay.shadow.ordering(files, scores, "ppr")
+        self.assertEqual(replay.shadow.select(files, order, 25), {0, 1})
+        walk[2] += 0.001
+        different = replay.shadow.score(files, {}, walk)
+        with self.assertRaises(AssertionError):
+            replay.compare_order(row, frame, files, different, primary)
+
     def test_walk(self):
         a = np.array([[0.0, 1, 0, 0], [1, 0, 2, 0], [0, 2, 0, 0], [0, 0, 0, 0]])
         p = transition_matrix(a)

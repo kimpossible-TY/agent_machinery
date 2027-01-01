@@ -16,13 +16,14 @@ def compare_order(row, frame, files, scores, primary):
     paths = list(files)
     expected = dict(frame.rules())[primary]
     order = shadow.ordering(files, scores, "ppr")
-    indices = [i for i in np.lexsort((np.arange(frame.n), -expected)) if frame.free[i]]
+    priority = np.array([shadow.ranking_value(x) for x in expected])
+    indices = [i for i in np.lexsort((np.arange(frame.n), -priority)) if frame.free[i]]
     np.testing.assert_allclose(
         [scores[paths[i]]["score"] for i in indices], expected[indices], rtol=1e-11
     )
     assert list(order) == [paths[i] for i in indices], frame.key
     for q in shadow.BUDGETS:
-        mask = hard(frame, expected, q, np.arange(frame.n))
+        mask = hard(frame, priority, q, np.arange(frame.n))
         assert shadow.select(files, order, q) == {paths[i] for i in np.flatnonzero(mask)}, (row["id"], q)
 
 
