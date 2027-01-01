@@ -749,6 +749,7 @@ def compute_benchmark_metrics(
 
     return {
         "pass_threshold": pass_threshold,
+        "pass_threshold_scope": "subsection_scores",
         "gold_subsection_count": len(gold_sub_scores),
         "gold_min_subsection_score": round(gold_min, 4),
         "gold_mean_subsection_score": round(gold_mean, 4),
@@ -1265,6 +1266,7 @@ def format_summary_report(result: dict[str, Any]) -> str:
 
     lines.append("")
     lines.append("--- Per-Document Summary ---")
+    lines.append("Document pass uses the conjunctive gate. The cutoff applies to subsection scores.")
     for doc in result["documents"]:
         lines.append(
             f"  {doc['id']:22s} | split={doc['split']:13s} | "
@@ -1352,7 +1354,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--pass-threshold",
         type=float,
         default=None,
-        help="Override subsection/document pass threshold (default from manifest: 0.75).",
+        help="Set the cutoff for subsection scores in separation and false-positive metrics. "
+             "Document pass uses the conjunctive gate (default cutoff from the manifest).",
     )
     parser.add_argument(
         "--no-synthetic",

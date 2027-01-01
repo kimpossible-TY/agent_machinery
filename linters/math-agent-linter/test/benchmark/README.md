@@ -62,7 +62,7 @@ uv run python test/benchmark/runner.py \
 
 ### Target Phase 2 Calibration Criteria (`SPEC.md` Section 7)
 
-1. **Positive Separation Margin**: `min(Gold subsection scores) > pass_threshold > max(4.1.typ defective subsection scores)` (`separation_margin > 0`).
+1. **Separation**. A positive `separation_margin` means the lowest gold score exceeds the highest defective score. For `separation_passed` the threshold must also fall strictly between them. `--pass-threshold` controls these subsection score diagnostics and the Chapter 3 subsection false-positive rate. The document field `actual_pass` comes from the conjunctive gate.
 2. **Low Chapter 3 False-Positive Rate**: Minimize false alarms across `3.3.typ`–`3.6.typ`.
 3. **High Recall on `4.1.typ` Labeled Defects**: Match predicted `DefectItem` spans against all 17 verified spans by overlapping `line_start..line_end` and matching `template_id`.
 4. **Per-Template Discrimination Table**: Inspect `gold_mean_quality - negative_mean_quality` per template to identify weak (`delta < 0.05`) or noisy (`gold_defect_rate > 0.25`) templates and refine their `instructions` / `criteria` in `src/math_agent_linter/catalog.py`.

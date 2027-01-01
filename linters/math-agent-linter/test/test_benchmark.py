@@ -514,6 +514,22 @@ class TestRunnerMetrics:
 
 
 class TestRunnerDryRunE2E:
+    def test_threshold_affects_score_diagnostics_only(self, tmp_path: Path) -> None:
+        root = Path(_TEST_DIR) / "fixtures"
+        entry = {"id": "ch3_sample", "relative_path": "positive_signposted_proof.typ",
+                 "split": "gold_positive", "expected_pass": True}
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text(json.dumps({"documents": [entry]}), encoding="utf-8")
+        for cutoff, fp in ((.01, 0.0), (.99, 1.0)):
+            result = run_benchmark(manifest_path=manifest, repo_root=root, pass_threshold=cutoff)
+            doc = result["documents"][0]
+            assert .01 < doc["overall_score"] < .99
+            assert doc["actual_pass"] is True
+            assert result["metrics"]["ch3_false_positive_rate"] == fp
+            assert result["metrics"]["pass_threshold_scope"] == "subsection_scores"
+            assert "conjunctive gate" in format_summary_report(result)
+        assert "subsection scores" in " ".join(runner_mod.build_arg_parser().format_help().split())
+
     def test_documented_runner_help_uses_script_entrypoint(self) -> None:
         script = "test/benchmark/runner.py"
         proc = subprocess.run(
