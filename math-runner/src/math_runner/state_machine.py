@@ -1,6 +1,7 @@
 """Deterministic state machine for math-runner (`run`, `approve`, `resume`, `cancel`, `status`, `list`)."""
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 import difflib
 import json
@@ -1217,39 +1218,38 @@ def _execute_cli_with_boundary(
     attempt = store.next_attempt_number(conn, run_id, step_name)
     resume_sid = _reusable_resume_session(ctx, cand) if allow_session_resume else None
 
-    snapshot = capture_workspace_snapshot(
+    with closing(capture_workspace_snapshot(
         repo_path,
         target_path,
         excluded_paths=_excluded_workspace_paths(config, ctx),
-    )
+    )) as snapshot:
+        lease = _execution_lease(conn, config, run, now_fn)
+        lease.renew(conn)
+        started_at = now
+        res = run_cli(
+            CliRequest(
+                run_id=run_id,
+                step_name=step_name,
+                repo_root=run["repo_root"],
+                executor=cand["executor"],
+                model=cand["model"],
+                effort=cand.get("effort"),
+                prompt=prompt,
+                resume_session_id=resume_sid,
+                output_schema_path=str(config.worker_schema_path),
+                timeout_sec=config.default_cli_timeout_sec,
+                read_only=False,
+                log_dir=str(rdir / "logs"),
+                attempt=attempt,
+            ),
+            config,
+            now_fn=now_fn,
+        )
+        finished_at = int(now_fn())
 
-    lease = _execution_lease(conn, config, run, now_fn)
-    lease.renew(conn)
-    started_at = now
-    res = run_cli(
-        CliRequest(
-            run_id=run_id,
-            step_name=step_name,
-            repo_root=run["repo_root"],
-            executor=cand["executor"],
-            model=cand["model"],
-            effort=cand.get("effort"),
-            prompt=prompt,
-            resume_session_id=resume_sid,
-            output_schema_path=str(config.worker_schema_path),
-            timeout_sec=config.default_cli_timeout_sec,
-            read_only=False,
-            log_dir=str(rdir / "logs"),
-            attempt=attempt,
-        ),
-        config,
-        now_fn=now_fn,
-    )
-    finished_at = int(now_fn())
-
-    # A late owner must never roll back its successor's work.
-    with lease.fenced():
-        boundary = verify_and_rollback_if_violated(snapshot)
+        # A late owner must never roll back its successor's work.
+        with lease.fenced():
+            boundary = verify_and_rollback_if_violated(snapshot)
 
     if res.session_id and allow_session_resume:
         sessions = dict(ctx.get("resume_sessions") or {})
@@ -1564,48 +1564,47 @@ def _execute_aci_repair_step(
         scope_info["lexicon_guidance"] = lex_guidance
 
     # Defense-in-depth SHA-256 repository snapshot around ACI execution
-    snapshot = capture_workspace_snapshot(
+    with closing(capture_workspace_snapshot(
         repo_path,
         target_path,
         excluded_paths=_excluded_workspace_paths(config, ctx),
-    )
+    )) as snapshot:
+        effective_effort = resolve_effective_effort(
+            state_name=state_name,
+            failed_stage=ctx.get("last_failed_stage"),
+            repair_targets=repair_targets,
+            candidate_effort=cand.get("effort"),
+            explicit_effort=(ctx.get("routing_request") or {}).get("effort"),
+            executor=cand.get("executor"),
+        )
 
-    effective_effort = resolve_effective_effort(
-        state_name=state_name,
-        failed_stage=ctx.get("last_failed_stage"),
-        repair_targets=repair_targets,
-        candidate_effort=cand.get("effort"),
-        explicit_effort=(ctx.get("routing_request") or {}).get("effort"),
-        executor=cand.get("executor"),
-    )
+        lease = _execution_lease(conn, config, run, now_fn)
+        lease.renew(conn)
+        started_at = now
+        outcome = aci.execute_span_repair_aci(
+            config,
+            write_guard=lease.fenced,
+            run_id=run_id,
+            step_name=step_name,
+            attempt=attempt,
+            mode=mode,
+            target_file=target_path,
+            repo_root=repo_path,
+            candidate=cand,
+            scope_info=scope_info,
+            allowed_spans=allowed_spans,
+            repair_targets=repair_targets,
+            preflight_feedback=ctx.get("preflight_feedback"),
+            user_note=ctx.get("human_note"),
+            effort_override=effective_effort,
+            log_dir=rdir / "logs",
+            timeout_sec=config.default_cli_timeout_sec,
+            now_fn=now_fn,
+        )
+        finished_at = int(now_fn())
 
-    lease = _execution_lease(conn, config, run, now_fn)
-    lease.renew(conn)
-    started_at = now
-    outcome = aci.execute_span_repair_aci(
-        config,
-        write_guard=lease.fenced,
-        run_id=run_id,
-        step_name=step_name,
-        attempt=attempt,
-        mode=mode,
-        target_file=target_path,
-        repo_root=repo_path,
-        candidate=cand,
-        scope_info=scope_info,
-        allowed_spans=allowed_spans,
-        repair_targets=repair_targets,
-        preflight_feedback=ctx.get("preflight_feedback"),
-        user_note=ctx.get("human_note"),
-        effort_override=effective_effort,
-        log_dir=rdir / "logs",
-        timeout_sec=config.default_cli_timeout_sec,
-        now_fn=now_fn,
-    )
-    finished_at = int(now_fn())
-
-    with lease.fenced():
-        boundary = verify_and_rollback_if_violated(snapshot)
+        with lease.fenced():
+            boundary = verify_and_rollback_if_violated(snapshot)
     res = outcome.cli_result
     has_fallback = False
     reset_ts: int | None = None

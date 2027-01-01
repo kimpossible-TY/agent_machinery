@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from math_runner.typst_scope import (
     extract_enclosing_context_snippet,
@@ -11,6 +13,7 @@ from math_runner.typst_scope import (
     resolve_scope,
 )
 from math_runner.workspace_guard import (
+    MAX_INLINE_BACKUP_BYTES,
     capture_workspace_snapshot,
     sha256_file,
     verify_and_rollback_if_violated,
@@ -124,6 +127,92 @@ class ScopeAndWorkspaceGuardTests(unittest.TestCase):
         self.assertEqual(sha256_file(target), before_target_sha)
         self.assertEqual(sha256_file(neighbor), before_neighbor_sha)
         self.assertEqual(sha256_file(deleteme), before_styles_sha)
+
+    def test_rollback_restores_large_dirty_and_untracked_files(self):
+        repo=self.case_dir/"large"
+        repo.mkdir()
+        def git(*args):
+            subprocess.run(["git","-c","user.name=Example","-c","user.email=test@example.invalid",
+                            "-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null",*args],
+                           cwd=repo,check=True,capture_output=True)
+        git("init","-q")
+        tracked=repo/"tracked"
+        tracked.write_bytes(b"committed")
+        git("add",tracked.name)
+        git("commit","-qm","baseline")
+        extra,deleted,target=repo/"extra",repo/"deleted",repo/"target.typ"
+        target.write_bytes(b"original")
+        expected={}
+        for i,path in enumerate((tracked,extra,deleted)):
+            path.write_bytes(bytes([i+1])*(MAX_INLINE_BACKUP_BYTES+17))
+            path.chmod(0o640)
+            expected[path]=sha256_file(path)
+        snapshot=capture_workspace_snapshot(repo,target)
+        tracked.write_bytes(b"other")
+        extra.write_bytes(b"changed")
+        deleted.unlink()
+        target.write_bytes(b"partial")
+        result=verify_and_rollback_if_violated(snapshot)
+        self.assertFalse(result.ok)
+        for path,fingerprint in expected.items():
+            with self.subTest(path=path.name):
+                self.assertTrue(path.exists())
+                self.assertEqual(sha256_file(path),fingerprint)
+                self.assertEqual(path.stat().st_mode & 0o777,0o640)
+        self.assertTrue(result.rolled_back,result.rollback_errors)
+        self.assertEqual(target.read_bytes(),b"original")
+
+    def test_incomplete_scan_never_implies_deletion(self):
+        target,neighbor=self.case_dir/"a.typ",self.case_dir/"b.typ"
+        target.write_bytes(b"first")
+        neighbor.write_bytes(b"second")
+        snapshot=capture_workspace_snapshot(self.case_dir,target)
+        neighbor.write_bytes(b"saved")
+        with patch("os.scandir",side_effect=PermissionError("unreadable folder")):
+            with self.assertRaises(PermissionError):
+                verify_and_rollback_if_violated(snapshot)
+        self.assertTrue(snapshot.large_files.closed)
+        self.assertEqual(neighbor.read_bytes(),b"saved")
+
+    def test_bad_backup_does_not_displace_the_only_remaining_copy(self):
+        target,neighbor=self.case_dir/"a.typ",self.case_dir/"b.typ"
+        target.write_bytes(b"first")
+        neighbor.write_bytes(b"initial")
+        with patch("math_runner.workspace_guard.MAX_INLINE_BACKUP_BYTES",0):
+            snapshot=capture_workspace_snapshot(self.case_dir,target)
+        neighbor.write_bytes(b"only copy")
+        snapshot.large_files.seek(snapshot.entries[neighbor.name].backup_offset)
+        snapshot.large_files.write(b"X")
+        result=verify_and_rollback_if_violated(snapshot)
+        self.assertFalse(result.rolled_back)
+        self.assertIn("snapshot hash mismatch",str(result.rollback_errors))
+        self.assertEqual(neighbor.read_bytes(),b"only copy")
+        self.assertTrue(snapshot.large_files.closed)
+
+    def test_mode_only_change_outside_target_rolls_back(self):
+        target,neighbor=self.case_dir/"a.typ",self.case_dir/"b.typ"
+        target.write_bytes(b"first")
+        neighbor.write_bytes(b"second")
+        neighbor.chmod(0o644)
+        snapshot=capture_workspace_snapshot(self.case_dir,target)
+        neighbor.chmod(0o755)
+        result=verify_and_rollback_if_violated(snapshot)
+        self.assertEqual(result.modified_outside_target,["b.typ"])
+        self.assertTrue(result.rolled_back)
+        self.assertEqual(neighbor.stat().st_mode & 0o777,0o644)
+
+    def test_failed_rollback_keeps_the_existing_copy(self):
+        target,neighbor=self.case_dir/"a.typ",self.case_dir/"b.typ"
+        target.write_bytes(b"first")
+        neighbor.write_bytes(b"second")
+        snapshot=capture_workspace_snapshot(self.case_dir,target)
+        neighbor.write_bytes(b"latest")
+        with patch("math_runner.workspace_guard.os.replace",side_effect=OSError("disk error")):
+            result=verify_and_rollback_if_violated(snapshot)
+        self.assertFalse(result.rolled_back)
+        self.assertTrue(result.rollback_errors)
+        self.assertEqual(neighbor.read_bytes(),b"latest")
+        self.assertEqual(set(self.case_dir.iterdir()),{target,neighbor})
 
     def test_fixture_scope_parsing(self) -> None:
         defect_fixture = FIXTURES_DIR / "completeness_defect.typ"

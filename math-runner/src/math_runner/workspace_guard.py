@@ -5,7 +5,10 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import stat
 import subprocess
+from tempfile import TemporaryDirectory, TemporaryFile
+from typing import BinaryIO
 import zlib
 
 SKIP_DIRS = frozenset({
@@ -26,7 +29,7 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, copy_to: BinaryIO | None = None) -> str:
     h = hashlib.sha256()
     with path.open("rb") as stream:
         while True:
@@ -34,6 +37,8 @@ def sha256_file(path: Path) -> str:
             if not chunk:
                 break
             h.update(chunk)
+            if copy_to is not None:
+                copy_to.write(chunk)
     return h.hexdigest()
 
 
@@ -46,6 +51,7 @@ class FileEntry:
     size: int
     compressed_bytes: bytes | None = None
     symlink_target: str | None = None
+    backup_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,10 @@ class WorkspaceSnapshot:
     existing_dirs: frozenset[str]
     git_head: str | None
     excluded_abs_paths: frozenset[Path]
+    large_files: BinaryIO
+
+    def close(self) -> None:
+        self.large_files.close()
 
 
 @dataclass(frozen=True)
@@ -115,11 +125,15 @@ def _scan_repo(
     repo_root: Path,
     excluded_abs: frozenset[Path],
     *,
-    capture_backups: bool = True,
+    archive: BinaryIO | None = None,
 ) -> tuple[dict[str, FileEntry], frozenset[str]]:
+    def scan_error(error: OSError) -> None:
+        # An unreadable folder must not look empty on either side of a rollback.
+        raise error
+
     entries: dict[str, FileEntry] = {}
     dirs_seen: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False, onerror=scan_error):
         cur_dir = Path(dirpath)
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
@@ -162,19 +176,26 @@ def _scan_repo(
                     symlink_target=target,
                 )
                 continue
-            try:
-                st = fpath.stat(follow_symlinks=False)
-            except OSError:
+            st = fpath.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
                 continue
-            if not (st.st_mode & 0o100000):  # regular files only
-                continue
-            if capture_backups and st.st_size <= MAX_INLINE_BACKUP_BYTES:
+            offset = None
+            if archive is not None and st.st_size <= MAX_INLINE_BACKUP_BYTES:
                 raw = fpath.read_bytes()
                 digest = sha256_bytes(raw)
                 comp = zlib.compress(raw, level=1)
             else:
-                digest = sha256_file(fpath)
+                # Save the exact pre-step bytes, including dirty and untracked
+                # large files, in a single private, disk-backed temporary file.
+                if archive is not None:
+                    offset = archive.tell()
+                digest = sha256_file(fpath, copy_to=archive)
                 comp = None
+            if archive is not None:
+                after = fpath.stat(follow_symlinks=False)
+                if (not os.path.samestat(st, after) or after.st_size != st.st_size
+                        or after.st_mtime_ns != st.st_mtime_ns or after.st_mode != st.st_mode):
+                    raise OSError(f"File changed during snapshot: {rel}")
             entries[rel] = FileEntry(
                 rel_path=rel,
                 is_symlink=False,
@@ -182,6 +203,7 @@ def _scan_repo(
                 mode=st.st_mode & 0o777,
                 size=st.st_size,
                 compressed_bytes=comp,
+                backup_offset=offset,
             )
     return entries, frozenset(dirs_seen)
 
@@ -213,8 +235,14 @@ def capture_workspace_snapshot(
         target_mode = None
         target_comp = None
 
-    entries, existing_dirs = _scan_repo(resolved_repo, excluded_abs, capture_backups=True)
     git_head = _read_git_head(resolved_repo)
+    archive = TemporaryFile(mode="w+b")
+    try:
+        entries, existing_dirs = _scan_repo(resolved_repo, excluded_abs, archive=archive)
+        archive.flush()
+    except BaseException:
+        archive.close()
+        raise
     return WorkspaceSnapshot(
         repo_root=resolved_repo,
         target_file=resolved_target,
@@ -227,52 +255,61 @@ def capture_workspace_snapshot(
         existing_dirs=existing_dirs,
         git_head=git_head,
         excluded_abs_paths=excluded_abs,
+        large_files=archive,
     )
 
 
-def _restore_entry(repo_root: Path, entry: FileEntry, git_head: str | None) -> str | None:
-    dest = repo_root / entry.rel_path
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def _restore_entry(dest: Path, entry: FileEntry, archive: BinaryIO) -> str | None:
     try:
-        if dest.exists() or dest.is_symlink():
-            dest.unlink()
-        if entry.is_symlink:
-            assert entry.symlink_target is not None
-            os.symlink(entry.symlink_target, dest)
-            return None
-        if entry.compressed_bytes is not None:
-            raw = zlib.decompress(entry.compressed_bytes)
-            dest.write_bytes(raw)
-            os.chmod(dest, entry.mode)
-            return None
-        if git_head is not None:
-            proc = subprocess.run(
-                ["git", "-C", str(repo_root), "show", f"{git_head}:{entry.rel_path}"],
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode == 0:
-                dest.write_bytes(proc.stdout)
-                os.chmod(dest, entry.mode)
-                return None
-        return f"unable_to_restore_large_file:{entry.rel_path}"
-    except OSError as exc:
+        if dest.parent.resolve() != dest.parent:
+            raise OSError("parent directory changed")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".restore-", dir=dest.parent) as temp:
+            stage = Path(temp) / "file"
+            if entry.is_symlink:
+                assert entry.symlink_target is not None
+                os.symlink(entry.symlink_target, stage)
+            else:
+                with stage.open("xb") as out:
+                    if entry.compressed_bytes is not None:
+                        out.write(zlib.decompress(entry.compressed_bytes))
+                    elif entry.backup_offset is not None:
+                        archive.seek(entry.backup_offset)
+                        remaining = entry.size
+                        while remaining:
+                            chunk = archive.read(min(remaining, 65536))
+                            if not chunk:
+                                raise OSError("incomplete snapshot")
+                            out.write(chunk)
+                            remaining -= len(chunk)
+                    else:
+                        raise OSError("missing snapshot")
+                    out.flush()
+                    os.fsync(out.fileno())
+                if sha256_file(stage) != entry.sha256:
+                    raise OSError("snapshot hash mismatch")
+                os.chmod(stage, entry.mode)
+            os.replace(stage, dest)
+        return None
+    except (OSError, zlib.error) as exc:
         return f"restore_error:{entry.rel_path}:{exc}"
 
 
 def verify_and_rollback_if_violated(snapshot: WorkspaceSnapshot) -> BoundaryCheckResult:
-    """Verify only `snapshot.target_file` changed; if any other file changed, atomically roll back."""
+    """Consume the snapshot and restore each affected file by atomic replacement."""
+    try:
+        return _verify(snapshot)
+    finally:
+        snapshot.close()
+
+
+def _verify(snapshot: WorkspaceSnapshot) -> BoundaryCheckResult:
     after_entries, after_dirs = _scan_repo(
         snapshot.repo_root,
         snapshot.excluded_abs_paths,
-        capture_backups=False,
     )
     after_git_head = _read_git_head(snapshot.repo_root)
-    git_head_changed = (
-        snapshot.git_head is not None
-        and after_git_head is not None
-        and snapshot.git_head != after_git_head
-    )
+    git_head_changed = snapshot.git_head != after_git_head
 
     created_outside: list[str] = []
     modified_outside: list[str] = []
@@ -296,7 +333,7 @@ def verify_and_rollback_if_violated(snapshot: WorkspaceSnapshot) -> BoundaryChec
             continue
         b = snapshot.entries[rel]
         a = after_entries[rel]
-        if b.is_symlink != a.is_symlink or b.sha256 != a.sha256:
+        if b.is_symlink != a.is_symlink or b.sha256 != a.sha256 or b.mode != a.mode:
             modified_outside.append(rel)
 
     # Check target_file status
@@ -322,6 +359,9 @@ def verify_and_rollback_if_violated(snapshot: WorkspaceSnapshot) -> BoundaryChec
         )
 
     rollback_errors: list[str] = []
+    if git_head_changed:
+        # Restoring working files does not restore repository history.
+        rollback_errors.append("git_head_changed")
 
     # 1. Remove newly created rogue files via Path.unlink() (never `rm`)
     for rel in created_outside:
@@ -344,18 +384,21 @@ def verify_and_rollback_if_violated(snapshot: WorkspaceSnapshot) -> BoundaryChec
 
     # 2. Restore modified and deleted non-target files
     for rel in (*modified_outside, *deleted_outside):
-        err = _restore_entry(snapshot.repo_root, snapshot.entries[rel], snapshot.git_head)
+        err = _restore_entry(snapshot.repo_root / rel, snapshot.entries[rel], snapshot.large_files)
         if err:
             rollback_errors.append(err)
 
     # 3. Also roll back target_file to pre-step bytes so a violating step leaves zero partial edits
     try:
         if snapshot.target_existed and snapshot.target_compressed is not None:
-            snapshot.target_file.parent.mkdir(parents=True, exist_ok=True)
-            snapshot.target_file.write_bytes(zlib.decompress(snapshot.target_compressed))
-            if snapshot.target_mode is not None:
-                os.chmod(snapshot.target_file, snapshot.target_mode)
-            target_sha_after = snapshot.target_sha256
+            assert snapshot.target_sha256 is not None and snapshot.target_mode is not None
+            entry = FileEntry(snapshot.target_file.name, False, snapshot.target_sha256,
+                              snapshot.target_mode, 0, snapshot.target_compressed)
+            err = _restore_entry(snapshot.target_file, entry, snapshot.large_files)
+            if err:
+                rollback_errors.append(err)
+            else:
+                target_sha_after = snapshot.target_sha256
         elif not snapshot.target_existed and (snapshot.target_file.exists() or snapshot.target_file.is_symlink()):
             snapshot.target_file.unlink()
             target_sha_after = None
@@ -364,7 +407,7 @@ def verify_and_rollback_if_violated(snapshot: WorkspaceSnapshot) -> BoundaryChec
 
     return BoundaryCheckResult(
         ok=False,
-        target_changed=False,
+        target_changed=target_sha_after != snapshot.target_sha256,
         target_sha256_after=target_sha_after,
         created_outside_target=created_outside,
         modified_outside_target=modified_outside,
