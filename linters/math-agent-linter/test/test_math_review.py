@@ -413,6 +413,14 @@ def test_impact_keeps_statement_line_breaks_inside_typst_comments(book):
     assert context["current_statement"] == new
 
 
+def test_impact_distinguishes_a_math_relation_from_a_label(book):
+    source = book / "main.typ"
+    source.write_text(source.read_text() + "\n$\n a<square>c\n$ <relation>\n")
+    report = impact(book, show_input=True)
+    assert not report["changes"][0]["problem"]
+    assert report["scope"]["total"] == 2
+
+
 def test_direct_and_transitive_impact(tmp_path, book):
     p = impact(book, show_input=True)
     assert p["scope"]["total"] == 2 and p["request_count"] == 1

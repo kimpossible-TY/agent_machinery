@@ -23,6 +23,13 @@ def book(tmp_path):
     return tmp_path
 
 
+def test_inline_inequalities_do_not_duplicate_a_wiki_label(book):
+    source = book / "main.typ"
+    source.write_text(source.read_text() + "\n$a<stationary>c$\n")
+    assert load_cards(book)[0].label == "stationary"
+    assert not inspect_cards(book)["changes"]
+
+
 def test_author_context_and_stale_source(book, capsys):
     argv = ["wiki-context", "--repo-root", str(book), "--query", "first variation"]
     assert main(argv) == 0

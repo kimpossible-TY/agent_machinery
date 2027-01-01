@@ -282,6 +282,7 @@ def _scan_label_definitions(
     """
     n = len(text)
     defs: list[tuple[str, int, int, str]] = []
+    math_end = -1
     i = 0
 
     while i < n:
@@ -313,6 +314,13 @@ def _scan_label_definitions(
             i += 2 if (i + 1 < n and text[i + 1] != "\n") else 1
             continue
 
+        if ch == "$" and i > math_end:
+            # The middle of $a<b>c$ is a comparison. Keep scanning for
+            # explicit tag calls and accept real labels after the equation.
+            close = find_matching_math(text, i)
+            if close > i and text[close] == "$":
+                math_end = close
+
         if ch == "#":
             if scopes is not None and (scope := _LOCAL_SCOPE_RE.match(text, i)):
                 close = find_matching_delim(text, i + len("#local-tag-scope"), "(", ")", mode="code")
@@ -331,7 +339,7 @@ def _scan_label_definitions(
                 i = m_tag.end()
                 continue
 
-        if ch == "<":
+        if ch == "<" and i > math_end:
             m_lbl = _ANGLE_LABEL_DEF_RE.match(text, i)
             if m_lbl:
                 before_ctx = text[max(0, m_lbl.start() - 60) : m_lbl.start()]
