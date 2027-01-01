@@ -13,9 +13,6 @@ import subprocess
 from . import deliver, merge_contract
 
 
-_FLAGS = {"--rm", "--init", "-i", "--interactive", "--read-only"}
-_VALUES = {"--pull", "--network", "--cap-drop", "--security-opt", "--tmpfs", "--mount",
-           "--workdir", "-w", "--env", "-e", "--label"}
 _MOUNT = "type=bind,src=$PWD,dst=/candidate,readonly"
 _IMAGE = re.compile(r"[\w./-]+@sha256:[0-9a-f]{64}", re.ASCII)
 _SCRIPT = re.compile(r"[\w./-]+", re.ASCII)
@@ -27,6 +24,8 @@ def _need(ok, message):
 
 
 def _docker(command, image):
+    from .merge_comparison import _DOCKER_BOOL_FLAGS, _DOCKER_VALUE_OPTIONS
+
     # No command lists, substitutions, redirects, shell comments or nested launchers.
     _need(not any(c in command for c in "\n\r\0\\|;&<>#\x60")
           and "$" not in command.replace('"' + _MOUNT + '"', ""), "unsupported shell syntax")
@@ -37,15 +36,19 @@ def _docker(command, image):
     while index < len(words) and words[index].startswith("-"):
         flag = words[index]
         index += 1
-        if flag in _FLAGS:
+        if flag in _DOCKER_BOOL_FLAGS:
             interactive |= flag in ("-i", "--interactive")
             continue
-        _need(flag in _VALUES and index < len(words), "unsupported or incomplete Docker option")
-        value = words[index]
+        if flag.startswith("--") and "=" in flag:
+            flag, value = flag.split("=", 1)
+        else:
+            _need(index < len(words), "missing Docker option value")
+            value = words[index]
+            index += 1
+        _need(flag in _DOCKER_VALUE_OPTIONS, "unsupported Docker option")
         _need(value and not value.startswith("-"), "missing Docker option value")
         if "$" in value:
             _need(flag == "--mount" and value == _MOUNT, "dynamic Docker option")
-        index += 1
     _need(index < len(words) and words[index] == image, "expected pinned image at image position")
     return words[index+1:], interactive
 

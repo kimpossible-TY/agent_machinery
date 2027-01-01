@@ -124,6 +124,20 @@ class PurposeTests(unittest.TestCase):
                     command, probe.IMAGE, probe.SCRIPT), "unittest")
                 self.assertEqual(cp.purpose(command, probe.IMAGE, probe.SCRIPT), "unittest")
 
+    def test_controls_share_docker_options_and_keep_the_image_position(self):
+        from omb_runner import merge_comparison
+        for option in ("-l omb-runner.unittest=experiments", "--label=probe", "--network=none --pull=never"):
+            prefix = f"docker run {option} {probe.IMAGE} python3 -u "
+            for target, role in (("-m unittest", "unittest"), (probe.SCRIPT, "script")):
+                command = prefix + target
+                with self.subTest(command=command):
+                    self.assertEqual(merge_comparison._classify_command_purpose(
+                        command, probe.IMAGE, probe.SCRIPT), role)
+                    self.assertEqual(cp.purpose(command, probe.IMAGE, probe.SCRIPT), role)
+        for option in ("-l", "--label=", "--unknown=value", "--init=yes", "--network --rm"):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                cp.purpose(f"docker run {option} {probe.IMAGE} python3 -m unittest", probe.IMAGE, probe.SCRIPT)
+
     def test_unrelated_or_partial_output_is_never_decisive(self):
         spec = probe.cases(extended=False)
         target = {"after": "local"}
