@@ -12,6 +12,11 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from .test_experiment_cli import status_entrypoint
+else:
+    from test_experiment_cli import status_entrypoint
+
 from omb_runner.experiments import cli
 from omb_runner.experiments import registry as registry_mod
 from omb_runner.experiments.registry import (
@@ -24,6 +29,12 @@ from omb_runner.experiments.registry import (
 
 
 class ExperimentRegistry(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch(
+            "omb_runner.experiments.journal.local_directory", return_value=self.home / ".omb-experiments",
+        ))
+
     def test_list_filters_validate_explicit_values(self):
         for argv in (
             ["list", "--project", ""],
@@ -46,7 +57,7 @@ class ExperimentRegistry(unittest.TestCase):
             (["status", "--id", "finder-ranking"], []),
             (
                 ["status", "--id", "finder-ranking"],
-                [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "bin" / "experiment-manager")],
+                status_entrypoint(Path(__file__).resolve().parents[1] / "bin/experiment-manager", self.home),
             ),
         ):
             with self.subTest(prefix=prefix):
@@ -334,8 +345,9 @@ class ExperimentRegistry(unittest.TestCase):
             env = {**os.environ, "PYTHONIOENCODING": io_encoding}
             for argv in (["list"], ["status", "--id", "finder-ranking"]):
                 with self.subTest(io_encoding=io_encoding, argv=argv):
+                    prefix = status_entrypoint(script, self.home) if argv[0] == "status" else [sys.executable, "-B", script]
                     result = subprocess.run(
-                        [sys.executable, "-B", script, *argv],
+                        [*prefix, *argv],
                         env=env,
                         capture_output=True,
                         check=False,
