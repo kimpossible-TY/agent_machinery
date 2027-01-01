@@ -64,6 +64,15 @@ def list_processes() -> list[ProcEntry]:
     return parse_ps_output(completed.stdout)
 
 
+def _opencode_service(args: str) -> bool:
+    # A standalone worker's prompt follows "--" and may quote a full command.
+    argv = args.split()
+    if len(argv) < 3 or argv[1] != "serve":
+        return False
+    end = argv.index("--") if "--" in argv else len(argv)
+    return "--service" in argv[2:end]
+
+
 def classify_action(
     proc: ProcEntry,
     *,
@@ -78,8 +87,7 @@ def classify_action(
         return ("kill_macmon", f"macmon RSS {proc.rss_mb:.0f}MB > {macmon_max_mb}MB")
     if (
         proc.comm == "opencode"
-        and " serve " in f" {proc.args} "
-        and "--service" in proc.args
+        and _opencode_service(proc.args)
         and proc.rss_mb > opencode_service_max_mb
     ):
         return (

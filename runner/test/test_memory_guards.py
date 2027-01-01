@@ -187,6 +187,20 @@ time.sleep(30)
 
 
 class MemoryWatchdogTests(IsolatedRunnerTestCase):
+    def test_only_a_service_subcommand_can_trigger_opencode_recycling(self):
+        wd = _load_watchdog_module()
+        for args, expected in [
+            ("run --standalone -- Please explain how to serve data with --service", False),
+            ("run --standalone --format json -- serve --service", False),
+            ("serve --service-name example", False),
+            ("serve -- --service", False),
+            ("serve --port 4000 --service", True),
+            ("serve --service", True),
+        ]:
+            with self.subTest(args=args):
+                rows = wd.parse_ps_output(f"42 1 2097152 /usr/bin/opencode {args}")
+                self.assertEqual(bool(wd.run_once(dry_run=True, processes=rows)), expected)
+
     def test_watchdog_classifies_leaking_daemons_and_spares_standalone_workers(self):
         wd = _load_watchdog_module()
         raw = "\n".join([
