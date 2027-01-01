@@ -34,6 +34,22 @@ def _catalog():
 
 
 class VerifiedMathProfileTests(unittest.TestCase):
+    def test_local_math_catalog_requires_an_explicit_ready_profile(self):
+        path = Path(__file__).resolve().parents[1] / "config" / "catalog.local.json"
+        catalog = json.loads(path.read_text())
+        profile = next(p for p in catalog["profiles"] if p["id"] == "codex-sol-62")
+        profile["availability"] = "available"
+        task = dict(task_id="pinned", goal="Review a proof", routing_intent="math",
+                    requested_profile=profile["id"], required_tools=["repository", "shell"])
+        snapshot = cli.resolve_catalog(catalog, None, now=1000)
+        self.assertNotIn(profile["id"], [p["id"] for p in math_candidates(snapshot, None, set(), set())])
+        self.assertFalse(core.eligible(task, snapshot))
+        readiness = dict(schema_version=1, updated_at=950, quota_groups={}, profiles={
+            profile["id"]: {"availability": "available", "verified_by": "operator", "verified_at": 950}})
+        verified = cli.resolve_catalog(catalog, readiness, now=1000)
+        self.assertIn(profile["id"], [p["id"] for p in math_candidates(verified, None, set(), set())])
+        self.assertEqual([p["id"] for p in core.eligible(task, verified)], [profile["id"]])
+
     def test_core_eligible_math_excludes_unverified_static_profile(self):
         task = {"task_id": "t", "goal": "math proof", "required_tools": ["repository", "shell"],
                 "routing_intent": "math"}
