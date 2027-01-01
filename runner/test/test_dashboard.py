@@ -227,6 +227,27 @@ class DashboardTests(IsolatedRunnerTestCase):
             self.assertIn("code-review-deep.md", out3)
             self.assertIn("running isolated tests", out3)
 
+    def test_watch_once_uses_the_same_state_filter_as_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdir, db_path = self._seed_db(Path(directory))
+            base = ["--db", str(db_path), "--state-dir", str(sdir), "list", "--state", "DONE"]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(runner_cli.main([*base, "--watch", "--once"], now_fn=lambda: 1200), 0)
+            rendered = output.getvalue()
+            self.assertIn("run-done-1", rendered)
+            self.assertNotIn("run-active-1", rendered)
+            self.assertNotIn("run-paused-1", rendered)
+            self.assertNotIn("ALL RUNS", rendered)
+
+    def test_completed_pipeline_marks_only_visited_stages(self):
+        steps = ("INIT", "PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING", "GATING", "DONE")
+        transitions = [dict(from_state=a, to_state=b) for a, b in zip(steps, steps[1:])]
+        line = dashboard._pipeline_strip(dict(state="DONE", transitions=transitions))
+        self.assertIn("[○ EXEC]", line)
+        self.assertIn("[✓ VERIFY]", line)
+        self.assertIn("[✓ DONE]", line)
+
     def test_missing_db_gracefully_renders_empty_dashboard(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

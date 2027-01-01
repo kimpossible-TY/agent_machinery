@@ -310,7 +310,7 @@ def _pipeline_strip(item: dict) -> str:
         idx = _STAGE_RANK[stage_key]
         if state == stage_key:
             mark = "✓" if state == "DONE" else "●"
-        elif state == "DONE" or (cur_rank > idx and stage_key in visited):
+        elif cur_rank > idx and stage_key in visited:
             mark = "✓"
         elif stage_key in visited and state in ("BLOCKED", "FAILED", "CANCELLED", "PAUSED_QUOTA", "PAUSED_APPROVAL"):
             mark = "✓"
@@ -353,10 +353,16 @@ def _quality_line():
         return None
 
 
-def render_list_lines(snapshot: dict, *, active_only: bool = False) -> list[str]:
+def _filter_label(active_only, state_filter):
+    if state_filter:
+        return ("ACTIVE " if active_only else "") + f"STATE={state_filter!r}"
+    return "ACTIVE ONLY" if active_only else "ALL RUNS"
+
+
+def render_list_lines(snapshot: dict, *, active_only: bool = False, state_filter: str | None = None) -> list[str]:
     now = snapshot["observed_at"]
     c = snapshot["counts"]
-    mode = "ACTIVE ONLY" if active_only else "ALL RUNS"
+    mode = _filter_label(active_only, state_filter)
     lines = [
         f"omb-runner dashboard  |  {mode}  |  active={c['active']} paused={c['paused']} done={c['done']} blocked={c['blocked']}  |  {format_timestamp(now, now=now)}",
         "-" * 104,
@@ -457,7 +463,8 @@ def _safe_addnstr(win, y: int, x: int, text: str, max_len: int, attr: int = 0) -
         pass
 
 
-def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only: bool, interval: float) -> int:
+def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only: bool, interval: float,
+                state_filter: str | None = None) -> int:
     import curses
 
     def _loop(stdscr) -> int:
@@ -487,13 +494,13 @@ def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only
         detail_scroll = 0
         filter_active = active_only
         last_refresh = 0.0
-        snapshot = collect_runs_snapshot(config, active_only=filter_active)
+        snapshot = collect_runs_snapshot(config, active_only=filter_active, state_filter=state_filter)
         detail_item = None
 
         while True:
             now_mono = time.monotonic()
             if now_mono - last_refresh >= interval:
-                snapshot = collect_runs_snapshot(config, active_only=filter_active)
+                snapshot = collect_runs_snapshot(config, active_only=filter_active, state_filter=state_filter)
                 if mode == "detail" and selected_run_id:
                     ds = collect_runs_snapshot(config, run_id=selected_run_id, include_log_tail=True)
                     detail_item = ds["runs"][0] if ds["runs"] else None
@@ -510,7 +517,7 @@ def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only
 
             if mode == "list":
                 c = snapshot["counts"]
-                filt_lbl = "ACTIVE" if filter_active else "ALL"
+                filt_lbl = _filter_label(filter_active, state_filter)
                 header = (
                     f" omb-runner watch  |  {filt_lbl}  |  "
                     f"active:{c['active']} paused:{c['paused']} done:{c['done']} blocked:{c['blocked']}  |  "
@@ -614,6 +621,7 @@ def run_watch(
     *,
     run_id: str | None = None,
     active_only: bool = False,
+    state_filter: str | None = None,
     interval: float = 1.5,
     once: bool = False,
     now_fn=time.time,
@@ -627,8 +635,9 @@ def run_watch(
                 return 2
             print("\n".join(render_detail_lines(snap["runs"][0], now=cur)))
             return 0
-        snap = collect_runs_snapshot(config, active_only=active_only, now=cur)
-        print("\n".join(render_list_lines(snap, active_only=active_only)))
+        snap = collect_runs_snapshot(config, active_only=active_only, state_filter=state_filter, now=cur)
+        print("\n".join(render_list_lines(snap, active_only=active_only, state_filter=state_filter)))
         return 0
 
-    return _run_curses(config, initial_run_id=run_id, active_only=active_only, interval=max(0.5, float(interval)))
+    return _run_curses(config, initial_run_id=run_id, active_only=active_only,
+                       state_filter=state_filter, interval=max(0.5, float(interval)))

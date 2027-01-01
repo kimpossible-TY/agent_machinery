@@ -409,6 +409,7 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
             return dashboard.run_watch(
                 config,
                 active_only=args.active,
+                state_filter=args.state,
                 interval=args.interval,
                 once=args.once,
                 now_fn=now_fn,
