@@ -73,6 +73,14 @@ class PureReducerAndInvariantsTests(unittest.TestCase):
         repeated = old.replace("=== C", "=== B")
         self.assertEqual(retained(repeated, repeated.replace("=== B", "=== X\n=== B", 1), ["S03"]), [])
 
+    def test_identical_subsections_do_not_inherit_their_neighbours_completion(self):
+        retained = reducer.compute_kept_completed_subsections
+        old = "== Book\n=== A\nOne\n=== B\nTwo\n=== B\nTwo\n"
+        new = old.replace("=== B", "=== New\nDraft\n=== B", 1)
+        self.assertEqual(retained(old, new, ["S01", "S03"], (2, 9)), ["S01"])
+        self.assertEqual(retained(new, old, ["S03"], (2, 7)), [])
+        self.assertEqual(retained(old, old.replace("One", "Revised"), ["S03"], (2, 7)), ["S03"])
+
     def test_shared_macro_boundary_reaches_a_balanced_window(self):
         for first, second, line in (("block", "align(left)", 8), ("align(left)", "block", 3)):
             text = f"== Topic\n#{first}[\n  first\n  block\n] #{second}[\n  other\n  second\n  line\n]\n"

@@ -14,6 +14,7 @@ SQLite, or subprocess I/O.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import difflib
 from typing import Any, Literal
@@ -1224,17 +1225,23 @@ def compute_kept_completed_subsections(
     old_subs_map = {s.subsection_id: s for s in old_subs}
     new_subs_map = {s.subsection_id: s for s in new_subs}
     old_lines, new_lines = old_text.splitlines(), new_text.splitlines()
-    structure_changed = ([(s.heading_level, s.title) for s in old_subs] !=
-                         [(s.heading_level, s.title) for s in new_subs])
+    old_headings = [(s.heading_level, s.title) for s in old_subs]
+    new_headings = [(s.heading_level, s.title) for s in new_subs]
+    structure_changed = old_headings != new_headings
+    if structure_changed:
+        old_count, new_count = Counter(old_headings), Counter(new_headings)
     kept: list[str] = []
     for c_sid in completed_subsections:
         sp = new_subs_map.get(c_sid)
         previous = old_subs_map.get(c_sid)
         if sp is None or previous is None:
             continue
-        # IDs are ordinal. A heading insertion can give a previously verified
-        # number to an untouched but entirely different subsection. Compare
-        # the content too, since multiple headings may have the same title.
+        # IDs are ordinal. After renumbering, even identical text cannot
+        # disambiguate repeated headings. Recheck those occurrences.
+        if structure_changed:
+            key = (sp.heading_level, sp.title)
+            if old_count[key] != 1 or new_count[key] != 1:
+                continue
         if ((structure_changed or remapped_lines is None)
                 and old_lines[previous.line_start-1:previous.line_end] != new_lines[sp.line_start-1:sp.line_end]):
             continue
