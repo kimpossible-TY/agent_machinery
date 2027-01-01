@@ -21,16 +21,14 @@ class ReaderInvariants(IsolatedRunnerTestCase):
         self.base = _init_git_repo(self.repo)
         _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
 
-    def check(self, script, *args, ok):
-        # check-task-evidence.py defaults --base to $OMB_DIFF_BASE, which in
-        # operational runs names a commit of the enclosing repo. That value
-        # must not leak into this test's temporary repo, whose origin/main is
-        # the intended base; drop it only for that script's subprocess (an
-        # explicit --base argument still wins). Parent env is untouched.
+    def check(self, script, *args, ok, diff_base=None):
+        # The parent runner's base is not a commit in this temporary repo.
         env = None
-        if script == "check-task-evidence.py":
+        if script in ("check-task-evidence.py", "check-findings.py"):
             env = {key: value for key, value in os.environ.items()
                    if key != "OMB_DIFF_BASE"}
+            if diff_base is not None:
+                env["OMB_DIFF_BASE"] = diff_base
         result = subprocess.run([sys.executable, "-B", RUNNER_ROOT / "scripts" / script, *args],
                                 cwd=self.repo, capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
@@ -57,6 +55,20 @@ class ReaderInvariants(IsolatedRunnerTestCase):
         _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         ledger.write_text('{"findings":[]}')
         self.assertIn("removed", self.check("check-findings.py", ok=False))
+
+    def test_findings_honors_the_push_base_even_when_main_has_no_findings(self):
+        ledger = ".omb/open-findings.json"
+        row = dict(id="release-1", status="open", path="src/app.py",
+                   pattern="required", command="require-match")
+        release = _commit_file(self.repo, ledger, json.dumps({"findings": [row]}))
+        _commit_file(self.repo, ledger, '{"findings":[]}')
+        error = self.check("check-findings.py", ok=False, diff_base=release)
+        self.assertIn("release-1: historical assertion removed", error)
+        self.check("check-findings.py", ok=True)
+        self.check("check-findings.py", "--base", "origin/main", ok=True, diff_base=release)
+        error = self.check("check-findings.py", ok=False, diff_base="missing-branch")
+        self.assertIn("--base", error)
+        self.assertNotIn("Traceback", error)
 
     def test_missing_findings_ledger_policy(self):
         for policy, ok in (("warn", True), ("pass", True), ("block", False)):

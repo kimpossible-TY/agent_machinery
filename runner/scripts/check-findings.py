@@ -28,7 +28,8 @@ def findings(document):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", type=Path)
-    parser.add_argument("--base", default="origin/main")
+    parser.add_argument("--base", default=os.environ.get("OMB_DIFF_BASE", "origin/main"),
+                        help="base git ref to compare (default: OMB_DIFF_BASE or origin/main)")
     args = parser.parse_args()
     relative = ".omb/open-findings.json"
     ledger = args.ledger or Path(relative)
@@ -48,7 +49,12 @@ def main():
     current = findings(json.loads(contents))
     errors = []
     if not args.ledger:
-        base = subprocess.check_output(["git", "merge-base", args.base, "HEAD"], text=True).strip()
+        try:
+            base = subprocess.check_output(
+                ["git", "merge-base", "--", args.base, "HEAD"], text=True,
+            ).strip()
+        except subprocess.CalledProcessError:
+            sys.exit("cannot determine the findings comparison base; check --base or OMB_DIFF_BASE")
         if subprocess.check_output(["git", "ls-tree", base, "--", relative]):
             old = findings(json.loads(subprocess.check_output(["git", "show", base + ":" + relative])))
             for key, row in old.items():

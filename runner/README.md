@@ -241,7 +241,7 @@ omb-runner check <name> [extra args...]
 
 | 체크 이름 | 설명 |
 | --- | --- |
-| `findings` | `.omb/open-findings.json` 원장의 `require-match` / `forbid-match` 단언 및 해결 커밋 이력 검증 |
+| `findings` | `.omb/open-findings.json` 원장의 `require-match` / `forbid-match` 단언 및 해결 커밋 이력 검증. 비교 기준은 `--base`, Runner가 전달한 `OMB_DIFF_BASE`, `origin/main` 순서로 결정합니다. |
 | `test-deletions` | diff에서 기존 테스트 파일·테스트 케이스 무단 삭제 감지 |
 | `task-evidence` | `openspec/changes/**/tasks.md`의 체크된 항목에 대한 `<!-- evidence: file=... test=... commit=... -->` 검증 |
 | `openspec-conflicts` | OpenSpec 변경 문서 간 스펙 충돌 검사 |
