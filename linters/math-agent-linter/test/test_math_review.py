@@ -564,6 +564,28 @@ def test_saved_decision_report_retains_uncertainty(tmp_path, passages):
     assert "Original proof" not in report_path.read_text()
 
 
+@pytest.mark.parametrize("removed", [0, 1])
+def test_each_repeated_condition_and_reference_has_a_location(tmp_path, removed):
+    lines = ["First use $a != 0$ per @bound.", "Next use $a != 0$ per @bound."]
+    before = write(tmp_path / "a.typ", "\n\n".join(lines))
+    after = write(tmp_path / "b.typ", lines[1 - removed])
+    for pair, direction in (((before, after), "removed"), ((after, before), "added")):
+        report = compare(*pair, checks=["regression"])
+        changes = report["text_changes"][direction]
+        assert changes["count"] == 2 and "bound" not in str(report)
+        assert [(item["kind"], item["line"], item["column"]) for item in changes["locations"]] == [
+            (kind, 1 + removed * 2, lines[removed].index(marker) + 1)
+            for kind, marker in [("relation", "$"), ("reference", "@")]]
+
+
+def test_repeated_evidence_counts_all_and_caps_locations(tmp_path):
+    before = write(tmp_path / "a.typ", "Use " + " ".join(["@bound"] * 28))
+    after = write(tmp_path / "b.typ", "Use #ref(<bound>).")
+    changes = compare(before, after, checks=["regression"])["text_changes"]
+    assert changes["removed"]["count"] == 27 and changes["added"]["count"] == 0
+    assert len(changes["removed"]["locations"]) == 25
+
+
 def test_locate_deleted_conditions_and_references(tmp_path):
     before = write(tmp_path / "a.typ", "Intro.\nFor $a != 0$ use @division. Then $x = y$.\n"
                    "// @ignored $b = 2$\n" + chr(96) + "$q in NN$" + chr(96))
