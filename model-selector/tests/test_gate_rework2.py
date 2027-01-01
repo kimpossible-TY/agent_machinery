@@ -52,6 +52,47 @@ class VerifiedMathProfileTests(unittest.TestCase):
 
 
 class SnapshotPathAliasTests(unittest.TestCase):
+    def test_resolve_catalog_canonical_equivalents_before_either_output_exists(self):
+        import unicodedata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps(_catalog()))
+            ready = root / "readiness.json"
+            ready.write_text(json.dumps({"schema_version": 1, "updated_at": 0,
+                                         "profiles": {}, "quota_groups": {}}))
+            ready.chmod(0o600)
+            for stem in ("café", "시도"):
+                with self.subTest(stem=stem):
+                    first = root / (stem + ".json")
+                    second = root / (unicodedata.normalize("NFD", stem) + ".json")
+                    self.assertNotEqual(first, second)
+                    self.assertFalse(first.exists() or second.exists())
+                    with redirect_stdout(io.StringIO()):
+                        rc = cli.main(["resolve-catalog", "--catalog", str(catalog),
+                                       "--readiness", str(ready), "--now", "1000",
+                                       "--no-opengateway-pricing",
+                                       "--planning-output", str(first), "--output", str(second)])
+                    if sys.platform == "darwin":
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(first.exists() or second.exists())
+                    else:
+                        self.assertEqual(rc, 0)
+                        self.assertFalse(first.samefile(second))
+
+    def test_unicode_alias_comparison_keeps_accents_and_checks_volume_case(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "platform", "darwin"):
+            root = Path(tmp)
+            self.assertFalse(paths_conflict(root / "café", [root / "cafe"]))
+            with patch("model_selector.catalog_schema._volume_case_insensitive",
+                       return_value=False):
+                self.assertTrue(paths_conflict(root / "café", [root / "cafe\u0301"]))
+                self.assertFalse(paths_conflict(root / "CAFÉ", [root / "cafe\u0301"]))
+            with patch("model_selector.catalog_schema._volume_case_insensitive",
+                       return_value=True):
+                self.assertTrue(paths_conflict(root / "CAFÉ", [root / "cafe\u0301"]))
+
     def test_case_only_alias_conflicts_on_case_insensitive_volume(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
