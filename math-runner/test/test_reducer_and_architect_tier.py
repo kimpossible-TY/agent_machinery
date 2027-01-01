@@ -69,6 +69,28 @@ SAMPLE_TYPST_DOC = """\
 
 
 class PureReducerAndInvariantsTests(unittest.TestCase):
+    def test_shared_macro_boundary_reaches_a_balanced_window(self):
+        for first, second, line in (("block", "align(left)", 8), ("align(left)", "block", 3)):
+            text = f"== Topic\n#{first}[\n  first\n  block\n] #{second}[\n  other\n  second\n  line\n]\n"
+            atoms = reducer._extract_balanced_atoms(text)
+
+            class BoundedPasses(list):
+                count = 0
+
+                def __iter__(self):
+                    self.count += 1
+                    if self.count > 2 * len(text.splitlines()) + 2:
+                        raise AssertionError("non-converging window")
+                    return super().__iter__()
+
+            with self.subTest(line=line), mock.patch.object(
+                    reducer, "_extract_balanced_atoms", return_value=BoundedPasses(atoms)):
+                spans = reducer.compute_allowed_aci_spans(
+                    text, repair_tier="patch_local", subsection_id="S01", scope_lines=(2, 9),
+                    repair_targets=[dict(template_id="P_missing_state_gap", line_start=line,
+                                         line_end=line, subsection_id="S01")])
+                self.assertEqual(spans, [(2, 9)])
+
     def setUp(self) -> None:
         self.case_dir = make_case_dir("reducer")
         self.db_path = self.case_dir / "state" / "math_runner.sqlite3"

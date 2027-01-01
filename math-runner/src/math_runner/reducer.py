@@ -552,6 +552,16 @@ def _balance_patch_window(
         "local-tag-scope",
         "block",
     })
+    # Trim incidental padding once, before expanding required syntax. Two
+    # blocks can share a line ("] #align(left)["): balancing the second then
+    # needs the first block's closing line. Never trim it back off mid-loop.
+    for atom in atoms:
+        if atom.kind == "macro_body" and atom.name in CONTAINER_NAMES:
+            if atom.line_start < lo <= atom.line_end < t_start:
+                lo = atom.line_end + 1
+            if t_end < atom.line_start <= hi < atom.line_end:
+                hi = atom.line_start - 1
+
     changed = True
     while changed:
         changed = False
@@ -566,18 +576,6 @@ def _balance_patch_window(
                     atom.name in CONTAINER_NAMES or (atom.line_end - atom.line_start) > 12
                 ):
                     continue
-            # If padding `[lo, hi]` merely grazed the opening or closing line of a neighboring
-            # container that `[t_start, t_end]` itself does NOT touch, step padding off that boundary!
-            if atom.kind == "macro_body" and atom.name in CONTAINER_NAMES:
-                if not (atom.line_start <= t_end and t_start <= atom.line_end):
-                    if lo <= atom.line_end < t_start:
-                        lo = atom.line_end + 1
-                        changed = True
-                        continue
-                    if t_end < atom.line_start <= hi:
-                        hi = atom.line_start - 1
-                        changed = True
-                        continue
             new_lo = max(bound_lo, min(lo, atom.line_start))
             new_hi = min(bound_hi, max(hi, atom.line_end))
             if new_lo != lo or new_hi != hi:
