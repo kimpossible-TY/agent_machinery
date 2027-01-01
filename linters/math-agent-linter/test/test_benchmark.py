@@ -502,6 +502,33 @@ class TestRunnerMetrics:
 
 
 class TestRunnerDryRunE2E:
+    @pytest.mark.parametrize("mode", ["section-check", "document-check"])
+    def test_synthetic_control_cannot_claim_existing_defect(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
+    ) -> None:
+        source = Path(_TEST_DIR) / "fixtures" / "dirty_title_and_verbal_algebra.typ"
+        target = tmp_path / "test.typ"
+        target.write_bytes(source.read_bytes())
+        manifest = tmp_path / "manifest.json"
+        entry = {"id": "ch3_3_6", "relative_path": target.name, "split": "gold_positive",
+                 "expected_pass": True, "subsections": [{"subsection_id": "S01"}]}
+        manifest.write_text(json.dumps({"documents": [entry]}), encoding="utf-8")
+
+        def controls(text, source_id):
+            return [
+                runner_mod.PerturbedCase(name, name, source_id, ("P_verbal_algebra",), "", value)
+                for name, value in (("same", text), ("trailing_line", text + "\n"))
+            ]
+
+        monkeypatch.setattr(runner_mod, "generate_synthetic_suite", controls)
+        result = run_benchmark(mode=mode, manifest_path=manifest, repo_root=tmp_path)
+        assert len(result["synthetic_perturbations"]) == 2
+        for row in result["synthetic_perturbations"]:
+            assert row["score_drop"] == row["mean_subsection_drop"] == 0
+            assert "P_verbal_algebra" in row["triggered_templates"]
+            assert not row["matched_expected"]
+            assert not row["new_triggered_templates"]
+
     def test_run_benchmark_document_check_dry_run(self) -> None:
         result = run_benchmark(mode="document-check", live=False, include_synthetic=True)
         assert result["mode"] == "document-check"

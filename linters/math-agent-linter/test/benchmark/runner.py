@@ -12,6 +12,7 @@ import math
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -811,6 +812,112 @@ def _evaluate_document(
     return report, questions
 
 
+def _score_benchmark_source(
+    entry: dict[str, Any],
+    full_path: Path,
+    text: str,
+    *,
+    mode: EvaluationMode,
+    live: bool,
+    threshold: float,
+    dry_run_evaluator: DryRunDecisionEvaluator,
+    resolved_root: Path,
+    snapshot: bool = False,
+) -> tuple[EvaluationReport, list[QuestionSpec]]:
+    """Apply the same mode, scope, glossary and gates to originals and perturbations."""
+    def parse(view: EvaluationMode, sid: str | None = None) -> ParsedDocument:
+        return parse_typst_text(
+            text, target_path=str(full_path), mode=view, subsection_id=sid,
+            repo_root=resolved_root, source_is_snapshot=snapshot,
+        )
+
+    full_doc = parse("document-check")
+    if mode != "section-check":
+        return _evaluate_document(
+            full_doc, live=live, include_multimodal=live and not snapshot,
+            pass_threshold=threshold, dry_run_evaluator=dry_run_evaluator, repo_root=resolved_root,
+        )
+
+    combined_subsection_scores: dict[str, float] = {}
+    combined_defects: list[DefectItem] = []
+    combined_flags: list[dict[str, Any]] = []
+    combined_answers: dict[str, DecisionAnswer] = {}
+    combined_questions: list[QuestionSpec] = []
+    tier1_all = True
+    all_subs_passed = True
+    combined_blocking_ids: list[str] = []
+    quant_all_ok = True
+    concentration_ok = True
+    for sub_meta in entry.get("subsections", []):
+        sid = sub_meta["subsection_id"]
+        sub_doc = parse("section-check", sid)
+        sub_report, sub_questions = _evaluate_document(
+            sub_doc,
+            live=live,
+            include_multimodal=False,
+            pass_threshold=threshold,
+            dry_run_evaluator=dry_run_evaluator,
+        )
+        tier1_all = tier1_all and sub_report.tier1_math_gate_passed
+        all_subs_passed = all_subs_passed and sub_report.passed
+        quant_all_ok = quant_all_ok and bool(
+            sub_report.gate_verdict.get("quantitative_density_passed", True)
+        )
+        concentration_ok &= bool(
+            sub_report.gate_verdict.get("local_block_concentration_passed", True)
+        )
+        for bid in sub_report.gate_verdict.get("blocking_core_defect_ids", []):
+            combined_blocking_ids.append(f"{sid}__{bid}")
+        combined_subsection_scores.update(sub_report.subsection_scores)
+        combined_defects.extend(sub_report.defects)
+        combined_flags.extend(sub_report.low_confidence_review_flags)
+        for q in sub_questions:
+            scoped_key = f"{sid}__{q.key}"
+            if q.key in sub_report.raw_answers:
+                ans = sub_report.raw_answers[q.key].model_copy(
+                    update={"key": scoped_key}
+                )
+                combined_answers[scoped_key] = ans
+            # Router keys are derived from the block ID as well as the template.
+            combined_questions.append(q.model_copy(update={
+                "key": scoped_key, "block_id": f"{sid}__{q.block_id}",
+            }))
+
+    unwarped_overall = aggregate_subsection_scores(
+        list(combined_subsection_scores.values())
+    )
+    overall = (
+        min(unwarped_overall, TIER1_VETO_CAP)
+        if not tier1_all
+        else unwarped_overall
+    )
+
+    report = EvaluationReport(
+        mode="section-check",
+        target_path=str(full_path),
+        overall_score=round(overall, 4),
+        passed=bool(tier1_all and all_subs_passed),
+        tier1_math_gate_passed=tier1_all,
+        quantitative_signals=full_doc.quantitative_signals,
+        subsection_scores=combined_subsection_scores,
+        defects=combined_defects,
+        low_confidence_review_flags=combined_flags,
+        raw_answers=combined_answers,
+        gate_verdict={
+            "architecture": "conjunctive_v1",
+            "tier1_math_gate_passed": tier1_all,
+            "core_defects_passed": len(combined_blocking_ids) == 0,
+            "blocking_core_defect_ids": combined_blocking_ids,
+            "quantitative_density_passed": quant_all_ok,
+            "local_block_concentration_passed": concentration_ok,
+            "rendered_legibility_passed": True,
+            "reader_paragraphs_passed": True,
+            "auxiliary_score": round(unwarped_overall, 4),
+        },
+    )
+    return report, combined_questions
+
+
 def run_benchmark(
     *,
     mode: EvaluationMode = "document-check",
@@ -830,10 +937,9 @@ def run_benchmark(
     )
 
     dry_run_evaluator = DryRunDecisionEvaluator()
-    include_multimodal = False if not live else (mode == "document-check")
 
     doc_results: list[DocumentBenchmarkResult] = []
-    gold_baseline_for_synthetic: tuple[str, str, float, float] | None = None
+    gold_baseline_for_synthetic: tuple[dict[str, Any], Path, str, EvaluationReport] | None = None
 
     manifest_dir = Path(manifest_path).resolve().parent
     for entry in manifest["documents"]:
@@ -847,98 +953,11 @@ def run_benchmark(
                 f"(set {manifest.get('repo_root_env_var', 'PDE_REPO_ROOT')} to override)"
             )
 
-        if mode == "section-check":
-            combined_subsection_scores: dict[str, float] = {}
-            combined_defects: list[DefectItem] = []
-            combined_flags: list[dict[str, Any]] = []
-            combined_answers: dict[str, DecisionAnswer] = {}
-            combined_questions: list[QuestionSpec] = []
-            tier1_all = True
-            all_subs_passed = True
-            combined_blocking_ids: list[str] = []
-            quant_all_ok = True
-            full_doc = parse_typst_file(
-                full_path, mode="document-check", repo_root=resolved_root
-            )
-
-            for sub_meta in entry.get("subsections", []):
-                sid = sub_meta["subsection_id"]
-                sub_doc = parse_typst_file(
-                    full_path,
-                    mode="section-check",
-                    subsection_id=sid,
-                    repo_root=resolved_root,
-                )
-                sub_report, sub_questions = _evaluate_document(
-                    sub_doc,
-                    live=live,
-                    include_multimodal=False,
-                    pass_threshold=threshold,
-                    dry_run_evaluator=dry_run_evaluator,
-                )
-                tier1_all = tier1_all and sub_report.tier1_math_gate_passed
-                all_subs_passed = all_subs_passed and sub_report.passed
-                quant_all_ok = quant_all_ok and bool(
-                    sub_report.gate_verdict.get("quantitative_density_passed", True)
-                )
-                for bid in sub_report.gate_verdict.get("blocking_core_defect_ids", []):
-                    combined_blocking_ids.append(f"{sid}__{bid}")
-                combined_subsection_scores.update(sub_report.subsection_scores)
-                combined_defects.extend(sub_report.defects)
-                combined_flags.extend(sub_report.low_confidence_review_flags)
-                for q in sub_questions:
-                    scoped_key = f"{sid}__{q.key}"
-                    if q.key in sub_report.raw_answers:
-                        ans = sub_report.raw_answers[q.key].model_copy(
-                            update={"key": scoped_key}
-                        )
-                        combined_answers[scoped_key] = ans
-                    combined_questions.append(q.model_copy(update={"key": scoped_key}))
-
-            unwarped_overall = aggregate_subsection_scores(
-                list(combined_subsection_scores.values())
-            )
-            overall = (
-                min(unwarped_overall, TIER1_VETO_CAP)
-                if not tier1_all
-                else unwarped_overall
-            )
-
-            report = EvaluationReport(
-                mode="section-check",
-                target_path=str(full_path),
-                overall_score=round(overall, 4),
-                passed=bool(tier1_all and all_subs_passed),
-                tier1_math_gate_passed=tier1_all,
-                quantitative_signals=full_doc.quantitative_signals,
-                subsection_scores=combined_subsection_scores,
-                defects=combined_defects,
-                low_confidence_review_flags=combined_flags,
-                raw_answers=combined_answers,
-                gate_verdict={
-                    "architecture": "conjunctive_v1",
-                    "tier1_math_gate_passed": tier1_all,
-                    "core_defects_passed": len(combined_blocking_ids) == 0,
-                    "blocking_core_defect_ids": combined_blocking_ids,
-                    "quantitative_density_passed": quant_all_ok,
-                    "rendered_legibility_passed": True,
-                    "reader_paragraphs_passed": True,
-                    "auxiliary_score": round(unwarped_overall, 4),
-                },
-            )
-            questions = combined_questions
-        else:
-            parsed = parse_typst_file(
-                full_path, mode="document-check", repo_root=resolved_root
-            )
-            report, questions = _evaluate_document(
-                parsed,
-                live=live,
-                include_multimodal=include_multimodal,
-                pass_threshold=threshold,
-                dry_run_evaluator=dry_run_evaluator,
-                repo_root=resolved_root,
-            )
+        text = full_path.read_text(encoding="utf-8")
+        report, questions = _score_benchmark_source(
+            entry, full_path, text, mode=mode, live=live, threshold=threshold,
+            dry_run_evaluator=dry_run_evaluator, resolved_root=resolved_root,
+        )
 
         doc_results.append(
             DocumentBenchmarkResult(
@@ -952,38 +971,27 @@ def run_benchmark(
         )
 
         if entry["id"] == "ch3_3_6":
-            sub_vals = list(report.subsection_scores.values())
-            base_sub_mean = (sum(sub_vals) / len(sub_vals)) if sub_vals else report.overall_score
-            gold_baseline_for_synthetic = (
-                entry["id"],
-                full_path.read_text(encoding="utf-8"),
-                report.overall_score,
-                round(base_sub_mean, 4),
-            )
+            gold_baseline_for_synthetic = (entry, full_path, text, report)
 
     metrics = compute_benchmark_metrics(manifest, doc_results, pass_threshold=threshold)
 
     synthetic_results: list[dict[str, Any]] = []
     if include_synthetic and gold_baseline_for_synthetic is not None:
-        src_id, gold_text, base_score, base_sub_mean = gold_baseline_for_synthetic
-        cases: list[PerturbedCase] = generate_synthetic_suite(gold_text, source_id=src_id)
+        entry, full_path, gold_text, baseline = gold_baseline_for_synthetic
+        base_score = baseline.overall_score
+        scores = list(baseline.subsection_scores.values())
+        base_sub_mean = sum(scores) / len(scores) if scores else base_score
+        original = Counter(d.template_id for d in baseline.defects)
+        cases = generate_synthetic_suite(gold_text, source_id=entry["id"])
         for case in cases:
-            syn_doc = parse_typst_text(
-                case.mutated_text,
-                target_path=f"<synthetic:{case.case_id}>",
-                mode="document-check",
-                repo_root=resolved_root,
+            syn_report, _ = _score_benchmark_source(
+                entry, full_path, case.mutated_text, mode=mode, live=live, threshold=threshold,
+                dry_run_evaluator=dry_run_evaluator, resolved_root=resolved_root, snapshot=True,
             )
-            syn_report, _ = _evaluate_document(
-                syn_doc,
-                live=live,
-                include_multimodal=False,
-                pass_threshold=threshold,
-                dry_run_evaluator=dry_run_evaluator,
-            )
-            triggered = sorted({d.template_id for d in syn_report.defects})
+            observed = Counter(d.template_id for d in syn_report.defects)
+            added = observed - original
             expected_list = list(case.expected_templates)
-            matched = all(t in triggered for t in expected_list)
+            matched = bool(expected_list) and all(t in added for t in expected_list)
             syn_sub_vals = list(syn_report.subsection_scores.values())
             syn_sub_mean = (
                 sum(syn_sub_vals) / len(syn_sub_vals)
@@ -996,14 +1004,15 @@ def run_benchmark(
                     "case_id": case.case_id,
                     "perturbation_name": case.perturbation_name,
                     "expected_templates": expected_list,
-                    "triggered_templates": triggered,
+                    "triggered_templates": sorted(observed),
+                    "new_triggered_templates": sorted(added),
                     "matched_expected": matched,
                     "overall_score": syn_report.overall_score,
                     "baseline_score": base_score,
                     "score_drop": round(base_score - syn_report.overall_score, 4),
                     "mean_subsection_score": round(syn_sub_mean, 4),
                     "min_subsection_score": round(syn_sub_min, 4),
-                    "baseline_mean_subsection_score": base_sub_mean,
+                    "baseline_mean_subsection_score": round(base_sub_mean, 4),
                     "mean_subsection_drop": round(base_sub_mean - syn_sub_mean, 4),
                     "defect_count": len(syn_report.defects),
                     "tail_collapse_warning": syn_report.quantitative_signals.tail_collapse_warning,
