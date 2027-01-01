@@ -371,6 +371,25 @@ class VersionProbesTest(unittest.TestCase):
         self.assertIsNone(ruby["observed"])
         self.assertNotIn("evil", json.dumps(ruby))
 
+    def test_typst_lint_bare_version_still_requires_authoring_probes(self):
+        for banner, expected in (
+            ("0.4.0-rules\n", "ok"),
+            ("0.4.0-rules-extra\n", "version_mismatch"),
+            ("0.4.0-rules/other\n", "failed"),
+            ("other 0.4.0-rules\n", "failed"),
+            ("0.4.0-rules\n0.5.0\n", "failed"),
+        ):
+            with self.subTest(banner=banner):
+                def h(argv):
+                    if Path(argv[0]).name == "typst-lint" and "--version" in argv:
+                        return 0, banner, ""
+                    return ok_handler()(argv)
+                checks, runner = run_profiles(["math"], handler=h)
+                lint = next(c for c in checks if c["name"] == "typst-lint")
+                self.assertEqual(lint["status"], expected)
+                calls = [a for a in runner.calls if "check-authoring" in a]
+                self.assertEqual(len(calls), 2 if expected == "ok" else 0)
+
     def test_typst_lint_compares_whole_version_token(self):
         for token in ("0.4.0-rules", "0.4.0-rules-extra", "0.4.0-rules.1", "0.4.0"):
             with self.subTest(token=token):
