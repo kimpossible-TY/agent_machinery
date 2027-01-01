@@ -42,6 +42,23 @@ CREATE TABLE runs (
 
 
 class LifecycleAndIndexTests(IsolatedRunnerTestCase):
+    def test_legacy_upgrade_rechecks_columns_under_the_write_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "legacy.db"
+            with closing(sqlite3.connect(db)) as raw:
+                raw.executescript(LEGACY_RUNS_SQL)
+            transaction = store.transaction
+
+            def other_writer_first(conn):
+                with closing(sqlite3.connect(db)) as peer:
+                    peer.execute("ALTER TABLE runs ADD COLUMN canonical_repo_root TEXT")
+                return transaction(conn)
+
+            with mock.patch.object(store, "transaction", other_writer_first):
+                with closing(store.connect(db)) as conn:
+                    columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+                    self.assertTrue({"canonical_repo_root", "owner_pid", "heartbeat_at"} <= columns)
+
     def test_maintenance_previews_and_push_checks_do_not_prepare_the_database(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

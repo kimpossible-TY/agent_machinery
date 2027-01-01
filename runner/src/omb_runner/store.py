@@ -291,8 +291,12 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         return
 
     with transaction(conn):
-        for col_name, col_type in missing_cols:
-            conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_type}")
+        if missing_cols:
+            # Another opener may have completed the migration while we waited.
+            current = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+            for col_name, col_type in missing_cols:
+                if col_name not in current:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_type}")
         conn.execute(
             """
             UPDATE runs
