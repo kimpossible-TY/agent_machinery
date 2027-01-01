@@ -30,8 +30,24 @@ def report():
 
 
 def invoke(root, *args):
+    entry = root / "bin/experiment-manager"
+    command = [sys.executable, "-I", "-B"]
+    if args[0] == "status":
+        # The real journal uses the passwd home, even when HOME is temporary.
+        # Keep the copied registry's status check independent of operator data.
+        command.extend(["-c", """
+import runpy, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+entry = Path(sys.argv.pop(1)).resolve()
+sys.path.insert(0, str(entry.parents[1] / "src"))
+with tempfile.TemporaryDirectory() as home:
+    directory = Path(home).resolve() / ".omb-experiments"
+    with patch("omb_runner.experiments.journal.local_directory", return_value=directory):
+        runpy.run_path(str(entry), run_name="__main__")
+"""])
     return subprocess.run(
-        [sys.executable, "-I", "-B", str(root / "bin/experiment-manager"), *args],
+        [*command, str(entry), *args],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
     )
 
@@ -119,7 +135,8 @@ class AssessmentContract(unittest.TestCase):
                 entry = next(r for r in registry["entries"] if r["project"] == "agent_machinery" and r["id"] == name)
                 version = entry.pop("version", None)
                 path.write_text(json.dumps(registry), encoding="utf-8")
-                self.assertEqual(invoke(root, "status", "--id", name).returncode, 0)
+                status = invoke(root, "status", "--id", name)
+                self.assertEqual(status.returncode, 0, status.stderr[:240])
                 data = report() if name == FINDER else dict(
                     schema_version=1, project=entry["project"], id=name, revision=entry["revision"],
                     version=version, consecutive_window_complete=True, recovery_drill_passed=False, prs=[],
