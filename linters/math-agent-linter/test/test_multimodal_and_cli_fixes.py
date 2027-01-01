@@ -100,6 +100,28 @@ def _make_multipage_book_repo(base_dir: Path) -> tuple[Path, Path]:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    any(shutil.which(b) is None for b in ("typst", "pdftotext", "qpdf", "pdftoppm")),
+    reason="Typst and PDF tools required",
+)
+def test_dark_pagination_uses_dark_book_offset_and_figure_page(tmp_path):
+    repo, target = _make_multipage_book_repo(tmp_path)
+    dark_break = '#if sys.inputs.at("theme", default: "light") == "dark" { pagebreak() }\n'
+    first = target.with_name("sec1.typ")
+    first.write_text(first.read_text() + "\n" + dark_break + "Prior text.\n")
+    target.write_text(target.read_text().replace("#figure(", dark_break + "#figure("))
+    doc = parse_typst_file(target, mode="document-check", repo_root=repo)
+    with render_section_excerpt(target, repo, theme="both", compile_mode="book", dpi=72) as art:
+        media = art.to_multimodal_blocks(blocks=doc.blocks)
+        labels = [p["text"] for p in media if p["type"] == "text"]
+        light, dark = labels[0].split("Rendered Theme: Dark")
+        assert "Rendered Theme: Light" in light
+        assert any("[V01]" in s and "Excerpt Page 1 (Book Page 2)" in s for s in light.splitlines())
+        assert any("[V01]" in s and "Excerpt Page 2 (Book Page 4)" in s for s in dark.splitlines())
+        assert "Excerpt Page 2 of 4 — Dark Theme (Book Page 4)" in labels
+        assert "Schematic profile" in art.dark_page_texts[1]
+
+
 def test_to_multimodal_blocks_emits_labeled_light_and_dark_themes_and_validates_sdk():
     from google.genai._gaos.types.decisions import CreateDecisionRequest
 

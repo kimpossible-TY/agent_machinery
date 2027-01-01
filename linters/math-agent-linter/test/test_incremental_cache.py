@@ -117,6 +117,35 @@ def test_reusing_a_lazy_client_keeps_default_cache_but_injected_client_stays_off
     assert len(mock.decisions.calls) == 3
 
 
+@pytest.mark.parametrize("dark_index", [True, False])
+def test_dark_pagination_invalidates_the_correct_image(tmp_path, dark_index):
+    title = "Opening geometric phase overview"
+    caption = "First schematic phase diagram in the region."
+    source = f"== Visuals\n\n=== {title}\n\n#figure(rect[Alpha], caption: [{caption}])\n"
+    doc = parse_typst_text(source, target_path="vis.typ", mode="document-check")
+    visual = next(q for q in build_questions(doc, include_multimodal=True)
+                  if q.key == "V01__V_rendered_legibility")
+    with DecisionCache(tmp_path / "visual.sqlite") as cache:
+        def evaluate(first, second):
+            artifact = RenderedArtifact(
+                page_images_base64=["YQ=="],
+                dark_page_images_base64=[first, second],
+                page_texts=[title + "\n" + caption],
+                theme="both",
+            )
+            if dark_index:
+                artifact.dark_page_texts = [title, caption]
+            media = artifact.to_multimodal_blocks(blocks=doc.blocks)
+            client = DecisionClient(client=MockGenAIClient(), cache=cache, rendered=artifact)
+            client.evaluate(doc, [visual], media_blocks=media)
+            return client.last_cache_stats["hits"]
+
+        assert evaluate("Yg==", "Yw==") == 0
+        assert evaluate("Yg==", "ZA==") == 0
+        assert evaluate("Yg==", "ZA==") == 1
+        assert evaluate("ZQ==", "ZA==") == int(dark_index)
+
+
 @pytest.mark.parametrize("map_pages", [False, True])
 def test_visual_cache_distinguishes_request_resolution_for_the_same_png(tmp_path, map_pages):
     source = "== Visuals\n\n=== Shapes\n\n#figure(rect[Alpha], caption: [Shape Alpha])\n"
@@ -492,6 +521,7 @@ def test_multimodal_png_digest_invalidates_only_affected_page_legibility_while_t
             base64.b64encode(b"PNG_DARK_PAGE_2_V1").decode("ascii"),
         ],
         page_texts=page_texts,
+        dark_page_texts=page_texts,
         page_range=(10, 11),
         theme="both",
     )
@@ -517,6 +547,7 @@ def test_multimodal_png_digest_invalidates_only_affected_page_legibility_while_t
                 base64.b64encode(b"PNG_DARK_PAGE_2_MODIFIED_OVERFLOW").decode("ascii"),
             ],
             page_texts=page_texts,
+            dark_page_texts=page_texts,
             page_range=(10, 11),
             theme="both",
         )

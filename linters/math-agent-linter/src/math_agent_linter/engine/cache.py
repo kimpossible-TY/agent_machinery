@@ -200,6 +200,7 @@ class DocumentDependencyIndex:
         self._build_structural_graph()
 
         self._page_map: dict[str, tuple[int, int]] = {}
+        self._dark_page_map: dict[str, tuple[int, int]] = {}
         self._light_page_digests: list[str] = []
         self._dark_page_digests: list[str] = []
         self._fallback_media_digests: list[str] = []
@@ -351,10 +352,15 @@ class DocumentDependencyIndex:
                 self._fallback_media_digests.append(f"pdf:{pdf_digest}")
 
             page_texts = list(getattr(rendered, "page_texts", None) or [])
-            if page_texts and self.doc.blocks:
+            if (page_texts and self.doc.blocks and any(t.strip() for t in page_texts)
+                    and len(page_texts) == n_light == len(self._light_page_digests)):
                 self._page_map = map_blocks_to_excerpt_pages(
                     self.doc.blocks, page_texts
                 )
+            dark_texts = list(getattr(rendered, "dark_page_texts", None) or [])
+            if (dark_texts and self.doc.blocks and any(t.strip() for t in dark_texts)
+                    and len(dark_texts) == n_dark == len(self._dark_page_digests)):
+                self._dark_page_map = map_blocks_to_excerpt_pages(self.doc.blocks, dark_texts)
 
         if media_blocks:
             rendered_images = set(self._light_page_digests + self._dark_page_digests)
@@ -395,34 +401,23 @@ class DocumentDependencyIndex:
     def multimodal_context_for_block(self, block_id: str) -> dict[str, Any]:
         """Return Light + Dark PNG SHA-256 digests for `block_id`'s mapped excerpt page(s)."""
         has_page_pngs = bool(self._light_page_digests or self._dark_page_digests)
-        if has_page_pngs and block_id in self._page_map:
-            p_start, p_end = self._page_map[block_id]
-            mapped_pages: list[dict[str, Any]] = []
-            for rel_idx, page_num in enumerate(range(p_start, p_end + 1), start=1):
-                p_idx = page_num - 1
-                l_sha = (
-                    self._light_page_digests[p_idx]
-                    if 0 <= p_idx < len(self._light_page_digests)
-                    else None
-                )
-                d_sha = (
-                    self._dark_page_digests[p_idx]
-                    if 0 <= p_idx < len(self._dark_page_digests)
-                    else None
-                )
-                if l_sha is not None or d_sha is not None:
-                    mapped_pages.append(
-                        {"rel_page": rel_idx, "light_sha256": l_sha, "dark_sha256": d_sha,
-                         "light_formats": self._image_formats.get(l_sha or "", []),
-                         "dark_formats": self._image_formats.get(d_sha or "", [])}
-                    )
-            if mapped_pages:
-                return {
-                    "mode": "mapped_pages",
-                    "theme": self._rendered_theme,
-                    "pages": mapped_pages,
-                    "other_media": self._other_media,
-                }
+        def theme_pages(digests: list[str], span: tuple[int, int] | None) -> list[dict[str, Any]]:
+            # Missing or partial extraction must not borrow the other theme's pagination.
+            if span is not None and 1 <= span[0] <= span[1] <= len(digests):
+                digests = digests[span[0] - 1:span[1]]
+            return [
+                {"sha256": digest, "formats": self._image_formats.get(digest, [])}
+                for digest in digests
+            ]
+
+        if has_page_pngs and (block_id in self._page_map or block_id in self._dark_page_map):
+            return {
+                "mode": "mapped_pages",
+                "theme": self._rendered_theme,
+                "light": theme_pages(self._light_page_digests, self._page_map.get(block_id)),
+                "dark": theme_pages(self._dark_page_digests, self._dark_page_map.get(block_id)),
+                "other_media": self._other_media,
+            }
 
         if has_page_pngs:
             return {
