@@ -260,6 +260,77 @@ Email "test@example.com" in a string must not be matched.
     assert "[Target_R04]" in doc.tagged_text
 
 
+def test_scoped_tags_shadow_and_restore_without_aliasing_global_labels(tmp_path):
+    source = """#local-tag-scope(s => [
+#lemma[First statement.] #(s.tag)("step")
+#(s.ref)("step")
+// #local-tag-scope(s => [ inert
+#local-tag-scope(s => [
+#lemma[Inner statement.] #(s.tag)("step")
+#(s.ref)("step")
+])
+#(s.ref)("step")
+#local-tag-scope(t => [
+#lemma[Other variable.] #(t.tag)("step")
+#(t.ref)("step") #(s.ref)("step")
+])
+])
+#local-tag-scope(s => [
+#lemma[Second statement.] #(s.tag)("step")
+#(s.ref)("step")
+])
+#lemma[Global statement.] <step>
+@step #(s.ref)("step")
+"""
+    doc = parse_typst_text(source, target_path=str(tmp_path / "reference.typ"), mode="document-check")
+    expected = ["First statement", "Inner statement", "First statement", "Other variable",
+                "First statement", "Second statement", "Global statement", None]
+    assert len(doc.references) == len(expected)
+    for ref, value in zip(doc.references, expected):
+        assert ref.target_key == "step"
+        if value is None:
+            assert ref.target_excerpt is None
+        else:
+            assert value in ref.target_excerpt
+            assert not any(x in ref.target_excerpt for x in expected if x and x != value)
+
+
+def test_duplicate_local_tag_and_unrelated_variable_stay_unresolved(tmp_path):
+    source = """#local-tag-scope(s => [
+#lemma[First.] #(s.tag)("step")
+#lemma[Another.] #(s.tag)("step")
+#(s.ref)("step") #(unrelated.ref)("step") @step
+])
+"""
+    doc = parse_typst_text(source, target_path=str(tmp_path / "reference.typ"), mode="document-check")
+    assert [r.target_excerpt for r in doc.references] == [None, None, None]
+
+
+@pytest.mark.parametrize("sibling_exists", [True, False])
+def test_external_project_never_uses_current_project_label(tmp_path, sibling_exists):
+    project = tmp_path / "current-book"
+    project.mkdir()
+    if sibling_exists:
+        sibling = tmp_path / "other-book"
+        sibling.mkdir()
+        (sibling / "main.typ").write_text("#lemma[External.] <other>\n")
+    target = project / "main.typ"
+    target.write_text('#lemma[Local only.] <same>\n#project-ref("other-book", <same>) @same\n')
+    doc = parse_typst_file(target, mode="document-check", repo_root=project)
+    foreign, local = doc.references
+    assert foreign.target_key == "other-book:same"
+    assert foreign.target_excerpt is None
+    assert "Local only" in local.target_excerpt
+    from math_agent_linter.engine import DecisionClient, MockGenAIClient, evaluate_document
+    mock = MockGenAIClient(overrides={
+        "R01__R_supports_claim": {"type": "noul", "noul": 0.05, "confidence": 0.95}
+    })
+    report = evaluate_document(doc, decision_client=DecisionClient(client=mock))
+    assert report.tier1_math_gate_passed
+    assert any(f["block_id"] == "R01" and "unresolved" in f["reason"]
+               for f in report.low_confidence_review_flags)
+
+
 def test_project_ref_requires_angle_label_and_resolves_catalog_slug(tmp_path: Path) -> None:
     """`#project-ref` rejects string second args (matching typst-linter) and resolves catalog slugs like `pde`."""
     sib_pde = tmp_path / "Partial_Differential_Equations"
