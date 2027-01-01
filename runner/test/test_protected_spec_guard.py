@@ -95,6 +95,20 @@ def _create_run_at_gating(
 
 
 class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
+    def _lagrangian_profiles(self):
+        # Exercise the tracked example and operator lookup without reading the
+        # user's ignored state/repo-profiles/lagrangian.json.
+        example = RUNNER_ROOT / "profiles" / "lagrangian.example.json"
+        raw = example.read_bytes()
+        yield repo_profile._validate_profile_dict(json.loads(raw), example)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = RunnerConfig.from_env(state_dir=root / "state", db_path=root / "state/db")
+            local = config.state_dir / "repo-profiles" / "lagrangian.json"
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(raw)
+            yield repo_profile.load_operator_profile(config, root / "lagrangian")
+
     def test_profile_validation_glob_matching_and_lagrangian_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
@@ -130,13 +144,7 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 ],
             )
 
-        profile_paths = [RUNNER_ROOT / "profiles" / "lagrangian.example.json"]
-        local_lagrangian = RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json"
-        if local_lagrangian.is_file():
-            profile_paths.insert(0, local_lagrangian)
-        for profile_path in profile_paths:
-            data = json.loads(profile_path.read_text(encoding="utf-8"))
-            validated = repo_profile._validate_profile_dict(data, profile_path)
+        for validated in self._lagrangian_profiles():
             self.assertEqual(
                 validated.get("protected_spec_paths"),
                 ["openspec/specs/**", "openspec/changes/**/specs/**/*.md"],
@@ -446,13 +454,7 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
             self.assertIn("openspec/specs/b/spec.md", excerpt)
             self.assertNotIn("SECRET", excerpt)
 
-        profile_paths = [RUNNER_ROOT / "profiles" / "lagrangian.example.json"]
-        local_lagrangian = RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json"
-        if local_lagrangian.is_file():
-            profile_paths.insert(0, local_lagrangian)
-        for profile_path in profile_paths:
-            data = json.loads(profile_path.read_text(encoding="utf-8"))
-            validated = repo_profile._validate_profile_dict(data, profile_path)
+        for validated in self._lagrangian_profiles():
             rules = validated.get("review_spec_context_rules") or []
             self.assertTrue(any(r.get("name") == "reader_specs" for r in rules))
 
