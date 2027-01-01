@@ -379,6 +379,21 @@ The square inequality is often useful.
     return root
 
 
+def test_impact_keeps_statement_line_breaks_inside_typst_comments(book):
+    wiki = book / "rules" / "math-wiki.json"
+    records = json.loads(wiki.read_text())
+    old = "#theorem[For real $x$. // Motivation.\nThen $x^2 >= 0$.\n]"
+    new = old.replace("\nThen", " Then")
+    records[0]["statement"] = old
+    write(wiki, records)
+    write(book / "main.typ", new + " <square>\n")
+    report = impact(book, show_input=True)
+    assert report["scope"]["total"] == 2
+    context = data(report)
+    assert context["previous_statement"] == old
+    assert context["current_statement"] == new
+
+
 def test_direct_and_transitive_impact(tmp_path, book):
     p = impact(book, show_input=True)
     assert p["scope"]["total"] == 2 and p["request_count"] == 1

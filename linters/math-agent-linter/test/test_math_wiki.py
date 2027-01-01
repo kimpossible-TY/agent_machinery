@@ -117,6 +117,25 @@ def test_application_diagnosis(book, choice, advice):
         assert advice in defect.prescription and text in defect.prescription
 
 
+def test_comment_can_swallow_a_conclusion_without_changing_the_words(book, capsys):
+    wiki = book / "rules/math-wiki.json"
+    records = json.loads(wiki.read_text())
+    statement = "#theorem[If $x > 0$. // Motivation.\nThen $1/x > 0$.\n]"
+    records[0]["statement"] = statement
+    wiki.write_text(json.dumps(records))
+    source = book / "main.typ"
+    source.write_text("\n\n" + statement + " <stationary>\n")
+    assert load_cards(book)[0].statement == statement
+    assert not inspect_cards(book)["changes"]
+
+    changed = statement.replace("\nThen", " Then")
+    source.write_text(changed + " <stationary>\n")
+    assert main(["wiki-context", "--repo-root", str(book)]) == 2
+    assert "stale theorem card" in capsys.readouterr().err
+    change, = inspect_cards(book)["changes"]
+    assert change["statement"] == changed
+
+
 def test_wiki_inspect_extracts_the_replacement_under_the_same_label(book, capsys):
     source = book / "main.typ"
     statement = '#theorem(title: [Sufficient condition])[Convexity [on the domain].]'
