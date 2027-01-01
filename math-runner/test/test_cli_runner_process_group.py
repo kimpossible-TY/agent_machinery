@@ -157,17 +157,28 @@ class CliRunnerProcessGroupTests(unittest.TestCase):
     def test_run_cli_terminates_process_group_on_wait_keyboard_interrupt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            pid_file = root / "child.pid"
+            pid_file = root / "leader.pid"
+            worker_file = root / "worker.pid"
+            missed = root / "worker-survived"
             bin_path = root / "mock-opencode"
             bin_path.write_text(
                 f"#!{sys.executable} -B\n"
-                "import os, time\n"
-                f"path = {str(pid_file)!r}\n"
-                "tmp = path + '.tmp'\n"
-                "with open(tmp, 'w', encoding='utf-8') as fh:\n"
-                "    fh.write(str(os.getpid()))\n"
-                "os.replace(tmp, path)\n"
-                "time.sleep(30)\n",
+                "import os, signal, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "worker = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'])\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "try:\n"
+                "    Path('worker.pid').write_text(str(worker.pid))\n"
+                "    Path('leader.tmp').write_text(str(os.getpid()))\n"
+                "    os.replace('leader.tmp', 'leader.pid')\n"
+                "    time.sleep(30)\n"
+                "finally:\n"
+                "    try:\n"
+                "        worker.wait(timeout=2)\n"
+                "    except subprocess.TimeoutExpired:\n"
+                "        Path('worker-survived').touch()\n"
+                "        worker.kill()\n"
+                "        worker.wait()\n",
                 encoding="utf-8",
             )
             bin_path.chmod(0o755)
@@ -183,7 +194,10 @@ class CliRunnerProcessGroupTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     try:
                         if pid_file.is_file():
-                            int(pid_file.read_text(encoding="utf-8").strip())
+                            self.assertEqual(int(pid_file.read_text()), proc.pid)
+                            worker = int(worker_file.read_text())
+                            self.assertNotEqual(worker, proc.pid)
+                            self.assertEqual(os.getpgid(worker), proc.pid)
                             break
                     except (OSError, ValueError):
                         pass
@@ -210,6 +224,7 @@ class CliRunnerProcessGroupTests(unittest.TestCase):
                 self.fail("spawned process group leaked after KeyboardInterrupt")
             with self.assertRaises(ProcessLookupError):
                 os.killpg(pid, 0)
+            self.assertFalse(missed.exists(), "only the leader was signalled")
 
 
 if __name__ == "__main__":
