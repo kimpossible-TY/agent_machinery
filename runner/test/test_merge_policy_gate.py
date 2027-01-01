@@ -1634,6 +1634,44 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 self.assertIsNone(ctx["gui_background_results_path"])
                 self.assertFalse(ctx["gui_background_completed"])
 
+    def test_optional_unavailable_role_keeps_scope_and_leaves_verifying(self):
+        self._check_unavailable_role(stale_timeout=False)
+
+    def test_optional_unavailable_role_ignores_unrelated_pending_result(self):
+        self._check_unavailable_role(stale_timeout=True)
+
+    def _check_unavailable_role(self, *, stale_timeout):
+        candidate = self.commit("docs/readme.md", "# intro\n")
+        role = "docs-auditor"
+
+        def seed(ctx):
+            ctx["verification_specs"] = [dict(role=role, strategy="standard", required=False,
+                                              resources=[], read_only=True)]
+            ctx["verification_results"] = {}
+            if stale_timeout:
+                ctx["pending_verifier_timeouts"] = {
+                    role: dict(role=role, verdict="pass", checked_sha=self.base_sha)}
+
+        original = store.commit_step
+        unavailable = []
+
+        def limited(*args, **kwargs):
+            if kwargs.get("reason") == "optional_verifiers_unavailable":
+                self.assertFalse(unavailable, "same unavailable role was scheduled again")
+                unavailable.append(kwargs["context"]["verification_results"][role])
+            return original(*args, **kwargs)
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            state_machine, "_pick_verifier_candidate", return_value=None
+        ), patch.object(state_machine, "_verifier_resets", return_value=[]), patch.object(
+            store, "commit_step", side_effect=limited
+        ):
+            _, summary = self.merge_review(candidate)
+        self.assertEqual(len(unavailable), 1, summary)
+        self.assertEqual(unavailable[0]["verdict"], "blocked")
+        self.assertIn("verifier_scope", unavailable[0])
+        self.assertNotEqual(summary["state"], "VERIFYING")
+
     def test_resumed_verifier_discards_only_state_owned_by_the_stale_result(self):
         for stale_role in ("gui-live", "gui-design", "gui-background"):
             with self.subTest(stale_role=stale_role):

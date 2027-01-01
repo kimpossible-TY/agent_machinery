@@ -5308,9 +5308,16 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     timeouts = ctx.get("pending_verifier_timeouts", {})
     for spec in pending:
         role = spec["role"]
+        if role in timeouts:
+            saved = timeouts[role]
+            if (not isinstance(saved, dict) or saved.get("verdict") != "blocked"
+                    or saved.get("checked_sha") != run["current_sha"] or saved.get("role") != role):
+                # Only a timeout of the same role on this candidate can
+                # become a scoped result when no fallback remains.
+                timeouts.pop(role)
         if (role in timeouts and _pick_verifier_candidate(ctx, spec) is None
                 and not _verifier_resets(ctx, [spec], now)):
-            ctx.setdefault("verification_results", {})[role] = timeouts.pop(role)
+            ctx.setdefault("verification_results", {})[role] = stamp_verifier_result(ctx, timeouts.pop(role))
             bind_work_item_evidence()
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="verifier_timeout_exhausted", context=ctx, now=now)
@@ -5322,11 +5329,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     def record_unavailable(optional):
         for spec in optional:
             role = spec["role"]
-            ctx.setdefault("verification_results", {})[role] = timeouts.pop(role, {
+            result = timeouts.pop(role, {
                 "role": role, "verdict": "blocked", "findings": ["no eligible verifier"],
                 "checked_sha": run["current_sha"], "evidence": [],
                 "unverified_items": [role], "next_action": "check verifier availability",
             })
+            ctx.setdefault("verification_results", {})[role] = stamp_verifier_result(ctx, result)
 
     if optional:
         record_unavailable(optional)
