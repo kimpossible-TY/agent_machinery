@@ -59,9 +59,10 @@
   "standard_id": "1234567890123456789",
   "standard_key": "ssh-ed25519 REPLACE_WITH_VERIFIED_HOST_PUBLIC_KEY",
   "commands": [
-    "cd runner && if [ -n \"$OMB_DIFF_BASE\" ] && parallel_unittest=$(git --no-replace-objects show \"${OMB_DIFF_BASE}:runner/scripts/parallel_unittest.py\") && [ -n \"$parallel_unittest\" ]; then exec env -u OMB_DIFF_BASE python3 -I -B -c \"$parallel_unittest\"; else exec env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test; fi"
+    "cd runner && env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test -p test_experiment_events.py"
   ],
   "local_commands": [
+    "cd runner && if [ -n \"$OMB_DIFF_BASE\" ] && parallel_unittest=$(git --no-replace-objects show \"${OMB_DIFF_BASE}:runner/scripts/parallel_unittest.py\") && [ -n \"$parallel_unittest\" ]; then exec env -u OMB_DIFF_BASE python3 -I -B -c \"$parallel_unittest\"; else exec env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test; fi",
     "git diff --check \"$OMB_DIFF_BASE\""
   ],
   "spot_rate": 180000,
@@ -70,7 +71,9 @@
 }
 ```
 
-위 `commands`는 이 저장소의 PR 규칙 `runner integration`과 일치합니다.
+위 `local_commands`에는 이 저장소의 PR 규칙 `runner integration`을 넣었습니다.
+기준 커밋에서 병렬 시험 스크립트를 읽기 때문에 Git 이력이 있는 로컬에서 실행합니다.
+Spot 예제는 Git 이력이 필요 없는 실험 이벤트 시험만 선택합니다.
 허용 목록은 공백과 따옴표까지 전체 명령을 비교합니다. 기준 정책이 바뀌면 신뢰하는
 기준 커밋의 `.omb-runner.json`에서 실행할 명령을 검토하고 허용 목록을 갱신하세요.
 
@@ -109,6 +112,15 @@ OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage
   --spot-checks normal --preview-policy
 ```
 
+위 규칙만 선택하면 `local_only`입니다. 개발 중 별도 Linux 확인이 필요하면
+추가 시험을 지정해 두 경로를 함께 미리 봅니다. 아래 예제는 검증을 실행하지 않습니다.
+
+```sh
+OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage pr \
+  --test-cmd 'cd runner && env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test -p test_experiment_events.py' \
+  --spot-checks normal --preview-policy
+```
+
 `spot_preview.commands`에서 명령별 `local`, `spot`, `blocked`를 확인합니다.
 `spot_preview.status`가 `unconfigured` 또는 `command_not_allowed`라면 설정부터 수정하세요.
 미리보기는 허용 목록과 예상 요금만 확인합니다. 실제 실행 시 체크아웃·호스트·승인·비용을 다시 검사합니다.
@@ -117,7 +129,8 @@ OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage
 다음 명령은 **실제 비용이 발생할 수 있습니다**. 검증 계획을 확인한 뒤 필요한 명령 하나를 선택하세요.
 
 ```sh
-OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage pr --spot-checks normal
+OMB_EXEC_TARGET=local omb-runner review --repo "$PWD" --base origin/main --stage pr --spot-checks normal \
+  --test-cmd 'cd runner && env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test -p test_experiment_events.py'
 OMB_EXEC_TARGET=local omb-runner start --repo "$PWD" --plan /path/to/plan.json --task-id TASK-001 \
   --spot-checks urgent --authorize
 ```
