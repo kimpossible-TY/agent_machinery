@@ -811,15 +811,23 @@ Uniqueness of $b$ follows from injectivity of $S_(q)$ and uniqueness of $g$, est
 """
 
 
+@pytest.mark.parametrize("live", [False, True], ids=["offline", "gemini"])
 def test_live_gemini_decision_catches_unmotivated_compressed_post_proof_prose(
-    tmp_path: Path,
+    tmp_path: Path, live: bool,
 ) -> None:
-    load_dotenv()
-    if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
-        pytest.skip("GEMINI_API_KEY / GOOGLE_API_KEY not configured for live test")
+    if live:
+        load_dotenv()
+        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            pytest.skip("GEMINI_API_KEY / GOOGLE_API_KEY not configured for live test")
 
     with DecisionCache(tmp_path / "blindspot_live_cache.sqlite3") as cache:
-        client = DecisionClient(cache=cache)
+        if live:
+            client = DecisionClient(cache=cache)
+        else:
+            mock = MockGenAIClient(overrides={
+                "P_missing_justification": {"type": "noul", "noul": 0.9, "confidence": 0.95},
+            })
+            client = DecisionClient(client=mock, cache=cache)
 
         doc_bad = parse_typst_text(
             LIVE_BLINDSPOT_BAD_TYP,
@@ -846,10 +854,8 @@ def test_live_gemini_decision_catches_unmotivated_compressed_post_proof_prose(
             if q.block_id == bad_p.block_id
             and q.template_id in ("P_missing_justification", "P_transition_motivation")
         ]
-        assert {q.template_id for q in q_bad} == {
-            "P_missing_justification",
-            "P_transition_motivation",
-        }
+        required = {"P_missing_justification", "P_transition_motivation"}
+        assert len(q_bad) == 2 and {q.template_id for q in q_bad} == required
         rep_bad = evaluate_document(
             doc_bad,
             decision_client=client,
@@ -858,6 +864,7 @@ def test_live_gemini_decision_catches_unmotivated_compressed_post_proof_prose(
         )
         mj_ans = rep_bad.raw_answers[f"{bad_p.block_id}__P_missing_justification"]
         tm_ans = rep_bad.raw_answers[f"{bad_p.block_id}__P_transition_motivation"]
+        assert mj_ans.noul is not None and tm_ans.noul is not None
         assert max(float(mj_ans.noul or 0.0), float(tm_ans.noul or 0.0)) >= 0.65, (
             f"Expected at least one of P_missing_justification / P_transition_motivation to fire "
             f"on compressed unmotivated duality paragraph, got mj={mj_ans}, tm={tm_ans}"
@@ -892,12 +899,18 @@ def test_live_gemini_decision_catches_unmotivated_compressed_post_proof_prose(
             if q.block_id == clean_p.block_id
             and q.template_id in ("P_missing_justification", "P_transition_motivation")
         ]
+        assert len(q_clean) == 2 and {q.template_id for q in q_clean} == required
+        if not live:
+            mock.decisions.overrides.clear()
         rep_clean = evaluate_document(
             doc_clean,
             decision_client=client,
             questions=q_clean,
             line_range=(clean_p.line_start, clean_p.line_end),
         )
+        for template in required:
+            key = f"{clean_p.block_id}__{template}"
+            assert key in rep_clean.raw_answers and rep_clean.raw_answers[key].noul is not None
         assert rep_clean.scoped_passed is True, (
             f"Expected clean motivated duality paragraph to pass, got defects: {rep_clean.defects}"
         )
