@@ -351,24 +351,12 @@ def accept(gate, request, candidate, preview, packet):
 
 
 def require_strict_main(gate):
-    # The merge API pins the head only. A strict server-side ruleset must
-    # reject a stale base even if main advances after the final local read.
-    rules = gate.github(f"repos/{gate.REPOSITORY}/rules/branches/main")
-    for rule in rules:
-        params = rule.get("parameters") or {}
-        if (rule.get("type") != "required_status_checks"
-                or params.get("strict_required_status_checks_policy") is not True
-                or not any(c.get("context") == gate.CONTEXT
-                           for c in params.get("required_status_checks", []))):
-            continue
-        rule_id = rule.get("ruleset_id")
-        if type(rule_id) is not int:
-            continue
-        detail = gate.github(f"repos/{gate.REPOSITORY}/rulesets/{rule_id}")
-        if (detail.get("enforcement") == "active" and detail.get("target") == "branch"
-                and detail.get("bypass_actors") == []):
-            return
-    raise ValueError("merge requires strict main checks without bypass actors")
+    # publisher() loads the trusted host runtime before this local check.
+    from omb_runner import pr_ownership, pr_publication
+    try:
+        pr_publication.require_strict_main(gate.REPOSITORY, gate.github)
+    except pr_ownership.OwnershipError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def check_merge(gate, number, candidate):

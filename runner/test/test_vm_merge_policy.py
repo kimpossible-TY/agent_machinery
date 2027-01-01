@@ -154,6 +154,34 @@ class VMMergeTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 VM["publish_once"](*args, merge=True)
 
+    def test_only_this_repository_accepts_the_exact_actions_rule(self):
+        pub = GATE.pr_publication
+        required = dict(context="unittest (ubuntu-latest)", integration_id=15368)
+        for repository, check, strict, allow in [
+            (GATE.REPOSITORY, required, True, True),
+            ("other/project", required, True, False),
+            (GATE.REPOSITORY, required, False, False),
+            (GATE.REPOSITORY, dict(context=required["context"]), True, False),
+            (GATE.REPOSITORY, dict(required, integration_id=23), True, False),
+            (GATE.REPOSITORY, dict(required, context="unittest (macos-latest)"), True, False),
+        ]:
+            rule = dict(STRICT[0], parameters=dict(strict_required_status_checks_policy=strict,
+                                                   required_status_checks=[check]))
+            gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=repository)
+            for entry in ("local", "vm"):
+                gate.github.side_effect = [[rule], ENFORCED]
+                with self.subTest(repo=repository, check=check, strict=strict, entry=entry):
+                    def validate():
+                        if entry == "local":
+                            pub.require_strict_main(repository, gate.github)
+                        else:
+                            VM["require_strict_main"](gate)
+                    if allow:
+                        validate()
+                    else:
+                        with self.assertRaises((GATE.pr_ownership.OwnershipError, ValueError)):
+                            validate()
+
     def test_server_must_enforce_current_main_without_bypass(self):
         gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY)
         for rules, detail in [

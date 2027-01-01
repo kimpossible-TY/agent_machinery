@@ -533,6 +533,8 @@ class VerifiedMergeTests(unittest.TestCase):
         self.owner = pub.PROJECT.split("/")[0]
         self.statuses, self.put = [], []
         self.jobs = ["candidate", "unittest (ubuntu-latest)", "unittest (macos-latest)"]
+        self.required_checks = [dict(context=pub.CONTEXT)]
+        self.ci_base = self.c.base
         self.after = True
         self.bypass = []
         self.live = self.c.head
@@ -550,7 +552,7 @@ class VerifiedMergeTests(unittest.TestCase):
         repo = "repos/" + pub.PROJECT
         ref = dict(full_name=pub.PROJECT, id=123)
         login = dict(login=self.owner)
-        ok = dict(status="completed", conclusion="success", head_sha=self.c.base)
+        ok = dict(status="completed", conclusion="success", head_sha=self.ci_base)
         if endpoint == repo:
             return ref
         if endpoint == "user":
@@ -577,7 +579,7 @@ class VerifiedMergeTests(unittest.TestCase):
             return dict(jobs=[dict(name=name, **ok) for name in self.jobs])
         if endpoint == repo + "/rules/branches/main":
             return [dict(type="required_status_checks", ruleset_id=5, parameters=dict(
-                strict_required_status_checks_policy=True, required_status_checks=[dict(context=pub.CONTEXT)]))]
+                strict_required_status_checks_policy=True, required_status_checks=self.required_checks))]
         if endpoint == repo + "/rulesets/5":
             return dict(enforcement="active", target="branch", bypass_actors=self.bypass)
         if endpoint == repo + "/pulls/28/merge":
@@ -590,6 +592,20 @@ class VerifiedMergeTests(unittest.TestCase):
         self.assertEqual(len(self.put), 1)
         self.assertIn("sha=" + self.c.head, self.put[0])
         self.assertIn("PUT", self.put[0])
+
+    def test_repository_actions_rule_keeps_both_statuses_candidate_and_current_ci(self):
+        self.required_checks = [dict(context="unittest (ubuntu-latest)", integration_id=15368)]
+        for key, value in [("ci_base", "9"*40), ("jobs", self.jobs[1:]), ("jobs", self.jobs[:2]),
+                           ("statuses", self.statuses[:1]), ("statuses", self.statuses[1:]),
+                           ("bypass", [1])]:
+            with self.subTest(key=key), patch.object(self, key, value):
+                with self.assertRaises(own.OwnershipError):
+                    delivery_owner.merge_verified(self.args)
+                self.assertFalse(self.put)
+                self.args.takeover = self.scope.inspect()["generation"]
+        self.assertTrue(delivery_owner.merge_verified(self.args)["merged"])
+        self.assertEqual(len(self.put), 1)
+        self.assertIn("sha=" + self.c.head, self.put[0])
 
     def test_moved_head_predecessor_status_replacement_or_one_os_is_insufficient(self):
         for name, value in (("live", "f"*40), ("after", False), ("jobs", self.jobs[:2]), ("bypass", [1]),
