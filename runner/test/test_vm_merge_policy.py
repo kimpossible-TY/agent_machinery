@@ -259,10 +259,17 @@ class CodingDispatch(unittest.TestCase):
 
     def test_stale_coding_receipt_rejected(self):
         self.args.authorize = True
-        self.gate.git.side_effect = ["a"*40, VM["ORIGIN"], "", "a"*40, ""]
-        self.send.return_value = {"result": {"base_sha": "b"*40, "state": "DONE"}, "exit_code": 0}
-        with self.assertRaises(ValueError):
-            self.schedule()
+        valid = dict(base_sha="a"*40, state="DONE", task_id="t", run_id=VM["coding_id"](self.plan, "t"))
+
+        def dispatch(**changes):
+            self.gate.git.side_effect = ["a"*40, VM["ORIGIN"], "", "a"*40, ""]
+            self.send.return_value = {"result": dict(valid, **changes), "exit_code": 0}
+            return self.schedule()
+
+        self.assertEqual(dispatch(), 0)
+        for key, value in (("base_sha", "b"*40), ("task_id", "other-task"), ("run_id", "other-run")):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "unexpected coding receipt"):
+                dispatch(**{key: value})
 
     def prepare_local_runtime(self):
         job = self.root / VM["coding_id"](self.plan, "t")
