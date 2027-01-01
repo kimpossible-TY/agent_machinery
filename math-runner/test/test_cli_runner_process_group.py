@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -15,6 +16,13 @@ from math_runner.config import MathRunnerConfig
 
 
 class ScratchWorkspaceTests(unittest.TestCase):
+    def test_python_worker_uses_the_suite_interpreter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = helpers.write_executable(
+                Path(directory) / "worker", "#!/usr/bin/env python3\nimport sys\nprint(sys.executable)\n",
+            )
+            self.assertEqual(subprocess.check_output([worker], text=True, timeout=5).strip(), sys.executable)
+
     def test_scratch_cleanup_tolerates_a_concurrent_creator_or_remover(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

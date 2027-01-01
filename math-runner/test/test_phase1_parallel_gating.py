@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import sys
 import textwrap
@@ -11,17 +10,10 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import cleanup_tree_with_unlink, make_case_dir  # noqa: E402
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as make_executable  # noqa: E402
 
 from math_runner import gate, state_machine as sm, store  # noqa: E402
 from math_runner.config import MathRunnerConfig  # noqa: E402
-
-
-def make_executable(path: Path, body: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body, encoding="utf-8")
-    os.chmod(path, 0o755)
-    return path
 
 
 def make_config(
@@ -97,7 +89,7 @@ def _write_sleep_logging_linter(
 ) -> Path:
     body = textwrap.dedent(
         f"""\
-        #!/opt/homebrew/bin/python3
+        #!/usr/bin/env python3
         import argparse, json, sys, time
         from pathlib import Path
 
@@ -198,7 +190,7 @@ def _write_sleep_logging_linter(
 def _write_s02_aci_fixer(script_path: Path, token: str) -> Path:
     body = textwrap.dedent(
         f"""\
-        #!/opt/homebrew/bin/python3
+        #!/usr/bin/env python3
         import json, sys
         from pathlib import Path
 

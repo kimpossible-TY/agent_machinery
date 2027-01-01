@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path
-import stat
 import textwrap
 from unittest import mock
 import unittest
@@ -18,13 +17,7 @@ from math_runner import reducer, store
 from math_runner.cli import main as cli_main
 from math_runner.workspace_guard import sha256_file
 
-from helpers import cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 SAMPLE_TYPST_DOC = """\
@@ -923,7 +916,7 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
             self.bin_dir / "two-tier-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 from pathlib import Path
@@ -1043,7 +1036,7 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
             self.bin_dir / "aci-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -1217,7 +1210,7 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
             self.bin_dir / "density-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse, json
                 from pathlib import Path
                 import sys
@@ -1272,13 +1265,13 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
 
         codex_429 = _write_executable(
             self.bin_dir / "codex-429",
-            "#!/opt/homebrew/bin/python3 -B\nimport sys\nsys.stderr.write('429 rate limit retry-after: 60s\\n')\nsys.exit(1)\n",
+            "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('429 rate limit retry-after: 60s\\n')\nsys.exit(1)\n",
         )
         codex_ok = _write_executable(
             self.bin_dir / "codex-ok",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -1362,7 +1355,7 @@ def _write_compile_error_linter(path: Path, mode: str) -> Path:
         path,
         textwrap.dedent(
             f"""\
-            #!/opt/homebrew/bin/python3 -B
+            #!/usr/bin/env python3
             import json
             import sys
 
@@ -1570,7 +1563,7 @@ class Stage4TypstCompileErrorRepairTests(unittest.TestCase):
             self.bin_dir / "widehat-linter",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 from pathlib import Path
@@ -1636,7 +1629,7 @@ class Stage4TypstCompileErrorRepairTests(unittest.TestCase):
             self.bin_dir / "compile-fix-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys

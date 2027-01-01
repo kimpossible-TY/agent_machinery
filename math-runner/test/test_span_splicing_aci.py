@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import stat
 import textwrap
 import unittest
 from unittest.mock import patch
@@ -29,13 +28,7 @@ from math_runner.config import MathRunnerConfig
 from math_runner.gate import AUTHORING_RULE_PRESCRIPTIONS, run_stage1_typst_lint
 from math_runner.workspace_guard import sha256_file
 
-from helpers import cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 SAMPLE_TYPST_DOC = """\
@@ -343,7 +336,7 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "mock-typst-lint-ptab",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json, sys
                 print(json.dumps({
                     "passed": False,
@@ -561,7 +554,7 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "aci-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -806,7 +799,7 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "legacy-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -849,7 +842,7 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "quota-codex",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 _ = sys.stdin.read()
                 sys.stderr.write("429 Too Many Requests: retry-after: 90s\\n")

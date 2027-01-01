@@ -4,11 +4,23 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+import sys
 import uuid
 
 TEST_ROOT = Path(__file__).resolve().parent
 FIXTURES_DIR = TEST_ROOT / "fixtures"
 SCRATCH_ROOT = TEST_ROOT / ".tmp"
+
+
+def write_executable(path: Path, content: str) -> Path:
+    """Run Python fixtures with the interpreter that launched this suite."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header, _, body = content.partition("\n")
+    if header == "#!/usr/bin/env python3":
+        content = f"#!{sys.executable} -B\n{body}"
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | 0o111)
+    return path
 
 
 def make_case_dir(prefix: str = "case") -> Path:

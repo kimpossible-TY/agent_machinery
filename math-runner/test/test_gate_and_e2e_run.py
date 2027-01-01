@@ -17,13 +17,7 @@ from math_runner.cli import main as cli_main
 from math_runner.config import MathRunnerConfig
 from math_runner.workspace_guard import sha256_file
 
-from helpers import FIXTURES_DIR, cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import FIXTURES_DIR, cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 class GateAndEndToEndRunTests(unittest.TestCase):
@@ -125,7 +119,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "poison-math-linter",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 from pathlib import Path
                 import sys
                 Path({str(marker_file)!r}).write_text("CALLED", encoding="utf-8")
@@ -182,7 +176,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "mock-math-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 from pathlib import Path
@@ -728,7 +722,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "stub-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -842,7 +836,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "rogue-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 from pathlib import Path
                 import sys
                 _ = sys.stdin.read()
@@ -924,7 +918,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "codex-429",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 _ = sys.stdin.read()
                 sys.stderr.write("Error 429 Too Many Requests: retry-after: 120s\\n")
@@ -936,7 +930,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "agy-429",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 sys.stderr.write("429 quota exhausted, try again in 3m\\n")
                 sys.exit(1)
@@ -947,7 +941,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "agy-ok",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -1089,7 +1083,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "codex-auth-fail",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 _ = sys.stdin.read()
                 sys.stderr.write("Error: unauthorized - invalid_api_key\\n")
@@ -1101,7 +1095,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "agy-author",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -1161,7 +1155,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "warn-math-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 import sys
