@@ -49,6 +49,19 @@ def _child_environment(keys: tuple[str, ...]) -> dict[str, str | None]:
 
 
 class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
+    def test_manual_delivery_fixture_hides_selector_paths_until_cleanup(self):
+        import test_deliver_loop
+
+        explicit = {key: "/outside/" + key for key in _SELECTOR_ENV_KEYS}
+        with mock.patch.dict(os.environ, explicit):
+            fixture = test_deliver_loop.DeliverLoopTests()
+            try:
+                fixture.setUp()
+                self.assertEqual(_child_environment(_SELECTOR_ENV_KEYS), dict.fromkeys(explicit))
+            finally:
+                fixture.doCleanups()
+            self.assertEqual(_child_environment(_SELECTOR_ENV_KEYS), explicit)
+
     def test_planner_fixture_is_only_used_when_no_planner_is_configured_or_installed(self):
         key = "OMB_TASK_PLANNER_BIN"
         with mock.patch.dict(os.environ, clear=False):
