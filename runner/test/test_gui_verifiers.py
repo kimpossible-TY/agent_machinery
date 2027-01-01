@@ -2268,18 +2268,24 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             self.assertIsNone(
                 gui_mod.capture_digest([{"status": "passed", "mode": "web_visual", "evidence": ["huge.png"]}], artifacts)
             )
-            # Oversized manifest entry must not be reused even if hash metadata claims validity.
-            (artifacts / gui_mod._GUI_CAPTURE_MANIFEST).write_text(json.dumps({
-                "schema_version": 1,
-                "run_id": "r-cap",
-                "candidate_sha": sha,
-                "verifier_scope": None,
-                "captures": {"huge.png": {"sha256": "0" * 64, "size": gui_mod._MAX_GUI_IMAGE_BYTES + 1024}},
-            }), encoding="utf-8")
-            self.assertEqual(
-                gui_mod._discover_scoped_gui_screenshots(root / "runs" / "r-cap" / "reports", run=run, ctx=ctx),
-                [],
-            )
+            # Prove that all identity and digest checks pass before varying only the size.
+            role = artifacts.name
+            verified = dict(ctx, verification_results={
+                role: dict(role=role, verdict="pass", checked_sha=sha),
+            })
+            small = artifacts / "valid.png"
+            small.write_bytes(b"example")
+            gui_mod._write_gui_capture_manifest(artifacts, run, verified, [str(small)])
+            reports = artifacts.parents[1]
+            self.assertEqual(gui_mod._discover_scoped_gui_screenshots(reports, run=run, ctx=verified),
+                             [str(small.resolve())])
+            manifest = artifacts / gui_mod._GUI_CAPTURE_MANIFEST
+            data = json.loads(manifest.read_bytes())
+            data["captures"][small.name]["size"] = gui_mod._MAX_GUI_IMAGE_BYTES + 1
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+            with patch.object(gui_mod, "_hash_regular_file_bounded",
+                              side_effect=AssertionError("oversized metadata should be rejected before hashing")):
+                self.assertEqual(gui_mod._discover_scoped_gui_screenshots(reports, run=run, ctx=verified), [])
 
             # Policy violation runs before _changed_gui_screenshots scan.
             cfg = cfg_mod.RunnerConfig(state_dir=root)
