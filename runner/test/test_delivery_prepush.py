@@ -93,6 +93,34 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(view["state"], "stopped")
         return self.call(command, "--takeover", str(view["generation"]), "--detached", *opts, expected=expected)
 
+    def test_resume_reconciled_candidate_only_publishes_missing_head(self):
+        post = pub.publish_status
+
+        def stop_after_candidate(*args, **kwargs):
+            post(*args, **kwargs)
+            raise own.OwnershipError("interrupted after first status")
+
+        with patch.object(pub, "publish_status", side_effect=stop_after_candidate):
+            self.start(check_only=True, expected=2)
+        run = self.row()
+        view = self.scope.inspect()
+        self.assertEqual(run["state"], "DELIVER_PUBLISH")
+        self.assertEqual([s["sha"] for s in self.gh.statuses], [run["current_sha"]])
+        self.replace("resume", expected=2)
+        self.gh.statuses[0]["creator"] = {"login": "owner"}
+        self.scope.reconcile_pair(view["generation"], view["publication"]["first_op"]["id"],
+                                  lambda op: pub.observe_effect(self.scope, op, self.gh.fake_github_api))
+        with patch.object(self.gh, "_compute_merge_sha", return_value="e"*40):
+            self.replace("resume", expected=2)
+        self.assertEqual(self.scope.inspect()["generation"], view["generation"])
+        self.assertEqual(len(self.gh.statuses), 1)
+        result = self.replace("resume")
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual([s["sha"] for s in self.gh.statuses], [run["current_sha"], self.head])
+        self.assertEqual(self.row()["retry_count"], run["retry_count"])
+        self.assertEqual(self.row()["context"]["trusted_review_id"], run["context"]["trusted_review_id"])
+        self.push.assert_not_called()
+
     def test_approval_before_and_after_commit_can_be_reentered_without_double_debit(self):
         self.start(spec=True)
         commit = store.commit_step

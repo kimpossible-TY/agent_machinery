@@ -990,7 +990,7 @@ class Reader:
         }
         interruption = context.get("delivery_interruption")
         if (context.get("deliver_mode") is True and isinstance(interruption, dict)
-                and state in ("EXECUTING", "VERIFYING", "DELIVER_PREPUSH")
+                and state in ("EXECUTING", "VERIFYING", "DELIVER_PREPUSH", "DELIVER_PUBLISH")
                 and interruption.get("stage") == state and owner_pid is None
                 and interruption.get("state") in ("stopped", "stopping")
                 and interruption.get("completed") is False

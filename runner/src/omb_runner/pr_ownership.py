@@ -310,7 +310,8 @@ class Scope:
             return _snapshot(db, self.key)
 
     @contextmanager
-    def claim(self, run_id, *, run_key, session=None, detached=False, takeover=None, resume=None):
+    def claim(self, run_id, *, run_key, session=None, detached=False, takeover=None, resume=None,
+              partial_review=None):
         if not run_id or not run_key or not detached and not session:
             raise OwnershipError("supply a controlling session or explicitly select --detached")
         if os.environ.get("OMB_VM_CAPACITY") == "1" or os.environ.get("OMB_RUNNER_REMOTE_WORKER") == "1":
@@ -331,6 +332,12 @@ class Scope:
                 pair = _pair(db, self.key)
                 if pair and pair["head_status"] is None and not pair["reconciled"]:
                     raise OwnershipError("reconcile the partial status pair before takeover")
+                if partial_review is not None:
+                    if not (takeover is not None and old and old["run_id"] == run_id
+                            and old["run_key"] == run_key and (not detached or old["session"] is None)
+                            and pair and pair["head_status"] is None and pair["reconciled"]
+                            and pair["digest"] == partial_review):
+                        raise OwnershipError("no matching reconciled publication for this run")
                 if takeover is not None:
                     if not old or old["generation"] != takeover or old["state"] != "stopped":
                         raise OwnershipError("takeover requires the explicitly stopped generation")

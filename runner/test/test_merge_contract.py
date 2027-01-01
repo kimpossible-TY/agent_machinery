@@ -199,6 +199,10 @@ class PublicationTest(unittest.TestCase):
                 with self.assertRaises(own.OwnershipError), self.claim(first):
                     self.fail("partial status pair")
                 self.scope.reconcile_pair(first, partial["first_op"]["id"], observe)
+                for other, digest in (("other-db", partial["digest"]), ("state", "f" * 64)):
+                    with self.assertRaises(own.OwnershipError), self.scope.claim(
+                            "publisher", run_key=other, detached=True, takeover=first, partial_review=digest):
+                        self.fail("partial publication transferred to unrelated database or review")
                 self.lose = False
                 with self.claim(first):
                     self.bind()
