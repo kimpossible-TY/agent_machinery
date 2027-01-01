@@ -1813,6 +1813,13 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
     target_path = Path(run["target_file"])
     repo_root = Path(run["repo_root"])
 
+    def checked_revision():
+        # All subsections and the final decision must cover the same version.
+        if (not target_path.is_file() or target_path.is_symlink()
+                or sha256_file(target_path) != input_sha):
+            raise GateInputError("Target changed during verification; start a fresh run.")
+        return input_sha
+
     compile_options = {
         "check_compile": bool(ctx.get("authoring_prompt") or ctx.get("check_compile")),
         "replace_in_repo": ctx.get("replace_in_repo"),
@@ -1820,6 +1827,8 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
     }
 
     try:
+        input_sha = run.get("current_sha256") or sha256_file(target_path)
+        checked_revision()
         # Step 0: If returning from a semantic SCOPED_FIX_LOOP on subsection/section, re-verify repaired --lines window FIRST
         recheck = ctx.get("pending_recheck_lines")
         if isinstance(recheck, dict):
@@ -1848,7 +1857,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 **compile_options,
             )
             finished_at = int(now_fn())
-            cur_sha = sha256_file(target_path)
+            cur_sha = checked_revision()
             compile_result = recheck_report.get("compile_check")
             if compile_result and compile_result["target_sha256"] != cur_sha:
                 raise GateInputError("Target changed after compile verification.")
@@ -1954,7 +1963,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 reports_dir=reports_dir,
             )
             finished_at = int(now_fn())
-            cur_sha = sha256_file(target_path)
+            cur_sha = checked_revision()
             compile_result = gate_report.get("compile_check")
             if compile_result and compile_result["target_sha256"] != cur_sha:
                 raise GateInputError("Target changed after compile verification.")
@@ -2021,6 +2030,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     context=ctx,
                     current_sha256=cur_sha,
                     verified_gate_sha256=cur_sha,
+                    commit_guard=checked_revision,
                     attempt_record=att_rec,
                     now=finished_at,
                 )
@@ -2111,7 +2121,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     step_name = "gate:stage1_batch"
                     att_num = store.next_attempt_number(conn, run_id, step_name)
                     finished_at = int(now_fn())
-                    cur_sha = sha256_file(target_path)
+                    cur_sha = checked_revision()
                     ctx["remaining_defects"] = s1_defects
                     ctx["repair_targets"] = s1_targets
                     ctx["last_failed_stage"] = s1_failed_stage
@@ -2202,7 +2212,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     reports_dir=reports_dir,
                 )
                 finished_at = int(now_fn())
-                cur_sha = sha256_file(target_path)
+                cur_sha = checked_revision()
 
                 if batch_compile_sha and batch_compile_sha != cur_sha:
                     raise GateInputError("Target changed after compile verification.")
@@ -2272,6 +2282,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                             context=ctx,
                             current_sha256=cur_sha,
                             verified_gate_sha256=cur_sha,
+                            commit_guard=checked_revision,
                             attempt_record=p_att,
                             now=finished_at,
                         )
@@ -2398,7 +2409,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 reports_dir=reports_dir,
             )
             finished_at = int(now_fn())
-            cur_sha = sha256_file(target_path)
+            cur_sha = checked_revision()
             if batch_compile_sha and batch_compile_sha != cur_sha:
                 raise GateInputError("Target changed after compile verification.")
             if sub_gate["subsection_results"]:
@@ -2472,6 +2483,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                         context=ctx,
                         current_sha256=cur_sha,
                         verified_gate_sha256=cur_sha,
+                        commit_guard=checked_revision,
                         attempt_record=att_rec,
                         now=finished_at,
                     )
@@ -2576,7 +2588,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             s4_for_reducer = s4_summary
 
         finished_at = int(now_fn())
-        cur_sha = sha256_file(target_path)
+        cur_sha = checked_revision()
         if document_evidence and cur_sha != document_sha:
             raise GateInputError("Target changed during document verification.")
         ctx["document_result"] = doc_public
@@ -2646,6 +2658,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 context=ctx,
                 current_sha256=cur_sha,
                 verified_gate_sha256=cur_sha,
+                commit_guard=checked_revision,
                 attempt_record=att_rec,
                 now=finished_at,
             )

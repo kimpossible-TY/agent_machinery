@@ -2139,6 +2139,7 @@ def run_gate(
     if not gate_input.is_file():
         raise GateInputError(f"Target Typst file not found: {gate_input}")
     resolved_target = gate_input.resolve()
+    input_sha = sha256_file(resolved_target)
     # The personalized transaction supplies a canonical destination for the
     # report and a separate private manuscript for every check.
     logical_target = resolved_target if source_snapshot is None else target_file
@@ -2420,6 +2421,8 @@ def run_gate(
         if sha256_file(resolved_target) != compile_result["target_sha256"]:
             raise GateInputError("Target changed during compile verification; run the gate again.")
         report["compile_check"] = compile_result
+    if not resolved_target.is_file() or sha256_file(resolved_target) != input_sha:
+        raise GateInputError("Target changed during verification; run the gate again.")
     if reports_dir is not None:
         (reports_dir / "gate-summary.json").write_text(
             json.dumps(report, indent=2, ensure_ascii=False),

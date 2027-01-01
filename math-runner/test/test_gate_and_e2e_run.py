@@ -516,6 +516,45 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.assertIsNone(run["verified_gate_sha256"])
             self.assertEqual(conn.execute("SELECT run_id FROM resource_leases").fetchone()[0], "other")
 
+    def test_standalone_gate_rejects_edits_during_checks(self):
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir)
+        inspect_file = gate.reader_policy.inspect_file
+
+        def edit(*args, **kwargs):
+            result = inspect_file(*args, **kwargs)
+            target.write_text(target.read_text() + "// independent edit")
+            return result
+
+        with mock.patch.object(gate.reader_policy, "inspect_file", side_effect=edit):
+            with self.assertRaisesRegex(gate.GateInputError, "changed"):
+                gate.run_gate(cfg, target, subsection_id="S01", repo_root_arg=self.repo_dir, dry_run=True)
+
+    def test_edited_manuscript_cannot_receive_an_earlier_pass(self):
+        from math_runner import state_machine as sm, store
+
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        env = {"MATH_RUNNER_MATH_LINTER_BIN": str(self._build_mock_math_linter())}
+        original = sm.run_gate
+
+        def check_then_edit(*args, **kwargs):
+            report = original(*args, **kwargs)
+            self.assertTrue(report["passed"])
+            target.write_text(target.read_text() + "// unscreened edit")
+            return report
+
+        with mock.patch.object(sm, "run_gate", side_effect=check_then_edit):
+            code, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--authorize", "--run-id", "changed", "--json"],
+                extra_env=env)
+        self.assertEqual(code, 1, out[:146])
+        self.assertTrue(target.read_text().endswith("// unscreened edit"))
+        with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as conn:
+            self.assertIsNone(store.load_run(conn, "changed")["verified_gate_sha256"])
+
     def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
         from math_runner import store
 
