@@ -87,6 +87,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
         "CANCELLED",
     },
     "PAUSED_APPROVAL": {
+        "PAUSED_APPROVAL",
         "SCOPE_VALIDATED",
         "MODEL_SELECTED",
         "AUTHORING",
@@ -169,6 +170,12 @@ class StoreError(RuntimeError):
 
 class InvalidTransitionError(StoreError):
     pass
+
+
+class LeaseConflictError(StoreError):
+    def __init__(self, conflicts):
+        super().__init__("target is already in use")
+        self.conflicts = conflicts
 
 
 class RunNotFoundError(StoreError):
@@ -405,6 +412,8 @@ def commit_step(
     now_fn=None,
     required_lease: tuple[str, str] | None = None,
     commit_guard=None,
+    expected_run: dict | None = None,
+    resume_lease: tuple[str, int] | None = None,
 ) -> dict:
     encoded_ctx = json_text(context)
     with transaction(conn):
@@ -430,6 +439,8 @@ def commit_step(
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {run_id}")
+        if expected_run is not None and _row_to_run(row) != expected_run:
+            raise InvalidTransitionError("run changed while paused; check status again")
         from_state = row["state"]
         if next_state not in ALL_STATES:
             raise InvalidTransitionError(f"unknown target state {next_state!r}")
@@ -440,6 +451,13 @@ def commit_step(
         allowed = VALID_TRANSITIONS.get(from_state, set())
         if next_state not in allowed:
             raise InvalidTransitionError(f"transition {from_state} -> {next_state} is not allowed")
+
+        if resume_lease is not None:
+            owner, ttl = resume_lease
+            keys = build_target_lease_keys(row["target_file"])
+            ok, conflicts = _claim_leases(conn, run_id, owner, keys, ts, ttl)
+            if not ok:
+                raise LeaseConflictError(conflicts)
 
         new_current_sha = row["current_sha256"] if current_sha256 is _UNSET else current_sha256
         new_verified_sha = (
@@ -584,29 +602,34 @@ def acquire_leases(
     if not resource_keys:
         return True, []
     ts = int(time.time()) if now is None else now
+    with transaction(conn):
+        return _claim_leases(conn, run_id, owner_step, resource_keys, ts, ttl_sec)
+
+
+def _claim_leases(conn, run_id, owner_step, resource_keys, ts, ttl_sec):
+    """The caller holds the write transaction, including the paused-run check."""
     expires_at = ts + ttl_sec
     ordered_keys = sorted(set(resource_keys))
     placeholders = ",".join("?" for _ in ordered_keys)
-    with transaction(conn):
-        conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
-        conflicts = conn.execute(
-            f"""
-            SELECT resource_key, run_id, owner_step, expires_at
-            FROM resource_leases
-            WHERE resource_key IN ({placeholders}) AND run_id != ?
+    conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
+    conflicts = conn.execute(
+        f"""
+        SELECT resource_key, run_id, owner_step, expires_at
+        FROM resource_leases
+        WHERE resource_key IN ({placeholders}) AND run_id != ?
+        """,
+        (*ordered_keys, run_id),
+    ).fetchall()
+    if conflicts:
+        return False, [dict(c) for c in conflicts]
+    for key in ordered_keys:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (*ordered_keys, run_id),
-        ).fetchall()
-        if conflicts:
-            return False, [dict(c) for c in conflicts]
-        for key in ordered_keys:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (key, run_id, owner_step, ts, expires_at),
-            )
+            (key, run_id, owner_step, ts, expires_at),
+        )
     return True, []
 
 

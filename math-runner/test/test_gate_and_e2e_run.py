@@ -267,6 +267,103 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             ),
         )
 
+    def test_deferred_approval_is_explicit_cancellable_and_checks_the_manuscript(self):
+        target = self.repo_dir / "section.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        env = {"MATH_RUNNER_MATH_LINTER_BIN": str(self._build_mock_math_linter())}
+        for key in ("run", "cancel", "edit"):
+            args = ["--run-id", key, "--json"]
+            code, _, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--dry-run", *args], extra_env=env)
+            self.assertEqual(code, 11)
+            self.assertEqual(self._invoke_cli(["resume", *args], extra_env=env)[0], 2)
+            code, out, _ = self._invoke_cli(["approve", *args], extra_env=env)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(json.loads(out)["pause_reason"], "approved_pending_execution")
+            self.assertEqual(self._invoke_cli(["approve", *args], extra_env=env)[0], 2)
+            self.assertEqual(self._invoke_cli(["resume", "--cli", "agy", *args], extra_env=env)[0], 2)
+            self.assertEqual(json.loads(self._invoke_cli(["resume", "--due", "--json"])[1])["resumed_count"], 0)
+            if key == "run":
+                code, out, _ = self._invoke_cli(["resume", *args], extra_env=env)
+                result = json.loads(out)
+                self.assertEqual((code, result["state"]), (0, "DONE"), out)
+                self.assertEqual(result["verified_gate_sha256"], sha256_file(target))
+                self.assertEqual(self._invoke_cli(["resume", *args], extra_env=env)[0], 2)
+            else:
+                if key == "edit":
+                    target.write_bytes(target.read_bytes() + b"\n// independent change\n")
+                    self.assertEqual(self._invoke_cli(["resume", *args], extra_env=env)[0], 2)
+                    self.assertIn(b"independent change", target.read_bytes())
+                self.assertEqual(self._invoke_cli(["cancel", *args])[0], 0)
+                self.assertEqual(self._invoke_cli(["resume", *args], extra_env=env)[0], 2)
+
+    def test_due_resume_stops_before_writing_a_manuscript_edited_during_cooldown(self):
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        marker = self.case_dir / "calls"
+        worker = _write_executable(self.bin_dir / "quota", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import sys
+            sys.stdin.read()
+            with open({str(marker)!r}, "a") as out:
+                out.write("called\\n")
+            sys.stderr.write("429 quota exhausted, try again in 3m\\n")
+            sys.exit(1)
+        """))
+        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        code, out, _ = self._invoke_cli(
+            ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+             "--subsection", "S01", "--prompt", "Explain", "--authorize", "--run-id", "busy", "--json"],
+            extra_env=env, now_fn=lambda: 1700000000)
+        self.assertEqual(code, 10, out)
+        edited = target.read_bytes() + b"\n// independent edit\n"
+        target.write_bytes(edited)
+        for expected in (1, 0):
+            rc, result, _ = self._invoke_cli(["resume", "--due", "--json"], extra_env=env,
+                                             now_fn=lambda: 1700001000)
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(json.loads(result)["resumed_count"], expected)
+            if expected:
+                self.assertEqual(json.loads(result)["runs"][0]["pause_reason"], "target_changed")
+        self.assertEqual(marker.read_text().splitlines(), ["called"])
+        self.assertEqual(target.read_bytes(), edited)
+        self.assertEqual(self._invoke_cli(["cancel", "--run-id", "busy"])[0], 0)
+
+    def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
+        from math_runner import store
+
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        worker = _write_executable(self.bin_dir / "ask", textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            sys.stdin.read()
+            Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({
+                "status": "needs_input", "question": "Proceed?", "changed_files": [],
+                "summary": "Please confirm", "remaining_issues": []}))
+        """))
+        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        args = ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                "--subsection", "S01", "--prompt", "Explain the example", "--json", "--run-id"]
+        code, out, _ = self._invoke_cli([*args, "asking", "--authorize"], extra_env=env)
+        self.assertEqual((code, json.loads(out)["pause_reason"]), (11, "needs_input"), out)
+        self.assertEqual(self._invoke_cli([*args, "other"], extra_env=env)[0], 11)
+        with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as db:
+            keys = store.build_target_lease_keys(str(target))
+            self.assertTrue(store.acquire_leases(db, run_id="other", owner_step="test", resource_keys=keys)[0])
+            attempts = store.list_step_attempts(db, "asking")
+            code, out, _ = self._invoke_cli(
+                ["approve", "--run-id", "asking", "--note", "Yes", "--run-now", "--json"], extra_env=env)
+            self.assertEqual((code, json.loads(out)["pause_reason"]), (11, "resource_conflict"), out)
+            self.assertEqual(store.list_step_attempts(db, "asking"), attempts)
+            self.assertEqual(db.execute("SELECT run_id FROM resource_leases").fetchone()[0], "other")
+            self.assertEqual(self._invoke_cli(["cancel", "--run-id", "other"])[0], 0)
+            code, out, _ = self._invoke_cli(["approve", "--run-id", "asking", "--run-now", "--json"], extra_env=env)
+            self.assertEqual((code, json.loads(out)["pause_reason"]), (11, "needs_input"), out)
+            self.assertEqual(len(store.list_step_attempts(db, "asking")), len(attempts) + 1)
+
     def test_e2e_run_approval_scoped_fix_loop_and_section_pdfs(self) -> None:
         mock_linter = self._build_mock_math_linter()
         target = self.repo_dir / "4.1.typ"

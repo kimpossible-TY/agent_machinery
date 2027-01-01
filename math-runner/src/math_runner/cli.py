@@ -242,7 +242,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON.")
 
     # 5. approve
-    p_approve = sub.add_parser("approve", help="Authorize or answer a PAUSED_APPROVAL run.")
+    p_approve = sub.add_parser("approve", help="Authorize a paused run for later resume or --run-now.")
     _add_shared_state_flags(p_approve)
     p_approve.add_argument("--run-id", required=True, help="Run ID to approve.")
     p_approve.add_argument("--note", default=None, help="Optional operator note or answer to worker question.")
@@ -250,10 +250,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON.")
 
     # 6. resume
-    p_resume = sub.add_parser("resume", help="Resume a PAUSED_QUOTA run (by --run-id or all --due runs).")
+    p_resume = sub.add_parser("resume", help="Resume a quota pause or an explicitly deferred approval.")
     _add_shared_state_flags(p_resume)
     g_res = p_resume.add_mutually_exclusive_group(required=True)
-    g_res.add_argument("--run-id", default=None, help="Specific PAUSED_QUOTA run ID to resume.")
+    g_res.add_argument("--run-id", default=None, help="Run ID waiting on quota or approved for later execution.")
     g_res.add_argument("--due", action="store_true", help="Resume all PAUSED_QUOTA runs whose resume_after has elapsed.")
     p_resume.add_argument("--cli", choices=("codex", "agy", "opencode"), default=None, help="Override CLI on resume.")
     p_resume.add_argument("--model", default=None, help="Override model ID on resume.")
