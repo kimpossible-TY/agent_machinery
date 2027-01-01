@@ -8,9 +8,38 @@ import time
 import unittest
 from unittest.mock import patch
 
+import helpers
 from math_runner.adapters import CliRequest
 from math_runner.cli_runner import run_cli
 from math_runner.config import MathRunnerConfig
+
+
+class ScratchWorkspaceTests(unittest.TestCase):
+    def test_scratch_cleanup_tolerates_a_concurrent_creator_or_remover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            rmdir = Path.rmdir
+            for create in (True, False):
+                scratch = root / (".create" if create else ".remove")
+                with self.subTest(create=create), patch.object(helpers, "TEST_ROOT", root), \
+                        patch.object(helpers, "SCRATCH_ROOT", scratch):
+                    case = helpers.make_case_dir()
+                    peer = scratch / "peer"
+
+                    def interleave(path):
+                        if path == scratch:
+                            if create:
+                                peer.mkdir()
+                            else:
+                                rmdir(path)
+                        rmdir(path)
+
+                    with patch.object(Path, "rmdir", interleave):
+                        helpers.cleanup_tree_with_unlink(case)
+                    self.assertFalse(case.exists())
+                    self.assertEqual(peer.is_dir(), create)
+                    if create:
+                        helpers.cleanup_tree_with_unlink(peer)
 
 
 class CliRunnerProcessGroupTests(unittest.TestCase):

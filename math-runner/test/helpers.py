@@ -1,6 +1,7 @@
 """Shared test workspace helpers keeping all transient files strictly inside `math-runner/test/`."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import uuid
@@ -42,6 +43,9 @@ def cleanup_tree_with_unlink(target: Path) -> None:
                 dp.rmdir()
     if target.is_dir():
         target.rmdir()
-    # Remove SCRATCH_ROOT if now empty
-    if SCRATCH_ROOT.is_dir() and not any(SCRATCH_ROOT.iterdir()):
+    # Another process can create its case or remove the root at any time.
+    try:
         SCRATCH_ROOT.rmdir()
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            raise
