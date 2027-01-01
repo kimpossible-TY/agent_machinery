@@ -52,7 +52,7 @@
      * (d) **결과 직후 전환 (`P_transition_motivation`)** 은 별도 조건부 문항이다. 정의나 정리 직후 새 후보나 구성을 도입할 때 왜 필요한지 설명했는지 확인한다. 증명 밖에서도 이 진단으로 판정이 실패할 수 있다.
 3. **Stage 2 — `document-check` (전체 초안 완성 후 멀티모달 전역 게이트) 및 `render-excerpt` (내장 PDF 발췌 파이프라인)**:
    * **책 검수**에는 `main.typ`이 있는 조판 루트와 대상 원고를 지정하고 `--compile-mode book --theme both`를 사용한다. `document-check`와 `render-excerpt`의 기본 옵션은 `--compile-mode auto --theme light`다. 중첩된 책에서 `auto`는 합성 진입점과 장간 참조 대체값을 사용할 수 있다. 이 경우 `Definition 0.0`이나 `Equation (0.0)`이 표시될 수 있다.
-   * **발췌 과정**에서 소스와 데이터·에셋을 임시 프로젝트에 준비하고 후보를 지정한 경로에 배치한다. 책 모드는 실제 진입점을 컴파일한다. 테마별로 `pdftotext`로 범위를 확인하고 `qpdf`로 각 발췌 PDF를 만든다. `render-excerpt`는 발췌물을 생성한다. `document-check`는 원고·참조와 함께 발췌 페이지의 PNG를 평가한다. 총 이미지 16장까지는 `high`, 그보다 많으면 `medium` 해상도를 요청한다. 외부 PDF를 직접 입력하거나 `--dry-run`을 사용하면 책의 두 테마가 컴파일됐다고 볼 수 없다.
+   * **발췌 과정**에서 소스와 데이터·에셋을 임시 프로젝트에 준비하고 후보를 지정한 경로에 배치한다. 책 모드는 실제 진입점을 컴파일한다. 테마별로 `pdftotext`로 범위를 확인하고 `qpdf`로 각 발췌 PDF를 만든다. `render-excerpt`는 발췌물을 생성한다. `document-check`는 원고·참조와 함께 발췌 페이지의 PNG를 평가한다. 총 이미지 16장까지는 `high`, 그보다 많으면 `medium` 해상도를 요청한다. 외부 PDF를 직접 입력하거나 `--dry-run`을 사용하면 책의 두 테마가 컴파일됐다고 볼 수 없다. `render-excerpt --theme both --json`에서 `page_start`, `page_end`, `page_count`, `total_book_pages`는 밝은 테마 기준이며 어두운 테마는 같은 이름 앞에 `dark_`를 붙인다. 한 테마만 요청하면 그 결과는 기존 필드에 담긴다.
    * **목적**: 문서 전체에 걸친 어휘 통일성, 소절 간 밀도 하락률(Tail Collapse 정량 지표), 장거리 참조 재연결성, 미연결 구두 역참조(`P_unlinked_mention`), 그리고 **실제 렌더링된 페이지 위의 `mannot`/CeTZ 가독성·겹침·시선 동선(`V_rendered_legibility`)** 을 최종 채점하고, 미달 블록만 국소 외과수술식 패치(Surgical Patch)하도록 유도한다.
 
 ---

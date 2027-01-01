@@ -812,6 +812,7 @@ class RenderedArtifact:
     )
     dark_page_texts: list[str] = field(default_factory=list)
     dark_page_range: tuple[int, int] | None = None
+    dark_total_book_pages: int | None = None
 
     def _format_page_label(
         self,
@@ -2914,6 +2915,7 @@ def render_section_excerpt(
 
             resolved_range: tuple[int, int] | None = None
             dark_range: tuple[int, int] | None = None
+            dark_total: int | None = None
             total_book_pages: int | None = None
             compile_mode_used: Literal["section", "book"] = "book"
             compiled_inputs: dict[str, str] | None = {} if verify_deps else None
@@ -2923,7 +2925,7 @@ def render_section_excerpt(
                 *,
                 is_section_mode: bool,
             ) -> tuple[tuple[int, int] | None, int | None]:
-                nonlocal dark_range
+                nonlocal dark_range, dark_total
                 # Typst requires the entry file argument itself to be physically inside
                 # `--root` (not a symlink pointing outside `fork_root`).
                 if compile_entry.is_symlink():
@@ -3050,6 +3052,7 @@ def render_section_excerpt(
                     start_p, end_p, total_p, light_deps = light_res
                     d_start, d_end = dark_res[:2]
                     dark_range = (1, d_end - d_start + 1) if is_section_mode else (d_start, d_end)
+                    dark_total = None if is_section_mode else dark_res[2]
                     _merge_deps(light_deps)
                     _merge_deps(dark_res[3])
                     compiled_theme_inputs = [None, {"theme": "dark"}]
@@ -3246,6 +3249,7 @@ def render_section_excerpt(
             page_texts=page_texts,
             dark_page_texts=dark_page_texts,
             dark_page_range=dark_range,
+            dark_total_book_pages=dark_total,
             page_range=resolved_range,
             total_book_pages=total_book_pages,
             section_heading=target_heading,

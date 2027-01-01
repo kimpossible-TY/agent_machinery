@@ -974,6 +974,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         else {}
                     ),
                 }
+                if args.theme == "both" and artifact.dark_page_range is not None:
+                    dark_first, dark_last = artifact.dark_page_range
+                    result_payload.update(
+                        dark_page_start=dark_first,
+                        dark_page_end=dark_last,
+                        dark_page_count=dark_last - dark_first + 1,
+                        dark_total_book_pages=artifact.dark_total_book_pages,
+                    )
         except RenderError as exc:
             if args.as_json and isinstance(exc, CandidateCompileError):
                 print(json.dumps({"compiler_target": str(exc.candidate_path)}))
@@ -983,22 +991,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.as_json:
             print(json.dumps(result_payload, indent=2, ensure_ascii=False))
         else:
-            if result_payload["total_book_pages"] is not None:
-                pages_summary = (
-                    f"  Pages: {result_payload['page_start']}-{result_payload['page_end']} "
-                    f"({result_payload['page_count']} of {result_payload['total_book_pages']} book pages)"
+            def page_summary(label: str, prefix: str = "") -> str:
+                first = result_payload[prefix + "page_start"]
+                last = result_payload[prefix + "page_end"]
+                count = result_payload[prefix + "page_count"]
+                total = result_payload[prefix + "total_book_pages"]
+                detail = (
+                    f"{count} of {total} book pages" if total is not None else
+                    f"{count} section pages, mode={result_payload['compile_mode_used']}"
                 )
-            else:
-                pages_summary = (
-                    f"  Pages: {result_payload['page_start']}-{result_payload['page_end']} "
-                    f"({result_payload['page_count']} section pages, mode={result_payload['compile_mode_used']})"
-                )
+                return f"  {label}: {first}-{last} ({detail})"
+
+            dual = args.theme == "both"
             lines = [
                 f"Rendered section excerpt: {result_payload['section_heading']}",
-                pages_summary,
-                f"  PDF ({args.theme}): {result_payload['output_pdf']}",
+                page_summary("Light pages" if dual else "Pages"),
+                f"  PDF ({'light' if dual else args.theme}): {result_payload['output_pdf']}",
             ]
-            if result_payload["output_dark_pdf"] and args.theme == "both":
+            if dual and "dark_page_start" in result_payload:
+                lines.append(page_summary("Dark pages", "dark_"))
+            if result_payload["output_dark_pdf"] and dual:
                 lines.append(f"  Dark PDF: {result_payload['output_dark_pdf']}")
             print("\n".join(lines))
         return 0
