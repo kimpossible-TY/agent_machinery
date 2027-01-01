@@ -24,6 +24,16 @@ from study import BUDGETS, RESULTS, hard, labels, mid_score, read
 
 
 class Inputs(unittest.TestCase):
+    def test_selection_validates_inputs_before_scoring_or_writing(self):
+        import study
+
+        with patch.object(study, "validated_selection", side_effect=RuntimeError("stale")), \
+             patch.object(study, "read") as read_rows, patch.object(study, "write") as write:
+            with self.assertRaisesRegex(RuntimeError, "stale"):
+                study.development()
+            read_rows.assert_not_called()
+            write.assert_not_called()
+
     def test_patch(self):
         p = b"index " + b"a" * 40 + b".." + b"b" * 40 + b" 100644\n+yes\n"
         self.assertTrue(

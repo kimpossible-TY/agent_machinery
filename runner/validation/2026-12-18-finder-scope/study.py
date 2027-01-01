@@ -154,6 +154,7 @@ def validated_selection():
 
 
 def development():
+    original = validated_selection()
     rows = read(True)
     triples = rankings(rows)
     auc, den = areas(triples)
@@ -192,6 +193,16 @@ def development():
             min((k for k in auc if k.startswith(prefix)), key=lambda k: (-means[k], k))
         )
     names = list(dict.fromkeys(names))
+    fixed = {
+        "provenance": provenance(),
+        "primary": pick,
+        "families": best,
+        "policies": names,
+        "dev_macro": {k: round(means[k], 6) for k in names},
+        "residual": dict(den),
+    }
+    if original != validated_selection() or {**original, "provenance": fixed["provenance"]} != fixed:
+        raise RuntimeError("selection changed; keep the original freeze")
     write(
         "dev_grid.csv",
         [
@@ -204,17 +215,6 @@ def development():
             for k in sorted(auc, key=lambda k: (-means[k], k))
         ],
     )
-    fixed = {
-        "provenance": provenance(),
-        "primary": pick,
-        "families": best,
-        "policies": names,
-        "dev_macro": {k: round(means[k], 6) for k in names},
-        "residual": dict(den),
-    }
-    original = validated_selection()
-    if {**original, "provenance": fixed["provenance"]} != fixed:
-        raise RuntimeError("selection changed; keep the original freeze")
     print(FREEZE.read_text(), "rules", len(means), "sha256", digest(FREEZE))
     for drop in den:
         print("omit", drop, select(auc, [g for g in den if g != drop])[0])
