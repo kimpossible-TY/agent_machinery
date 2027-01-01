@@ -7,6 +7,7 @@ import ipaddress
 import json
 import re
 import socket
+import time
 import ssl
 from urllib.parse import urlsplit
 
@@ -58,11 +59,26 @@ class PublicHTTPS(http.client.HTTPSConnection):
                 raise OSError
             if ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo):
                 raise OSError
-        family, kind, proto, _, address = answers[0]
-        sock = socket.socket(family, kind, proto)
+        # Fail over only before TLS, within the original connection budget.
+        deadline = time.monotonic() + self.timeout if isinstance(self.timeout, (float, int)) else None
+        for index, (family, kind, proto, _, address) in enumerate(answers):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError
+            sock = None
+            try:
+                sock = socket.socket(family, kind, proto)
+                if deadline is not None:
+                    sock.settimeout(max(0, deadline - time.monotonic()))
+                elif self.timeout is None:
+                    sock.settimeout(None)
+                sock.connect(address)
+                break
+            except BaseException as exc:
+                if sock is not None:
+                    sock.close()
+                if not isinstance(exc, OSError) or index == len(answers) - 1:
+                    raise
         try:
-            sock.settimeout(self.timeout)
-            sock.connect(address)
             self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
