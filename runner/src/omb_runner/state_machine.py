@@ -25,7 +25,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
 from .config import RunnerConfig
-from . import capacity, integrations, spot
+from . import capacity, integrations, spot, test_evidence
 from . import delivery_owner, delivery_prepush, delivery_recheck, merge_contract, pr_ownership, pr_publication, trusted_review
 from .private_lock import idle_shutdown_admission, open_lock_file
 from .machinery_root import (
@@ -5835,7 +5835,26 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
-def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int):
+def _preflight_commands_passed(ctx, commands, results):
+    """Match the sequence actually scheduled, including repeated task commands."""
+    if not isinstance(results, list) or len(results) != len(commands):
+        return False
+    for command, row in zip(commands, results):
+        if (not isinstance(row, dict) or row.get("command") != command
+                or type(row.get("exit_code")) is not int or row["exit_code"] != 0
+                or row.get("timed_out") is not False or row.get("reason")):
+            return False
+        fmt = integrations.detect_test_log_format(command, strict_unittest_log=bool(ctx.get("strict_unittest_log")))
+        if fmt or "test_log" in row:
+            report = row.get("test_log")
+            if test_evidence.classify(report) is not test_evidence.Report.PASSED:
+                return False
+            if fmt and not test_evidence.passing_totals(report["result"], fmt):
+                return False
+    return True
+
+
+def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int, errors: list[str]):
     """Reject malformed stored review evidence before GATING consumes it.
 
     Omitted optional fields remain valid legacy/unset data; any explicitly
@@ -5843,9 +5862,6 @@ def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int):
     structured BLOCKED transition that preserves the original evidence and
     performs no gate work, commands, or model calls.
     """
-    errors = checkpoint_evidence_errors(ctx)
-    if not errors:
-        return None
     ctx["checkpoint_evidence_errors"] = errors
     ctx["pending_approval_step"] = None
     ctx["pending_spec_approval"] = None
@@ -5861,9 +5877,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
     if blocked is not None:
         return blocked
-    blocked = _block_malformed_gating_evidence(conn, run, ctx, now)
-    if blocked is not None:
-        return blocked
+    evidence_errors = checkpoint_evidence_errors(ctx)
+    if evidence_errors:
+        return _block_malformed_gating_evidence(conn, run, ctx, now, evidence_errors)
     if ctx.get("delivery_generation"):
         try:
             trusted_review.verify_target(run, ctx)
@@ -5882,9 +5898,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                  context=ctx, now=now)
     legacy_mismatch = _legacy_fingerprint_changed(preflight, run["repo_root"], run["current_sha"])
     plan = ctx.get("verification_plan")
-    recorded_profile = ctx.get("verification_repo_profile") or {}
-    policy_required = plan is not None or "verification_policy" in ctx or "verification_policy" in recorded_profile
-    if policy_required:
+    recorded_profile = ctx.get("verification_repo_profile", {})
+    if plan is not None or "verification_policy" in ctx or "verification_policy" in recorded_profile:
         if not isinstance(ctx.get("verification_policy"), dict) or not isinstance(plan, dict):
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
                                      context=ctx, now=now)
@@ -5900,18 +5915,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                      context=ctx, now=now)
         recorded = preflight if isinstance(preflight, dict) else {}
         results = recorded.get("results")
-        successful = {r["command"] for r in results if isinstance(r, dict)
-                      and isinstance(r.get("command"), str) and type(r.get("exit_code")) is int
-                      and r["exit_code"] == 0
-                      and r.get("timed_out") is False} if isinstance(results, list) else set()
         shaped = all(isinstance(recorded.get(key), list)
                      for key in ("results", "failures", "invariant_results", "warnings"))
         if recorded.get("failures") and not shaped:
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_preflight",
                                      context=ctx, now=now)
-        required_commands = [*expected_plan["test_commands"], *task.get("verification", [])]
+        required_commands = list(dict.fromkeys([*verification_commands(task), *expected_plan["test_commands"]]))
         complete = (shaped and plan == expected_plan
-                    and all(cmd in successful for cmd in required_commands)
+                    and _preflight_commands_passed(ctx, required_commands, results)
                     and expected_plan["verification_specs"] == ctx.get("verification_specs")
                     and recorded.get("base_sha") == base_sha)
         if not recorded or (not recorded.get("failures") and (legacy_mismatch or not complete)):
@@ -5925,6 +5936,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             _invalidate_gui_verification_state(ctx)
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="policy_preflight_refresh_required", context=ctx, now=now)
+    elif (preflight and not legacy_mismatch and not preflight["failures"]
+          and not _preflight_commands_passed(ctx, verification_commands(task), preflight["results"])):
+        return _block_malformed_gating_evidence(
+            conn, run, ctx, now, [f"{MALFORMED_EVIDENCE_PREFIX}:verification_preflight:results:command_mismatch"],
+        )
 
     failures = []
     gate_checks = {}
