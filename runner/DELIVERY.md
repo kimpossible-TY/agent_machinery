@@ -69,12 +69,16 @@ omb-vm-merge-gate "$pr" --host "$host" --publish --takeover "$gen" --reconcile-r
 `adopt-verification`은 기존 실행자의 종료, 미전송 변경 유무, 원격 SHA와 정책, 후보 작업 트리의 등록·커밋·변경 여부를 확인하고 구버전 검수 결과를 보존한 채 새 검수를 시작합니다. `--park`를 붙이면 인수만 기록합니다. 이후 명시적으로 승인할 때 최신 기준에서 다시 동기화합니다. 첫 검수에서 아직 만들지 않은 `branch-rw`는 수리 또는 기준 동기화 때까지 생성을 미룹니다. 동기화 기록과 대상이 일치하고 수리·푸시 이력 및 Git 작업 트리 등록이 없을 때만 생성 전으로 인정합니다. 생성 여부를 기록하지 않던 구버전은 첫 동기화 한 건만 허용합니다. 이미 생성한 트리는 등록, HEAD, 변경 여부를 대조합니다. 트리 유실, 경로 변경, 링크, 미전송 작업이 있으면 인수를 중단합니다. 실패 시 최신 소유권 세대를 확인하고 원인을 점검하세요. 실행 DB가 다르면 최초 실행과 같은 전역 `--state-dir` 및 `--db` 옵션을 명령 이름 앞에 붙입니다.
 
 ```sh
-omb-runner adopt-verification --run-id "$run" --authorize --owner-session "$session" \
+omb-runner adopt-verification --run-id "$run" --authorize --owner-session "$session" --takeover "$gen" \
   --expected-base "$base" --expected-head "$head" --expected-candidate "$candidate"
 
 omb-runner merge-verified --pr "$pr" --after-pr "$previous" --authorize --owner-session "$session" \
   --expected-base "$base" --expected-head "$head" --expected-candidate "$candidate"
 ```
+
+첫 명령은 소유자가 등록된 실행을 명시적으로 중지한 경우의 예입니다.
+`ownership status`에서 `stopped`와 정리 완료를 확인하고 그 세대 번호를 `$gen`에 넣습니다.
+소유권이 등록된 적 없는 `unclaimed` 실행은 `--takeover "$gen"`을 생략합니다.
 
 마지막 명령은 이 저장소에서 저장된 검수 근거, 게시 기록, 최종 CI를 확인하고 병합합니다. 순서 지정이 필요한 경우 `--after-pr`로 선행 PR의 병합을 확인합니다. 검수 또는 게시가 끝났다는 사실만으로는 병합되지 않습니다.
 

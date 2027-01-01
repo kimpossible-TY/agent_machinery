@@ -581,9 +581,11 @@ GitHub에 로그인한 저장소 소유자가 같은 저장소에 작성한 열�
 ```sh
 omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" --preview-policy
 omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
-  --no-fix --max-base-resyncs 0 --authorize
+  --owner-session "$session" --no-fix --max-base-resyncs 0 --authorize
 ```
 
+- `$session`에는 담당 세션의 고유 ID를 넣습니다. 관리형 실행을 재개하거나 승인할 때도
+  `--owner-session "$session"`을 전달합니다. [소유권과 중단 복구](DELIVERY.md)를 참고하세요.
 - 위 예는 브랜치를 수정하지 않고 병합 후보를 검수해 `omb-runner/merge`를 게시합니다.
   기준 브랜치 동기화가 필요하면 차단합니다. `--no-fix`와 `--max-retries 0`은 수정 횟수만
   제한합니다. 쿼터 대기, 대체 실행, 실제 요금의 상한은 보장하지 않습니다.
@@ -805,7 +807,7 @@ PR 머리 SHA가 같아도 새 후보를 검증합니다. Draft PR과 일반 pus
 
 ```sh
 runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm
-runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm --publish
+runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm --publish --owner-session "$session"
 ```
 
 `review-vm`은 운영자가 호스트 키를 확인해 등록한 신뢰된 SSH 별칭입니다. 필요하면
@@ -889,7 +891,7 @@ RSS 상한 이내입니다. 여유가 부족하면 진행 중인 작업은 유�
 
 ##### Runner CI의 최종 후보 확인
 
-`runner/**`, `common-tools/**`, `.github/workflows/runner-test.yml`을 변경하는 일반 PR은
+이 저장소의 모든 일반 PR은 변경 경로와 관계없이
 GitHub 테스트 병합 커밋에서 `unittest (ubuntu-latest)`를 한 번 실행합니다. `main` push에는
 Runner CI 실행을 예약하지 않습니다.
 
@@ -905,12 +907,17 @@ GitHub의 병합 기록에 남은 최종 PR 머리 SHA와 병합 시각을 확�
 두 테스트는 실행 이름 `runner-test final head <SHA>`에 표시된 전체 머리 SHA를
 체크아웃합니다.
 
-이 워크플로는 CI 실행을 자동화합니다. 병합에는 기존 ruleset이 적용됩니다.
-`omb-runner/merge` 성공은 게시기가 완료되었다는 뜻입니다. 병합 전에 두 OS의 결과가
-필요하면 `omb-runner deliver`를 `--auto-merge` 옵션 없이 실행합니다. 운영자는 PR의 현재
-머리 SHA로 Actions 실행을 찾아 같은 실행의 `unittest (ubuntu-latest)`와
-`unittest (macos-latest)`가 모두 성공할 때까지 기다린 뒤 직접 병합합니다. 대기 중 `main`이나
-PR 머리가 바뀌면 PR에 최신 `main`을 반영하고 게시기를 다시 실행합니다.
+이 저장소의 GitHub 필수 검사는 GitHub Actions의 `unittest (ubuntu-latest)`입니다.
+Runner를 통한 병합에는 게시 상태와 두 운영체제의 최종 검증도 필요합니다.
+먼저 `--auto-merge` 없이 `deliver`를 실행합니다. 관리형 실행은 [최종 병합 절차](DELIVERY.md#중단된-검수-인수와-최종-병합)의
+`merge-verified`에 현재 기준·머리·시험 병합 SHA 세 개를 모두 지정합니다.
+
+직접 확인할 때는 후보와 머리에 게시된 최신 성공 상태 ID 및 PR URL을 게시 기록과 대조하세요.
+머리 상태 게시 이후 시작한 `status` 실행 중 현재 머리 SHA가 제목에 있고
+`head_sha`가 현재 `main`인 최신 실행을 찾습니다. 게시자와 실행 주체가 저장소 소유자이고,
+같은 시도의 `candidate`, `unittest (ubuntu-latest)`, `unittest (macos-latest)`가 모두
+현재 기준 SHA에서 성공했는지 확인합니다. 병합 전에 SHA 세 개나 상태 ID가 바뀌면
+새 후보의 검수 및 게시 결과를 확인하세요.
 
 워크플로를 도입하는 첫 PR은 병합 전의 `main`에 새 `status` 트리거가 없으므로, 일반 PR의
 Ubuntu 결과를 확인하고 Linux와 macOS에서 현재 PR 머리 SHA를 각각 체크아웃해 아래 명령을
