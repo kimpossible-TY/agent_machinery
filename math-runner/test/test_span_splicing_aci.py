@@ -164,6 +164,18 @@ class SpanSplicingAciTests(unittest.TestCase):
         self.assertEqual(spans_no_nl, [(3, 3)])
         self.assertEqual(delta_no_nl, -3)
 
+    def test_splice_preserves_unedited_bytes_and_local_line_endings(self):
+        for old,new in [
+            ("first\r\n둘째\r\nlast\r\n","first\r\nnew\r\nmore\r\nlast\r\n"),
+            ("first\r\n둘째\nlast","first\r\nnew\nmore\nlast"),
+            ("first\r\n둘째","first\r\nnew\r\nmore"),
+        ]:
+            with self.subTest(old=old):
+                result=apply_patches_in_memory(old,[
+                    {"line_start":2,"line_end":2,"replacement_text":"new\nmore\n"}
+                ],allowed_spans=[(2,2)])
+                self.assertEqual(result,(new,[(2,3)],1,None))
+
     def test_apply_patches_rejects_out_of_span_overlapping_and_invalid_ranges(self) -> None:
         orig = "\n".join(f"line-{i}" for i in range(1, 11)) + "\n"
 
@@ -484,6 +496,12 @@ class SpanSplicingAciTests(unittest.TestCase):
             path.write_text(mixed)
             self.assertIsNone(oc.parse_output(o_req, mixed, None)[1])
             self.assertFalse(worker_output(path)[1])
+
+    def test_nested_comments_do_not_expose_math_identifiers(self):
+        self.assertFalse(find_latex_macros_in_math("$ a /* outer /* inner */ widehat */ = b $"))
+        self.assertFalse(find_latex_macros_in_math("/* outer /* inner */ $ widehat $ */"))
+        actual=find_latex_macros_in_math("$ a /* before /* nested */ $ */ + widehat(x) $")
+        self.assertEqual(len(actual),1)
 
     def test_latex_macro_in_math_guard_flags_only_math_spans_in_scope(self) -> None:
         text = (

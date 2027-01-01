@@ -22,6 +22,7 @@ from .gate import (
     run_stage1_typst_lint,
 )
 from .typst_scope import (
+    _skip_block_comment,
     build_numbered_excerpt,
     extract_enclosing_context_snippet,
     extract_structure,
@@ -121,10 +122,10 @@ def apply_patches_in_memory(
         return None, [], 0, "no_allowed_spans"
 
     merged_allowed = _merge_spans(allowed_spans)
-    orig_lines = original_text.splitlines()
+    orig_lines = original_text.splitlines(keepends=True)
     num_lines = len(orig_lines)
     max_valid_line = max(1, num_lines)
-    preserve_trailing_nl = original_text.endswith("\n") or original_text == ""
+    endings = [line[len(body):] for line, body in zip(orig_lines, original_text.splitlines(), strict=True)]
 
     parsed_patches: list[tuple[int, int, list[str]]] = []
     for idx, raw in enumerate(patches):
@@ -164,10 +165,13 @@ def apply_patches_in_memory(
     # Apply bottom-to-top so earlier line indices remain invariant during splicing
     work_lines = list(orig_lines)
     for ls, le, rep_lines in reversed(parsed_patches):
-        if num_lines == 0:
-            work_lines = list(rep_lines)
-        else:
-            work_lines[ls - 1 : le] = rep_lines
+        # Retain each untouched line verbatim. Match the local separator on
+        # inserted lines and keep the replaced span's final terminator.
+        last = endings[le-1] if endings else "\n"
+        separator = (endings[ls-1] if endings else "") or (endings[ls-2] if ls>1 else "\n")
+        work_lines[ls - 1 : le] = [
+            line + (last if i == len(rep_lines)-1 else separator) for i,line in enumerate(rep_lines)
+        ]
 
     total_new_lines = len(work_lines)
     total_line_delta = total_new_lines - num_lines
@@ -186,12 +190,7 @@ def apply_patches_in_memory(
             post_splice_spans.append((anchor, anchor))
         cum_delta += rep_len - orig_len
 
-    if not work_lines:
-        new_text = ""
-    elif preserve_trailing_nl:
-        new_text = "\n".join(work_lines) + "\n"
-    else:
-        new_text = "\n".join(work_lines)
+    new_text = "".join(work_lines)
 
     return new_text, post_splice_spans, total_line_delta, None
 
@@ -501,8 +500,7 @@ def _math_spans_with_offsets(text: str) -> list[tuple[int, int]]:
             i = n if nl == -1 else nl
             continue
         if text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = n if end == -1 else end + 2
+            i = _skip_block_comment(text, i)
             continue
         if ch == "`":
             ticks = 0
@@ -530,8 +528,7 @@ def _math_spans_with_offsets(text: str) -> list[tuple[int, int]]:
                     j = n if nl == -1 else nl
                     continue
                 if text.startswith("/*", j):
-                    end = text.find("*/", j + 2)
-                    j = n if end == -1 else end + 2
+                    j = _skip_block_comment(text, j)
                     continue
                 if cj == "$":
                     break
@@ -570,8 +567,7 @@ def _blank_math_strings_and_comments(body: str) -> str:
             j = stop
             continue
         if body.startswith("/*", j):
-            end = body.find("*/", j + 2)
-            stop = n if end == -1 else end + 2
+            stop = _skip_block_comment(body, j)
             for p in range(j, stop):
                 if out[p] != "\n":
                     out[p] = " "
