@@ -66,7 +66,7 @@ class PairedEvents(Relay):
             self._clear_pairing(db)
             db.execute('DELETE FROM subscription')
             return None
-        return decode_json(self.vault.open(row['sid'], row['sealed']))
+        return dict(decode_json(self.vault.open(row['sid'], row['sealed'])), expires=row['expires'])
 
     def pin(self, sub):
         return sha256(self.binding + encode([sub['id'],sub['url'],sub['secret']])).hexdigest()
@@ -99,7 +99,11 @@ class PairedEvents(Relay):
                 reply = self._subscribe(db, delivery, ttl, remove)
                 if remove or not sub:
                     arm.unlink(missing_ok=True)
-                return reply
+                # A renewal may wait on a challenge. It cannot carry consent
+                # across a gap in coverage even if it started before expiry.
+                if remove or not sub or self.clock() < sub['expires']:
+                    return reply
+                db.execute('DELETE FROM subscription')
         # Commit expiry or key-change invalidation even when rejecting the request.
         raise ValueError
 

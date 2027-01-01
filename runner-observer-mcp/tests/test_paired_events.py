@@ -251,6 +251,25 @@ class PairTests(ObserverTestBase):
         self.app.tick()
         self.assertEqual([event['run_id'] for event in self.sent], ['stale-enable'])
 
+    def test_renewal_challenge_finishing_after_expiry_loses_consent(self):
+        self.params['ttlMs'] = 301000
+        self.app.confirm(self.enroll())
+        self.enable()
+        self.clock.now += 300
+
+        def delayed(*args):
+            self.clock.now += 2
+            return self.callback(*args)
+
+        self.app.send = delayed
+        self.assertIn('error', self.call('events/subscribe'))
+        self.app = self.make()
+        self.assertFalse(self.app.live())
+        self.assertIsNone(self.app.bound())
+        self.paused_run('post-expiry', updated_at=int(self.clock.now))
+        self.app.tick()
+        self.assertEqual(self.sent, [])
+
     def test_expired_same_key_enrollment_requires_new_enable(self):
         self.params['ttlMs'] = 1000
         self.app.confirm(self.enroll())
