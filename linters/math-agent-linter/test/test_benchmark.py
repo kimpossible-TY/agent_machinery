@@ -514,6 +514,15 @@ class TestRunnerMetrics:
 
 
 class TestRunnerDryRunE2E:
+    def test_documented_runner_help_uses_script_entrypoint(self) -> None:
+        script = "test/benchmark/runner.py"
+        proc = subprocess.run(
+            [sys.executable, script, "--help"], cwd=Path(_TEST_DIR).parent,
+            capture_output=True, text=True, check=True,
+        )
+        assert f"python {script}" in proc.stdout
+        assert "--dry-run" in proc.stdout
+
     @pytest.mark.parametrize("book", [True, False])
     def test_render_fixture_and_mutation_under_temporary_project_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, book

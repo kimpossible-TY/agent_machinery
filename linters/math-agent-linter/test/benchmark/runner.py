@@ -1,7 +1,7 @@
 """Calibration and benchmark harness for math-agent-linter.
 
 Runnable via:
-    uv run python -m test.benchmark.runner [--mode section-check|document-check] [--dry-run | --live] [--output report.json]
+    uv run python test/benchmark/runner.py [--mode section-check|document-check] [--dry-run | --live] [--output report.json]
 """
 
 from __future__ import annotations
@@ -1310,7 +1310,7 @@ def format_summary_report(result: dict[str, Any]) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m test.benchmark.runner",
+        prog="python test/benchmark/runner.py",
         description="Calibration and benchmark runner for math-agent-linter.",
     )
     parser.add_argument(
