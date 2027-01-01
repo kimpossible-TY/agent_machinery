@@ -1462,6 +1462,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(fresh_cmd.argv[fresh_cmd.argv.index("-C") + 1], str(self.repo_dir))
         self.assertIn("--json", fresh_cmd.argv)
         self.assertIn('sandbox_mode="read-only"', fresh_cmd.argv)
+        self.assertEqual(fresh_cmd.argv[fresh_cmd.argv.index("--output-schema") + 1], schema_path)
         self.assertEqual(fresh_cmd.argv[-3:], ["-o", last_msg, "-"])
         self.assertEqual(fresh_cmd.cwd, str(self.repo_dir))
 
@@ -1490,32 +1491,27 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertIn("resume", resume_cmd.argv[1:4])
         self.assertEqual(resume_cmd.argv[-3:], ["-o", last_msg, "-"])
 
-        # Verify against real local codex CLI in a non-git directory using a missing --output-schema
-        # path so zero API calls are made while proving git-repo trust check no longer aborts early.
-        if Path(cfg.codex_bin).is_file():
-            missing_schema = str(self.case_dir / "missing_schema.json")
-            probe_req = CliRequest(
-                run_id="r-probe",
-                step_name="probe",
-                repo_root=str(self.repo_dir),
-                executor="codex",
-                model="gpt-6.1-sol",
-                effort="high",
-                prompt="noop",
-                output_schema_path=missing_schema,
-            )
-            probe_cmd = adapter.build_command(probe_req, cfg, last_msg)
-            proc = subprocess.run(
-                probe_cmd.argv,
-                cwd=probe_cmd.cwd,
-                input="noop",
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            combined = f"{proc.stdout}\n{proc.stderr}"
-            self.assertNotIn("Not inside a trusted directory", combined)
+    @unittest.skipUnless(os.environ.get("MATH_RUNNER_TEST_CODEX_PROBE") == "1",
+                         "requires explicit opt-in to run the local Codex CLI")
+    def test_opt_in_codex_reaches_missing_schema_in_non_git_directory(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        missing_schema = self.case_dir / "missing_schema.json"
+        self.assertFalse(missing_schema.exists())
+        req = CliRequest(
+            run_id="r-probe", step_name="probe", repo_root=str(self.repo_dir),
+            executor="codex", model="gpt-6.1-sol", effort="high", prompt="noop",
+            output_schema_path=str(missing_schema), read_only=True,
+        )
+        cmd = CodexAdapter().build_command(req, cfg, str(self.case_dir / "last_msg.json"))
+        self.assertEqual(cmd.argv[cmd.argv.index("--output-schema") + 1], str(missing_schema))
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(self.case_dir)}
+        proc = subprocess.run(cmd.argv, cwd=cmd.cwd, env=env, input="noop", capture_output=True,
+                              text=True, timeout=15, check=False)
+        message = f"{proc.stdout}\n{proc.stderr}".lower()
+        self.assertIn(proc.returncode, (1, 2))
+        self.assertNotIn("not inside a trusted directory", message)
+        self.assertRegex(message, r"missing_schema\.json|(?:read|open|load) (?:the )?output[- ]schema")
+        self.assertRegex(message, r"no such file|file not found|os error 2|cannot find the file")
 
 
 class MergeGateRegressionTests(unittest.TestCase):

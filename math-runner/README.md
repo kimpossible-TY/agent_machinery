@@ -170,6 +170,13 @@ cd "$AGENT_MACHINERY_ROOT/math-runner"
 PYTHONPATH=src python3 -B -m unittest discover -s test -v
 ```
 
+The default suite checks both Codex command lines offline. The optional non-Git directory
+probe starts the local CLI and expects it to reject a missing output schema. Run it only
+in an isolated environment with network access disabled. Set
+`MATH_RUNNER_TEST_CODEX_PROBE=1` and run just
+`test_routing_and_codex_fixes.RoutingAndCodexFixesTests.test_opt_in_codex_reaches_missing_schema_in_non_git_directory`
+with `PYTHONPATH=src:test python3 -B -m unittest -v`.
+
 ## Refresh theorem cards from Typst
 
 Books with `rules/math-wiki.json` can refresh existing cards after editing a
