@@ -49,8 +49,20 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
             subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                             "commit", "--allow-empty", "-qm", "Base"], cwd=repo, check=True)
-            for command, rc in ((["gc-runs", "--dry-run"], 0), (["recover", "--dry-run"], 0),
-                                (["verify-push", "--repo", str(repo)], 1)):
+            sha = "a" * 40
+            pins = ["--run-id", "unknown", "--pr", "1", "--repo-id", "1",
+                    "--expected-base", sha, "--expected-head", sha, "--expected-candidate", sha]
+            review = pins + ["--expected-generation", "1", "--expected-review", "review",
+                             "--expected-log-sha256", "a" * 64]
+            for command, rc in (
+                (["gc-runs", "--dry-run"], 0), (["recover", "--dry-run"], 0),
+                (["verify-push", "--repo", str(repo)], 1),
+                (["inspect-prepush", *pins, "--takeover", "1", "--expected-pr-version", "1",
+                  "--expected-proposal", sha, "--expected-tree", sha], 2),
+                (["inspect-timeout", *review, "--expected-tests", "5"], 2),
+                (["inspect-reviewed-failure", *review, "--expected-pr-version", "1",
+                  "--expected-review-sha256", "a" * 64], 2),
+            ):
                 for source in ("missing", "old", "read-only"):
                     with self.subTest(source=source, command=command[0]), redirect_stdout(io.StringIO()) as out:
                         db = root / f"{source}-{command[0]}.sqlite3"
@@ -65,9 +77,40 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                         result = json.loads(out.getvalue())
                         if command[0] == "verify-push":
                             self.assertEqual(result["reason"], "missing_done_run_for_sha")
+                        elif command[0].startswith("inspect-"):
+                            self.assertIn("unknown run_id", result["error"])
                         else:
                             self.assertTrue(result["dry_run"])
                         self.assertEqual(db.read_bytes() if db.exists() else None, before)
+
+    def test_handoff_inspection_reads_new_commits_but_cannot_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = "b" * 40
+
+            # Inspectors re-read the source after acquiring the PR driver.
+            def inspect(conn, config, args):
+                self.assertEqual(conn.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
+                with closing(sqlite3.connect(config.db_path)) as writer, writer:
+                    writer.execute("INSERT INTO runs (run_id,plan_id,task_id,repo_root,base_sha,"
+                                   "state,context_json,created_at,updated_at) VALUES "
+                                   "('concurrent','p','t','repo','base','BLOCKED','{}',1,1)")
+                self.assertEqual(conn.execute("SELECT count(*) FROM runs").fetchone()[0], 1)
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("DELETE FROM runs")
+                return {"recorded": False}
+
+            db = root / "concurrent.sqlite3"
+            with closing(sqlite3.connect(db)) as writer:
+                writer.executescript("PRAGMA journal_mode=WAL;" + LEGACY_RUNS_SQL)
+            with mock.patch("omb_runner.delivery_supplement.command", inspect), redirect_stdout(io.StringIO()):
+                self.assertEqual(runner_cli.main([
+                    "--state-dir", str(root / "state"), "--db", str(db), "inspect-prepush",
+                    "--run-id", "unknown", "--pr", "1", "--repo-id", "1",
+                    "--expected-base", sha, "--expected-head", sha, "--expected-candidate", sha,
+                    "--takeover", "1", "--expected-pr-version", "1", "--expected-proposal", sha,
+                    "--expected-tree", sha,
+                ]), 0)
 
     def test_legacy_db_migration_is_idempotent_and_indexed(self):
         with tempfile.TemporaryDirectory() as directory:

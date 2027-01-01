@@ -490,6 +490,7 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
             return 0
 
         preview = getattr(args, "preview_policy", False)
+        inspect_handoff = args.command in ("inspect-prepush", "inspect-timeout", "inspect-reviewed-failure")
         if args.command == "status" and status_snapshot is not None:
             connection = nullcontext(status_snapshot)
         elif args.command == "list":
@@ -497,13 +498,18 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
             if config.db_path.is_symlink():
                 raise store.StoreError("refusing symlink database path")
             connection = sm._run_admission(config) if config.db_path.exists() else nullcontext()
-        elif args.command in ("status", "verify-push") or (
+        elif inspect_handoff or args.command in ("status", "verify-push") or (
             args.command in ("gc-runs", "recover") and args.dry_run
         ):
             connection = _admitted_db_connection(config, read_only=True)
         else:
             connection = nullcontext() if preview else _admitted_db_connection(config)
         with connection as conn:
+            if inspect_handoff:
+                # End the schema check's read snapshot. Unlike a status page,
+                # inspection must observe changes across successive source
+                # reads under the PR driver. The connection remains read-only.
+                conn.rollback()
             if args.command == "start":
                 run_id = args.run_id or _default_run_id(args.task_id)
                 summary = sm.start_run(

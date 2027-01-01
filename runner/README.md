@@ -195,9 +195,11 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 ## 운영 수명주기 관리
 
-`status`, `list`, `verify-push`, `recover --dry-run`과 `gc-runs --dry-run`은
-실행 DB를 만들거나 스키마를 갱신하지 않습니다. 과거 기록의 조회에는
-읽기 전용 연결을 사용합니다. 실행 기록이 없으면 전송을 허용하지 않습니다.
+`status`, `list`, `verify-push`, `recover --dry-run`, `gc-runs --dry-run`과
+인계 조회 명령 `inspect-prepush`, `inspect-timeout`, `inspect-reviewed-failure`는
+실행 DB를 만들거나 스키마를 갱신하지 않습니다. 상태와 이력은 같은 시점의
+기록을 읽습니다. 인계 조회에서 원본을 다시 읽을 때는 그 사이에 확정된
+변경도 확인합니다. 실행 기록이 없으면 전송을 허용하지 않습니다.
 
 장기간 운영 시 좀비 런 정리, 디스크 용량 회수, 내장 범용 불변식 체크를 CLI에서 직접 수행할 수 있습니다.
 
