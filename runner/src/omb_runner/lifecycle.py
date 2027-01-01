@@ -159,18 +159,23 @@ def gc_runs(
         targets: list[Path] = []
         if prune_gui_artifacts_only:
             for child in sorted(run_dir.iterdir(), key=lambda p: p.name):
-                if child.name.startswith("gui-artifacts-"):
-                    if child.is_symlink() or _contains_symlink(child):
-                        skipped_runs.append(
-                            {"run_id": run_id, "path": str(child), "reason": "symlink_refused"}
-                        )
+                if child.name == "reports":
+                    # Refuse a link even when it points into another run under runs_root.
+                    if child.is_symlink():
+                        skipped_runs.append({"run_id": run_id, "path": str(child), "reason": "symlink_refused"})
                         continue
-                    if not _is_within_root(child, runs_root_resolved):
-                        skipped_runs.append(
-                            {"run_id": run_id, "path": str(child), "reason": "path_outside_runs_root"}
-                        )
+                    child = child / "gui-artifacts"
+                    if not child.is_symlink() and not child.is_dir():
                         continue
-                    targets.append(child)
+                elif not child.name.startswith("gui-artifacts-"):
+                    continue
+                if _contains_symlink(child):
+                    skipped_runs.append({"run_id": run_id, "path": str(child), "reason": "symlink_refused"})
+                    continue
+                if not _is_within_root(child, runs_root_resolved):
+                    skipped_runs.append({"run_id": run_id, "path": str(child), "reason": "path_outside_runs_root"})
+                    continue
+                targets.append(child)
         elif keep_reports:
             for child in sorted(run_dir.iterdir(), key=lambda p: p.name):
                 if child.name == "reports":

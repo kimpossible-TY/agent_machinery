@@ -228,7 +228,7 @@ omb-runner recover --run-id <RUN_ID> --action mark-blocked
 
 ### 아티팩트 및 GUI 산출물 정리 (`gc-runs`)
 
-종료된 런(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`)의 오래된 실행 디렉터리나 용량이 큰 GUI 스크린샷·녹화 아티팩트(`gui-artifacts-*`)를 정리합니다. 심볼릭 링크는 거부하며 `$STATE_DIR/runs/` 내부 경로만 다룹니다.
+종료된 런(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`)의 오래된 실행 디렉터리나 용량이 큰 GUI 스크린샷·녹화 파일을 정리합니다. `--gui-artifacts-only`는 종료 시점과 관계없이 현재 경로인 `reports/gui-artifacts/`와 구형 경로인 `gui-artifacts-*`를 정리합니다. 심볼릭 링크는 거부하며 `$STATE_DIR/runs/` 내부 경로만 다룹니다.
 
 ```sh
 # 정리 대상과 예상 회수 용량 미리 확인
@@ -237,7 +237,7 @@ omb-runner gc-runs --older-than-days 14 --dry-run
 # 14일 이상 지난 종료 런 정리 (기본적으로 reports/는 보존, 완전 삭제 시 --no-keep-reports)
 omb-runner gc-runs --older-than-days 14
 
-# 종료 런의 무거운 GUI 아티팩트만 선택 정리 (reports/·logs/ 유지)
+# 종료 런의 reports/gui-artifacts/ 및 구형 gui-artifacts-* 정리 (나머지 보고서와 로그 유지)
 omb-runner gc-runs --gui-artifacts-only
 ```
 

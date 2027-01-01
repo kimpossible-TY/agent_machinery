@@ -397,6 +397,9 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                     (runs_root / rid / "logs" / "exec.log").write_text("log-data-1234567890", encoding="utf-8")
                     (runs_root / rid / "gui-artifacts-1").mkdir(parents=True, exist_ok=True)
                     (runs_root / rid / "gui-artifacts-1" / "frame.png").write_bytes(b"x" * 2048)
+                    role_dir = runs_root / rid / "reports/gui-artifacts/gui-background"
+                    role_dir.mkdir(parents=True)
+                    (role_dir / "current.png").write_bytes(b"y" * 1024)
 
                 outside_dir = root / "outside-precious"
                 outside_dir.mkdir()
@@ -413,8 +416,29 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                 self.assertTrue(any(s["run_id"] == "run-symlink" and s["reason"] == "symlink_refused" for s in dry["skipped_runs"]))
 
                 # B. gui-artifacts-only prunes gui-artifacts-* on both old and recent DONE runs, keeps reports/logs and active run
+                current = runs_root / "run-old-done/reports/gui-artifacts"
+                preview = lifecycle.gc_runs(conn, cfg, prune_gui_artifacts_only=True, dry_run=True, now=now)
+                self.assertIn(str(current), preview["pruned_paths"])
+                self.assertEqual(preview["reclaimed_bytes"], 2 * (2048 + 1024))
+                self.assertTrue((current / "gui-background/current.png").exists())
+
+                # A linked reports directory must never redirect cleanup into another run.
+                saved = current.parent.with_name("saved-reports")
+                current.parent.rename(saved)
+                current.parent.symlink_to(runs_root / "run-active/reports")
+                linked = lifecycle.gc_runs(conn, cfg, prune_gui_artifacts_only=True, dry_run=True, now=now)
+                self.assertNotIn(str(current), linked["pruned_paths"])
+                self.assertTrue(any(s["run_id"] == "run-old-done" and s["reason"] == "symlink_refused"
+                                    for s in linked["skipped_runs"]))
+                current.parent.unlink()
+                saved.rename(current.parent)
                 gui_res = lifecycle.gc_runs(conn, cfg, prune_gui_artifacts_only=True, dry_run=False, now=now)
                 self.assertEqual(set(gui_res["pruned_runs"]), {"run-old-done", "run-recent-done"})
+                self.assertEqual(preview["pruned_paths"], gui_res["pruned_paths"])
+                self.assertEqual(preview["reclaimed_bytes"], gui_res["reclaimed_bytes"])
+                self.assertFalse(current.exists())
+                self.assertFalse((runs_root / "run-recent-done/reports/gui-artifacts").exists())
+                self.assertTrue((runs_root / "run-active/reports/gui-artifacts/gui-background/current.png").exists())
                 self.assertFalse((runs_root / "run-old-done" / "gui-artifacts-1").exists())
                 self.assertFalse((runs_root / "run-recent-done" / "gui-artifacts-1").exists())
                 self.assertTrue((runs_root / "run-recent-done" / "logs" / "exec.log").exists())
