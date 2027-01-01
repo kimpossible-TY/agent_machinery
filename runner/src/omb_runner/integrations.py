@@ -556,6 +556,43 @@ def detect_test_log_format(cmd: str, *, strict_unittest_log: bool = False) -> st
     return None
 
 
+def recorded_command_passed(command: str, row: dict, *, strict_unittest_log: bool = False) -> bool:
+    """Check the saved exit status and required test report against the actual command."""
+    if (not isinstance(row, dict) or row.get("command") != command
+            or type(row.get("exit_code")) is not int or row["exit_code"] != 0
+            or row.get("timed_out") is not False or row.get("reason")):
+        return False
+    fmt = detect_test_log_format(command, strict_unittest_log=strict_unittest_log)
+    if fmt or "test_log" in row:
+        report = row.get("test_log")
+        if test_evidence.classify(report) is not test_evidence.Report.PASSED:
+            return False
+        if fmt and not test_evidence.passing_totals(report["result"], fmt):
+            return False
+    return True
+
+
+def invariant_results_match(rules: object, rows: object) -> bool:
+    """A failure summary alone cannot establish that every selected invariant ran."""
+    if not isinstance(rules, list) or not isinstance(rows, list):
+        return False
+    if any(not isinstance(rule, dict) or not isinstance(rule.get("name"), str)
+           or not isinstance(rule.get("commands"), list) for rule in rules):
+        return False
+    expected = [(rule, cmd) for rule in rules for cmd in rule["commands"]]
+    if len(rows) != len(expected):
+        return False
+    for (rule, command), row in zip(expected, rows):
+        if (not isinstance(command, str) or not isinstance(row, dict)
+                or row.get("rule") != rule["name"] or row.get("command") != command
+                or type(row.get("exit_code")) is not int or type(row.get("timed_out")) is not bool
+                or not isinstance(row.get("log_path"), str) or not row["log_path"].strip()):
+            return False
+        if rule.get("enforcement") != "warn" and not recorded_command_passed(command, row):
+            return False
+    return True
+
+
 def acceptance_check(config: RunnerConfig, plan_path: str, results_path: str | None = None) -> tuple[int, dict | None, str]:
     argv = [config.omb_common_bin, "acceptance-check", "--plan", plan_path]
     if results_path:

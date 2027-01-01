@@ -1621,11 +1621,17 @@ print(json.dumps({
             for test, enforcement in (("test_skip", "block"), ("test_skip", "warn"), ("test_ok", "block")):
                 with self.subTest(test=test, enforcement=enforcement):
                     cmd = f"{shlex.quote(sys.executable)} -B -m unittest example.Example.{test}"
+                    rules = [{"name": "check", "commands": [cmd], "enforcement": enforcement}]
                     records, warnings, failures = repo_profile.run_invariant_rules(
-                        rules=[{"name": "check", "commands": [cmd], "enforcement": enforcement}],
+                        rules=rules, include_log_path=True,
                         config=config, repo_root=str(root), command_prefix="",
                         log_path_fn=lambda _: root / f"{test}-{enforcement}.log",
                         run_command_fn=integrations.run_verification_command, gate_name="repo_invariants")
+                    self.assertEqual(integrations.invariant_results_match(rules, records), not failures)
+                    if test == "test_ok":
+                        missing = dict(records[0])
+                        del missing["test_log"]
+                        self.assertFalse(integrations.invariant_results_match(rules, [missing]))
                     self.assertEqual(records[0]["exit_code"], 0)
                     self.assertEqual(len(failures), int(test == "test_skip" and enforcement == "block"))
                     self.assertEqual(len(warnings), int(test == "test_skip" and enforcement == "warn"))

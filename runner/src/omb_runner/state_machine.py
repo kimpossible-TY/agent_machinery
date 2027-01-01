@@ -25,7 +25,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
 from .config import RunnerConfig
-from . import capacity, integrations, spot, test_evidence
+from . import capacity, integrations, spot
 from . import delivery_owner, delivery_prepush, delivery_recheck, merge_contract, pr_ownership, pr_publication, trusted_review
 from .private_lock import idle_shutdown_admission, open_lock_file
 from .machinery_root import (
@@ -5202,6 +5202,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=now,
         )
 
+    # A resumed batch must not spend review credits on incomplete check results.
+    if preflight is not None and not _checks_ready_for_verifiers(ctx, preflight):
+        preserve_exhausted_deep_reviews(config, run, ctx, pending, reason="invalid_verification_preflight")
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_preflight",
+                                 context=ctx, now=now)
+
     # A queued or resumed batch must not spend review credits on a superseded candidate.
     if ctx.get("deliver_mode") and merge:
         try:
@@ -5846,23 +5852,30 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
+def _checks_ready_for_verifiers(ctx, preflight):
+    commands = verification_commands(ctx["task_snapshot"])
+    if "verification_policy" in ctx:
+        plan = ctx.get("verification_plan")
+        stage = plan.get("test_commands") if isinstance(plan, dict) else None
+        if not isinstance(stage, list) or not all(isinstance(cmd, str) for cmd in stage):
+            return False
+        commands = list(dict.fromkeys([*commands, *stage]))
+    if preflight.get("failures") or not _preflight_commands_passed(ctx, commands, preflight.get("results", [])):
+        return False
+    # Older policy snapshots did not record the rules. GATING resolves them
+    # from the profile and reruns any checks without reusable scope evidence.
+    return "invariant_rules" not in preflight or integrations.invariant_results_match(
+        preflight["invariant_rules"], preflight.get("invariant_results"),
+    )
+
+
 def _preflight_commands_passed(ctx, commands, results):
     """Match the sequence actually scheduled, including repeated task commands."""
     if not isinstance(results, list) or len(results) != len(commands):
         return False
-    for command, row in zip(commands, results):
-        if (not isinstance(row, dict) or row.get("command") != command
-                or type(row.get("exit_code")) is not int or row["exit_code"] != 0
-                or row.get("timed_out") is not False or row.get("reason")):
-            return False
-        fmt = integrations.detect_test_log_format(command, strict_unittest_log=bool(ctx.get("strict_unittest_log")))
-        if fmt or "test_log" in row:
-            report = row.get("test_log")
-            if test_evidence.classify(report) is not test_evidence.Report.PASSED:
-                return False
-            if fmt and not test_evidence.passing_totals(report["result"], fmt):
-                return False
-    return True
+    strict = bool(ctx.get("strict_unittest_log"))
+    return all(integrations.recorded_command_passed(cmd, row, strict_unittest_log=strict)
+               for cmd, row in zip(commands, results))
 
 
 def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int, errors: list[str]):
@@ -6411,6 +6424,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             and preflight.get("review_repo_profile_sha256") == review_cache.profile_sha256(profile)
         ):
             invariant_results = preflight["invariant_results"]
+            if (not preflight["failures"]
+                    and not integrations.invariant_results_match(matched_invariants, invariant_results)):
+                error = f"{MALFORMED_EVIDENCE_PREFIX}:verification_preflight:invariant_results:command_mismatch"
+                return _block_malformed_gating_evidence(conn, run, ctx, now, [error])
             warnings.extend(preflight["warnings"])
         else:
             invariant_results, invariant_warnings, invariant_failures = _run_invariant_commands(
