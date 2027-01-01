@@ -213,8 +213,8 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
         no_persisted = self.root / "no-machinery-root"
         with patch.object(Path, "is_file", return_value=True), \
                 patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", no_persisted), \
-                patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(self.root)):
-            self.assertEqual(state_machine._vm_state_dir(cfg), self.root / "runner/state")
+                patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT="/srv/fixture-root"):
+            self.assertEqual(state_machine._vm_state_dir(cfg), Path("/srv/fixture-root/runner/state"))
             del os.environ["OMB_REMOTE_MACHINERY_ROOT"]
             # Installed autostop watches the home-default machinery state,
             # never an alternate/test checkout's runner/state.
@@ -240,18 +240,19 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
     def test_persisted_machinery_root_file_controls_vm_fence(self):
         cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
         persisted = self.root / "machinery-root"
-        persisted.write_text(f"{self.root}/custom-root\n")
+        persisted.write_text("/srv/custom-root\n")
         with patch.object(Path, "is_file", return_value=True), \
                 patch.dict(os.environ, {}, clear=True), \
                 patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", persisted):
             self.assertEqual(state_machine._vm_state_dir(cfg),
-                             self.root / "custom-root" / "runner/state")
-            persisted.write_text("relative/path\n")
-            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
-                state_machine._vm_state_dir(cfg)
+                             Path("/srv/custom-root/runner/state"))
+            for invalid in ("relative/path", "/srv/invalid root"):
+                persisted.write_text(invalid + "\n")
+                with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                    state_machine._vm_state_dir(cfg)
         # Symlinked persisted file must be refused (never silently fall back).
         sym_persisted = self.root / "machinery-root-link"
-        persisted.write_text(f"{self.root}/custom-root\n")
+        persisted.write_text("/srv/custom-root\n")
         sym_persisted.symlink_to(persisted)
         with patch.object(Path, "is_file", return_value=True), \
                 patch.dict(os.environ, {}, clear=True), \
@@ -293,7 +294,7 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
         self.assertIsNone(state_machine._vm_state_dir(cfg))
         # A stale persisted file without the installed autostop binary must
         # not escape the ordinary-host gate.
-        persisted.write_text(f"{self.root}/stale-root\n")
+        persisted.write_text("/srv/stale-root\n")
         only_boot_and_persisted = lambda p: str(p) in (
             "/proc/sys/kernel/random/boot_id", str(persisted))  # noqa: E731
         with patch.object(Path, "is_file", only_boot_and_persisted), \

@@ -21,6 +21,14 @@ from omb_runner import archive, cli, remote_vm as vm, store
 from omb_runner.remote_vm import RemoteVmConfig, decide_dispatch
 
 
+def _vm_workspace():
+    """Use a VM-compatible root for simulated remote paths and bare command words."""
+    parent = Path(tempfile.gettempdir()).resolve()
+    if vm.normalize_remote_directory(str(parent / "fixture")) is None:
+        parent = Path("/tmp").resolve()
+    return tempfile.TemporaryDirectory(dir=parent)
+
+
 def _flock_free_path(bin_dir: Path) -> str:
     """PATH with every usual tool symlinked except the util-linux flock CLI."""
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -140,7 +148,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertNotIn("auth login", str(remote.call_args_list))
 
     def test_dirty_sync_preserves_index_without_ignored_state_or_destructive_resets(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             local = root / "local"
             local.mkdir()
@@ -235,14 +243,14 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     self.assertFalse((root / "special").exists())
 
     def test_remote_locked_command_needs_no_flock_binary_and_serializes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp)
             flock_free = _flock_free_path(root / "bin")
             self.assertIsNone(shutil.which("flock", path=flock_free))
             base = root / "base"
             lock = base / "mirror.lock"
             out = base / "ran.txt"
-            command = vm._remote_locked_command(str(base), str(lock), f"printf locked-ok > {out}")
+            command = vm._remote_locked_command(str(base), str(lock), f"printf locked-ok > {shlex.quote(str(out))}")
             self.assertNotIn("flock 9", command)
             env = dict(os.environ, PATH=flock_free)
             result = subprocess.run(["/bin/sh", "-ec", command], env=env,
@@ -930,7 +938,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
 
     def test_mirror_snapshot_binds_the_database_to_the_exporting_vm(self):
         from dataclasses import replace
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             remote = root / "remote"
             cfg = replace(self.cfg, project="first-project", remote_machinery_root=str(remote))
@@ -1522,7 +1530,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 vm._upload_arguments(["start", "--repo", str(repo)])), {})
 
     def test_sync_bundles_unpushed_non_ancestor_base(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             origin_url = "https://example.invalid/team/project.git"
@@ -1625,7 +1633,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
 
     def test_cli_command_and_path_args_remap_preserving_form(self):
         from subprocess import CompletedProcess
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, _git = self._make_git_repo(root)
             (repo / "skills").mkdir()
@@ -1784,7 +1792,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
     def test_admission_guard_blocks_fenced_vm_and_touches_activity(self):
         import time as _time
         from dataclasses import replace
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp)
             cfg = replace(self.cfg, remote_machinery_root=str(root / "mach"))
             locks = Path(cfg.remote_state_dir) / "locks"
@@ -1838,7 +1846,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
 
     def test_sync_machinery_rsync_uses_admission_guard(self):
         from dataclasses import replace
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             cfg = replace(self.cfg, project="test",
                           remote_machinery_root=str(root / "mach"),
@@ -1981,7 +1989,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         return cfg, db, shared, launches, run_cli
 
     def test_canonical_worktree_profile_isolated_across_dispatch_and_due_resume(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             first, second = root / "linked-one", root / "linked-two"
@@ -2046,7 +2054,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                              {"first": "BLOCKED", "second": "DONE"})
 
     def test_vm_trusted_protected_base_survives_separate_approval(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             policy = {"version": 1, "merge_review_profile": "p",
@@ -2136,7 +2144,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(shared.read_text(), "{}")
 
     def test_merge_only_profile_does_not_replace_operator_scope_or_next_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             policy = {"version": 1, "merge_review_profile": "p",
@@ -2823,7 +2831,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
     def test_profile_paths_and_commands_remap(self):
         from omb_runner import path_remap
         from omb_runner.config import RunnerConfig
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, _git = self._make_git_repo(root)
             host_repo = str(repo)
@@ -3086,7 +3094,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             start.assert_not_called()
 
     def test_verify_spec_uses_normalizer_and_stages_validated_content(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, _git = self._make_git_repo(root)
             bad = root / "bad.json"
@@ -3124,7 +3132,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
     def test_mirror_poll_holds_shared_lock_without_resetting_transfer_activity(self):
         import time as _time
         from dataclasses import replace
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             cfg = replace(self.cfg, project="test",
                           remote_machinery_root=str(root / "mach"))
@@ -3426,7 +3434,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 vm._validate_local_repo(str(repo))
 
     def test_sparse_checkout_omissions_block_vm_transfer_before_start(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             (repo / "omitted.txt").write_text("tracked\n")
@@ -3456,7 +3464,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertIsNone(vm._dispatch_blocker_reason(["review", "--base", "HEAD", "--repo", str(repo)]))
 
     def test_sparse_omission_created_during_vm_sync_is_blocked_before_return(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             head = git("rev-parse", "HEAD").decode().strip()
@@ -3521,7 +3529,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             ("executable-to-plain", "release check.sh", 0o755, 0o644),
             ("plain-to-executable", "실행 검사.sh", 0o644, 0o755),
         ):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(case=label), _vm_workspace() as tmp:
                 root = Path(tmp).resolve()
                 repo, git = self._make_git_repo(root)
                 git("config", "core.fileMode", "true")
@@ -3570,7 +3578,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                         vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo))
 
     def test_filemode_false_preserves_supported_dirty_and_untracked_transfer(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             git("config", "core.fileMode", "true")
@@ -3631,7 +3639,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 env=vm.repo_profile.clean_git_env()), b"index\n")
 
     def test_filemode_true_preserves_representable_mode_patches_and_staged_distinction(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             git("config", "core.fileMode", "true")
@@ -3716,7 +3724,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(vm.integrations.policy_snapshot(str(repo), head), before)
 
     def test_vm_transfer_compares_raw_tracked_bytes_after_git_normalization(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             git("config", "core.autocrlf", "true")
@@ -3744,7 +3752,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual((repo / "a.txt").read_bytes(), b"base\r\n")
 
     def test_filemode_false_change_during_sync_rejected_before_return(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _vm_workspace() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
             git("config", "core.fileMode", "true")
