@@ -26,14 +26,10 @@ class RunnerCIWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
 
-    def test_ordinary_pr_keeps_its_trigger_and_single_linux_test(self):
+    def test_all_pr_paths_trigger_a_single_linux_test(self):
         triggers = self.workflow.split("\non:\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(textwrap.dedent(triggers), textwrap.dedent('''\
             pull_request:
-              paths:
-                - "runner/**"
-                - "common-tools/**"
-                - ".github/workflows/runner-test.yml"
             status:'''))
 
         gate, tests = self.workflow.split("\n  candidate:\n", 1)[1].split("\n  unittest:\n", 1)
