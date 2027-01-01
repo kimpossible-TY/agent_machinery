@@ -334,6 +334,25 @@ def test_short_transition(tmp_path, votes, result):
     assert r["passages"][0]["anticipation"] == result and "prerequisites" not in r["passages"][0]
 
 
+def test_empty_selection_still_binds_the_replayed_decision(tmp_path, capsys):
+    path = write(tmp_path / "story.typ", "== A\n\nWe have a concrete obstruction.")
+    preview = read_passages(path)
+    saved = fixture(tmp_path, preview, ["need_stated", "answers_need", "unstated"])
+    argv = ["review", "read", str(path), "--decision-file", str(saved), "--json"]
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "evaluated"
+    write(path, "== A")
+    empty = read_passages(path)
+    assert empty["status"] == "no_candidates" and empty["request_sha256"] != preview["request_sha256"]
+    assert cli.main(argv) == 2
+    assert "does not match" in json.loads(capsys.readouterr().out)["error"]
+    fixture(tmp_path, empty, [])
+    assert read_passages(path, decision_file=saved)["status"] == "no_candidates"
+    write(saved, {"request_sha256": empty["request_sha256"], "answers": {"stale": "a"}})
+    with pytest.raises(ReviewError, match="exactly"):
+        read_passages(path, decision_file=saved)
+
+
 def test_reader_pagination_and_context_bound(tmp_path):
     path = write(tmp_path / "chapter.typ", "== Title\n" + "Word " * 1280 + "\n\n"
                  + "\n\n".join(f"Step {i}." for i in range(1, 14)))
@@ -428,6 +447,16 @@ def test_opt_in_aliases_and_reference_syntax(book):
     assert second["scope"]["next_offset"] is None and second["changes"][0]["uses"][0]["line"] == 5
     with pytest.raises(ReviewError):
         impact(book, labels=["unknown"])
+
+
+def test_impact_rejects_replay_after_all_changes_disappear(tmp_path, book):
+    preview = impact(book)
+    saved = fixture(tmp_path, preview, [next(iter(v)) for v in preview["options"].values()])
+    assert impact(book, decision_file=saved)["status"] == "evaluated"
+    wiki = book / "rules" / "math-wiki.json"
+    write(wiki, wiki.read_text().replace(OLD, NEW))
+    with pytest.raises(ReviewError, match="does not match"):
+        impact(book, decision_file=saved)
 
 
 def test_impact_missing_stale_refreshed_baseline(tmp_path, book):
