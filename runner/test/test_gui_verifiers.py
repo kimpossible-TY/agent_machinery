@@ -508,6 +508,49 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                deliver_base_ref="main", merge_candidate={"candidate_sha": "a" * 40},
                                verification_results={})
 
+    def test_gui_build_reuse_requires_same_command_and_revision(self):
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        _, ctx = self._deliver_ctx()
+        commands = []
+        with tempfile.TemporaryDirectory() as tmp:
+            run = dict(run_id="review", task_id="deliver-pr-38", current_sha="a" * 40, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=Path(tmp) / "state")
+            artifact = Path(tmp) / "app.bin"
+
+            def build(cmd, **kwargs):
+                commands.append(cmd)
+                artifact.write_text(cmd)
+                return int(cmd == "broken"), False
+
+            def check(role, cmd):
+                spec = dict(role=role, strategy="gui-background", build_cmd=cmd, artifact_path="app.bin")
+                return _run_gui_verify(None, cfg, run, ctx, spec, pick_candidate_fn=None,
+                                       next_attempt_fn=None, now_fn=lambda: 100)
+
+            # Stop at the artifact boundary before creating a GUI session.
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(verifiers, "_resolve_gui_plan_source", return_value=None), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(object(), None, None)), \
+                    patch.object(verifiers.integrations, "run_verification_command", side_effect=build), \
+                    patch.object(gui_backends, "compute_artifact_id", side_effect=StopIteration):
+                for role, cmd in (("one", "debug"), ("two", "debug"), ("three", "release")):
+                    with self.assertRaises(StopIteration):
+                        check(role, cmd)
+                    self.assertEqual(artifact.read_text(), cmd)
+                self.assertEqual(commands, ["debug", "release"])
+                self.assertEqual(check("four", "broken"), ([], "done", None))
+                self.assertEqual(ctx["verification_results"]["four"]["verdict"], "fail")
+                with self.assertRaises(StopIteration):
+                    check("five", "release")
+                self.assertEqual(artifact.read_text(), "release")
+                run["current_sha"] = "b" * 40
+                with self.assertRaises(StopIteration):
+                    check("six", "release")
+                self.assertEqual(commands, ["debug", "release", "broken", "release", "release"])
+
     def test_gui_verify_prompt_uses_scoped_merge_task(self):
         from types import SimpleNamespace
         from unittest.mock import patch

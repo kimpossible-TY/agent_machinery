@@ -63,6 +63,7 @@ class GuiEvidenceRefreshTests(IsolatedRunnerTestCase):
             },
             "gui_deferred_cases": ["case-b"],
             "gui_built_sha": self.head,
+            "gui_built_cmd_sha256": "a" * 64,
             "gui_bound_acceptance_plan_path": str(self.root / "old-bound.json"),
             "gui_bound_plan_sha": self.head,
         }
@@ -75,6 +76,7 @@ class GuiEvidenceRefreshTests(IsolatedRunnerTestCase):
         self.assertEqual(ctx.get("gui_passed_cases"), {})
         self.assertEqual(ctx.get("gui_deferred_cases"), [])
         self.assertIsNone(ctx.get("gui_built_sha"))
+        self.assertIsNone(ctx.get("gui_built_cmd_sha256"))
         self.assertIsNone(ctx.get("gui_bound_acceptance_plan_path"))
         self.assertIsNone(ctx.get("gui_bound_plan_sha"))
 

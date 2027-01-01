@@ -1107,6 +1107,7 @@ def _build_initial_context(
         "gui_deferred_cases": [],
         "gui_background_handoffs": {},
         "gui_built_sha": None,
+        "gui_built_cmd_sha256": None,
     }
 
 
@@ -4576,6 +4577,7 @@ def _invalidate_gui_verification_state(ctx):
         "gui_passed_cases": {},
         "gui_deferred_cases": [],
         "gui_built_sha": None,
+        "gui_built_cmd_sha256": None,
         "gui_bound_acceptance_plan_path": None,
         "gui_bound_plan_sha": None,
         "gui_bound_acceptance_plans": {},

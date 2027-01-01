@@ -2377,11 +2377,15 @@ def _run_gui_verify(
         ctx["verification_results"] = results
         return [], "done", None
 
-    # Optional build step (skipped if already built on this exact revision)
+    # Different roles can build different targets at the same revision.
     build_cmd = spec.get("build_cmd") or gui_cfg.get("build_cmd")
+    build_digest = hashlib.sha256(build_cmd.encode()).hexdigest() if build_cmd else None
     build_log_path: Path | None = None
-    if build_cmd and ctx.get("gui_built_sha") != run["current_sha"]:
+    if build_cmd and (ctx.get("gui_built_sha") != run["current_sha"]
+                      or ctx.get("gui_built_cmd_sha256") != build_digest):
         from .. import deliver
+        # Even a failed build may have overwritten the preceding artifact.
+        ctx["gui_built_sha"] = ctx["gui_built_cmd_sha256"] = None
         build_log_path = logs_dir / f"gui-{safe_role}-build.log"
         b_code, b_timeout = _pkg().integrations.run_verification_command(
             build_cmd,
@@ -2405,6 +2409,7 @@ def _run_gui_verify(
             ctx["verification_results"] = results
             return [], "done", None
         ctx["gui_built_sha"] = run["current_sha"]
+        ctx["gui_built_cmd_sha256"] = build_digest
 
     # Optional artifact hashing
     artifact_rel = spec.get("artifact_path") or gui_cfg.get("artifact_path")
