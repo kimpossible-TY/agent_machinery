@@ -1492,6 +1492,56 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertEqual(code, 1, result)
         self.assertEqual(result["state"], "BLOCKED")
 
+    def test_slice_keeps_review_base_invariants_outside_the_worker_diff(self):
+        self._run_slice_invariant_case(succeeds=False)
+
+    def test_slice_reuses_the_exact_passing_review_range_once(self):
+        self._run_slice_invariant_case(succeeds=True)
+
+    def _run_slice_invariant_case(self, *, succeeds):
+        self.set_policy(slice_policy={"test_commands": ["true"]})
+        profile_path = self.state / "repo-profiles" / "repo.json"
+        profile = json.loads(profile_path.read_text())
+        called = self.root / "invariant-bases"
+        outcome = "true" if succeeds else "false"
+        profile["invariant_rules"] = [{
+            "name": "check-earlier-source", "when_paths": ["code.py"],
+            "commands": [f'echo "$OMB_DIFF_BASE" >> {shlex.quote(str(called))} && {outcome}'],
+            "scope": "gating", "enforcement": "block",
+        }]
+        profile_path.write_text(json.dumps(profile))
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps({
+            "plan_id": "slice-context", "project_root": str(self.repo), "goal": "Write docs",
+            "tasks": [{"task_id": "T1", "title": "Docs", "goal": "Write docs",
+                       "acceptance": ["Docs updated"], "write_paths": ["docs.md"], "read_paths": [],
+                       "required_tools": ["repository", "shell"], "verification": []}],
+        }))
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        task_base, review_base = self.git("rev-parse", "HEAD"), self.git("rev-parse", "main")
+        with closing(store.connect(config.db_path)) as conn:
+            with patch.object(state_machine, "drive"):
+                state_machine.start_run(conn, config, run_id="slice-context", plan_path=str(plan),
+                                        task_id="T1", stage="slice", review_base="main",
+                                        authorized=True, now_fn=lambda: 1000)
+            ctx = store.load_run(conn, "slice-context")["context"]
+            (self.repo / "docs.md").write_text("Document the earlier source change.\n")
+            self.git("add", "docs.md")
+            self.git("commit", "-qm", "Update docs")
+            head = self.git("rev-parse", "HEAD")
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                store.commit_step(conn, "slice-context", next_state=state, reason="fixture",
+                                  current_sha=head, context=ctx, now=1001)
+            with patch.object(state_machine, "run_cli", side_effect=AssertionError("unexpected model")):
+                result = state_machine.drive(conn, config, "slice-context", now_fn=lambda: 1002)
+            evidence = store.load_run(conn, "slice-context")["context"]["verification_preflight"]
+
+        self.assertEqual(result["state"], "DONE" if succeeds else "BLOCKED")
+        self.assertEqual(evidence["base_sha"], task_base)
+        self.assertEqual(evidence["invariant_base_sha"], review_base)
+        self.assertEqual(any(f.get("gate") == "repo_invariants" for f in evidence["failures"]), not succeeds)
+        self.assertEqual(called.read_text().splitlines(), [review_base])
+
     def test_worker_completion_uses_actual_paths_and_runs_overlapping_commands_once(self):
         command = "echo auth-tests"
         self.set_policy(slice_policy={"rules": [{

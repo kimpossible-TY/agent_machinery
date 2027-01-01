@@ -4424,18 +4424,26 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         ctx["verification_specs"] = plan["verification_specs"]
         ctx["verification_roles"] = [spec["role"] for spec in plan["verification_specs"]]
         commands = list(dict.fromkeys([*commands, *plan["test_commands"]]))
+    # Slice commands use the task base. Repository invariants also cover the
+    # requested review range and must see the same diff base at both gates.
+    invariant_base = ctx.get("review_base_sha") or run["base_sha"]
     invariant_paths = paths
     if invariant_paths is not None:
         _write_paths = _task_snapshot.get("write_paths", [])
         invariant_paths = list(
             set(invariant_paths) | (set(_write_paths) if isinstance(_write_paths, list) else set())
         )
-        if base_sha != run["base_sha"]:
-            slice_paths = (
-                _policy_paths(run["repo_root"], run["base_sha"], merge["candidate_sha"], merge=True)
-                if merge else _policy_paths(run["repo_root"], run["base_sha"])
+        for other_base in dict.fromkeys((run["base_sha"], invariant_base)):
+            if base_sha == other_base:
+                continue
+            other_paths = (
+                _policy_paths(run["repo_root"], other_base, merge["candidate_sha"], merge=True)
+                if merge else _policy_paths(run["repo_root"], other_base)
             )
-            invariant_paths = invariant_paths + slice_paths if slice_paths is not None else None
+            if other_paths is None:
+                invariant_paths = None
+                break
+            invariant_paths.extend(other_paths)
     invariant_rules = (
         [rule for rule in (profile or {}).get("invariant_rules", []) if rule.get("scope", "both") != "push"]
         if invariant_paths is None else
@@ -4506,7 +4514,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     except spot.Unavailable as exc:
         return _spot_interrupted(conn, run, ctx, exc, now_fn)
     invariant_results, warnings, invariant_failures = _run_invariant_commands(
-        config, run, profile, invariant_rules, base_sha, f"policy-invariant-{number}",
+        config, run, profile, invariant_rules, invariant_base, f"policy-invariant-{number}",
         env_overrides=preflight_env,
     )
     failures.extend(invariant_failures)
@@ -4529,10 +4537,10 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         "snapshot_version": integrations.POLICY_SNAPSHOT_VERSION,
         "results": results, "failures": failures,
         "invariant_results": invariant_results, "warnings": warnings,
+        "invariant_base_sha": invariant_base,
+        "invariant_rules": invariant_rules,
+        "missing_ledger": (profile or {}).get("missing_ledger", "warn"),
     }
-    if policy is None:
-        evidence["invariant_rules"] = invariant_rules
-        evidence["missing_ledger"] = (profile or {}).get("missing_ledger", "warn")
     ctx["verification_preflight"] = evidence
     if ctx.get("review_verified_acceptance_plan_sha256") is None:
         ctx["review_verified_acceptance_plan_sha256"] = plan_fp
@@ -6396,14 +6404,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             preflight_valid
             and isinstance(preflight.get("invariant_results"), list)
             and isinstance(preflight.get("warnings"), list)
-            and (
-                "verification_policy" in ctx or (
-                    preflight.get("base_sha") == touched_base_sha
-                    and preflight.get("invariant_rules") == matched_invariants
-                    and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
-                    and preflight.get("review_repo_profile_sha256") == review_cache.profile_sha256(profile)
-                )
-            )
+            and preflight.get("invariant_base_sha", preflight.get("base_sha")) == touched_base_sha
+            and preflight.get("invariant_rules") == matched_invariants
+            and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
+            and preflight.get("review_repo_profile_sha256") == review_cache.profile_sha256(profile)
         ):
             invariant_results = preflight["invariant_results"]
             warnings.extend(preflight["warnings"])
