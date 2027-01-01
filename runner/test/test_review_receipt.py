@@ -18,7 +18,7 @@ class ReceiptTest(unittest.TestCase):
 
         def respond(req, cfg):
             reply = cli(req, cfg)
-            if req.step_name.endswith(":synth"):
+            if req.step_name.endswith(":synth") and reply.structured_output is not None:
                 reply.structured_output["evidence"].extend(self.evidence)
                 reply.structured_output["findings"].extend(self.advisories)
             return reply
@@ -154,6 +154,32 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(self.fixture.latest()["previous_id"], skipped)
         self.assertFalse(result["comparable"])
         self.assertEqual(result["comparison"]["prior"], {SURFACE: "unclear"})
+
+    def test_quota_resume_does_not_displace_the_first_completed_review(self):
+        f = self.fixture
+        initial = dict(self.links)
+        f.head = f.commit({"service.py": "value = 0\n"})
+        f.findings = []
+        f.status = {("synth", 1): "quota_429"}
+        started = f.verify(f.start("early", deliver_pr=14, deliver_repository="org/repo"))
+        paused = f.verify(started)
+        self.assertEqual(paused["state"], "PAUSED_QUOTA")
+        delayed = f.latest()["id"]
+        f.status.clear()
+        proof = f"verified-fix/v1 {SURFACE} service.py:1 guard added"
+        completed = self.record("full", [], advance=False, evidence=[proof])
+        before = self.receipt(completed)
+        self.assertTrue(before["comparable"])
+
+        f.now = paused["resume_after"]
+        f.verify(f.advance(paused, "VERIFYING"))
+        self.assertEqual(self.receipt(completed), before)
+        resumed = review_receipt.build(self.db, [delayed], initial)["rounds"][0]
+        self.assertEqual(resumed["repeat_of"], completed)
+        self.assertFalse(resumed["sample"])
+        child = self.record("child", [], evidence=[proof])
+        self.assertEqual(f.latest()["previous_id"], completed)
+        self.assertEqual(self.receipt(child)["comparison"]["prior"], {SURFACE: "closed"})
 
     def test_cli_is_opt_in_read_only_and_deterministic_even_after_bad_links(self):
         self.record("second", [])

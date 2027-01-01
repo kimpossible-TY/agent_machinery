@@ -115,11 +115,15 @@ def _receipt(conn, row, ledger, parent, previous):
         gaps.add("unverified_predecessor")
     changed = [k for k in ("policy_sha256", "contract_sha256") if parent and parent[k] != row[k]]
     prior = review_closure.states(previous["comparison"]) if previous else {}
+    # A quota pause can invert start and completion order. Use the same
+    # completion key as capture and reporting, including the tie-breaker.
     repeat = conn.execute("""
         SELECT r.id,r.identity_sha256,s.result_json FROM review_rounds r
         LEFT JOIN step_attempts s ON s.id=r.final_attempt_id
-        WHERE r.lineage_key=? AND r.id<? AND r.status='complete' AND r.snapshot_matched=1
-          AND (r.head_sha=? OR r.candidate_sha=?) ORDER BY r.id LIMIT 1""", (row["lineage_key"], row["id"], row["head_sha"], row["candidate_sha"])
+        WHERE r.lineage_key=? AND r.status='complete' AND r.snapshot_matched=1
+          AND (r.finished_at,r.id)<(?,?) AND (r.head_sha=? OR r.candidate_sha=?)
+        ORDER BY r.finished_at,r.id LIMIT 1""",
+        (row["lineage_key"], row["finished_at"], row["id"], row["head_sha"], row["candidate_sha"]),
     ).fetchone()
     same_input = bool(repeat and repeat["identity_sha256"] == row["identity_sha256"])
     sample = not gaps and not repeat
