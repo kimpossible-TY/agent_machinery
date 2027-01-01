@@ -84,15 +84,26 @@ class ExperimentCLI(unittest.TestCase):
         cli.chmod(0o600)
         registry = self.root / "experiments/registry.json"
         definitions = json.loads(registry.read_bytes())
+        control = next(row for row in definitions["entries"] if row["id"] == "review-control")
+        control_report = self.root / "control.json"
+        control_report.write_text(json.dumps(dict(
+            schema_version=1, project=control["project"], id=control["id"],
+            revision=control["revision"], version=control["version"],
+            consecutive_window_complete=True, recovery_drill_passed=False, prs=[],
+        )))
+        reports = {"finder-ranking": ARCHIVE, "review-control": control_report}
+        for key, report in reports.items():
+            with self.subTest(key=key, version="present"):
+                self.invoke("assess", "--id", key, "--report", report, cli=cli)
         for row in definitions["entries"]:
-            if row["id"] in ("finder-ranking", "review-control"):
+            if row["id"] in reports:
                 del row["version"]
         registry.write_text(json.dumps(definitions))
-        for key in ("finder-ranking", "review-control"):
-            with self.subTest(key=key):
+        for key, report in reports.items():
+            with self.subTest(key=key, version="missing"):
                 self.invoke("status", "--id", key, cli=cli)
-                response = self.invoke("assess", "--id", key, "--report", ARCHIVE, cli=cli, expected=2)
-                self.assertIn("version", response["error"])
+                response = self.invoke("assess", "--id", key, "--report", report, cli=cli, expected=2)
+                self.assertEqual(response["error"], "a version is required to assess this report")
 
     def test_untrusted_input_not_echoed(self):
         source = self.root / "secret-path"
