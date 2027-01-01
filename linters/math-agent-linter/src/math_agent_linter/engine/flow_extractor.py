@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1001,11 +1002,31 @@ def _shift_flow_node(
 def _reuse_section_with_shift(
     prev: SectionFlow,
     cand: SectionCandidate,
-) -> SectionFlow:
+) -> SectionFlow | None:
+    def still_current(node: FlowNode) -> bool:
+        # Block numbers are assigned across the whole file. Inserting a theorem
+        # upstream can invalidate even a byte-identical subsection or proof.
+        if node.anchor_block_ids:
+            ids, span, label = _resolve_anchors(
+                node.anchor_block_ids, cand.block_map, cand.lines, node.lines
+            )
+            if ids != node.anchor_block_ids or label != node.label or span[0] != node.lines[0]:
+                return False
+            # The final step may include trailing material up to the end of its proof.
+            if span[1] != node.lines[1] and not (
+                node.kind == "proof_step" and span[1] < node.lines[1]
+            ):
+                return False
+        return node.refs == _refs_in_span(cand.references, node.lines) and all(
+            still_current(child) for child in node.children
+        )
+
     line_delta = cand.lines[0] - prev.lines[0]
     shifted_nodes = [
         _shift_flow_node(node, line_delta, cand.lines) for node in prev.nodes
     ]
+    if not all(still_current(node) for node in shifted_nodes):
+        return None
     return SectionFlow(
         section_id=cand.section_id,
         subsection_id=cand.subsection_id,
@@ -1049,29 +1070,66 @@ def chunk_section_candidates(
 
 def load_existing_flow_map(out_path: Path) -> ChapterFlowMap | None:
     """Load an existing `.lagrangian/chapter-flow.json` if present and compatible."""
-    if not out_path.is_file():
-        return None
     try:
         raw = out_path.read_text(encoding="utf-8")
         flow_map = ChapterFlowMap.model_validate_json(raw)
-    except (OSError, ValueError, ValidationError):
+    except (FileNotFoundError, ValueError, ValidationError):
         return None
+    except OSError as exc:
+        raise FlowExtractionError(f"Unable to read existing flow map: {out_path}") from exc
     if flow_map.schema_version != CHAPTER_FLOW_SCHEMA_VERSION:
         return None
     return flow_map
 
 
+@contextmanager
+def _flow_output_lock(out: Path):
+    """Serialize only the final read/merge/replace, never the model requests."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import msvcrt
+
+        with out.with_name(f".{out.name}.lock").open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        # The directory inode stays stable across atomic replacement of out.
+        fd = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+def _compatible_files(flow_map: ChapterFlowMap | None) -> dict[str, FileFlow]:
+    if flow_map is None or flow_map.extractor_version != FLOW_EXTRACTOR_VERSION or flow_map.lang != "en":
+        return {}
+    return {entry.file: entry for entry in flow_map.files}
+
+
 def _write_flow_map_atomically(out_path: Path, flow_map: ChapterFlowMap) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    tmp_path: Path | None = None
     payload = flow_map.model_dump_json(indent=2) + "\n"
     try:
-        tmp_path.write_text(payload, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=out_path.parent, prefix=f".{out_path.name}.tmp.", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(payload)
         os.replace(tmp_path, out_path)
     finally:
-        if tmp_path.exists():
+        if tmp_path is not None:
             try:
-                tmp_path.unlink()
+                tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -1113,17 +1171,10 @@ def extract_chapter_flow(
         repo_root=repo_root,
     )
 
-    existing_map = load_existing_flow_map(out)
-    cache_compatible = (
-        existing_map is not None
-        and existing_map.extractor_version == FLOW_EXTRACTOR_VERSION
-        and existing_map.lang == "en"
-    )
-    existing_sections_by_id: dict[str, SectionFlow] = {}
-    if cache_compatible and existing_map is not None:
-        for file_flow in existing_map.files:
-            for sec in file_flow.sections:
-                existing_sections_by_id[sec.section_id] = sec
+    existing = _compatible_files(load_existing_flow_map(out))
+    existing_sections_by_id = {
+        sec.section_id: sec for file_flow in existing.values() for sec in file_flow.sections
+    }
 
     reused_sections: dict[str, SectionFlow] = {}
     queued: list[SectionCandidate] = []
@@ -1131,9 +1182,11 @@ def extract_chapter_flow(
     for cand in candidates:
         prev = existing_sections_by_id.get(cand.section_id)
         if not force and prev is not None and prev.content_sha256 == cand.content_sha256:
-            reused_sections[cand.section_id] = _reuse_section_with_shift(prev, cand)
-        else:
-            queued.append(cand)
+            shifted = _reuse_section_with_shift(prev, cand)
+            if shifted is not None:
+                reused_sections[cand.section_id] = shifted
+                continue
+        queued.append(cand)
 
     active_backend: FlowExtractorBackend
     if backend is not None:
@@ -1177,27 +1230,26 @@ def extract_chapter_flow(
             )
         )
 
-    preserved_files: list[FileFlow] = []
-    if cache_compatible and existing_map is not None:
-        for file_flow in existing_map.files:
-            if file_flow.file not in processed_files:
-                preserved_files.append(file_flow)
-
-    merged_files = sorted(preserved_files + updated_files, key=lambda f: f.file)
-    flow_map = ChapterFlowMap(
-        schema_version=CHAPTER_FLOW_SCHEMA_VERSION,
-        extractor_version=FLOW_EXTRACTOR_VERSION,
-        backend=active_backend.backend_name,
-        model=active_backend.model_name,
-        lang="en",
-        generated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        files=merged_files,
-    )
-
-    written = False
-    if not dry_run:
-        _write_flow_map_atomically(out, flow_map)
-        written = True
+    with nullcontext() if dry_run else _flow_output_lock(out):
+        latest = existing if dry_run else _compatible_files(load_existing_flow_map(out))
+        replacements = {entry.file: entry for entry in updated_files}
+        for name in processed_files:
+            if latest.get(name) != existing.get(name) and latest.get(name) != replacements.get(name):
+                raise FlowExtractionError(f"Concurrent flow update for {name}, retry with the current map")
+        preserved = [entry for name, entry in latest.items() if name not in processed_files]
+        merged_files = sorted(preserved + updated_files, key=lambda f: f.file)
+        flow_map = ChapterFlowMap(
+            schema_version=CHAPTER_FLOW_SCHEMA_VERSION,
+            extractor_version=FLOW_EXTRACTOR_VERSION,
+            backend=active_backend.backend_name,
+            model=active_backend.model_name,
+            lang="en",
+            generated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            files=merged_files,
+        )
+        if not dry_run:
+            _write_flow_map_atomically(out, flow_map)
+    written = not dry_run
 
     total_beats = 0
     total_proof_steps = 0
