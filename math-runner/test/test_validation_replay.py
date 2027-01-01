@@ -7,6 +7,7 @@ symlinks escaping the archive/study roots, abbreviated ``--live``
 flags, missing or disagreeing archived runs, unwritable --output
 parents, and the MATH_REVIEW_CASES fail-open/fail-closed contract.
 """
+import errno
 import gzip
 import hashlib
 import importlib.util
@@ -630,6 +631,35 @@ class ToolIntroductionReplayTest(unittest.TestCase):
             capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("--output parent", result.stderr)
+
+    def test_report_survives_partial_write_and_failed_replacement(self):
+        output = self.root / "existing.json"
+        output.write_bytes(b'{"previous":true}\n')
+        archive = self.module.archive
+        before = set(self.root.iterdir())
+        fdopen = os.fdopen
+
+        def out_of_space(fd, mode):
+            stream = fdopen(fd, mode)
+            write = stream.write
+
+            def interrupted(data):
+                write(data[:4])
+                raise OSError(errno.ENOSPC, "disk full")
+
+            stream.write = interrupted
+            return stream
+
+        for failure in (mock.patch.object(archive.os, "fdopen", out_of_space),
+                        mock.patch.object(archive.os, "replace", side_effect=OSError("busy"))):
+            with self.subTest(failure=failure), failure:
+                with self.assertRaises(archive.ArchiveError):
+                    archive.write_output_text(output, '{"내용":2}\n')
+                self.assertEqual(output.read_bytes(), b'{"previous":true}\n')
+                self.assertEqual(set(self.root.iterdir()), before)
+        archive.write_output_text(output, '{"내용":2}\n')
+        self.assertEqual(output.read_text(encoding="utf-8"), '{"내용":2}\n')
+        self.assertEqual(set(self.root.iterdir()), before)
 
     def test_output_write_never_follows_symlink(self):
         target = self.root / "target.txt"

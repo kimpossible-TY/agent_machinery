@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tempfile
 import zlib
 
 
@@ -130,26 +131,26 @@ def validate_output_file(path):
 
 
 def write_output_text(path, text):
-    """Write UTF-8 text to a regular output file without following symlinks."""
+    """Keep the previous report until a complete UTF-8 replacement is ready."""
     path = Path(path)
-    flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    validate_output_file(path)
     try:
-        fd = os.open(path, flags, 0o600)
-    except OSError as error:
-        raise ArchiveError(f"Cannot open --output file {path}: {error}") from error
-    try:
+        fd, staged = tempfile.mkstemp(dir=path.parent, prefix=".replay-")
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ArchiveError(f"--output must be a regular file: {path}")
             with os.fdopen(fd, "wb") as stream:
                 fd = None
                 stream.write(text.encode("utf-8"))
-        except OSError as error:
-            raise ArchiveError(f"Cannot write --output file {path}: {error}") from error
-    finally:
-        if fd is not None:
-            os.close(fd)
+                stream.flush()
+                os.fsync(stream.fileno())
+            validate_output_file(path)
+            os.replace(staged, path)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            Path(staged).unlink(missing_ok=True)
+            raise
+    except OSError as error:
+        raise ArchiveError(f"Cannot write --output file {path}: {error}") from error
 
 
 def read_bytes(root, *parts):
