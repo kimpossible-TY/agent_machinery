@@ -31,7 +31,7 @@ _LOCAL_TAG_RE = re.compile(
     r'^[ \t]*#\(\s*[A-Za-z_][A-Za-z0-9_]*\.tag\s*\)\(\s*"([^"]+)"\s*\)'
 )
 _ANGLE_LABEL_RE = re.compile(r"^[ \t]*<([A-Za-z][A-Za-z0-9_:-]*)>")
-_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_WORD_RE = re.compile(r"[^\W\d_]{2,}")
 _BOILERPLATE_LINE_RE = re.compile(
     r"^\s*(?:#(?:import|include|set|show|let|v|h|parbreak|pagebreak|colbreak)\b|//|/\*|\*/|\]\s*\)?,?\s*$|\)\s*$)"
 )

@@ -292,6 +292,30 @@ def test_historical_no_decisive_results(tmp_path, cases):
     assert r["metrics"]["choices"] == {"tie": 9}
 
 
+@pytest.mark.parametrize(("opening", "closing"), [
+    ("/* Example only:", "*/"), (chr(96) * 3 + "typ", chr(96) * 3),
+])
+def test_reader_respects_the_context_before_a_line_selection(tmp_path, opening, closing):
+    path = write(tmp_path / "private.typ", f"{opening}\n@later\n{closing}\n"
+                 "Apply @later in a real sentence.\n#definition[Hidden result.] <later>")
+    hidden = read_passages(path, lines="2:2", show_input=True)
+    assert hidden["passages"][0]["forward_references"] == []
+    mixed = read_passages(path, lines="2:4", show_input=True)
+    assert mixed["passages"][0]["forward_references"] == [
+        {"label": "later", "use_line": 4, "definition_line": 5}]
+    assert "Hidden result" not in str(mixed["requests"])
+
+
+def test_korean_prose_read_by_section_matches_a_line_selection(tmp_path):
+    sentence = "앞선 부등식을 사용하여 두 항을 각각 추정한다."
+    path = write(tmp_path / "notes.typ", "== 장\n=== 추정\n\n" + sentence)
+    by_line = read_passages(path, lines="4:4", show_input=True)
+    by_section = read_passages(path, subsection="S01", show_input=True)
+    assert by_section["request_count"] == 2
+    assert by_section["passages"][0]["lines"] == [4, 4]
+    assert data(by_section, 1)["target"] == data(by_line, 1)["target"] == sentence
+
+
 def test_reader_prior_only_and_local_forward_references(tmp_path):
     path = write(tmp_path / "private.typ",
                  "== A\nA concrete problem.\n\nApply @later to the new target.\n\n"

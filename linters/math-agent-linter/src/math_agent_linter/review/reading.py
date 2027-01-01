@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from ..parser.blocks import extract_blocks, extract_glossary_summary
+from ..parser.blocks import LineIndex, extract_blocks, extract_glossary_summary
 from ..parser.references import _scan_label_definitions, _scan_reference_occurrences
 from .engine import validate_review_options, Plan, ReviewError, digest, read_bytes, select_lines, verdict
 
@@ -33,11 +33,13 @@ def _targets(text, lines, subsection):
         raise ReviewError("Choose a line range or a subsection")
     if lines is not None:
         passage, start, end = select_lines(text, lines)
-        return [(None, start, end, passage)]
-    blocks = extract_blocks(text)
+        index = LineIndex(text)
+        return [(None, start, end, passage, index.line_to_start_offset(start), index.line_to_end_offset(end))]
+    blocks = extract_blocks(text, include_offsets=True)
     if subsection and not any(b.subsection_id == subsection for b in blocks):
         raise ReviewError("Subsection does not exist")
-    return [(b.block_id, b.line_start, b.line_end, b.text) for b in blocks
+    return [(b.block_id, b.line_start, b.line_end, b.text, b.metadata["start_offset"], b.metadata["end_offset"])
+            for b in blocks
             if b.kind == "P" and (not subsection or b.subsection_id == subsection) and b.text.strip()]
 
 
@@ -63,19 +65,27 @@ def _prior(path, prior, glossary):
 
 def _forward_labels(text, passages):
     """Global labels only. Scope-local keys and cross-project targets may be homonyms."""
+    if not passages:
+        return []
+    index = LineIndex(text)
     labels = defaultdict(list)
     for kind, start, _, name in _scan_label_definitions(text):
         if kind == "angle_label":
             labels[name].append(start)
+    # Scan in document context so a slice beginning inside a comment or a
+    # code example cannot invent references. Only positions enter this report.
+    occurrences = _scan_reference_occurrences(text, include_native=True)
     findings = []
-    for _, start, end, passage in passages:
+    for _, _, end, _, left, right in passages:
         found = set()
-        for pos, _, syntax, name, project in _scan_reference_occurrences(passage, include_native=True):
+        for pos, stop, syntax, name, project in occurrences:
+            if not left <= pos < stop <= right:
+                continue
             if project or not syntax.startswith(("@", "#ref(")) or len(labels[name]) != 1:
                 continue
-            definition_line = text.count("\n", 0, labels[name][0]) + 1
+            definition_line = index.offset_to_line(labels[name][0])
             if definition_line > end:
-                found.add((name, start + passage.count("\n", 0, pos), definition_line))
+                found.add((name, index.offset_to_line(pos), definition_line))
         findings.append([{"label": name, "use_line": use, "definition_line": definition}
                          for name, use, definition in sorted(found)])
     return findings
@@ -115,7 +125,7 @@ def read_passages(path, *, lines=None, subsection=None, prior=(), glossary=None,
     plan = Plan("read", scope=scope)
     rows = []
     source_lines = text.splitlines()
-    for (block, start, end, passage), references in zip(passages, forward, strict=True):
+    for (block, start, end, passage, _, _), references in zip(passages, forward, strict=True):
         prefix = "\n".join(source_lines[:start-1])
         context = {"assumed_background": known, "earlier_terms": extract_glossary_summary(prefix, multilingual=True),
                    "lead_in": prefix[-6000:]}
