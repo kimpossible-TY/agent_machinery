@@ -50,7 +50,7 @@ FIXTURE_4_1 = (
 
 
 @pytest.mark.skipif(
-    not (PDE_ROOT.is_dir() and CANDIDATE_4_1.is_file()),
+    not ((PDE_ROOT / "chapter 3/3.4.typ").is_file() and CANDIDATE_4_1.is_file()),
     reason="Real PDE corpus or candidate-sources/chapter 4/4.1.typ not available",
 )
 def test_real_r11_translation_trigonometric_basis_preserves_labeled_equation() -> None:
@@ -437,7 +437,7 @@ Integrate out the normal frequency variable with Cauchy-Schwarz.
 
 
 @pytest.mark.skipif(
-    not (PDE_ROOT.is_dir() and CANDIDATE_4_1.is_file()),
+    not ((PDE_ROOT / "chapter 3").is_dir() and CANDIDATE_4_1.is_file()),
     reason="Real PDE corpus or candidate-sources/chapter 4/4.1.typ not available",
 )
 def test_real_corpus_gold_positives_vs_candidate_4_1_density_and_parsing() -> None:
