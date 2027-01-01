@@ -634,36 +634,20 @@ def verifier_candidates(config, ctx, spec, *, now=None):
         argv.append("--codebase-required-jobs")
     if now is not None:
         argv.extend(["--now", str(now)])
-    intent = (ctx.get("selector_input", {}).get("routing_intent")
-              or (ctx.get("assessment") or {}).get("routing_intent"))
-    goal = None
-    if ctx.get("merge_candidate"):
-        argv.append("--protected-merge")
-        intent = None
-    elif not intent:
-        # Older cached worker assignments predate assessment.routing_intent.
-        goal = (ctx.get("review_routing_goal") if ctx.get("review_only")
-                else ctx.get("selector_input", {}).get("goal"))
-    if intent:
-        argv.append(f"--routing-intent={intent}")
-    elif goal:
-        argv.append("--goal-stdin")
-    if ctx.get("last_exec_model"):
-        argv.append(f"--worker-model={ctx['last_exec_model']}")
-        if ctx.get("last_exec_family"):
-            argv.append(f"--worker-family={ctx['last_exec_family']}")
-    elif ctx.get("last_exec_profile_id"):
-        argv.append(f"--worker-profile={ctx['last_exec_profile_id']}")
+    task = ctx.get("task_snapshot") if isinstance(ctx.get("task_snapshot"), dict) else {}
     for tool in selection["required_tools"]:
         argv.extend(["--tool", tool])
     for tier in selection["allowed_tiers"]:
         argv.extend(["--tier", str(tier)])
+    runtime = ctx.get("runtime_cooldowns")
+    cooling = {group: until for group, until in runtime.items()
+               if isinstance(group, str) and group and type(until) is int and until > 0} if isinstance(runtime, dict) else {}
     for group in ctx.get("blocked_quota_groups", []):
-        until = ctx.get("runtime_cooldowns", {}).get(group)
-        if until is not None and group not in ctx.get("task_snapshot", {}).get("blocked_quota_groups", []):
-            argv.extend(["--cooling-group", group, str(until)])
-        else:
+        if group not in cooling or group in task.get("blocked_quota_groups", []):
             argv.extend(["--blocked-group", group])
+            cooling.pop(group, None)
+    for group, until in cooling.items():
+        argv.extend(["--cooling-group", group, str(until)])
     excluded = set(ctx.get("disabled_profiles", []))
     excluded.update(ctx.get("verifier_exclusions", {}).get(spec["role"], []))
     for profile in sorted(excluded):
@@ -676,19 +660,20 @@ def verifier_candidates(config, ctx, spec, *, now=None):
     plan = ctx.get("verification_plan") if isinstance(ctx.get("verification_plan"), dict) else {}
     protected_merge = bool(
         ctx.get("merge_candidate") or plan.get("stage") == "merge" or spec.get("protected_merge"))
-    if protected_merge:
-        argv.append("--protected-merge")
-    # Strategy/substep specialization, worker independence and the
-    # codebase-details OpenCode requirement are selector-side policy;
-    # forward them instead of silently collapsing to the plain ordering.
-    argv.extend(["--strategy", str(spec.get("strategy", "standard"))])
-    task = ctx.get("task_snapshot") if isinstance(ctx.get("task_snapshot"), dict) else {}
     sel_input = ctx.get("selector_input") if isinstance(ctx.get("selector_input"), dict) else {}
     assessment = ctx.get("assessment") if isinstance(ctx.get("assessment"), dict) else {}
     intent = (spec.get("routing_intent") or task.get("routing_intent")
               or sel_input.get("routing_intent") or assessment.get("routing_intent"))
-    if intent and not protected_merge:
+    goal = None
+    if protected_merge:
+        argv.append("--protected-merge")
+    elif intent:
         argv.extend(["--routing-intent", str(intent)])
+    else:
+        # Older checkpoints may have only the goal, never send both hints.
+        goal = ctx.get("review_routing_goal") if ctx.get("review_only") else sel_input.get("goal")
+        if goal:
+            argv.append("--goal-stdin")
     worker = None
     worker_id = ctx.get("last_exec_profile_id")
     for cand in ctx.get("candidates", []) or []:
@@ -708,23 +693,16 @@ def verifier_candidates(config, ctx, spec, *, now=None):
     worker_profile = profile_by_id.get(worker_id) if worker_id else None
     if worker_id:
         argv.extend(["--worker-profile", str(worker_id)])
-    worker_model = (worker or {}).get("model") or (worker_profile or {}).get("model")
+    worker_model = ctx.get("last_exec_model") or (worker or {}).get("model") or (worker_profile or {}).get("model")
     if worker_model:
         argv.extend(["--worker-model", str(worker_model)])
     # Only pass the catalog family when that profile id still describes the
     # executed model; a reused id must not suppress model-based family inference.
-    worker_family = None
-    if worker_profile and worker_model and worker_profile.get("model") == worker_model:
+    worker_family = ctx.get("last_exec_family") if ctx.get("last_exec_model") else None
+    if not worker_family and worker_profile and worker_model and worker_profile.get("model") == worker_model:
         worker_family = worker_profile.get("family")
     if worker_family:
         argv.extend(["--worker-family", str(worker_family)])
-    runtime_cooldowns = ctx.get("runtime_cooldowns")
-    if isinstance(runtime_cooldowns, dict):
-        for group, until in runtime_cooldowns.items():
-            if isinstance(group, str) and group and type(until) is int and until > 0:
-                argv.extend(["--cooling-group", group, str(until)])
-    if spec.get("codebase_required_jobs"):
-        argv.append("--codebase-required-jobs")
     try:
         return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config), input_text=goal)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
