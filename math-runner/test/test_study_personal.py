@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from functools import cached_property
 from io import StringIO
 import json
 from math import log
@@ -74,10 +75,13 @@ def cli(*args, code=0):
 
 
 class Inputs(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.train = bundle(range(1, 8))
-        cls.new = bundle((8,9),False)
+    @cached_property
+    def train(self):
+        return bundle(range(1, 8))
+
+    @cached_property
+    def new(self):
+        return bundle((8, 9), False)
 
     def test_optional_dependency_stays_out_of_general_commands(self):
         subprocess.run([sys.executable, "-B", "-c",
