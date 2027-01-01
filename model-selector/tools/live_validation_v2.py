@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import contextmanager
+from functools import wraps
 import hashlib
 import importlib
 import importlib.abc
@@ -19,6 +21,7 @@ import tempfile
 import urllib.error
 
 EXCLUDED_DIRS = frozenset({".state", "__pycache__"})
+TARGET_PACKAGES = ("model_selector", "decision_engine")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_HTTP_CODE_RE = re.compile(r"^decision_http_\d{3}$")
 USAGE_COUNTER_KEYS = ("total_input_tokens", "total_output_tokens", "total_tokens")
@@ -362,7 +365,7 @@ def pin_output_target(canonical_dest: Path, target: Path, manifest_path: Path) -
 
 
 def scan_target_files_with_bytes(target: Path) -> tuple[dict[str, str], dict[str, bytes]]:
-    """Scan target tree excluding .state/, __pycache__/, *.pyc, and .DS_Store, capturing model_selector .py bytes."""
+    """Hash the target tree and capture the selector and its decision engine."""
     files: dict[str, str] = {}
     module_bytes: dict[str, bytes] = {}
     for path in sorted(target.rglob("*")):
@@ -376,7 +379,7 @@ def scan_target_files_with_bytes(target: Path) -> tuple[dict[str, str], dict[str
         rel_posix = rel.as_posix()
         raw = path.read_bytes()
         files[rel_posix] = bytes_sha256(raw)
-        if rel_posix.startswith("src/model_selector/") and rel.suffix == ".py":
+        if len(rel.parts) >= 3 and rel.parts[0] == "src" and rel.parts[1] in TARGET_PACKAGES and rel.suffix == ".py":
             module_bytes[rel_posix] = raw
     return files, module_bytes
 
@@ -534,30 +537,20 @@ class _VerifiedBytesLoader(importlib.abc.SourceLoader):
 
 
 class _VerifiedBytesFinder(importlib.abc.MetaPathFinder):
-    """MetaPathFinder restricting model_selector.* imports strictly to verified_bytes."""
+    """Restrict target package imports to verified source bytes."""
 
     def __init__(self, src_dir: Path, verified_bytes: dict[str, bytes]):
         self._src_dir = src_dir
         self._verified_bytes = verified_bytes
 
     def find_spec(self, fullname: str, path: object = None, target: object = None):
-        if fullname != "model_selector" and not fullname.startswith("model_selector."):
+        if fullname.partition(".")[0] not in TARGET_PACKAGES:
             return None
-        parts = fullname.split(".")[1:]
-        if not parts:
-            rel_path = "src/model_selector/__init__.py"
-            is_pkg = True
-        else:
-            pkg_rel = "src/model_selector/" + "/".join(parts) + "/__init__.py"
-            mod_rel = "src/model_selector/" + "/".join(parts) + ".py"
-            if pkg_rel in self._verified_bytes:
-                rel_path = pkg_rel
-                is_pkg = True
-            elif mod_rel in self._verified_bytes:
-                rel_path = mod_rel
-                is_pkg = False
-            else:
-                raise ModuleNotFoundError(f"No verified module named {fullname!r}", name=fullname)
+        prefix = "src/" + fullname.replace(".", "/")
+        rel_path = prefix + "/__init__.py"
+        is_pkg = rel_path in self._verified_bytes
+        if not is_pkg:
+            rel_path = prefix + ".py"
         if rel_path not in self._verified_bytes:
             raise ModuleNotFoundError(f"No verified module named {fullname!r}", name=fullname)
 
@@ -573,12 +566,36 @@ class _VerifiedBytesFinder(importlib.abc.MetaPathFinder):
 
 
 def _collect_pkg_bytes(target: Path) -> dict[str, bytes]:
-    pkg_dir = (target / "src" / "model_selector").resolve()
     collected: dict[str, bytes] = {}
-    for path in sorted(pkg_dir.rglob("*.py")):
-        if path.is_file():
-            collected[path.relative_to(target.resolve()).as_posix()] = path.read_bytes()
+    for package in TARGET_PACKAGES:
+        pkg_dir = (target / "src" / package).resolve()
+        for path in sorted(pkg_dir.rglob("*.py")):
+            if path.is_file():
+                collected[path.relative_to(target.resolve()).as_posix()] = path.read_bytes()
     return collected
+
+
+def _detach_target_modules():
+    return {name: sys.modules.pop(name) for name in list(sys.modules)
+            if name.partition(".")[0] in TARGET_PACKAGES}
+
+
+@contextmanager
+def _target_imports(finder, loaded):
+    saved_modules = _detach_target_modules()
+    sys.modules.update(loaded)
+    prev_dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.dont_write_bytecode = prev_dont_write_bytecode
+        if finder in sys.meta_path:
+            sys.meta_path.remove(finder)
+        loaded.clear()
+        loaded.update(_detach_target_modules())
+        sys.modules.update(saved_modules)
 
 
 def load_target_modules(
@@ -606,29 +623,12 @@ def load_target_modules(
         if rel_path not in module_bytes:
             raise ValueError(f"target_missing_verified_module:{rel_path}")
 
-    saved_modules: dict[str, object] = {}
-    for name in list(sys.modules):
-        if name == "model_selector" or name.startswith("model_selector."):
-            saved_modules[name] = sys.modules.pop(name)
-
     finder = _VerifiedBytesFinder(src_dir, module_bytes)
-    prev_dont_write_bytecode = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    sys.meta_path.insert(0, finder)
-    try:
+    loaded = {}
+    with _target_imports(finder, loaded):
         core_mod = importlib.import_module("model_selector.core")
         decision_mod = importlib.import_module("model_selector.decision")
         credentials_mod = importlib.import_module("model_selector.credentials") if live else None
-    finally:
-        sys.dont_write_bytecode = prev_dont_write_bytecode
-        try:
-            sys.meta_path.remove(finder)
-        except ValueError:
-            pass
-        for name in list(sys.modules):
-            if name == "model_selector" or name.startswith("model_selector."):
-                sys.modules.pop(name, None)
-        sys.modules.update(saved_modules)
 
     for label, mod in (("core", core_mod), ("decision", decision_mod)):
         mod_file = getattr(mod, "__file__", None)
@@ -645,6 +645,15 @@ def load_target_modules(
     if credentials_mod is not None and not callable(getattr(credentials_mod, "read_api_key", None)):
         raise ValueError("target_missing_callable:read_api_key")
 
+    # route imports advice and the optional engine lazily, after initial loading.
+    route = core_mod.route
+
+    @wraps(route)
+    def verified_route(*args, **kwargs):
+        with _target_imports(finder, loaded):
+            return route(*args, **kwargs)
+
+    core_mod.route = verified_route
     return {
         "core": core_mod,
         "decision": decision_mod,

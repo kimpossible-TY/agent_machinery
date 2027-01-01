@@ -122,6 +122,23 @@ class LiveValidationV2Tests(unittest.TestCase):
             (target / "src/model_selector/credentials.py").write_text(custom_credentials_py, encoding="utf-8")
         return target
 
+    def test_verified_route_uses_captured_engine_and_restores_host_modules(self):
+        args = [json.loads((ROOT / "examples" / f"{name}.json").read_text())
+                for name in ("task", "catalog", "decision")]
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, MODEL_SELECTOR_DECISION_ENGINE="1"
+        ), patch.dict(sys.modules, {"decision_engine": None, "decision_engine.ordinal": None}):
+            target = self._create_temp_target(Path(td))
+            _, raw = runner.scan_target_files_with_bytes(target)
+            captured = runner.load_target_modules(target, live=False, verified_bytes=raw)
+            collected = runner.load_target_modules(target, live=False)
+            (target / "src/decision_engine/ordinal.py").write_text("raise RuntimeError('changed')\n")
+            for modules in (captured, collected, captured):
+                result = modules["core"].route(*args)
+                self.assertEqual(result["decision_engine"]["status"], "computed")
+                self.assertIsNone(sys.modules["decision_engine"])
+                self.assertIsNone(sys.modules["decision_engine.ordinal"])
+
     def test_cases_json_contract_and_no_inline_external_payloads(self):
         cases_path = ROOT / "examples/live-validation-v2/cases.json"
         data = json.loads(cases_path.read_text(encoding="utf-8"))
