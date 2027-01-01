@@ -44,7 +44,7 @@ def pool():
     return data
 
 
-def predict(path, pin, previous, old_pin):
+def predict(path, pin, previous, old_pin, *, archived=None):
     from math_runner.personalize.scores import transport
     (run, plan, review), step = trials.replay(path, pin, trials.STEP, "reader")
     require(plan["spec"] == pool() and plan["limit"] == 0 and not step["state"]["history"]
@@ -52,19 +52,28 @@ def predict(path, pin, previous, old_pin):
     row, = trials.groups(plan, review)["cone-level"]
     w, info = transport([[previous, old_pin]], "cone-level")
     require(row["operation"] == "original" and info["support"] == {"bridge": 1}, "Unexpected design")
-    return plans.seal({"protocol": digest(read(HERE/"PROTOCOL.md")), "step": pin, "previous": old_pin,
-                       "posterior": digest(w), "action": row["id"], "html": row["html_sha256"],
-                       "prior_joint": model.predictive(model.PRIOR, row), "predicted_joint": model.predictive(w, row)})
+    body = {"protocol": digest(read(HERE/"PROTOCOL.md")), "step": pin, "previous": old_pin,
+            "posterior": digest(w), "action": row["id"], "prior_joint": model.predictive(model.PRIOR, row),
+            "predicted_joint": model.predictive(w, row)}
+    _, html = trials.session(plan, step)
+    if archived is not None and plans.is_legacy(plan):
+        # Historical forecasts pinned the candidate before session binding.
+        historical = plans.seal(dict(body, html=row["html_sha256"]))
+        if json_bytes(historical) == json_bytes(archived):
+            return historical
+    return plans.seal(dict(body, html=digest(html)))
 
 
-def check(state, observed=False):
+def check(state, observed=False, *, replay=False):
     step = decode(read(state/"step.json"))
     old = HERE.parent/"2026-12-24-study-v017"/"state"
     pin = decode(read(old/"observed.json"))["update_sha256"]
-    frozen = predict(state/"step.json", step["fingerprint"], old/"update.json", pin)
+    saved = decode(read(state/"forecast.json")) if observed else None
+    frozen = predict(state/"step.json", step["fingerprint"], old/"update.json", pin,
+                     archived=saved if replay else None)
     if not observed:
         return frozen
-    require(decode(read(state/"forecast.json")) == frozen, "Changed pre-reading forecast")
+    require(json_bytes(saved) == json_bytes(frozen), "Changed pre-reading forecast")
     receipt = decode(read(state/"receipt.json"))
     _, data = trials.replay(state/"observed.json", receipt["update_sha256"], trials.UPDATE, "reader")
     event, = data["state"]["history"]
@@ -84,7 +93,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     dest = _directory(args.output)
-    result = pool() if args.mode == "prepare" else check(dest.parent, args.mode in ("observe","replay"))
+    result = pool() if args.mode == "prepare" else check(
+        dest.parent, args.mode in ("observe","replay"), replay=args.mode == "replay")
     if args.mode == "replay":
         require(result == decode(read(dest)), "Outcomes changed")
     else:

@@ -37,7 +37,7 @@ def ledgers(phase):
         records.append([str(PRIOR/"update.json"), load(PRIOR/"observed.json")["update_sha256"]])
     if phase == "later":
         from reading import check
-        require(check(STATE, True) == load(STATE/"outcome.json"), "Recheck the voluntary follow-up")
+        require(check(STATE, True, replay=True) == load(STATE/"outcome.json"), "Recheck the voluntary follow-up")
         records.append([str(STATE/"observed.json"), load(STATE/"receipt.json")["update_sha256"]])
     return records
 
