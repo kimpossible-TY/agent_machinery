@@ -5309,9 +5309,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 ctx["verifier_substeps"] = substeps_map
 
     task_keys = []
-    if not ctx.get("review_only") and _needs_lease_renewal(ctx):
-        task = ctx["task_snapshot"]
-        task_keys = _task_lease_keys(run, task)
+    if not ctx.get("review_only"):
+        # Local tasks also own leases. Verifier cleanup may only release
+        # resources borrowed for verification, even without VM renewal.
+        task_keys = _task_lease_keys(run, ctx["task_snapshot"])
         config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
 
     # Settle a timeout only after checking the refreshed fallback pool.

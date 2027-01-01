@@ -177,6 +177,16 @@ else:
                     os.environ["OMB_SERIALIZED_QUOTA_GROUPS"] = old_ser_qg
 
     def test_resource_scoped_verifier_conflict_preserves_passed_verifiers(self):
+        self._run_resource_case(shared=False)
+
+    def test_local_verifier_retains_shared_task_lease_through_gating(self):
+        self._run_resource_case(shared=True)
+
+    def _run_resource_case(self, *, shared):
+        from unittest.mock import patch
+        from omb_runner import state_machine
+
+        task_resources = ["app:shared"] if shared else []
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
@@ -198,7 +208,7 @@ else:
                     "verification": ["grep -q ok a.txt"],
                     "write_paths": ["a.txt"],
                     "read_paths": [],
-                    "resources": [],
+                    "resources": task_resources,
                     "required_tools": ["repository", "shell"],
                     "environment": "local",
                     "requested_profile": "agy-neon-high",
@@ -209,7 +219,7 @@ else:
             verify_spec_path = root / "verify-spec.json"
             verify_spec_path.write_text(json.dumps([
                 {"role": "code-reviewer", "read_only": True, "resources": []},
-                {"role": "dogfood-eater", "read_only": False, "resources": ["app:lagrangian"]},
+                {"role": "dogfood-eater", "read_only": False, "resources": ["app:lagrangian", *task_resources]},
             ]), encoding="utf-8")
 
             calls_log = root / "calls.jsonl"
@@ -285,12 +295,29 @@ else:
                 with closing(store.connect(db_path)) as conn:
                     store.release_run_leases(conn, "holder")
 
-                code_ok, res_ok = self._run_cli([
-                    "--db", str(db_path), "--state-dir", str(root / "rstate"),
-                    "approve", "--run-id", "run-res", "--run-now",
-                ], now_val=1060)
+                available = {}
+                gate = state_machine.HANDLERS["GATING"]
+
+                def probe(conn, config, run, now_fn):
+                    # A competing task can take the verifier-only lease, but
+                    # the task's own resources stay exclusive until DONE.
+                    with closing(store.connect(db_path)) as other:
+                        for key in ("app:lagrangian", "app:shared"):
+                            available[key], _ = store.acquire_leases(
+                                other, run_id="holder", owner_step="EXECUTING",
+                                resource_keys=[f"res:{key}"], now=1060,
+                            )
+                        store.release_run_leases(other, "holder")
+                    return gate(conn, config, run, now_fn)
+
+                with patch.dict(state_machine.HANDLERS, GATING=probe), patch.dict(os.environ, OMB_VM_CAPACITY="0"):
+                    code_ok, res_ok = self._run_cli([
+                        "--db", str(db_path), "--state-dir", str(root / "rstate"),
+                        "approve", "--run-id", "run-res", "--run-now",
+                    ], now_val=1060)
                 self.assertEqual(code_ok, 0, msg=res_ok)
                 self.assertEqual(res_ok["state"], "DONE")
+                self.assertEqual(available, {"app:lagrangian": True, "app:shared": not shared})
                 calls = [json.loads(l) for l in calls_log.read_text().splitlines()]
                 self.assertEqual(calls, [
                     {"role": "worker", "mode": "accept-edits"},
