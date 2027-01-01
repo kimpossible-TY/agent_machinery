@@ -1,6 +1,7 @@
 """Bounded read-only operations shared by OpenMausBots. Python standard library only."""
 import argparse
 import datetime
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -64,13 +65,18 @@ def unique_object(pairs):
     return result
 
 
-def decode(data):
+def decode(data, *, exact_numbers=False):
     def bad_constant(value):
         raise ToolError('nonfinite_json_number')
     def finite_float(value):
         number = float(value)
         if not math.isfinite(number):
             raise ToolError('nonfinite_json_number')
+        if exact_numbers:
+            try:
+                return Decimal(value)
+            except InvalidOperation as exc:
+                raise ToolError('invalid_json_number') from exc
         return number
     return json.loads(data, object_pairs_hook=unique_object, parse_constant=bad_constant, parse_float=finite_float)
 
@@ -198,7 +204,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def status_document(args):
     if args.file:
-        return load(args.file), {'file': str(Path(args.file).resolve())}
+        return decode(read_bytes(args.file), exact_numbers=True), {'file': str(Path(args.file).resolve())}
     url = urllib.parse.urlsplit(args.url)
     # Local status-only GETs. Never use ambient proxy settings, cookies or credentials.
     if (url.scheme != 'http' or url.hostname != '127.0.0.1' or not url.port
@@ -210,12 +216,24 @@ def status_document(args):
         data = response.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ToolError('input_too_large')
-        return decode(data), {'url': args.url}
+        return decode(data, exact_numbers=True), {'url': args.url}
+
+
+def _observation_json(value):
+    """Keep decimal selections numeric without rounding them through binary floats."""
+    if isinstance(value, Decimal):
+        number = str(value)
+        return number if '.' in number or 'E' in number else number + '.0'
+    if isinstance(value, list):
+        return '[' + ', '.join(_observation_json(item) for item in value) + ']'
+    if isinstance(value, dict):
+        return '{' + ', '.join(json.dumps(k) + ': ' + _observation_json(v) for k, v in value.items()) + '}'
+    return json.dumps(value, allow_nan=False)
 
 
 def json_check(args):
     value, source = status_document(args)
-    expected = load(args.expect) if args.expect else {}
+    expected = decode(read_bytes(args.expect), exact_numbers=True) if args.expect else {}
     if not isinstance(expected, dict) or not all(isinstance(k, str) for k in expected):
         raise ToolError('expect_must_map_json_pointers_to_values')
     if not args.select and not expected:
@@ -616,10 +634,13 @@ def main(argv=None):
             result, ok = fn(args)
         envelope.update(status='ok' if ok else 'check_failed', result=result)
         code = 0 if ok else 1
+        output = _observation_json(envelope) if args.command == 'json-check' else json.dumps(envelope, allow_nan=False)
     except (ToolError, OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
+        envelope.pop('result', None)
         envelope.update(status='error', error=str(exc) if isinstance(exc, ToolError) else type(exc).__name__)
+        output = json.dumps(envelope, allow_nan=False)
         code = 2
-    print(json.dumps(envelope, ensure_ascii=True, allow_nan=False))
+    print(output)
     return code
 
 

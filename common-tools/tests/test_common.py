@@ -132,6 +132,26 @@ class CommonTests(unittest.TestCase):
         code,r=self.call('json-check','--file',src,'--expect',exp,'--select','/task_id')
         self.assertEqual(code,0); self.assertEqual(r['result']['selected'],{'/task_id':'t'})
 
+    def test_json_check_exact_decimal_comparison_and_selection(self):
+        from decimal import Decimal
+        value = '0.10000000000000001'
+        src = self.put('actual.json', '{"v":[0.1,{"n":' + value + '}],"small":1e-400}')
+        for expected, rc in (
+            ('{"/v/0":' + value + '}', 1),
+            ('{"/v":[0.1,{"n":0.1}]}', 1),
+            ('{"/small":0.0}', 1),
+            ('{"/v":[1e-1,{"n":' + value + '0}],"/small":10e-401}', 0),
+        ):
+            with self.subTest(expected=expected):
+                exp = self.put('expected.json', expected)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = m.main(['json-check', '--file', src, '--expect', exp, '--select', '/v'])
+                self.assertEqual(code, rc)
+                report = json.loads(out.getvalue(), parse_float=Decimal)['result']
+                self.assertEqual(report['selected']['/v'][1]['n'], Decimal(value))
+                self.assertEqual(all(c['matches'] for c in report['checks']), rc == 0)
+
     def test_json_missing_and_type_mismatch(self):
         src=self.put('state.json','{"value":true}')
         for expected in ['{"/value":1}','{"/missing":null}']:
