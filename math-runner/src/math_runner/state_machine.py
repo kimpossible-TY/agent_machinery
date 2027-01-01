@@ -1366,6 +1366,7 @@ def _execute_cli_with_boundary(
             next_state="PAUSED_APPROVAL",
             reason="worker_needs_input",
             context=ctx,
+            current_sha256=boundary.target_sha256_after or run["current_sha256"],
             pause_reason="needs_input",
             attempt_record=attempt_rec,
             now=finished_at,

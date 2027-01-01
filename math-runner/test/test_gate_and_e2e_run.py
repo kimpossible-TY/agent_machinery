@@ -555,6 +555,35 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as conn:
             self.assertIsNone(store.load_run(conn, "changed")["verified_gate_sha256"])
 
+    def test_worker_saved_draft_is_the_approval_baseline(self):
+        from math_runner import store
+
+        target = self.repo_dir / "new.typ"
+        draft = (FIXTURES_DIR / "completeness_repaired.typ").read_text()
+        worker = _write_executable(self.bin_dir / "ask", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            sys.stdin.read()
+            Path({str(target)!r}).write_text({draft!r})
+            Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps({{
+                "status": "needs_input", "question": "Continue?", "changed_files": ["new.typ"],
+                "summary": "Draft ready", "remaining_issues": []}}))
+        """))
+        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        code, out, _ = self._invoke_cli(
+            ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex", "--prompt", "Draft",
+             "--subsection", "S01", "--authorize", "--run-id", "draft", "--json"], extra_env=env)
+        self.assertEqual((code, json.loads(out)["pause_reason"]), (11, "needs_input"), out)
+        with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as conn:
+            self.assertEqual(store.load_run(conn, "draft")["current_sha256"], sha256_file(target))
+        code, out, _ = self._invoke_cli(["approve", "--run-id", "draft", "--note", "Continue", "--json"],
+                                        extra_env=env)
+        self.assertEqual(code, 0, out)
+        target.write_text(draft + "// newer")
+        self.assertEqual(self._invoke_cli(["resume", "--run-id", "draft"], extra_env=env)[0], 2)
+        self.assertTrue(target.read_text().endswith("// newer"))
+
     def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
         from math_runner import store
 
