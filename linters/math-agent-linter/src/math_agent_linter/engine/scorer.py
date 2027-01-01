@@ -684,6 +684,20 @@ def _in_line_range(
     return True
 
 
+def validate_scoring_range(doc: ParsedDocument, line_range: tuple[int, int] | None) -> None:
+    if line_range is None:
+        return
+    start, end = line_range
+    if start < 1 or end < start:
+        raise ValueError(f"Invalid line_range {line_range!r}: expected 1 <= start <= end")
+    # A valid reader-check selection can legitimately have no proof paragraphs.
+    if doc.mode != "reader-check" and not any(
+        start <= block.line_end and block.line_start <= end
+        for group in (doc.blocks, doc.references) for block in group
+    ):
+        raise ValueError(f"--lines {start}:{end} outside the selected document blocks")
+
+
 def score_document(
     doc: ParsedDocument,
     questions: Sequence[QuestionSpec],
@@ -693,12 +707,7 @@ def score_document(
     line_range: tuple[int, int] | None = None,
 ) -> EvaluationReport:
     """Aggregate Decisions API answers and quantitative signals via Conjunctive Gate + unwarped score."""
-    if line_range is not None:
-        r_start, r_end = line_range
-        if r_start < 1 or r_end < r_start:
-            raise ValueError(
-                f"Invalid line_range {line_range!r}: expected 1 <= start <= end"
-            )
+    validate_scoring_range(doc, line_range)
     cfg = config or ScoringConfig()
     block_lookup = _build_block_lookup(doc)
     ref_lookup: dict[str, ResolvedReference] = {

@@ -44,6 +44,7 @@ from math_agent_linter.math_wiki import (
     read_project_file,
 )
 from math_agent_linter.parser.references import infer_repo_root
+from math_agent_linter.parser import validate_line_scope
 from math_agent_linter.models import EvaluationReport, ParsedDocument
 from math_agent_linter.parser.blocks import extract_blocks
 from math_agent_linter.review.cli import add_review_parser, run_review
@@ -1019,10 +1020,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 explicit_lexicon=getattr(args, "lexicon", None),
             )
             defects = []
-            if lex_path is not None:
-                lex_obj = load_project_lexicon(lex_path)
+            if lex_path is not None or line_range is not None:
                 src_text = target_path.read_text(encoding="utf-8")
                 blocks = extract_blocks(src_text)
+                if line_range is not None:
+                    validate_line_scope(src_text, blocks, line_range, subsection_id=args.subsection_id)
+            if lex_path is not None:
+                lex_obj = load_project_lexicon(lex_path)
                 defects = check_lexicon_deterministically(
                     src_text,
                     lex_obj,
@@ -1063,7 +1067,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     logical_target = args.logical_target
     if logical_target is not None:
         logical_target = logical_target.parent.resolve() / logical_target.name
-    source_context = {"logical_target": logical_target} if logical_target is not None else {}
+    source_context: dict[str, Any] = {"logical_target": logical_target} if logical_target is not None else {}
+    if line_range is not None:
+        source_context["line_range"] = line_range
 
     if mode == "reader-check":
         try:
@@ -1071,7 +1077,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "mode": "reader-check",
                 "subsection_id": args.subsection_id,
                 "repo_root": repo_root,
-                "line_range": line_range,
                 "all_proof_paragraphs": args.all_proof_paragraphs,
             }
             if lexicon_arg is not None:

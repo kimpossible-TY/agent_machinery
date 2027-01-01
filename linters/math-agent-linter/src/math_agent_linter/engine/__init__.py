@@ -73,6 +73,7 @@ from math_agent_linter.engine.renderer import (
 )
 from math_agent_linter.engine.reader_advisory import assess_tool_introductions
 from math_agent_linter.engine.scorer import (
+    validate_scoring_range,
     CORE_MAJOR_TEMPLATES,
     SEVERITY_RANK,
     ScoringConfig,
@@ -95,6 +96,7 @@ def evaluate_document(
     line_range: tuple[int, int] | None = None,
 ) -> EvaluationReport:
     """Run full question generation, Decisions API evaluation, and scoring."""
+    validate_scoring_range(doc, line_range)
     use_multimodal = (
         bool(media_blocks) if include_multimodal is None else include_multimodal
     )
