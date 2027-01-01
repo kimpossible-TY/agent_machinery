@@ -6,6 +6,7 @@ import sys
 
 from .choices import parse_choice
 from .credentials import read_api_key
+from .catalog_schema import json_loads_bounded
 from .decision import MODEL, send_request
 
 MAX_PACKET = 512 * 1024
@@ -63,7 +64,7 @@ def main(argv=None):
         raw = sys.stdin.buffer.read(MAX_PACKET + 1)
         if len(raw) > MAX_PACKET:
             raise ValueError("advisory packet too large")
-        result = evaluate(json.loads(raw), live=args.live)
+        result = evaluate(json_loads_bounded(raw), live=args.live)
         if args.fixture and args.expected_model is None:
             # Legacy fixture clients check this wire identifier even for simulations.
             result["model"] = "gemini-decision-1"

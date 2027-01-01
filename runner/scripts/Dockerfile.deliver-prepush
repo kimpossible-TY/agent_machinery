@@ -1,0 +1,14 @@
+FROM python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149
+
+# Resolve Ruby and its dependencies from a dated, signed Debian archive.
+RUN set -eux; \
+    . /etc/os-release; \
+    printf '%s\n' \
+      "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261201T000000Z/ ${VERSION_CODENAME} main" \
+      "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261201T000000Z/ ${VERSION_CODENAME}-security main" \
+      > /tmp/omb-debian-snapshot.list; \
+    apt_snapshot() { apt-get -o Dir::Etc::sourcelist=/tmp/omb-debian-snapshot.list -o Dir::Etc::sourceparts=- "$@"; }; \
+    apt_snapshot update; \
+    apt_snapshot install -y --no-install-recommends ruby; \
+    ruby -ryaml -rjson -e 'abort unless Psych.safe_load("ready: true")["ready"]'; \
+    rm -rf /var/lib/apt/lists/* /tmp/omb-debian-snapshot.list

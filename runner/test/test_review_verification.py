@@ -540,10 +540,13 @@ class ReviewVerificationWithLean(unittest.TestCase):
 
     def _compiled_probe(self, source):
         build = self.tmp / "build"
+        env = {"PATH": os.environ["PATH"], "HOME": str(Path.home()), "LEAN_PATH": str(build)}
+        if "ELAN_HOME" in os.environ:
+            env["ELAN_HOME"] = os.environ["ELAN_HOME"]
         probe = subprocess.run(
             ["lean", "-DwarningAsError=true", "--stdin"],
             input=source, text=True, capture_output=True, check=False, timeout=120,
-            cwd=build, env={"PATH": os.environ["PATH"], "HOME": str(Path.home()), "LEAN_PATH": str(build)},
+            cwd=build, env=env,
         )
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         return probe.stdout.splitlines()

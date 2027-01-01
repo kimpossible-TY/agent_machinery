@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -122,13 +123,59 @@ def read_regular_bytes(path: Path, limit: int) -> bytes:
     return _read_fd_bounded(fd, limit)
 
 
-def _validate_repo_path(rel: str) -> None:
+def _repo_parts(rel: str) -> tuple[str, ...]:
     """Validate one canonical repository-relative path without normalizing it."""
     if not isinstance(rel, str) or not rel or rel.startswith("/") or rel.endswith("/"):
         raise ValueError("invalid relative path")
     parts = rel.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError("invalid relative path")
+    return tuple(parts)
+
+
+@contextmanager
+def _repo_parent_dir(root: Path, rel: str):
+    """Yield an opened parent directory fd and leaf name without traversing symlinks."""
+    parts = _repo_parts(rel)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dir_fd = os.open(root, dir_flags)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            try:
+                os.close(dir_fd)
+            except BaseException:
+                os.close(next_fd)
+                raise
+            dir_fd = next_fd
+        yield dir_fd, parts[-1]
+    finally:
+        os.close(dir_fd)
+
+
+def repo_path_state(root: Path, rel: str) -> str:
+    """Return 'regular', 'absent', or 'unverified' without following symlinks."""
+    try:
+        with _repo_parent_dir(root, rel) as (dir_fd, leaf):
+            st = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, ValueError):
+        return "unverified"
+    return "regular" if stat.S_ISREG(st.st_mode) else "unverified"
+
+
+def repo_path_is_absent(root: Path, rel: str) -> bool:
+    """Return whether the leaf is absent beneath valid parent directories, not an unreadable path."""
+    return repo_path_state(root, rel) == "absent"
+
+
+def read_repo_regular_bytes(root: Path, rel: str, limit: int) -> bytes:
+    """Read a regular file beneath `root` without following any symlink component."""
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with _repo_parent_dir(root, rel) as (dir_fd, leaf):
+        fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+    return _read_fd_bounded(fd, limit)
 
 
 def read_json(path: Path):
@@ -170,7 +217,7 @@ def _entry(row):
     ):
         raise ValueError("invalid experiment identity, classification or entry points")
     try:
-        _validate_repo_path(row["source"])
+        _repo_parts(row["source"])
     except ValueError:
         raise ValueError("invalid experiment identity, classification or entry points") from None
     for field in ("marker_sources", "marker_references"):
@@ -186,7 +233,7 @@ def _entry(row):
             raise ValueError(f"invalid {field}")
         try:
             for path in paths:
-                _validate_repo_path(path)
+                _repo_parts(path)
         except ValueError:
             raise ValueError(f"invalid {field}") from None
     if row["category"] == "warn" and (row["track"], row["origin"]) != ("unconfirmed", "external"):

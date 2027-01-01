@@ -10,6 +10,9 @@ from pathlib import Path
 import platform
 import re
 import runpy
+import select
+import signal
+import uuid
 import subprocess
 import sys
 import tempfile
@@ -20,7 +23,11 @@ ORIGIN = "https://github.com/kimpossible-TY/agent_machinery.git"
 
 
 def publisher(root):
-    return SimpleNamespace(**runpy.run_path(str(root / "runner/bin/omb-github-merge-gate")))
+    source = root / "runner/src"
+    sys.dont_write_bytecode = True
+    if str(source) not in sys.path:
+        sys.path.insert(0, str(source))
+    return SimpleNamespace(**runpy.run_path(str(source / "omb_runner/vm_merge_publisher.py")))
 
 
 def request_for(number, candidate, digest):
@@ -100,8 +107,11 @@ def worker():
     os.environ["OMB_DEFAULT_READINESS"] = str(
         (selector if selector.is_dir() else root) / "readiness.local.json"
     )
-    request = json.load(sys.stdin)
-    if "plan" in request:
+    request = json.loads(sys.stdin.buffer.readline())
+    if "identity" in request:
+        result = supervised(root, request, sys.stdin.fileno(), lambda x: print(json.dumps(x), flush=True))
+        print(json.dumps(result))
+    elif "plan" in request:
         root = Path.home() / ".local/state/omb-coding"
         root.mkdir(parents=True, mode=0o700, exist_ok=True)
         print(json.dumps(start_remote(root, request)))
@@ -109,7 +119,176 @@ def worker():
         print(json.dumps(once(root, request)))
 
 
-def dispatch(host, config, request):
+def job_digest(request):
+    return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _drain_linux(pid, control, abort):
+    """As a child subreaper, wait for the full tree even across setsid().
+
+    Never signal a PID from the registry. Direct children in this single
+    thread remain reserved until we wait for them, including reparented ones.
+    """
+    code, stopping = None, None
+    last_seen = time.monotonic()
+    children = Path("/proc/self/task") / str(os.getpid()) / "children"
+    while True:
+        try:
+            child, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return code, bool(stopping is not None or abort())
+        if child:
+            if child == pid:
+                code = os.waitstatus_to_exitcode(status)
+            continue
+        if stopping is None:
+            if (abort() or code is not None or time.monotonic() - last_seen > 15):
+                stopping = time.monotonic()
+            elif select.select([control], [], [], 0.1)[0]:
+                data = os.read(control, 128)
+                if not data or data.strip(b"."):
+                    stopping = time.monotonic()
+                last_seen = time.monotonic()
+        if stopping is not None:
+            sig = signal.SIGTERM if time.monotonic() - stopping < 2 else signal.SIGKILL
+            for number in children.read_text().split():
+                try:
+                    os.kill(int(number), sig)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
+
+
+def supervised(root, message, control, ready):
+    """Only the pinned Linux worker runs this branch. No PR credentials."""
+    identity = message["identity"]
+    unit = identity["unit"]
+    if type(identity["generation"]) is not int or not re.fullmatch("[0-9a-f]{32}", unit):
+        raise ValueError("invalid review operation")
+    receipts = root / "exits"
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    record = receipts / (unit + ".json")
+    if message.get("observe") is True:
+        answer = json.loads(record.read_text())
+        if (answer != {"identity": identity, "drained": True} or answer["drained"] is not True
+                or type(answer["identity"]["generation"]) is not int):
+            raise ValueError("worker exit is not confirmed")
+        return answer
+    request = message["request"]
+    if (platform.system() != "Linux" or identity["job"] != job_digest(request)
+            or not Path("/proc/self/task", str(os.getpid()), "children").is_file()):
+        raise ValueError("need a matching Linux worker")
+    import ctypes
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise ValueError("cannot collect descendants")
+    # Even if the client disappears before sending GO, the operation ID
+    # cannot be reused. Only a completed wait produces a drained receipt.
+    with record.open("x") as f:
+        json.dump({"identity": identity, "drained": False}, f)
+    cancelled = False
+
+    def stop(*_):
+        nonlocal cancelled
+        cancelled = True
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, stop)
+    ready(identity)
+    packet = None
+    if select.select([control], [], [], 30)[0] and os.read(control, 1) == b"+" and not cancelled:
+        with tempfile.TemporaryFile() as stream:
+            pid = os.fork()
+            if not pid:
+                try:
+                    os.setsid()
+                    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                        signal.signal(sig, signal.SIG_DFL)
+                    with open(os.devnull, "rb") as empty:
+                        os.dup2(empty.fileno(), 0)
+                    stream.write(json.dumps(once(root, request)).encode())
+                    stream.flush()
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            code, interrupted = _drain_linux(pid, control, lambda: cancelled)
+            if not interrupted and code == 0:
+                stream.seek(0)
+                packet = json.load(stream)
+    proof = {"identity": identity, "drained": True}
+    with tempfile.NamedTemporaryFile(mode="w", dir=receipts, delete=False) as f:
+        json.dump(proof, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, record)
+    return {"proof": proof, "packet": packet}
+
+
+def owned_dispatch(owner, host, config, request):
+    """An open control stream ties the worker to this single Mac driver."""
+    identity = dict(scope=owner.scope.key, generation=owner.generation,
+                    unit=uuid.uuid4().hex, host=host, job=job_digest(request))
+    owner.require_drained()
+    proc = subprocess.Popen(ssh_command(host, config), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        proc.stdin.write(json.dumps(dict(identity=identity, request=request)).encode() + b"\n")
+        proc.stdin.flush()
+        if not select.select([proc.stdout], [], [], 60)[0]:
+            raise ValueError("remote review registration timeout")
+        ready = json.loads(proc.stdout.readline())
+        if ready != identity or type(ready["generation"]) is not int:
+            raise ValueError("unexpected remote review registration")
+        owner.register_remote(identity)
+        owner.start_remote(identity, proc.stdin)
+        stopping = False
+        while not select.select([proc.stdout], [], [], 0.5)[0]:
+            if stopping:
+                if time.monotonic() > deadline:
+                    raise ValueError("remote cleanup requires confirmation")
+                continue
+            try:
+                owner.check()
+            except Exception:
+                stopping = True
+                deadline = time.monotonic() + 20
+            proc.stdin.write(b"-" if stopping else b".")
+            proc.stdin.flush()
+        result = json.loads(proc.stdout.readline())
+        if proc.wait(timeout=15) != 0:
+            raise ValueError("unknown remote worker outcome")
+        owner.scope.finish_remote(identity, result["proof"])
+        owner.require_drained()
+        if result.get("packet") is None:
+            raise ValueError("remote worker interrupted")
+        return result["packet"]
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
+
+
+def reconcile_remote(gate, args):
+    scope = gate.pr_publication.scope_for(gate.REPOSITORY, args.pr, gate.github)
+    view = scope.inspect()
+    unit = args.reconcile_review
+    saved = next((e for e in view.get("groups", []) if e.get("unit") == unit
+                  and e.get("step") == "review:remote"), None)
+    if (not saved or saved["host"] != args.host or view["state"] != "stopping"
+            or view["generation"] != args.takeover):
+        raise ValueError("need the stopped generation, original operation and pinned host")
+    identity = {k: saved[k] for k in ("scope", "generation", "unit", "host", "job")}
+    proof = dispatch(args.host, args.ssh_config, {"identity": identity, "observe": True})
+    status = scope.finish_remote(identity, proof)
+    print(json.dumps({"state": status["state"], "published": False, "drained": True}))
+    return 0
+
+
+def ssh_command(host, config):
     import shlex
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
         raise ValueError("expected an SSH host alias")
@@ -120,7 +299,11 @@ def dispatch(host, config, request):
         argv.extend(["-F", config])
     # Only trusted launcher code goes in argv. Stream plans over SSH stdin.
     argv.extend([host, shlex.join(["python3", "-I", "-B", "-c", Path(__file__).read_text()])])
-    proc = subprocess.run(argv, input=json.dumps(request), text=True,
+    return argv
+
+
+def dispatch(host, config, request):
+    proc = subprocess.run(ssh_command(host, config), input=json.dumps(request), text=True,
                           stdout=subprocess.PIPE, check=True)
     return json.loads(proc.stdout)
 
@@ -136,20 +319,7 @@ def accept(gate, request, candidate, preview, packet):
     if ((packet["exit_code"], result["state"]) in
             ((10, "PAUSED_QUOTA"), (11, "PAUSED_APPROVAL"))):
         return result["state"], result["run_id"]
-    state, _ = gate.validate_evidence(packet["exit_code"], result, candidate, request["policy"])
-    if state == "success":
-        for spec in preview["verification_plan"]["verification_specs"]:
-            if not spec.get("required", True):
-                continue
-            proof = result["verification_results"][spec["role"]]
-            if (proof["checked_sha"] != candidate.merge or proof["verdict"] != "pass"
-                    or proof.get("unverified_items") or not proof.get("evidence")):
-                raise ValueError("incomplete required verification")
-            if spec["strategy"] == "code-review-deep" and (
-                proof.get("synthesizer_skipped") or
-                proof["merge_findings_version"] != preview["merge_candidate"]["merge_findings_version"]
-            ):
-                raise ValueError("missing current synthesis")
+    state, _ = gate.validate_evidence(packet["exit_code"], result, candidate, request["policy"], preview)
     return state, result["run_id"]
 
 
@@ -174,8 +344,7 @@ def require_strict_main(gate):
     raise ValueError("merge requires strict main checks without bypass actors")
 
 
-def merge_verified(gate, root, number, candidate, run_id):
-    """Only called by the local owner while holding the repository publication lock."""
+def check_merge(gate, number, candidate):
     for sha in (candidate.merge, candidate.head):
         statuses = gate.github(f"repos/{gate.REPOSITORY}/commits/{sha}/status")
         check = next((row for row in statuses["statuses"] if row["context"] == gate.CONTEXT), None)
@@ -185,14 +354,26 @@ def merge_verified(gate, root, number, candidate, run_id):
     require_strict_main(gate)
     if gate.resolve_candidate(number) != candidate:
         raise ValueError("main advanced; sync the PR and verify its new candidate")
+
+def merge_verified(gate, root, number, candidate, run_id):
     marker = root / (candidate.merge + ".merging")
-    with marker.open("x") as f:
-        f.write(f"pending {run_id}\n")
-    result = gate.github(f"{gate.PULL_ENDPOINT}/{number}/merge", "--method", "PUT",
-                         "-f", f"sha={candidate.head}", "-f", "merge_method=merge")
-    if result.get("merged") is not True:
-        raise ValueError("GitHub did not confirm merge; reconcile the PR before retrying")
-    marker.write_text(f"merged {result['sha']} {run_id}\n")
+
+    def transmit():
+        with marker.open("x") as f:
+            f.write(f"pending {run_id}\n")
+        result = gate.github(f"{gate.PULL_ENDPOINT}/{number}/merge", "--method", "PUT",
+                             "-f", f"sha={candidate.head}", "-f", "merge_method=merge")
+        if result.get("merged") is not True:
+            raise ValueError("GitHub did not confirm merge, reconcile the PR before retrying")
+        marker.write_text(f"merged {result['sha']} {run_id}\n")
+        return result
+
+    def validate():
+        check_merge(gate, number, candidate)
+        if marker.exists():
+            raise FileExistsError("merge already attempted")
+
+    result = gate.publish_merge(number, candidate, validate, transmit)
     print(json.dumps(dict(pr=number, merged=True, sha=result["sha"], run_id=run_id)))
 
 
@@ -338,6 +519,10 @@ def schedule(runtime, gate, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    runtime = Path(__file__).resolve().parents[2]
+    gate = publisher(runtime)
+    gate.pr_ownership.add_options(parser)
+    parser.add_argument("--trusted-runtime", type=Path, help="clean checkout at the exact upstream main")
     parser.add_argument("pr", type=int, nargs="?")
     parser.add_argument("--plan")
     parser.add_argument("--task-id")
@@ -348,11 +533,18 @@ def main():
     parser.add_argument("--ssh-config")
     parser.add_argument("--publish", action="store_true", help="publish on this machine after validation")
     parser.add_argument("--merge", action="store_true", help="serialize and merge a verified head locally")
+    parser.add_argument("--reconcile-review", help="only read the exit proof for an interrupted VM job")
     args = parser.parse_args()
+    if args.trusted_runtime:
+        if not args.publish:
+            parser.error("--trusted-runtime requires a publishing invocation")
+        runtime = args.trusted_runtime.resolve()
+    if args.reconcile_review:
+        if not args.publish or args.merge or args.takeover is None or not args.pr or args.pr < 1:
+            parser.error("reconcile requires --publish, PR and stopped --takeover generation without --merge")
+        return reconcile_remote(gate, args)
     if args.merge and not args.publish:
         parser.error("--merge requires explicit --publish")
-    runtime = Path(__file__).resolve().parents[2]
-    gate = publisher(runtime)
     if args.plan or args.task_id or args.authorize or args.local or args.live_selector:
         if args.pr is not None or args.publish or not args.plan or not args.task_id:
             parser.error("coding requires --plan and --task-id without PR or publication options")
@@ -361,6 +553,13 @@ def main():
         parser.error("expected the repository owner and a positive PR number")
     candidate = gate.resolve_candidate(args.pr)
     digest = gate.trusted_policy_digest(runtime, candidate)
+    if args.publish:
+        with gate.publishing_owner(args.pr, candidate, args):
+            return review_and_publish(runtime, gate, args, candidate, digest)
+    return review_and_publish(runtime, gate, args, candidate, digest)
+
+
+def review_and_publish(runtime, gate, args, candidate, digest):
     root = Path.home() / ".local/state/omb-merge-publisher"
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     with gate.candidate_checkout(root, args.pr, candidate) as checkout:
@@ -369,8 +568,13 @@ def main():
         s["strategy"].startswith("gui-") for s in preview["verification_plan"]["verification_specs"]
     ):
         raise ValueError("cannot delegate this policy; use the local gate")
+    gate.merge_contract.validate_preview(preview, **gate.subject(candidate, digest))
+    gate.check_recheck(candidate, digest, preview, number=args.pr)
     request = request_for(args.pr, candidate, digest)
-    packet = dispatch(args.host, args.ssh_config, request)
+    if args.publish:
+        packet = owned_dispatch(gate.pr_ownership.current(), args.host, args.ssh_config, request)
+    else:
+        packet = dispatch(args.host, args.ssh_config, request)
     state, run_id = accept(gate, request, candidate, preview, packet)
     if gate.resolve_candidate(args.pr) != candidate or gate.trusted_policy_digest(runtime, candidate) != digest:
         raise ValueError("candidate or policy changed during review")

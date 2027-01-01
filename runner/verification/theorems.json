@@ -1,0 +1,5 @@
+{
+  "RequiredLog.accepts_iff": "∀ (c t l : Bool) (r : RequiredLog.Report), RequiredLog.accepts c t l r = true ↔ c = true ∧ t = false ∧ l = true ∧ r = .passed",
+  "RequiredLog.normal": "RequiredLog.accepts true false true .passed = true",
+  "RequiredLog.missing": "RequiredLog.accepts true false true .absent = false"
+}

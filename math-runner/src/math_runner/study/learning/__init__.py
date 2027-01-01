@@ -1,0 +1,96 @@
+"""Optional local learning commands, loaded separately from ordinary writing and gates."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from ..._publish import json_bytes, publish_json
+from .. import corpus
+from .._publish import publish_indexed, restore_indexed
+from ..._storage import require
+from ..corpus.verify import verify
+from ..files import digest
+
+COMMANDS = {
+    "graph-fit": "Fit and freeze balanced R-GCNs, baselines and training-only topic deletions.",
+    "graph-test": "Score previously frozen models on the reserved chapter, without fitting.",
+}
+FORMAT = "math-graph-run-v1"
+FILES = {"checkpoint.json", "training.json", "validation.json", "blocks.json"}
+
+
+def register(cmd, name):
+    cmd.add_argument("--root", type=Path, required=True, help="Read-only root for corpus identity checks.")
+    cmd.add_argument("--dataset", type=Path, required=True, help="Verified v0.10 corpus directory.")
+    cmd.add_argument("--run", type=Path, required=True, help="Private run under validation/<experiment>/state/.")
+    cmd.add_argument("--renderings", type=Path)
+    cmd.add_argument("--lineage", type=Path)
+    if name == "graph-fit":
+        cmd.add_argument("--replay", action="store_true", help="Refit independently and compare all outputs.")
+    else:
+        cmd.add_argument("--expect-run-sha256", required=True, help="Require this frozen training fingerprint.")
+
+
+def _commit(dest, reports, fingerprint, protocol):
+    require(set(reports) == FILES, "Missing study file")
+    return publish_indexed(dest, reports,
+                           {"format": FORMAT, "corpus": fingerprint, "protocol": protocol},
+                           "Choose a fresh graph run")
+
+
+def _restore(folder, fingerprint, protocol, expected):
+    index, content = restore_indexed(
+        folder,
+        expected_format=FORMAT,
+        expected_files=FILES,
+        expected_fingerprint=expected,
+        expected_protocol=protocol,
+        expected_corpus=fingerprint,
+        mismatch_message="Frozen graph run mismatch",
+        artifact_message="Frozen evidence changed at ",
+        only={"checkpoint.json"},
+    )
+    return index["fingerprint"], content["checkpoint.json"]
+
+
+def command(args, config):
+    try:
+        from . import study
+    except ImportError as exc:
+        if exc.name == "numpy":
+            raise ValueError("The optional graph study needs a Python environment with NumPy") from exc
+        raise
+    try:
+        dest = corpus._directory(args.run)
+        dataset = corpus._directory(args.dataset)
+        training = args.study_command == "graph-fit"
+        require(training != bool(args.output), "Use --run for fitting and add --output only to score a frozen run")
+        output = None if training else corpus._directory(args.output)
+        target = dest if training else output
+        require(not target.exists() and not target.is_symlink(), "Use a new output. Earlier evidence is immutable")
+        syntax = Path(config.typst_lint_bin).resolve().parent
+        checked = verify(args.root, syntax, dataset, renderings=args.renderings, lineage=args.lineage)
+        require(checked["status"] == "verified", "Resolve incomplete corpus inputs before fitting or testing")
+        fp, plan = checked["fingerprint"], study.protocol()
+        if training:
+            reports = study.fit(dataset, fp)
+            if args.replay:
+                again = study.fit(dataset, fp)
+                require(all(json_bytes(v) == json_bytes(again[k]) for k, v in reports.items()),
+                        "Independent training runs differ")
+            require(plan == study.protocol() == reports["checkpoint.json"]["protocol"],
+                    "Study code changed while fitting")
+            stamp = _commit(dest, reports, fp, plan)
+            return {"status": "frozen", "run_sha256": stamp, "corpus": fp, **study.META,
+                    "independent_replay": args.replay, "test_scored": False,
+                    "fit_questions": reports["training.json"]["eligible"],
+                    "validation": study.compact(reports["validation.json"])}
+        stamp, model = _restore(dest, fp, plan, args.expect_run_sha256)
+        result = study.evaluate_test(dataset, fp, model)
+        report = {"format": "math-graph-test-v1", "run_sha256": stamp, "corpus": fp,
+                  "training_updates": 0, **study.META, **result}
+        fp_out = digest(report)
+        publish_json(output, {**report, "fingerprint": fp_out})
+        return {"status": "evaluated", "fingerprint": fp_out, "run_sha256": stamp, **study.META,
+                "training_updates": 0, "test": study.compact(result)}
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ValueError("Invalid graph data or checkpoint") from exc

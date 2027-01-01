@@ -1,5 +1,7 @@
 # math-agent-linter 설계 및 0단계 명세서 (Phase 0 Specification)
 
+개인화 검증에서 `section-check`, `reader-check`, `document-check`의 입력이 후보 사본이면 `--logical-target`에 프로젝트 내 원고 경로를 지정한다. 참조와 용어집은 그 경로의 프로젝트 문맥에서 찾고, 원고 본문과 해당 원고의 정리 카드는 후보 사본으로 검증한다. 조판이 임시 프로젝트에서 이루어지면 `document-check`의 `--render-root`로 조판 루트를 의미 검사용 `--repo-root`와 분리하고, 후보 사본은 `--logical-target`을 기준으로 프로젝트 상대 위치에 배치한다. 다른 조판 위치가 필요하면 `--replace-in-repo`로 `--render-root`(기본값은 `--repo-root`) 기준 상대 경로를 지정한다. 책 개인화에서는 `--compile-mode book --verify-input --verify-single-include`으로 실제 `main.typ`을 컴파일하고 테마별 입력 목록에 후보가 있는지 확인한다. 이 모드에서는 후보를 한 번 직접 포함하는 리터럴 `#include "…"` 앞뒤의 조판 위치를 확인하고, 지연 배치된 그림을 발췌 경계 전에 배치한다. 두 테마의 발췌는 첫 제목 앞의 본문과 이후 모든 절을 포함한다. 조판 위치를 확인할 수 없으면 검사를 중단한다. `excerpt-heading`은 조판 없이 발췌 가능한 제목을 검사한다. 평가 JSON의 `api_called`는 실제 외부 요청 시도 여부를 기록하고 `cache_stats`는 캐시 적중을 별도로 보고한다. 개인화 최종 검사는 `--no-cache`로 실행한다.
+
 ## 1. 목적 및 도구 간 역할 경계
 
 `math-agent-linter`는 수학 Typst 노트를 작성하는 AI 에이전트가 저자의 탐색적·동기 중심 서술 스타일과 인지적 가독성 기준을 끝까지 일관되게 유지하도록 **`gemini-decision-2` (Gemini Decisions API)** 기반으로 평가·진단하는 의미론적 Linter다.

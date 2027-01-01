@@ -1,15 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from runner_test_case import IsolatedRunnerTestCase
 
-from omb_runner import store
+from omb_runner import cli, state_locks, store
+from omb_runner.config import RunnerConfig
 
 RUNNER = Path(__file__).resolve().parents[1] / "bin/omb-runner"
+PROC_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 A = 'a' * 40
 B = 'b' * 40
 
@@ -19,15 +23,67 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.db = self.root / 'state/runner.sqlite3'
+        self.state = self.root / 'state'
+        self.db = self.state / 'runner.sqlite3'
         self.item = 'reader-studio'
+        repo_lock = self.repo_admission_lock()
+        self.assertEqual(repo_lock, RunnerConfig.state_dir / "locks" / "admission.lock")
+        self.repo_lock_before = repo_lock.read_bytes() if repo_lock.is_file() else None
         self.cli('register', '--id', self.item, '--project', 'Lagrangian', '--title', 'Reader Studio',
                  '--acceptance', 'Current candidate passes review and GUI', '--candidate-sha', A,
                  '--require-role', 'code', '--require-role', 'gui')
+        self.assert_repo_admission_lock_unchanged()
+
+    def test_candidate_and_audit_write_roll_back_together(self):
+        from omb_runner import harness_capture, work_items
+
+        with closing(store.connect(self.db)) as conn:
+            before = work_items.history(conn, self.item)
+            seq = before[-1]["seq"]
+            with patch.object(harness_capture, "append", side_effect=OSError("audit unavailable")):
+                with self.assertRaisesRegex(OSError, "audit unavailable"):
+                    work_items.select_candidate(conn, self.item, B, ["code"], "pm", "retry", 42, seq)
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(work_items.history(conn, self.item), before)
+            with store.transaction(conn):
+                work_items.select_candidate(conn, self.item, B, ["code"], "pm", "retry", 43, seq)
+                self.assertTrue(conn.in_transaction)
+        with closing(store.connect(self.db)) as conn:
+            self.assertEqual(work_items.history(conn, self.item)[-1]["candidate_sha"], B)
+            self.assertEqual(len(work_items.history(conn, self.item)), len(before) + 1)
 
     def cli(self, *args):
-        raw = subprocess.check_output([RUNNER, '--db', self.db, 'work-item', *args, '--json'])
+        raw = subprocess.check_output([RUNNER, '--state-dir', str(self.state), '--db', str(self.db),
+                                       'work-item', *args, '--json'])
         return json.loads(raw)
+
+    def cli_with_boot_id(self, boot_id_path, *args):
+        output = io.StringIO()
+        with (patch.object(state_locks, "BOOT_ID_PATH", Path(boot_id_path)),
+              redirect_stdout(output)):
+            code = cli.main(["--state-dir", str(self.state), "--db", str(self.db),
+                             "work-item", *args, "--json"])
+        return code, json.loads(output.getvalue())
+
+    def register_args(self, item_id, title="Temporary"):
+        return ["register", "--id", item_id, "--project", "Lagrangian",
+                "--title", title, "--acceptance", "Fixture acceptance",
+                "--candidate-sha", A, "--require-role", "code"]
+
+    def db_snapshot(self):
+        return {path.name: path.read_bytes()
+                for path in self.state.glob(self.db.name + "*") if path.is_file()}
+
+    def repo_admission_lock(self):
+        return RUNNER.parents[1] / "state/locks/admission.lock"
+
+    def assert_repo_admission_lock_unchanged(self):
+        lock = self.repo_admission_lock()
+        if self.repo_lock_before is None:
+            self.assertFalse(lock.exists(), f"unexpected repository admission lock: {lock}")
+        else:
+            self.assertTrue(lock.is_file(), f"repository admission lock removed: {lock}")
+            self.assertEqual(lock.read_bytes(), self.repo_lock_before)
 
     def run_for(self, run, sha):
         with closing(store.connect(self.db)) as conn:
@@ -92,6 +148,89 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         goal = self.cli('status', '--id', self.item)
         self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'new'})
 
+    def test_temp_admission_lock_gates_writes_but_not_reads(self):
+        lock = self.state / "locks" / "admission.lock"
+        self.assertTrue(lock.is_file())
+        self.assertFalse(lock.is_symlink())
+        self.assert_repo_admission_lock_unchanged()
+
+        boot_id_file = self.root / "boot_id"
+        boot_id_file.write_bytes(b"fixture-boot-id\n")
+        marker = boot_id_file.read_bytes()
+        lock.write_bytes(marker)
+
+        code, read = self.cli_with_boot_id(boot_id_file, "status", "--id", self.item)
+        self.assertEqual(code, 0)
+        self.assertEqual(read["work_item_id"], self.item)
+        self.assertEqual(lock.read_bytes(), marker)
+
+        db_before = self.db_snapshot()
+        code, rejected = self.cli_with_boot_id(
+            boot_id_file, *self.register_args("blocked", "Blocked"))
+        self.assertEqual(code, 2)
+        self.assertEqual(rejected["error"], "vm_shutdown_pending")
+        self.assertEqual(lock.read_bytes(), marker)
+        self.assertEqual(self.db_snapshot(), db_before)
+        self.assertEqual([item["work_item_id"] for item in self.cli("list")["items"]], [self.item])
+        self.assert_repo_admission_lock_unchanged()
+
+        if PROC_BOOT_ID.is_file():
+            real_boot_id = PROC_BOOT_ID.read_bytes()
+            lock.write_bytes(real_boot_id)
+            self.assertEqual(self.cli("status", "--id", self.item)["work_item_id"], self.item)
+            self.assertEqual(lock.read_bytes(), real_boot_id)
+            db_before = self.db_snapshot()
+            rejected = subprocess.run(
+                [RUNNER, "--state-dir", str(self.state), "--db", str(self.db),
+                 "work-item", *self.register_args("blocked-proc", "Blocked"), "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(rejected.returncode, 2, rejected.stderr)
+            self.assertEqual(json.loads(rejected.stdout)["error"], "vm_shutdown_pending")
+            self.assertEqual(lock.read_bytes(), real_boot_id)
+            self.assertEqual(self.db_snapshot(), db_before)
+            self.assertEqual([item["work_item_id"] for item in self.cli("list")["items"]], [self.item])
+            self.assert_repo_admission_lock_unchanged()
+        self.assert_repo_admission_lock_unchanged()
+
+    def test_temp_admission_lock_allows_unavailable_or_nonmatching_boot(self):
+        lock = self.state / "locks" / "admission.lock"
+        self.assertTrue(lock.is_file())
+        self.assertFalse(lock.is_symlink())
+        self.assert_repo_admission_lock_unchanged()
+
+        boot_id_file = self.root / "boot_id"
+        boot_id_file.write_bytes(b"current-boot\n")
+        marker = b"previous-boot\n"
+        lock.write_bytes(marker)
+        code, read = self.cli_with_boot_id(boot_id_file, "status", "--id", self.item)
+        self.assertEqual(code, 0)
+        self.assertEqual(read["work_item_id"], self.item)
+        self.assertEqual(lock.read_bytes(), marker)
+        code, created = self.cli_with_boot_id(
+            boot_id_file, *self.register_args("allowed-nonmatching"))
+        self.assertEqual(code, 0)
+        self.assertEqual(created["work_item_id"], "allowed-nonmatching")
+        self.assertEqual(lock.read_bytes(), marker)
+
+        missing_boot_id = self.root / "missing-boot-id"
+        marker = b"stale-boot\n"
+        lock.write_bytes(marker)
+        code, read = self.cli_with_boot_id(missing_boot_id, "status", "--id", self.item)
+        self.assertEqual(code, 0)
+        self.assertEqual(read["work_item_id"], self.item)
+        self.assertEqual(lock.read_bytes(), marker)
+        code, created = self.cli_with_boot_id(
+            missing_boot_id, *self.register_args("allowed-unavailable"))
+        self.assertEqual(code, 0)
+        self.assertEqual(created["work_item_id"], "allowed-unavailable")
+        self.assertEqual(lock.read_bytes(), marker)
+
+        self.assertEqual(
+            {item["work_item_id"] for item in self.cli("list")["items"]},
+            {self.item, "allowed-nonmatching", "allowed-unavailable"})
+        self.assert_repo_admission_lock_unchanged()
+
     def test_attach_old_writer_replays_exact_candidate_once(self):
         with closing(store.connect(self.db)) as conn:
             store.create_run(conn, run_id='legacy', task_id='task', plan_id='old-plan', repo_root=str(self.root),
@@ -141,11 +280,14 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
 
         self.run_for("review", A)
         self.result("review", "code", A)
+        import hashlib
+        empty = hashlib.sha256(b"").hexdigest()
         clean = (0, {"result": {"head": A, "dirty": False}}, "")
         for name, after in [
             ("dirty", (0, {"result": {"head": A, "dirty": True}}, "")),
             ("moved", (0, {"result": {"head": B, "dirty": False}}, "")),
             ("unknown", (1, None, "status failed")),
+            ("hidden", clean),
             ("clean", clean),
         ]:
             self.run_for(name, A)
@@ -153,11 +295,12 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
                 run = store.load_run(conn, name)
                 run["context"].update(task_snapshot={}, work_item_verified_checkout=A,
                                       verification_preflight={"candidate_sha": A, "dirty": False,
-                                                              "fingerprint": "fixture"},
+                                                              "snapshot_version": state_machine.integrations.POLICY_SNAPSHOT_VERSION,
+                                                              "fingerprint": empty},
                                       verification_policy={},
                                       verification_specs=[dict(role="gui", strategy="gui-background",
                                                                read_only=False, resources=[])])
-                with (patch.object(state_machine, "_policy_snapshot", return_value="fixture"),
+                with (patch.object(state_machine, "_policy_snapshot", side_effect=[empty, empty, "hidden" if name == "hidden" else empty]),
                       patch.object(state_machine.integrations, "repo_status", side_effect=[clean, after]),
                       patch.object(state_machine.verifiers, "run_specialized_verifier", verify)):
                     state_machine._handle_verifying(conn, RunnerConfig(), run, lambda: 12)

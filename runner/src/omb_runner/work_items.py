@@ -1,7 +1,10 @@
 """Candidate-scoped goal evidence and the public, replayable work-item feed."""
+from contextlib import nullcontext
 import json
 import re
 from uuid import uuid4
+
+from . import harness_capture
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_item_display (
@@ -83,10 +86,22 @@ def event(row):
 
 
 def append(conn, item, kind, sha, payload, now):
-    conn.execute(
+    if not conn.in_transaction:
+        raise RuntimeError("work item and harness events require one transaction")
+    event = conn.execute(
         """INSERT INTO work_item_events(event_id,work_item_id,seq,kind,at,candidate_sha,payload)
            SELECT ?,?,coalesce(max(seq),0)+1,?,?,?,? FROM work_item_events WHERE work_item_id=?""",
         (str(uuid4()), item, kind, now, sha, json.dumps(payload), item))
+    check = payload.get("check", {})
+    evidence = check.get("evidence", payload.get("evidence", []))
+    harness_capture.append(conn, "work_item." + kind, now, dict(
+        work_item_id=harness_capture.label(item), work_item_cursor=event.lastrowid,
+        candidate_revision=sha, required_roles=[harness_capture.label(r) for r in payload.get("roles", [])],
+        criterion=harness_capture.label(check.get("criterion")), status=check.get("status"),
+        evidence=[dict(run_id=harness_capture.label(e["run_id"]), transition_seq=e["transition_seq"],
+                       criterion=harness_capture.label(e.get("criterion", check.get("criterion"))))
+                  for e in evidence],
+    ))
 
 
 def run_progress(conn, run):
@@ -132,10 +147,15 @@ def run_progress(conn, run):
                 returned=returned, failure=failure, retry=retry, state=run["state"])
 
 
-def status(conn, item, now):
+def require_registered(conn, item):
     row = conn.execute("SELECT * FROM work_items WHERE work_item_id=?", (item,)).fetchone()
     if row is None:
         raise ValueError("unknown work_item_id: " + item)
+    return row
+
+
+def status(conn, item, now):
+    row = require_registered(conn, item)
     events = history(conn, item)
     checks = {}
     state, last_reached, sha = "unconfigured", None, None
@@ -216,6 +236,14 @@ def relate(conn, item, run, kind, other, now):
 
 
 def select_candidate(conn, item, sha, roles, actor, reason, now, expected_seq=None):
+    """Serialize the sequence check with the candidate and audit writes."""
+    from . import store
+
+    with nullcontext() if conn.in_transaction else store.transaction(conn):
+        _select_candidate(conn, item, sha, roles, actor, reason, now, expected_seq)
+
+
+def _select_candidate(conn, item, sha, roles, actor, reason, now, expected_seq):
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         raise ValueError("expected full lowercase candidate SHA")
     current = status(conn, item, now)
@@ -343,7 +371,7 @@ def attach_existing(conn, item, run_id, now):
     sha = current["candidate_sha"]
     if not sha or run["current_sha"] != sha:
         raise ValueError("run SHA differs from work item candidate")
-    store.link_work_item(conn, item, run_id)
+    store.link_work_item(conn, item, run_id, now=now)
     ctx = run["context"]
     # Use the stored attempt timestamp even when adoption happens much later.
     for role, result in eligible_results(ctx, sha, replay=True).items():

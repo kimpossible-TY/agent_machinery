@@ -63,7 +63,7 @@ class ProcessGroupPolicyTests(IsolatedRunnerTestCase):
     def _run_posix(self, command, **kwargs):
         with patch.object(
             integrations, "_resolve_shell_command",
-            side_effect=lambda cmd: ["/bin/sh", "-c", cmd],
+            side_effect=lambda cmd, *, login=True: ["/bin/sh", "-c", cmd],
         ):
             return integrations.run_verification_command(command, **kwargs)
 

@@ -32,9 +32,32 @@ REQUIRED_LIVE_CASE_COUNT = 7
 CANONICAL_CASES_REL = "examples/live-validation-v2/cases.json"
 
 
+def _load_shared_json_policy():
+    """Load the stdlib-only shared JSON policy without importing model_selector.
+
+    The runner keeps its pre-pin boundary (no target model_selector imports
+    before the manifest/cases/output checks finish). Loading this sibling
+    source module by path executes no package __init__ and shares the exact
+    surrogate/depth implementation with catalog_schema.
+    """
+    policy_path = Path(__file__).resolve().parents[1] / "src" / "model_selector" / "json_policy.py"
+    spec = importlib.util.spec_from_file_location("_live_validation_json_policy", policy_path)
+    if spec is None or spec.loader is None:
+        raise ImportError("shared_json_policy_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_json_policy = _load_shared_json_policy()
+MAX_JSON_DEPTH = _json_policy.MAX_JSON_DEPTH
+_json_text = _json_policy.json_text
+_json_loads_bounded = _json_policy.json_loads_bounded
+
+
 def canonical_json_bytes(value: object) -> bytes:
     """Serialize value with deterministic canonical JSON rules (allow_nan=False)."""
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return _json_policy.canonical_json_bytes(value, sort_keys=True, allow_nan=False)
 
 
 def canonical_sha256(value: object) -> str:
@@ -407,8 +430,8 @@ def verify_target_manifest(
     result["target_manifest_sha256"] = bytes_sha256(raw_manifest)
 
     try:
-        manifest_obj = json.loads(raw_manifest.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        manifest_obj = _json_loads_bounded(raw_manifest)
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         result["error"] = "manifest_invalid_json"
         return result
 
@@ -683,8 +706,8 @@ def load_and_verify_cases(
         cases_manifest_verified = True
 
     try:
-        cases_doc = json.loads(raw_cases_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        cases_doc = _json_loads_bounded(raw_cases_bytes)
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         raise CasesValidationError(
             "cases_invalid_json",
             cases_sha256=cases_sha256,
@@ -817,8 +840,8 @@ def load_and_verify_cases(
             continue
 
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = _json_loads_bounded(raw_bytes)
+        except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
             src_report["error"] = "source_invalid_json"
             all_sources_ok = False
             source_reports[ref] = src_report
@@ -1240,11 +1263,13 @@ def run_validation(
         verified_bytes=manifest_pre["verified_module_bytes"],
     )
     core_mod = modules["core"]
-    if core_mod.POLICY_VERSION != report["policy_version"]:
-        raise _err("policy_version_mismatch")
+    report["imported_modules"] = modules["imported_paths"]
+    if getattr(core_mod, "POLICY_VERSION", None) != report["policy_version"]:
+        report["cases"] = [build_case_identity(entry, None) for entry in resolved_cases]
+        report["block_reason"] = "policy_version_mismatch"
+        return report, 2
     decision_mod = modules["decision"]
     credentials_mod = modules["credentials"]
-    report["imported_modules"] = modules["imported_paths"]
 
     # Offline preflight check via core.route(task, catalog, None)
     preflight_rows: list[dict[str, object]] = []
@@ -1539,7 +1564,7 @@ def write_report(report: dict[str, object], dest: ValidatedOutputTarget | Path |
     """Write report JSON atomically via verified directory descriptor without following symlinks or hard links."""
     if dest is None:
         return None
-    payload = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    payload = _json_text(report, indent=2) + "\n"
 
     if isinstance(dest, ValidatedOutputTarget):
         if dest.anchor_fd < 0:
@@ -1668,7 +1693,7 @@ def main(argv: list[str] | None = None) -> int:
             live=args.live,
             block_reason=output_error,
         )
-        print(json.dumps(blocked_report, indent=2, ensure_ascii=False))
+        print(_json_text(blocked_report, indent=2))
         return 2
 
     try:
@@ -1695,7 +1720,7 @@ def main(argv: list[str] | None = None) -> int:
                     write_report(err_report, output_target)
                 except OSError:
                     err_report["report_write_error"] = "report_write_failed"
-            print(json.dumps(err_report, indent=2, ensure_ascii=False))
+            print(_json_text(err_report, indent=2))
             return 2
 
         block_reason = report.get("block_reason")
@@ -1707,7 +1732,7 @@ def main(argv: list[str] | None = None) -> int:
                 report["report_write_error"] = "report_write_failed"
                 if exit_code == 0:
                     exit_code = 2
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(_json_text(report, indent=2))
         return exit_code
     finally:
         if output_target is not None:

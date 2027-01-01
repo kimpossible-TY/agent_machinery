@@ -1,11 +1,21 @@
 from contextlib import closing, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
+
+for _host_selector_var in (
+    "OMB_DEFAULT_CATALOG",
+    "OMB_DEFAULT_READINESS",
+    "OMB_DEFAULT_SELECTOR_STATE",
+    "OMB_MODEL_SELECTOR_ROOT",
+):
+    os.environ.pop(_host_selector_var, None)
+del _host_selector_var
 
 from omb_runner import cli, integrations, state_machine, store
 from test_branch_review_and_hardening import _commit_file, _git, _init_git_repo
@@ -78,7 +88,8 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
             _commit_file(self.repo, "page.txt", branch)
             self.write_plan(branch)
             start = self.invoke("start", *source)
-            checked = self.invoke(*review, *(source if branch == "pr-one" else ["--work-item-id", "W1"]))
+            checked = self.invoke(*review, *(source if branch == "pr-one" else ["--work-item-id", "W1"]),
+                                  expected_code=1)
             self.assertEqual(start["state"], "PLAN_VALIDATED")
             self.assertEqual(checked["state"], "PLAN_VALIDATED")
             expected.update([start["run_id"], checked["run_id"]])
@@ -86,7 +97,7 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
 
         del self.task["work_item_id"]
         self.write_plan("legacy")
-        legacy = [self.invoke("start", *source), self.invoke(*review)]
+        legacy = [self.invoke("start", *source), self.invoke(*review, expected_code=1)]
         with closing(store.connect(self.db)) as conn:
             linked = {r[0] for r in conn.execute("SELECT run_id FROM work_item_runs WHERE work_item_id='W1'")}
             self.assertEqual(linked, expected)
@@ -135,8 +146,8 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
         self.plan_file.write_text(json.dumps(data))
         first = self.invoke("start", *source)
         self.write_plan("second")
-        second = self.invoke(*review, *source)
-        third = self.invoke(*review, "--work-item-id", "W1")
+        second = self.invoke(*review, *source, expected_code=1)
+        third = self.invoke(*review, "--work-item-id", "W1", expected_code=1)
         for run in (first, second, third, self.invoke("status", "--run-id", third["run_id"]),
                     self.invoke("work-item", "status", "--id", "W1"),
                     self.invoke("work-item", "list")["items"][0]):
@@ -149,6 +160,14 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
         self.invoke(*review, *source, expected_code=2)
         with closing(store.connect(self.db)) as conn:
             self.assertEqual(len(store.list_runs(conn)), 3)
+
+    def test_work_item_reads_do_not_create_admission_lock(self):
+        locks = self.state / "locks"
+        self.assertFalse(locks.exists())
+        self.assertEqual(self.invoke("work-item", "status", "--id", "W1")["work_item_id"], "W1")
+        self.assertEqual([item["work_item_id"] for item in self.invoke("work-item", "list")["items"]], ["W1"])
+        self.assertEqual(self.invoke("work-item", "events")["events"], [])
+        self.assertFalse(locks.exists())
 
     def test_conflicts_or_incomplete_review_source_leave_no_run(self):
         self.task["work_item_id"] = "W1"

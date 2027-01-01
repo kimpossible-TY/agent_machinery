@@ -17,25 +17,33 @@ with patch.object(sys, "path", [str(ROOT / "model-selector/src"), str(ROOT / "ma
 
 
 def profile(pid, **overrides):
+    # Fixtures carry verified-readiness evidence, matching the catalog
+    # flag ``require_verified_math_profiles`` exercised below.
     return dict({"id": pid, "executor": "codex", "model": "fixture", "effort": "high",
                  "environment": "local", "quota_group": pid, "tools": ["repository", "shell"],
                  "capability_tier": 3, "availability": "available", "priority": 1, "usage_rank": 1,
-                 "latency_rank": 1}, **overrides)
+                 "latency_rank": 1, "verified_availability": True}, **overrides)
 
 
 class SelectionPolicyTest(IsolatedRunnerTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / "catalog.json"
+        self.ready = self.root / "verified.json"
         self.task = {"task_id": "fixture", "goal": "fixture", "environment": "local",
                      "required_tools": ["repository", "shell"], "blocked_quota_groups": ["cooling"]}
 
     def catalog(self, *profiles):
         data = {"profiles": profiles, "require_verified_math_profiles": True}
         self.path.write_text(json.dumps(data), encoding="utf-8")
+        rows = {p["id"]: {"availability": "available", "verified_by": "operator", "verified_at": 90}
+                for p in profiles if p.get("availability") == "available"}
+        self.ready.write_text(json.dumps({"schema_version": 1, "updated_at": 90, "profiles": rows, "quota_groups": {}}))
+        self.ready.chmod(0o600)
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     def math(self, **kwargs):
+        kwargs.setdefault("readiness_path", str(self.ready))
         return selector.resolve_routing_candidates(
             selector.MathRunnerConfig(), run_dir=self.root, catalog_path=str(self.path), now=100,
             target_file="fixture.typ", scope={"mode": "subsection", "subsection_ids": ["S01"]},
@@ -91,8 +99,10 @@ class SelectionPolicyTest(IsolatedRunnerTestCase):
         self.assertEqual(self.review(), ([], "review_catalog_invalid"))
         self.assertEqual(self.math()["status"], "error")
         self.catalog(profile("primary"))
-        with patch.object(selector, "resolve_catalog", return_value=(1, {}, "invalid")):
-            self.assertEqual(self.math(readiness_path=str(self.path))["error"], "readiness_resolution_failed")
+        invalid = self.root / "readiness.json"
+        invalid.write_text("{", encoding="utf-8")
+        invalid.chmod(0o600)
+        self.assertEqual(self.math(readiness_path=str(invalid))["error"], "invalid_readiness_or_catalog")
         for change, reason in (({"simulation": True}, "simulation_assignment_not_executable"),
                                ({"selection": profile("primary", model="other")}, "ineligible_selector_assignment"),
                                ({"fallbacks": [profile("stale")]}, "ineligible_selector_assignment")):

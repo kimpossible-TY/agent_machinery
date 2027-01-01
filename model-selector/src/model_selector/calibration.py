@@ -8,6 +8,7 @@ import re
 import sys
 
 from . import core, decision
+from .catalog_schema import json_loads_bounded
 from .credentials import read_api_key
 from .diagnostics import CONTEXT_OPTIONS, QUESTIONS, SPEC_GAP
 
@@ -112,9 +113,9 @@ def main(argv=None):
     source.add_argument("--responses", type=Path, help="Simulated responses keyed by case ID")
     args = parser.parse_args(argv)
     try:
-        report = run(json.loads(args.cases.read_text()), json.loads(args.catalog.read_text()), live=args.live,
-                     fixtures=json.loads(args.responses.read_text()) if args.responses else None)
-    except (ValueError, OSError, KeyError, TypeError, RecursionError):
+        report = run(json_loads_bounded(args.cases.read_text(encoding="utf-8")), json_loads_bounded(args.catalog.read_text(encoding="utf-8")), live=args.live,
+                     fixtures=json_loads_bounded(args.responses.read_text(encoding="utf-8")) if args.responses else None)
+    except (ValueError, OSError, KeyError, TypeError, OverflowError, RecursionError):
         report = {"status": "error", "execution_authorized": False}
     print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["status"] in ("preview", "evaluated") else 1

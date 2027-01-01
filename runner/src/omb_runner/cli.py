@@ -1,9 +1,6 @@
 """Command-line interface for omb-runner."""
 import argparse
-from contextlib import closing, nullcontext
-import fcntl
-import json
-import os
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 import sqlite3
 import sys
@@ -16,8 +13,13 @@ from .config import RunnerConfig
 from . import dashboard
 from .egm_search import RevisionSearch, prefetch_candidates
 from .egm_semantic import prioritize
+from .catalog_schema import json_text
 from . import acceptance_coverage, semantic
+from . import evolution
 from . import lifecycle
+from .spot import pool as spot_pool
+from . import delivery_owner, pr_ownership
+from .private_lock import file_lock
 from . import state_machine as sm
 from . import store, work_items
 
@@ -29,7 +31,7 @@ def _exit_code_for_state(state: str) -> int:
         return 10
     if state == "PAUSED_APPROVAL":
         return 11
-    if state in ("BLOCKED", "FAILED"):
+    if state in ("BLOCKED", "FAILED", "CANCELLED"):
         return 1
     return 0
 
@@ -37,14 +39,24 @@ def _exit_code_for_state(state: str) -> int:
 def _default_run_id(task_id: str) -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     short = uuid.uuid4().hex[:6]
-    return f"run-{stamp}-{task_id}-{short}"
+    label = task_id.replace("/", "-").replace("\\", "-")[:50]
+    return f"run-{stamp}-{label}-{short}"
 
 
 def _emit(payload: dict) -> None:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(json_text(payload, indent=2))
 
 
-def main(argv=None, *, now_fn=time.time) -> int:
+@contextmanager
+def _admitted_db_connection(config: RunnerConfig):
+    """Open (and prepare WAL/schema for) the DB only under the shared admission fence."""
+    with sm._run_admission(config):
+        with closing(store.connect(config.db_path)) as conn:
+            yield conn
+
+
+def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=None) -> int:
+    now_fn = time.time if now_fn is None else now_fn
     parser = argparse.ArgumentParser(description="Deterministic Python + SQLite state machine runner")
     parser.add_argument("--db", help="Override SQLite DB path")
     parser.add_argument("--state-dir", help="Override state directory")
@@ -99,6 +111,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--plan", help="Read the work item from a Planner task (with --task-id)")
     p_review.add_argument("--task-id")
     p_review.add_argument("--goal", help="Optional review goal summary")
+    p_review.add_argument("--routing-intent", help="Original task domain for standalone review (e.g. math)")
     p_review.add_argument("--profile", dest="requested_profile", help="Optional explicit model-selector profile id")
     p_review.add_argument("--run-id")
     p_review.add_argument("--work-item-id", help="Link this run to an existing PM work item")
@@ -128,18 +141,102 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--strict-unittest-log", action="store_true")
 
     for command in (p_start, p_review):
+        command.add_argument("--spot-checks", choices=("normal", "urgent"),
+                             help="Run operator-allowlisted Linux plan checks on Seoul workers")
         command.add_argument("--live-egm", action="store_true",
                              help="Send pinned document, code and test snippets to Gemini for codebase-details ordering")
         command.add_argument("--stage", choices=sm.verification_policy.STAGES)
         command.add_argument("--preview-policy", action="store_true", help="Print the verification plan without starting a run")
 
+    p_deliver = sub.add_parser("deliver", allow_abbrev=False)
+    pr_ownership.add_control(sub)
+    from . import delivery_supplement, reviewed_repair, timeout_handoff
+    delivery_supplement.options(sub)
+    timeout_handoff.options(sub)
+    reviewed_repair.options(sub)
+    pr_ownership.add_options(p_deliver)
+    adopt = sub.add_parser("adopt-verification", allow_abbrev=False)
+    pr_ownership.add_options(adopt)
+    for opt in ("run-id", "expected-base", "expected-head", "expected-candidate"):
+        adopt.add_argument("--" + opt, required=True)
+    adopt.add_argument("--authorize", action="store_true")
+    adopt.add_argument("--recheck-request", help="park this unacknowledged repair for one preflight recheck")
+    adopt.add_argument("--expected-review-sha256")
+    adopt.add_argument("--expected-log-sha256", action="append", help="repeat in policy command order")
+    adopt.add_argument("--expected-note-sha256")
+    adopt.add_argument("--park", action="store_true", help="hold for an explicit later resync")
+    finish = sub.add_parser("merge-verified", allow_abbrev=False)
+    pr_ownership.add_options(finish)
+    finish.add_argument("--pr", type=int, required=True)
+    finish.add_argument("--after-pr", type=int, help="require this PR to have merged into main")
+    for opt in ("expected-base", "expected-head", "expected-candidate"):
+        finish.add_argument("--" + opt, required=True)
+    finish.add_argument("--authorize", action="store_true")
+    p_deliver.add_argument("--pr", type=int, required=True, help="GitHub pull request number")
+    p_deliver.add_argument("--repo", help="Optional local repository checkout used to resolve GitHub origin")
+    p_deliver.add_argument("--github-repo", help="Explicit GitHub owner/repo slug")
+    p_deliver.add_argument("--origin-url", help="Optional git origin URL override")
+    p_deliver.add_argument("--base-ref", default="main", help="Protected base branch name (default: main)")
+    p_deliver.add_argument("--run-id")
+    p_deliver.add_argument("--work-item-id", help="Link this delivery run to an existing PM work item")
+    p_deliver.add_argument("--catalog")
+    p_deliver.add_argument("--readiness")
+    p_deliver.add_argument("--selector-state")
+    p_deliver.add_argument("--profile", dest="requested_profile")
+    p_deliver.add_argument("--decision-file")
+    p_deliver.add_argument("--live-selector", action="store_true")
+    p_deliver.add_argument("--live-egm", action="store_true")
+    p_deliver.add_argument("--max-retries", type=int, default=2)
+    p_deliver.add_argument("--max-base-resyncs", type=int, default=2)
+    p_deliver.add_argument("--auto-merge", choices=["squash", "merge", "rebase"])
+    p_deliver.add_argument("--no-fix", action="store_true")
+    p_deliver.add_argument("--no-publish-status", action="store_true")
+    p_deliver.add_argument("--preview-policy", action="store_true")
+    p_deliver.add_argument("--authorize", action="store_true")
+    p_deliver.add_argument("--dry-run", action="store_true")
+
+    p_evolve = sub.add_parser("evolve", allow_abbrev=False)
+    evolve_sub = p_evolve.add_subparsers(dest="evolve_command", required=True)
+    p_ev_status = evolve_sub.add_parser("status", allow_abbrev=False)
+    p_ev_status.add_argument("--surface", choices=["all", "common-tools", "repo-invariant", "linter", "model-selector"], default="all")
+    p_ev_status.add_argument("--status", dest="proposal_status")
+    p_ev_status.add_argument("--mirror-db")
+    p_ev_status.add_argument("--no-mirror", action="store_true")
+
+    p_ev_propose = evolve_sub.add_parser("propose", allow_abbrev=False)
+    p_ev_propose.add_argument("--proposal-id", required=True)
+    p_ev_propose.add_argument("--target-repo", default=str(Path(__file__).resolve().parents[3]))
+    p_ev_propose.add_argument("--mirror-db")
+    p_ev_propose.add_argument("--no-mirror", action="store_true")
+
+    p_ev_apply = evolve_sub.add_parser("apply", allow_abbrev=False)
+    p_ev_apply.add_argument("--proposal-id", required=True)
+    p_ev_apply.add_argument("--target-repo", default=str(Path(__file__).resolve().parents[3]))
+    p_ev_apply.add_argument("--catalog")
+    p_ev_apply.add_argument("--readiness")
+    p_ev_apply.add_argument("--decision-file")
+    p_ev_apply.add_argument("--live-selector", action="store_true")
+    p_ev_apply.add_argument("--mirror-db")
+    p_ev_apply.add_argument("--no-mirror", action="store_true")
+    p_ev_apply.add_argument("--authorize", action="store_true")
+
+    p_ev_dismiss = evolve_sub.add_parser("dismiss", allow_abbrev=False)
+    p_ev_dismiss.add_argument("--proposal-id", required=True)
+    p_ev_dismiss.add_argument("--reason", required=True)
+
     p_resume = sub.add_parser("resume")
+    pr_ownership.add_options(p_resume)
     g_resume = p_resume.add_mutually_exclusive_group(required=True)
     g_resume.add_argument("--run-id")
     g_resume.add_argument("--due", action="store_true")
 
     p_approve = sub.add_parser("approve")
+    pr_ownership.add_options(p_approve)
     p_approve.add_argument("--run-id", required=True)
+    p_approve.add_argument("--expected-tests", type=int, help="verified unittest count for a command timeout")
+    p_approve.add_argument("--confirm-recheck", help="original review ID for the parked preflight")
+    p_approve.add_argument("--approval-kind", choices=("control_plane", "protected_spec"),
+                           help="Approve just the indicated pending delivery obligation")
     p_approve.add_argument("--note")
     p_approve.add_argument("--allow-spec-successors", action="store_true",
                            help="Allow identical protected-spec transitions for this registered work item")
@@ -268,7 +365,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
         except (OSError, ValueError, RecursionError) as exc:
             print(f"egm-search: {exc}", file=sys.stderr)
             return 2
-        print(json.dumps(result, indent=2))
+        print(json_text(result, indent=2))
         return 2 if review.get("status") in ("unavailable", "input_too_large") else 0
     config = RunnerConfig.from_env(
         state_dir=Path(args.state_dir) if args.state_dir else None,
@@ -276,8 +373,18 @@ def main(argv=None, *, now_fn=time.time) -> int:
     )
 
     try:
+        if args.command == "merge-verified":
+            _emit(delivery_owner.merge_verified(args))
+            return 0
+        if args.command == "ownership":
+            _emit(pr_ownership.control(args))
+            return 0
         if args.command == "work-item":
-            _emit(work_items.command(args, config.db_path, int(now_fn())))
+            guard = (sm._run_admission(config)
+                     if getattr(args, "work_command", None) in ("register", "reopen", "relate", "attach")
+                     else nullcontext())
+            with guard:
+                _emit(work_items.command(args, config.db_path, int(now_fn())))
             return 0
         if args.command == "watch":
             return dashboard.run_watch(
@@ -331,29 +438,54 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 return 0
             config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             lock_path = config.state_dir / "resume-due.lock"
-            if lock_path.is_symlink():
-                raise store.StoreError("refusing symlink resume-due lock")
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            skipped_locked = False
+            should_sweep_spot = False
+            results = []
             try:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
-                    return 0
-                with closing(store.connect(config.db_path)) as conn:
-                    due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                    results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
-                    _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results})
-                    return 0
-            finally:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(lock_fd)
+                with sm._run_admission(config), file_lock(lock_path) as acquired:
+                    if not acquired:
+                        skipped_locked = True
+                    else:
+                        with closing(store.connect(config.db_path)) as conn:
+                            has_spot_runs = conn.execute(
+                                "SELECT 1 FROM runs WHERE CASE WHEN json_valid(context_json) "
+                                "THEN json_extract(context_json, '$.spot_checks') IS NOT NULL ELSE 0 END LIMIT 1"
+                            ).fetchone() is not None
+                            is_default_db = (
+                                not args.db
+                                and not args.state_dir
+                                and config.db_path.resolve() == RunnerConfig().db_path.resolve()
+                            )
+                            should_sweep_spot = is_default_db or has_spot_runs
+                            due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
+                            for entry in due_runs:
+                                saved = store.load_run(conn, entry["run_id"])["context"]
+                                if saved.get("deliver_mode") and not saved.get("delivery_detached"):
+                                    continue
+                                try:
+                                    results.append(sm.resume_run(conn, config, entry["run_id"], expected_run=entry, now_fn=now_fn))
+                                except pr_ownership.OwnershipError:
+                                    continue
+            except BaseException as exc:
+                if should_sweep_spot:
+                    with suppress(Exception):
+                        spot_pool.release_due(now_fn=now_fn)
+                if isinstance(exc, OSError):
+                    raise store.StoreError(str(exc)) from exc
+                raise
+            if skipped_locked:
+                _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
+                return 0
+            cleanup = spot_pool.release_due(now_fn=now_fn) if should_sweep_spot else {}
+            _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results, **cleanup})
+            return 0
 
         preview = getattr(args, "preview_policy", False)
-        with closing(store.connect(config.db_path)) if not preview else nullcontext() as conn:
+        if args.command == "status" and status_snapshot is not None:
+            connection = nullcontext(status_snapshot)
+        else:
+            connection = nullcontext() if preview else _admitted_db_connection(config)
+        with connection as conn:
             if args.command == "start":
                 run_id = args.run_id or _default_run_id(args.task_id)
                 summary = sm.start_run(
@@ -363,6 +495,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
+                    spot_checks=args.spot_checks,
                     plan_path=args.plan,
                     task_id=args.task_id,
                     repo_root=args.repo,
@@ -407,7 +540,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 return 0 if preview else _exit_code_for_state(summary["state"])
 
             if args.command == "review":
-                run_id = args.run_id or _default_run_id("REVIEW")
+                run_id = args.run_id or (None if args.candidate_sha is not None else _default_run_id("REVIEW"))
                 summary = sm.start_review_run(
                     conn,
                     config,
@@ -415,12 +548,14 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
+                    spot_checks=args.spot_checks,
                     repo_root=args.repo,
                     plan_path=args.plan,
                     task_id=args.task_id,
                     base_ref=args.base,
                     candidate_sha=args.candidate_sha,
                     goal=args.goal,
+                    routing_intent=args.routing_intent,
                     requested_profile=args.requested_profile,
                     catalog_path=args.catalog,
                     readiness_path=args.readiness,
@@ -453,12 +588,15 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 if preview:
                     return 0
                 exit_code = _exit_code_for_state(summary["state"])
-                if args.candidate_sha and summary["state"] != "DONE":
+                if summary["state"] != "DONE":
                     return exit_code or 1
                 return exit_code
 
             if args.command == "resume":
-                summary = sm.resume_run(conn, config, args.run_id, now_fn=now_fn)
+                summary = sm.resume_run(
+                    conn, config, args.run_id, now_fn=now_fn, owner_session=args.owner_session,
+                    detached=args.detached, takeover=args.takeover,
+                )
                 _emit(summary)
                 return _exit_code_for_state(summary["state"])
 
@@ -481,6 +619,9 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     config,
                     args.run_id,
                     note=args.note,
+                    owner_session=args.owner_session, detached=args.detached, takeover=args.takeover,
+                    approval_kind=args.approval_kind, expected_tests=args.expected_tests,
+                    confirm_recheck=args.confirm_recheck,
                     allow_spec_successors=args.allow_spec_successors,
                     acceptance_plan_path=args.acceptance_plan,
                     acceptance_results_path=args.acceptance_results,
@@ -489,7 +630,11 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     now_fn=now_fn,
                 )
                 _emit(summary)
-                return _exit_code_for_state(summary["state"]) if args.run_now else 0
+                if args.run_now:
+                    return _exit_code_for_state(summary["state"])
+                if summary.get("error") or summary.get("state") in ("BLOCKED", "FAILED", "CANCELLED"):
+                    return 2 if summary.get("error") else 1
+                return 0
 
             if args.command == "status":
                 summary = sm.build_summary(conn, args.run_id)
@@ -532,7 +677,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 return 0
 
             if args.command == "cancel":
-                summary = sm.cancel_run(conn, args.run_id, reason=args.reason, now_fn=now_fn)
+                summary = sm.cancel_run(conn, args.run_id, reason=args.reason, now_fn=now_fn, config=config)
                 _emit(summary)
                 return 0
 
@@ -567,6 +712,124 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 _emit(summary)
                 return 0
 
+            if args.command in ("inspect-reviewed-failure", "adopt-reviewed-repair"):
+                _emit(reviewed_repair.command(conn, config, args))
+                return 0
+
+            if args.command in ("inspect-timeout", "adopt-timeout"):
+                _emit(timeout_handoff.command(conn, config, args))
+                return 0
+
+            if args.command in ("inspect-prepush", "hold-prepush", "adopt-prepush"):
+                _emit(delivery_supplement.command(conn, config, args))
+                return 0
+
+            if args.command == "adopt-verification":
+                pins = (args.recheck_request, args.expected_review_sha256,
+                        args.expected_log_sha256, args.expected_note_sha256)
+                if any(x is not None for x in pins):
+                    from . import delivery_recheck
+                    if not (all(pins) and args.authorize and args.park and args.takeover and not args.detached):
+                        raise ValueError("preflight handoff requires all pins, --park, --takeover and --authorize")
+                    summary = delivery_recheck.adopt(
+                        conn, config, args.run_id, expected=(args.expected_base, args.expected_head, args.expected_candidate),
+                        generation=args.takeover, session=args.owner_session, op_id=args.recheck_request,
+                        review_hash=args.expected_review_sha256, log_hashes=args.expected_log_sha256,
+                        note_hash=args.expected_note_sha256, now_fn=now_fn)
+                    _emit(summary)
+                    return _exit_code_for_state(summary["state"])
+                summary = delivery_owner.adopt_verification(
+                    conn, config, args.run_id, expected_base=args.expected_base, expected_head=args.expected_head,
+                    expected_candidate=args.expected_candidate, authorize=args.authorize, park=args.park,
+                    session=args.owner_session, detached=args.detached, takeover=args.takeover, now_fn=now_fn,
+                )
+                _emit(summary)
+                return _exit_code_for_state(summary["state"])
+
+            if args.command == "deliver":
+                run_id = args.run_id or _default_run_id(f"deliver-pr-{args.pr}")
+                summary = sm.start_deliver_run(
+                    conn,
+                    config,
+                    run_id=run_id,
+                    pr=args.pr,
+                    repo_root=args.repo,
+                    github_repo=args.github_repo,
+                    origin_url=args.origin_url,
+                    base_ref=args.base_ref,
+                    expected_base_sha=deliver_runtime_base,
+                    work_item_id=args.work_item_id,
+                    catalog_path=args.catalog,
+                    readiness_path=args.readiness,
+                    selector_state_path=args.selector_state,
+                    requested_profile=args.requested_profile,
+                    decision_file=args.decision_file,
+                    live_selector=args.live_selector,
+                    live_egm=args.live_egm,
+                    max_retries=args.max_retries,
+                    max_base_resyncs=args.max_base_resyncs,
+                    auto_merge=args.auto_merge,
+                    no_fix=args.no_fix,
+                    publish_status=not args.no_publish_status,
+                    owner_session=args.owner_session, detached=args.detached, takeover=args.takeover,
+                    preview_policy=args.preview_policy,
+                    authorize=args.authorize,
+                    dry_run=args.dry_run,
+                    now_fn=now_fn,
+                )
+                _emit(summary)
+                return 0 if args.preview_policy else _exit_code_for_state(summary["state"])
+
+            if args.command == "evolve":
+                mirror_path = None
+                if getattr(args, "mirror_db", None) and not args.no_mirror:
+                    mirror_path = Path(args.mirror_db)
+                if args.evolve_command == "status":
+                    proposals = evolution.list_proposals(
+                        conn,
+                        mirror_db_path=mirror_path,
+                        surface=args.surface,
+                        status=args.proposal_status,
+                    )
+                    _emit({
+                        "schema_version": 1,
+                        "tool_version": __version__,
+                        "count": len(proposals),
+                        "proposals": proposals,
+                    })
+                    return 0
+                if args.evolve_command == "propose":
+                    packet = evolution.generate_proposal_packet(
+                        conn,
+                        config,
+                        args.proposal_id,
+                        target_repo=args.target_repo,
+                        mirror_db_path=mirror_path,
+                        now=int(now_fn()),
+                    )
+                    _emit(packet)
+                    return 0
+                if args.evolve_command == "apply":
+                    result = evolution.apply_proposal(
+                        conn,
+                        config,
+                        args.proposal_id,
+                        target_repo=args.target_repo,
+                        authorize=args.authorize,
+                        live_selector=args.live_selector,
+                        decision_file=args.decision_file,
+                        catalog_path=args.catalog,
+                        readiness_path=args.readiness,
+                        mirror_db_path=mirror_path,
+                        now_fn=now_fn,
+                    )
+                    _emit(result)
+                    return _exit_code_for_state(result["status"])
+                if args.evolve_command == "dismiss":
+                    updated = evolution.dismiss_proposal(conn, args.proposal_id, reason=args.reason, now=int(now_fn()))
+                    _emit(updated)
+                    return 0
+
             if args.command == "verify-push":
                 result = sm.verify_push(
                     conn,
@@ -578,7 +841,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 )
                 _emit(result)
                 return 0 if result["passed"] else 1
-    except (sm.RunnerError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
+    except (sm.RunnerError, sm.deliver.DeliverError, pr_ownership.OwnershipError, evolution.EvolutionError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
         _emit({"schema_version": 1, "tool_version": __version__, "status": "error", "error": str(exc)})
         return 2
     return 2

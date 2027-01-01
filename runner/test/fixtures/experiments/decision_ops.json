@@ -1,0 +1,44 @@
+{
+  "globally_deduplicated_by_report_json": [
+    {
+      "mode": "shadow",
+      "domain": "acceptance",
+      "status": "complete",
+      "simulation": false,
+      "independent": false,
+      "recorded_calls": 16,
+      "execution_authorized": false,
+      "n": 8
+    },
+    {
+      "mode": "shadow",
+      "domain": "selector",
+      "status": "complete",
+      "simulation": false,
+      "independent": false,
+      "recorded_calls": 8,
+      "execution_authorized": false,
+      "n": 3
+    },
+    {
+      "mode": "shadow",
+      "domain": "selector",
+      "status": "complete",
+      "simulation": false,
+      "independent": false,
+      "recorded_calls": 48,
+      "execution_authorized": false,
+      "n": 24
+    },
+    {
+      "mode": "shadow",
+      "domain": "egm",
+      "status": "complete",
+      "simulation": false,
+      "independent": false,
+      "recorded_calls": 16,
+      "execution_authorized": false,
+      "n": 8
+    }
+  ]
+}

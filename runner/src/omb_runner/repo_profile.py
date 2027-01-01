@@ -3,12 +3,14 @@ import fnmatch
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import sys
 import time
 
 from .config import RunnerConfig
+from . import vm_context
 
 VALID_RULE_SCOPES = frozenset({"both", "gating", "push"})
 VALID_MATCH_SCOPES = frozenset({"gating", "push"})
@@ -33,6 +35,7 @@ def clean_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     for key in GIT_REPO_ENV_VARS:
         env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -76,7 +79,8 @@ def resolve_canonical_repo_root(repo_root: Path) -> Path:
     return root.resolve()
 
 
-def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -> str | None:
+def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD", *,
+                       strict: bool = False) -> str | None:
     """Resolve the merge-base commit between `base_ref` and `head_sha`, falling back to `base_ref^{commit}`."""
     if not isinstance(base_ref, str) or not base_ref.strip():
         return None
@@ -85,7 +89,8 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
     env = clean_git_env()
     try:
         mb = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(root), "merge-base", ref, head_sha],
+            ["git", "--no-optional-locks", *(["--no-replace-objects"] if strict else []),
+             "-C", str(root), "merge-base", *(["--all"] if strict else []), ref, head_sha],
             capture_output=True,
             text=True,
             env=env,
@@ -93,8 +98,10 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
             check=False,
         )
         out = (mb.stdout or "").strip()
-        if mb.returncode == 0 and out:
+        if mb.returncode == 0 and out and "\n" not in out:
             return out
+        if strict:
+            return None
         rp = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
             capture_output=True,
@@ -114,7 +121,7 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
 def _read_regular_file_nofollow(path: Path) -> str:
     if path.is_symlink():
         raise ValueError(f"refusing symlink path: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -306,45 +313,45 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
     return data
 
 
+def _read_profile(candidate: Path) -> dict | None:
+    if candidate.is_symlink():
+        raise ValueError(f"refusing symlink repo profile: {candidate}")
+    try:
+        raw = _read_regular_file_nofollow(candidate)
+    except FileNotFoundError:
+        return None
+    try:
+        loaded = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON in repo profile {candidate}: {exc}") from exc
+    return _validate_profile_dict(loaded, candidate)
+
+
+def load_operator_profile(config: RunnerConfig, canonical_root: Path) -> dict | None:
+    profiles_dir = config.state_dir / "repo-profiles"
+    if profiles_dir.is_symlink():
+        raise ValueError(f"refusing symlink repo-profiles directory: {profiles_dir}")
+    return _read_profile(profiles_dir / f"{canonical_root.name}.json") if canonical_root.name else None
+
+
 def load_repo_profile(config: RunnerConfig, repo_root: Path) -> dict | None:
     """Load a repository profile from checkout, canonical root, or state_dir/repo-profiles."""
     repo_resolved = Path(repo_root).resolve()
     canonical_root = resolve_canonical_repo_root(repo_resolved)
-    repo_key = canonical_root.name
-
-    profiles_dir = config.state_dir / "repo-profiles"
-    if profiles_dir.is_symlink():
-        raise ValueError(f"refusing symlink repo-profiles directory: {profiles_dir}")
-
-    candidates: list[Path] = [repo_resolved / ".omb-runner.json"]
-    canonical_candidate = canonical_root / ".omb-runner.json"
-    if canonical_candidate != candidates[0]:
-        candidates.append(canonical_candidate)
-    if repo_key:
-        candidates.append(profiles_dir / f"{repo_key}.json")
-
-    for candidate in candidates:
-        if candidate.is_symlink():
-            raise ValueError(f"refusing symlink repo profile: {candidate}")
-        if not candidate.exists():
-            continue
-        if not candidate.is_file():
-            raise ValueError(f"repo profile is not a regular file: {candidate}")
-        raw = _read_regular_file_nofollow(candidate)
-        try:
-            loaded = json.loads(raw)
-        except ValueError as exc:
-            raise ValueError(f"invalid JSON in repo profile {candidate}: {exc}") from exc
-        return _validate_profile_dict(loaded, candidate)
-
-    return None
+    if (config.state_dir / "repo-profiles").is_symlink():
+        raise ValueError(f"refusing symlink repo-profiles directory: {config.state_dir / 'repo-profiles'}")
+    for root in dict.fromkeys((repo_resolved, canonical_root)):
+        profile = _read_profile(root / ".omb-runner.json")
+        if profile is not None:
+            return profile
+    return load_operator_profile(config, canonical_root)
 
 
 def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
     """Load the profile blob from the trusted base tree."""
     def git(*args):
         return subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True,
+            ["git", "--no-replace-objects", "-C", str(repo), *args], capture_output=True,
             env=clean_git_env(), timeout=30, check=True,
         ).stdout
 
@@ -363,15 +370,59 @@ def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
 
 
 def load_run_profile(config: RunnerConfig, repo: Path, context: dict) -> dict | None:
+    vm = vm_context.for_run(repo, context)
+    if vm is not None:
+        return vm["profile"]
     if "verification_repo_profile" in context:
         return context["verification_repo_profile"]
     return load_repo_profile(config, repo)
+
+
+def load_review_contract(repo, profile, changed_files, *, base=None):
+    """Use only regular files from the trusted Git tree for protected reviews."""
+    blobs = None
+    if base is not None:
+        if len(base) not in (40, 64) or any(c not in "0123456789abcdef" for c in base):
+            raise ValueError("invalid review contract base")
+        if not profile or not (profile.get("review_context_files") or profile.get("review_spec_context_rules")):
+            return "", ""
+        tree = subprocess.check_output(
+            ["git", "-C", repo, "ls-tree", "-rz", "--full-tree", base],
+            env=clean_git_env(), timeout=30,
+        )
+        blobs = {}
+        for entry in tree.split(b"\0"):
+            if not entry:
+                continue
+            info, name = entry.split(b"\t", 1)
+            mode, kind, oid = info.split()
+            if mode in (b"100644", b"100755") and kind == b"blob":
+                blobs[os.fsdecode(name)] = oid.decode("ascii")
+    return (load_review_context_excerpt(repo, profile, blobs=blobs),
+            load_review_spec_context_excerpt(repo, profile, changed_files, blobs=blobs))
+
+
+def _contract_text(repo, rel, blobs):
+    if blobs is not None:
+        if rel not in blobs:
+            return ""
+        return subprocess.check_output(
+            ["git", "-C", repo, "cat-file", "blob", blobs[rel]],
+            env=clean_git_env(), timeout=30, text=True, encoding="utf-8", errors="replace",
+        )
+    try:
+        resolved = _safe_resolve_repo_rel_file(repo, rel)
+        return _read_regular_file_nofollow(resolved[1]) if resolved else ""
+    except (OSError, ValueError):
+        return ""
 
 
 def load_review_context_excerpt(
     repo_root: Path,
     profile: dict | None,
     max_chars_per_file: int = 4000,
+    *,
+    blobs=None,
 ) -> str:
     """Safely load concise file-headed excerpts from profile review_context_files."""
     if not profile or max_chars_per_file <= 0:
@@ -394,28 +445,7 @@ def load_review_context_excerpt(
         if norm_rel in seen:
             continue
 
-        cur = repo_resolved
-        symlink_hit = False
-        for part in rel_posix.parts:
-            cur = cur / part
-            if cur.is_symlink():
-                symlink_hit = True
-                break
-        if symlink_hit or not cur.is_file():
-            continue
-
-        try:
-            resolved = cur.resolve(strict=True)
-        except OSError:
-            continue
-        if not resolved.is_relative_to(repo_resolved):
-            continue
-
-        try:
-            text = _read_regular_file_nofollow(cur)
-        except (OSError, ValueError):
-            continue
-
+        text = _contract_text(repo_resolved, norm_rel, blobs)
         excerpt = text[:max_chars_per_file]
         if not excerpt.strip():
             continue
@@ -508,6 +538,7 @@ def load_review_spec_context_excerpt(
     *,
     max_chars_per_file: int = 4000,
     max_total_chars: int = 24000,
+    blobs=None,
 ) -> str:
     """Safely load path-scoped OpenSpec excerpts matched by `review_spec_context_rules`."""
     if not profile or not touched_paths or max_chars_per_file <= 0 or max_total_chars <= 0:
@@ -521,7 +552,7 @@ def load_review_spec_context_excerpt(
         return ""
 
     repo_resolved = Path(repo_root).resolve()
-    matched_files: list[tuple[str, Path, int]] = []
+    matched_files: list[tuple[str, int]] = []
     seen: set[str] = set()
     effective_total_cap = max_total_chars
 
@@ -540,11 +571,17 @@ def load_review_spec_context_excerpt(
         for pat in spec_paths:
             if not isinstance(pat, str) or not pat.strip():
                 continue
-            for rel_posix, fpath in _expand_safe_spec_glob(repo_resolved, pat):
+            if blobs is None:
+                matches = (rel for rel, _ in _expand_safe_spec_glob(repo_resolved, pat))
+            else:
+                if pat.strip().startswith("/") or {"..", ".git"}.intersection(PurePosixPath(pat.strip()).parts):
+                    continue
+                matches = (rel for rel in blobs if match_posix_glob(rel, [pat]))
+            for rel_posix in matches:
                 if rel_posix in seen:
                     continue
                 seen.add(rel_posix)
-                matched_files.append((rel_posix, fpath, per_file_cap))
+                matched_files.append((rel_posix, per_file_cap))
 
     if not matched_files:
         return ""
@@ -553,11 +590,8 @@ def load_review_spec_context_excerpt(
     omitted: list[str] = []
     used_chars = 0
 
-    for rel_posix, fpath, per_file_cap in matched_files:
-        try:
-            text = _read_regular_file_nofollow(fpath)
-        except (OSError, ValueError):
-            continue
+    for rel_posix, per_file_cap in matched_files:
+        text = _contract_text(repo_resolved, rel_posix, blobs)
         if not text.strip():
             continue
 
@@ -594,47 +628,92 @@ def load_review_spec_context_excerpt(
     return "\n\n".join(sections)
 
 
-def _match_single_posix_glob(norm: str, pat: str) -> bool:
+def _match_single_posix_glob(norm: str, pat: str, *, match_directory: bool = False) -> bool:
     if pat.endswith("/**"):
         prefix = pat[:-3].rstrip("/")
         if not prefix or norm == prefix or norm.startswith(prefix + "/"):
             return True
     elif pat.endswith("/"):
         prefix = pat.rstrip("/")
-        if not prefix or norm == prefix or norm.startswith(prefix + "/"):
+        if not prefix or (match_directory and norm == prefix) or norm.startswith(prefix + "/"):
             return True
+        if re.search(r"[*?\[]", prefix):
+            return (match_directory and _match_single_posix_glob(norm, prefix, match_directory=True)) or any(
+                _match_single_posix_glob(parent.as_posix(), prefix, match_directory=True)
+                for parent in PurePosixPath(norm).parents if parent.parts
+            )
     if fnmatch.fnmatch(norm, pat):
         return True
-    if pat.startswith("**/") and _match_single_posix_glob(norm, pat[3:]):
+    if pat.startswith("**/") and _match_single_posix_glob(norm, pat[3:], match_directory=match_directory):
         return True
     idx = pat.find("/**/")
     while idx != -1:
         collapsed = pat[:idx] + "/" + pat[idx + 4 :]
-        if _match_single_posix_glob(norm, collapsed):
+        if _match_single_posix_glob(norm, collapsed, match_directory=match_directory):
             return True
         idx = pat.find("/**/", idx + 1)
     return False
 
 
+def _normalized_posix_pattern(raw: str) -> str:
+    pattern = raw.strip()
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    return pattern.lstrip("/")
+
+
+def _posix_globs(patterns: list[str]):
+    for raw in patterns:
+        if isinstance(raw, str) and (pat := _normalized_posix_pattern(raw)):
+            yield pat
+
+
 def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     """Match a repo-relative POSIX path against glob patterns (`_is_allowed_test_path` semantics)."""
-    norm = PurePosixPath(rel_posix).as_posix()
-    while norm.startswith("./"):
-        norm = norm[2:]
-    norm = norm.lstrip("/")
-    if not norm:
-        return False
+    norm = PurePosixPath(rel_posix).as_posix().lstrip("/")
+    return bool(norm) and any(_match_single_posix_glob(norm, pat) for pat in _posix_globs(patterns))
 
+
+def may_match_posix_glob_under(directory: str, patterns: list[str]) -> bool:
+    """Conservatively match a rule against possible files in a write directory."""
+    directory = PurePosixPath(directory).as_posix().lstrip("/")
+    if not directory:
+        return False
+    dir_parts = PurePosixPath(directory).parts
+    for pat in _posix_globs(patterns):
+        if _match_single_posix_glob(directory, pat, match_directory=True) or pat.startswith(directory + "/"):
+            return True
+        # An initial literal prefix bounds wildcard matches, including directory
+        # suffixes and the zero-directory cases of **/. Wildcards can span '/'.
+        wildcard = re.search(r"[*?\[]", pat)
+        if wildcard:
+            prefix = PurePosixPath(pat[:wildcard.start()].rpartition("/")[0]).parts
+            common = min(len(dir_parts), len(prefix))
+            if dir_parts[:common] == prefix[:common]:
+                return True
+        elif directory == ".":
+            return True
+    return False
+
+
+def might_match_write_scope(scope: str, patterns: list[str]) -> bool:
+    """Include rules that may match a path the task can create under scope.
+
+    fnmatch wildcards can span slashes. The literal prefix can rule out
+    disjoint trees, including for paths that are absent from the checkout.
+    """
+    if scope == "." or match_posix_glob(scope, patterns):
+        return True
+    descendant = scope + "/"
     for raw in patterns:
-        if not isinstance(raw, str):
+        pattern = _normalized_posix_pattern(raw)
+        meta = re.search(r"[*?\[]", pattern)
+        if meta is None:
+            if pattern.startswith(descendant):
+                return True
             continue
-        pat = raw.strip()
-        while pat.startswith("./"):
-            pat = pat[2:]
-        pat = pat.lstrip("/")
-        if not pat:
-            continue
-        if _match_single_posix_glob(norm, pat):
+        prefix = pattern[:meta.start()]
+        if prefix.startswith(descendant) or descendant.startswith(prefix):
             return True
     return False
 

@@ -2,6 +2,8 @@
 from .pricing import (
     DEFAULT_TIMEOUT_SEC,
     DEFAULT_TTL_SEC,
+    DEFAULT_WEIGHTS,
+    effective_agent_cost,
     MAX_CACHE_BYTES,
     OPENGATEWAY_MODEL_PREFIX,
     OPENGATEWAY_MODELS_URL,
@@ -15,9 +17,7 @@ from .pricing import (
     parse_models_api_payload,
 )
 from .switcher import (
-    DEFAULT_WEIGHTS,
     apply_opengateway_pricing,
-    effective_agent_cost,
     ranking_summary,
 )
 

@@ -17,7 +17,7 @@ import time
 import tempfile
 from typing import BinaryIO
 
-from . import capacity
+from . import capacity, harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import extract_last_expected_result
 from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, read_verifier_output
@@ -30,6 +30,7 @@ from .opencode_stream import (
 )
 from .utf8_safe import sanitize_utf8_value
 from .config import RunnerConfig
+from .state_locks import ensure_locks_dir
 from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
@@ -447,10 +448,7 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None, ticke
     if not quota_group or quota_group not in config.serialized_quota_groups:
         yield
         return
-    locks_dir = config.state_dir / "locks"
-    if locks_dir.is_symlink():
-        raise OSError(f"refusing symlink locks directory: {locks_dir}")
-    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    locks_dir = ensure_locks_dir(config.state_dir)
     safe_qg = re.sub(r"[^A-Za-z0-9_.-]+", "_", quota_group)
     lock_path = locks_dir / f"qg-{safe_qg}.lock"
     if lock_path.is_symlink():
@@ -493,11 +491,14 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
         if slot.cooldown:
             return CliResult("quota_429", None, None, None, "", "", "shared_quota_cooldown", slot.cooldown)
-        slot.result = _run_admitted_cli(req, config, slot)
+        meta = harness_capture.request_metadata(req)
+        result = _run_admitted_cli(req, config, slot, meta)
+        meta.update(status=result.status, exit_code=result.exit_code)
+        slot.result = replace(result, request_metadata=(meta,))
         return slot.result
 
 
-def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Ticket) -> CliResult:
+def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Ticket, meta: dict) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -586,6 +587,10 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
         # Both pool admission and a serialized provider may have queued us.
         if req.renew_leases and not req.renew_leases(req.timeout_sec + 60):
             return _lease_lost()
+        from .pr_ownership import before_spawn
+        owner = before_spawn(config.state_dir, req.run_id)
+        if owner:
+            spawn_argv = owner.command(spawn_argv, step=req.step_name)
         with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
             try:
                 proc = subprocess.Popen(
@@ -693,6 +698,9 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 _terminate_process_group(proc)
                 raise
 
+    harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
+    if owner:
+        owner.require_drained()
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"

@@ -3,6 +3,7 @@ import re
 import subprocess
 
 from ..repo_profile import clean_git_env
+from ..review_scope import current_pr_number, is_stale_delivery_outcome_text
 from .common import collect_changed_paths
 
 
@@ -11,6 +12,8 @@ MERGE_FINDINGS_VERSION = 2
 MERGE_RULES = """병합 검수: 전체 diff와 기존 호출자·의존성·공유 정책·테스트의 상호작용을 모두 확인하라.
 checked_sha는 후보 전체 SHA, evidence에는 changed_files의 각 변경 파일마다 별도 항목으로 해당 상대경로를 공백·문장부호·백틱으로 구분해 적고 실제 확인한 호출·검증 근거를 기록한다(한 항목당 최대 1개 변경 파일만 인정; 여러 변경 파일 경로를 함께 언급하면 항목 맨 앞의 대상 파일만 인정, 경로 제외 설명 10자 이상·서로 다른 문자 5개 이상).
 읽기 전용 샌드박스 제약이나 선택 도구 부재 등 참고 사항은 evidence에만 적는다.
+필수 검증을 모두 확인한 뒤 추가 탐색에서만 생긴 환경 제약은 별도 evidence 항목에 EXPLORATORY: 접두사로 표시한다.
+필수 여부가 불분명하거나 결함 가설을 검증하는 데 필요한 근거가 없으면 unverified_items에 남긴다.
 필수 검증 누락만 unverified_items에 기록하며, 하나라도 있으면 통과할 수 없다.
 신규·회귀·악화·노출·상호작용 결함, 보안·권한·비용·데이터 무결성·필수 계약 위반, 관련성 불명은
 항상 BLOCKER 또는 SHOULD_FIX로 보고하고 fail로 판정한다. 차단 항목마다 발생 원인과 영향 경로를 명시한다.
@@ -33,7 +36,26 @@ _NESTED_LEVEL = re.compile(
     rf"\[\s*{_LEVEL}\s*\]|\b{_LEVEL}\s*(?:[:：]|\[|\([^)\n]{{1,64}}\)\s*[:：])|\b{_LEVEL}\s+[-—]|^\s*(?-i:{_LEVEL})(?=\s|$)",
     re.I,
 )
-_BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
+_BLOCKING_PREFIX = re.compile(r"^\s*(?:[0-9]+[.)]\s+)?(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
+
+# Match standalone observations about the previous run's downstream outcomes
+# in strict O(n) time without nested-quantifier backtracking.
+# A location, cause, or other description of a candidate defect remains review evidence.
+_BLOCKING_LABEL_RE = re.compile(
+    r"^(?:BLOCKER|SHOULD[_ -]?FIX)\s*(?:\[[\w -]{1,80}\]\s*[:：]?|[:：])\s*",
+    re.I,
+)
+
+
+def is_stale_delivery_outcome_finding(item, *, pr_number: int | None = None) -> bool:
+    """Recognize an old finding limited to the execution's own gate, status, or merge."""
+    if not isinstance(item, str) or item.splitlines() != [item]:
+        return False
+    stripped = item.strip()
+    m = _BLOCKING_LABEL_RE.match(stripped)
+    if not m:
+        return False
+    return is_stale_delivery_outcome_text(stripped[m.end():], pr_number=pr_number)
 
 
 def _parse_location(location: str) -> tuple[str, int] | None:
@@ -237,7 +259,7 @@ def _missing_evidence_paths(
         spaced_matchers = _compile_spaced_path_matchers(target_paths)
     covered: set[str] = set()
     for ev in evidence_items:
-        if not isinstance(ev, str) or not ev.strip():
+        if not isinstance(ev, str) or not ev.strip() or ev.lstrip().startswith("EXPLORATORY:"):
             continue
         spans, remainder = _extract_cited_paths(ev, target_paths, spaced_matchers)
         hit = _covered_path_for_entry(ev, spans, remainder)
@@ -287,7 +309,10 @@ def _format_stale_finding(role: str, index: int, item, sha_label: str) -> str | 
     return _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
 
 
-def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None) -> list[str]:
+def collect_blocking_findings(
+    finders: dict, *, expected_sha: str | None = None, discard_stale_delivery_outcomes: bool = False,
+    pr_number: int | None = None,
+) -> list[str]:
     """Return deduplicated non-advisory findings from completed Finders in original severity."""
     preserved: list[str] = []
     seen: set[str] = set()
@@ -302,11 +327,54 @@ def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None)
             if stale else None
         )
         for index, item in enumerate(result.get("findings") or [], 1):
+            if discard_stale_delivery_outcomes and is_stale_delivery_outcome_finding(item, pr_number=pr_number):
+                continue
             entry = _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
             if not entry or entry in seen:
                 continue
             seen.add(entry)
             preserved.append(entry)
+    return preserved
+
+
+def _incomplete_review_message(role: str) -> str:
+    return f"{role}: incomplete or unsuccessful review"
+
+
+def collect_synth_blocking_findings(
+    result, *, expected_sha: str | None = None, pr_number: int | None = None,
+) -> list[str]:
+    """Return a synthesizer result's blocking findings in original severity.
+
+    Used when an old-scope synthesizer result is discarded: defects only the
+    synthesizer reported must survive in the stale-finder audit so an
+    interrupted re-review preserves them. Runner-generated status markers
+    provide no independent evidence of a candidate defect.
+    """
+    if not isinstance(result, dict):
+        return []
+    stale = expected_sha is not None and result.get("checked_sha") != expected_sha
+    raw_sha = result.get("checked_sha")
+    sha_label = (
+        (raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing")
+        if stale else None
+    )
+    preserved: list[str] = []
+    seen: set[str] = set()
+    verdict_markers = tuple(f"BLOCKER: {_incomplete_review_message(role)}"
+                            for role in ("finder1", "finder2", "synth"))
+    for index, item in enumerate(result.get("findings") or [], 1):
+        if item == "merge_review_diff_incomplete" or item in verdict_markers:
+            continue
+        if not stale and is_stale_delivery_outcome_finding(item, pr_number=pr_number):
+            continue
+        if isinstance(item, str) and item.startswith("review_status=incomplete: "):
+            continue
+        entry = _format_finder_blocking_entry("synth", index, item, sha_label=sha_label)
+        if not entry or entry in seen:
+            continue
+        seen.add(entry)
+        preserved.append(entry)
     return preserved
 
 
@@ -331,13 +399,31 @@ def collect_unverified_items(results_by_role) -> list[str]:
     return items
 
 
+def _is_runner_unverified_marker(text: str) -> bool:
+    if text == "merge_review_diff_incomplete" or text.startswith("review_status=incomplete:"):
+        return True
+    prefix, sep, suffix = text.rpartition(":")
+    return bool(sep and suffix in ("finder1", "finder2", "synth")
+                and re.fullmatch(r"[A-Za-z0-9_.-]+", prefix))
+
+
+def collect_preserved_unverified_items(results_by_role, *, pr_number: int | None = None) -> list[str]:
+    """Collect concrete old-review unverified omissions, dropping stale runner/outcome markers."""
+    return [
+        item for item in collect_unverified_items(results_by_role)
+        if not _is_runner_unverified_marker(item)
+        and not is_stale_delivery_outcome_text(item, pr_number=pr_number)
+    ]
+
+
 def collect_merge_finder_defects(
     finders: dict,
     *,
     expected_sha: str | None,
     changed_files: list[str] | None,
+    include_verdict: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """Return deduplicated (findings, unverified_items) for completed Finder SHA/evidence defects in merge mode."""
+    """Return Finder SHA/evidence defects and optionally unsuccessful verdicts."""
     findings: list[str] = []
     unverified: list[str] = []
     target_paths = {p for p in (changed_files or []) if isinstance(p, str) and p}
@@ -367,14 +453,34 @@ def collect_merge_finder_defects(
                     u_item = f"{role}: missing grounded evidence for {path}"
                     if u_item not in unverified:
                         unverified.append(u_item)
-        if result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
-            msg = f"{role}: incomplete or unsuccessful review"
+        if include_verdict and result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
+            msg = _incomplete_review_message(role)
             entry = f"BLOCKER: {msg}"
             if entry not in findings:
                 findings.append(entry)
             if msg not in unverified:
                 unverified.append(msg)
     return findings, unverified
+
+
+def collect_stale_merge_finder_defects(
+    finders: dict, *, expected_sha: str | None, changed_files: list[str],
+    pr_number: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """Keep old-scope defects that are independent of the former review prompt."""
+    if not isinstance(finders, dict):
+        return [], []
+    defects, omissions = collect_merge_finder_defects(
+        finders, expected_sha=expected_sha, changed_files=changed_files, include_verdict=False,
+    )
+    blocking = collect_blocking_findings(
+        finders, expected_sha=expected_sha, discard_stale_delivery_outcomes=True,
+        pr_number=pr_number,
+    )
+    unverified = collect_preserved_unverified_items(
+        ((key, finders.get(key)) for key in ("finder1", "finder2")), pr_number=pr_number,
+    )
+    return [*blocking, *defects], [*unverified, *omissions]
 
 
 def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None):
@@ -469,7 +575,7 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
             if missing_paths:
                 msg = f"{role}: missing grounded evidence for {', '.join(missing_paths)}"
             else:
-                msg = f"{role}: incomplete or unsuccessful review"
+                msg = _incomplete_review_message(role)
             errors.append(msg)
             if role != "synth":
                 if incomplete or not role_had_blocking_finding:
@@ -480,6 +586,16 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
         msg = f"{key}: missing independent confirmation: {pending[key]['finding']}"
         errors.append(msg)
         _preserve(f"BLOCKER: {msg}")
+    # Keep voluntary exploration separate. Never downgrade an unverified item.
+    limits = {}
+    for role, record in (("finder1", finders.get("finder1")), ("finder2", finders.get("finder2")), ("synth", synth)):
+        items = record.get("evidence") if isinstance(record, dict) else None
+        if isinstance(items, list):
+            notes = [v for v in items if isinstance(v, str) and v.lstrip().startswith("EXPLORATORY:")]
+            if notes:
+                limits[role] = notes
+    if limits:
+        synth["exploratory_limits"] = limits
     propagated_unverified = collect_unverified_items((
         ("synth", synth),
         ("finder1", finders.get("finder1")),

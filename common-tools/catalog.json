@@ -1,5 +1,5 @@
 {
-  "version": "0.2.2",
+  "version": "0.2.3",
   "entrypoint": "$AGENT_MACHINERY_ROOT/common-tools/bin/omb-common",
   "commands": {
     "repo-status": "Read HEAD, branch, dirty state; optionally match expected revision",

@@ -7,12 +7,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Protocol
 
 from .config import RunnerConfig
 
 VALID_GUI_BACKENDS = frozenset({"auto", "cua", "agent-desktop"})
 VALID_GUI_MODES = frozenset({"background", "live"})
+MAX_GUI_RESULTS_BYTES = 2**21
 LIVE_GUI_FOCUS_RESOURCE = "os:foreground-focus"
 
 GUI_META_FLAGS = ("-h", "--help", "-V", "--version")
@@ -245,9 +247,27 @@ class GuiBackend(Protocol):
         ...
 
 
-def _safe_token(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-")
-    return cleaned[:48] or "gui"
+def gui_role_token(role: str) -> str:
+    """Keep standard report paths stable and isolate custom roles' files."""
+    if role in ("gui-background", "gui-live", "gui-design-reviewer"):
+        return role
+    return "role-" + hashlib.sha256(role.encode("utf-8")).hexdigest()[:40]
+
+
+def _gui_session_id(run_id: str, role: str, attempt: int) -> str:
+    return "omb-" + hashlib.sha256(json.dumps([run_id, role, attempt]).encode()).hexdigest()[:60]
+
+
+def _reset_session_logs(*paths: Path) -> None:
+    """Keep interrupted logs, separate from the new attempt's audit trail."""
+    archive = None
+    for path in dict.fromkeys(paths):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise OSError(f"unsafe GUI session output: {path}")
+        if path.exists():
+            if archive is None:
+                archive = Path(tempfile.mkdtemp(prefix="interrupted-gui-", dir=path.parent))
+            path.rename(archive / path.name)
 
 
 def _parse_last_json_object(text: str) -> dict | None:
@@ -311,11 +331,11 @@ def compute_artifact_id(path: Path) -> str:
         entries.sort(key=lambda p: p.relative_to(resolved).as_posix())
         for item in entries:
             rel = item.relative_to(resolved).as_posix()
-            h.update(rel.encode("utf-8"))
+            h.update(rel.encode("utf-8", errors="surrogateescape"))
             h.update(b"\0")
             if item.is_symlink():
                 h.update(b"symlink:")
-                h.update(os.readlink(item).encode("utf-8"))
+                h.update(os.readlink(item).encode("utf-8", errors="surrogateescape"))
             elif item.is_file():
                 h.update(b"file:")
                 with item.open("rb") as stream:
@@ -715,8 +735,8 @@ class AgentDesktopBackend:
         run_dir: Path,
         artifacts_dir: Path,
     ) -> GuiSessionHandle:
-        safe_role = _safe_token(role)
-        session_id = f"omb-{_safe_token(run_id)}-{safe_role}-a{attempt}"[:64]
+        safe_role = gui_role_token(role)
+        session_id = _gui_session_id(run_id, role, attempt)
         state_dir = run_dir / "gui-state" / safe_role
         ad_home = state_dir / "agent-desktop-home"
         bin_dir = state_dir / "bin"
@@ -726,6 +746,7 @@ class AgentDesktopBackend:
 
         audit_log_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.audit.jsonl"
         trace_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.trace.jsonl"
+        _reset_session_logs(audit_log_path, trace_path)
         shim_path = bin_dir / "agent-desktop"
         _write_executable_script(
             shim_path,
@@ -766,16 +787,19 @@ class AgentDesktopBackend:
                 "GUI Backend: `agent-desktop` (STRICT BACKGROUND HEADLESS SEMANTIC MODE)\n"
                 f"- Use `agent-desktop` from PATH (policy+audit shim pre-configured with session `{handle.session_id}`).\n"
                 "- FORBIDDEN in background mode: `--headed`, `focus-window`, `double-click`, `triple-click`, `hover`, `drag`, or raw `mouse-*` commands. The shim will refuse them.\n"
-                "- Observe with `agent-desktop snapshot --app <App> -i --compact` and `agent-desktop screenshot --app <App> -o <path>`, act via semantic AX refs (`click`, `set-value`, `select`, `toggle`, `type`), and re-observe post-state after every action.\n"
+                "- Observe efficiently: always filter `list-windows --app <App>` (avoid bare `list-windows`; use `list-apps` if the app name is unknown). Prefer `agent-desktop find --app <App> --role <role> --name <name> --exact --first` (or `--native-id`) when the target is known; on dense windows use `agent-desktop snapshot --app <App> --skeleton -i --compact` or `--max-depth 5 -i --compact` and drill in with `--root @ref` instead of full depth-10 dumps, and omit `--include-bounds` unless coordinates are needed.\n"
+                "- Act via semantic AX refs (`set-value`, `type` without `--interval-ms`, `select`, `check`/`uncheck`, `toggle`, `click` — avoid redundant `click` before `set-value`/`type`). Do NOT use `agent-desktop batch` for required action/observation evidence — `omb-runner` treats `batch` as opaque for background/merge receipts; use standalone commands.\n"
+                "- Re-observe post-state after every action using lightweight `agent-desktop get <ref>` / `is <ref>` (or scoped `find` / `snapshot --root @ref`) instead of full-window re-snapshots.\n"
                 "- Never switch to `--headed` on headless failure. If a case requires physical focus/drag/hover or fails semantic AX, mark that case `status: \"blocked\"` with `blocker.reason` mentioning `requires_headed_live_screen`.\n"
-                f"- Save all screenshots into `{artifacts_dir}` and inspect them visually before marking any visual/UI case `passed`."
+                f"- Capture screenshots with positional path syntax: `agent-desktop screenshot --app <App> <path>` (never pass `-o`, never omit `<path>` to avoid base64 stdout dumps). Save all screenshots into `{artifacts_dir}` and inspect them visually before marking any visual/UI case `passed`."
             )
         return (
             "GUI Backend: `agent-desktop` (AUTHORIZED LIVE-SCREEN `--headed` MODE)\n"
             f"- Use `agent-desktop --headed` from PATH (session `{handle.session_id}` is pre-bound; operator has explicitly authorized foreground OS focus).\n"
+            "- Observe efficiently: always filter `list-windows --app <App>` (use `list-apps` if unknown), prefer `find --app <App> --role <role> --name <name> --exact --first` (or `--native-id`), use `--skeleton` or `--max-depth 5 -i --compact` + `--root @ref` on dense windows, omit unneeded `--include-bounds` or `--interval-ms`, and verify single-element post-state with `get`/`is`.\n"
             "- Follow observe -> act -> verify: inspect `disposition.delivery` and `disposition.retry` before retrying any action (only retry when `retry == \"safe\"`).\n"
             "- Verify post-action live UI state AND inspect screenshots visually before marking cases `passed`.\n"
-            f"- Save all screenshots into `{artifacts_dir}`.\n"
+            f"- Capture screenshots with positional path syntax: `agent-desktop screenshot --app <App> <path>` (never pass `-o`, never omit `<path>`). Save all screenshots into `{artifacts_dir}`.\n"
             "- Close any isolated test app windows you launched when verification finishes."
         )
 
@@ -902,8 +926,8 @@ class CuaDriverBackend:
         run_dir: Path,
         artifacts_dir: Path,
     ) -> GuiSessionHandle:
-        safe_role = _safe_token(role)
-        session_id = f"omb-{_safe_token(run_id)}-{safe_role}-a{attempt}"[:64]
+        safe_role = gui_role_token(role)
+        session_id = _gui_session_id(run_id, role, attempt)
         state_dir = run_dir / "gui-state" / safe_role
         bin_dir = state_dir / "bin"
         logs_dir = run_dir / "logs"
@@ -912,6 +936,7 @@ class CuaDriverBackend:
 
         audit_log_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.audit.jsonl"
         trace_path = audit_log_path
+        _reset_session_logs(audit_log_path, trace_path)
         shim_path = bin_dir / "cua-driver"
         _write_executable_script(
             shim_path,

@@ -20,17 +20,9 @@ class VMMergeTests(unittest.TestCase):
     def setUp(self):
         self.c = GATE.Candidate("a"*40, "b"*40, "c"*40)
         self.req = VM["request_for"](1, self.c, "d"*64)
-        self.preview = {
-            "merge_candidate": {"candidate_sha": self.c.merge, "base_sha": self.c.base,
-                                "policy_sha256": self.req["policy"], "merge_findings_version": 1},
-            "verification_plan": {"stage": "merge", "verification_specs": [
-                {"role": "code-reviewer", "strategy": "code-review-deep"}]},
-        }
-        self.proof = dict(checked_sha=self.c.merge, verdict="pass", evidence=["file"],
-                          merge_findings_version=1, unverified_items=[])
-        self.result = dict(json.loads(json.dumps(self.preview)), current_sha=self.c.merge,
-                           state="DONE", gate_summary={"passed": True}, run_id="merge-1",
-                           verification_results={"code-reviewer": self.proof})
+        from merge_evidence_fixture import packet
+        self.preview, self.result = packet(self.c, self.req["policy"])
+        self.proof = self.result["verification_results"]["code-reviewer"]
         self.packet = dict(request=dict(self.req), result=self.result, exit_code=0)
 
     def accept(self):
@@ -138,6 +130,7 @@ class VMMergeTests(unittest.TestCase):
 
     def test_merge_rechecks_both_statuses_and_current_main(self):
         gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY, PULL_ENDPOINT=GATE.PULL_ENDPOINT)
+        gate.publish_merge.side_effect = lambda n, c, validate, send: (validate(), send())[1]
         ok = {"statuses": [{"context": GATE.CONTEXT, "state": "success",
                             "target_url": f"https://github.com/{GATE.REPOSITORY}/pull/1"}]}
         gate.resolve_candidate.return_value = self.c
@@ -176,6 +169,7 @@ class VMMergeTests(unittest.TestCase):
 
     def test_merge_lost_response_stops_reissue(self):
         gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY, PULL_ENDPOINT=GATE.PULL_ENDPOINT)
+        gate.publish_merge.side_effect = lambda n, c, validate, send: (validate(), send())[1]
         ok = {"statuses": [{"context": GATE.CONTEXT, "state": "success",
                             "target_url": f"https://github.com/{GATE.REPOSITORY}/pull/1"}]}
         gate.resolve_candidate.return_value = self.c

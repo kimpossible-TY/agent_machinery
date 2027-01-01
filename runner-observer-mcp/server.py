@@ -17,6 +17,7 @@ from typing import Any, BinaryIO, TextIO
 from mcp_stdio import request_frames
 from reader import (
     MAX_PAGE_SIZE,
+    MAX_RUN_ID_LENGTH,
     RUN_STATES,
     ObserverConfig,
     ObserverError,
@@ -68,7 +69,7 @@ GET_RUN_SCHEMA = {
         "run_id": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 128,
+            "maxLength": MAX_RUN_ID_LENGTH,
             "description": "Run identifier inside the pinned project.",
         },
     },

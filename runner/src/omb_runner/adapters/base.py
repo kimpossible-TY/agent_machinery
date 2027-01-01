@@ -52,6 +52,7 @@ class CliRequest:
     workload: str | None = None
     renew_leases: Callable[[int], bool] | None = None
     on_spawn: Callable[[], None] | None = None
+    require_final_report: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class CliResult:
     stderr_log_path: str
     error_detail: str | None
     retry_after_sec: int | None
+    request_metadata: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)

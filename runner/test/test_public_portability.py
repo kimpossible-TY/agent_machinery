@@ -39,6 +39,15 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
                     offenders.append(f"content:{path}")
         self.assertEqual(offenders, [], f"Personal identifier found: {offenders}")
 
+    def test_idle_autostop_requires_an_explicit_runner_user(self) -> None:
+        script = RUNNER_ROOT / "scripts" / "vm-idle-autostop.py"
+        result = subprocess.run(
+            [sys.executable, "-B", str(script), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("required: --user", result.stderr)
+
     def test_config_source_has_no_personal_or_users_literals(self) -> None:
         config_src = (RUNNER_ROOT / "src" / "omb_runner" / "config.py").read_text(encoding="utf-8")
         self.assertNotIn("taeyoung", config_src.lower())
@@ -76,7 +85,8 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
                     cfg.egm_plugin_root,
                     fake_home / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm" / "0.1.1",
                 )
-                self.assertNotIn("/Users/", str(cfg.egm_plugin_root))
+                # A temporary directory may itself be beneath /Users on macOS.
+                self.assertNotIn("/Users/", str(cfg.egm_plugin_root.relative_to(fake_home)))
                 self.assertNotIn("/Users/", cfg.agy_bin)
                 self.assertNotIn("/Users/", cfg.cursor_bin)
 
@@ -112,6 +122,7 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
             mock.patch("omb_runner.integrations.os.access", return_value=True),
         ):
             self.assertEqual(_resolve_shell_command("echo hi"), ["/bin/zsh", "-lc", "echo hi"])
+            self.assertEqual(_resolve_shell_command("echo hi", login=False), ["/bin/zsh", "-c", "echo hi"])
 
         with (
             mock.patch("omb_runner.integrations.os.path.isfile", side_effect=lambda p: p == "/bin/bash"),
@@ -124,6 +135,17 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
             mock.patch("omb_runner.integrations.os.access", return_value=False),
         ):
             self.assertEqual(_resolve_shell_command("echo hi"), ["/bin/sh", "-c", "echo hi"])
+
+    def test_isolated_command_waits_for_background_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "out"
+            # Sandboxes can block zsh's automatic priority changes for background jobs.
+            command = 'if [ -n "${ZSH_VERSION:-}" ]; then unsetopt BG_NICE; fi; (sleep 0.15 && echo final) &'
+            for posix in (True, False):
+                result = run_verification_command(command, repo_root=root,
+                                                  log_path=log, timeout_sec=5, posix_shell=posix)
+                self.assertEqual(result, (0, False))
+                self.assertEqual(log.read_text().strip(), "final")
 
     def test_run_verification_command_executes_portably(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

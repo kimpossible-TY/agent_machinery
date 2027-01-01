@@ -1,4 +1,4 @@
-# OpenMausBots common tools 0.2.2
+# OpenMausBots common tools 0.2.3
 
 반복 조회·검증을 위한 Python 표준 라이브러리 CLI. 설치 의존성, 상주 서버, 모델 호출, 자동 스케줄러는 없다. 기존 프로젝트/사용자 권한 범위에서만 실행한다. 도구가 파일을 읽을 수 있다는 사실은 새로운 접근 허가가 아니다.
 
@@ -43,7 +43,9 @@ C=$AGENT_MACHINERY_ROOT/common-tools/bin/omb-common
 
 `json-check`는 선택 필드만 반환한다. 누락된 기대 필드는 불일치, 누락된 선택 필드는 오류다. 중복 JSON 키, NaN, bool/숫자 혼동을 거부한다. 실제 JSON 타입도 일치해야 한다. 파일 입력은 16MiB 이하의 일반 파일이다. URL은 명시한 127.0.0.1 포트의 HTTP `/api/state`, `/api/health`, `/d/ID/api/state`만 GET한다. 리다이렉트·프록시·인증정보·임의 API 호출은 지원하지 않는다. 인증이 필요하거나 경로가 다르면 기존 승인된 도구를 사용한다. 캐시는 없으며 매 호출 최신 관찰값이다.
 
-`test-log`는 unittest의 단일 완료 로그만 지원한다. 실제 실행의 종료 코드를 전달해야 하며 0을 추정해서 넣지 않는다. 종료 코드 미제공, 잘림, 여러 실행 혼합, 0개 검사, 전부 skip은 unverified이다. pytest/npm 로그를 억지로 unittest 형식으로 해석하지 않는다. 테스트 성공이 수학/화면/제품 전체의 검증 성공은 아니다.
+`test-log`는 unittest, Vitest, Node test의 단일 완료 로그를 판정한다. 실제 종료 코드를 전달한다. 종료 코드 미제공, 잘림, 여러 실행 혼합, 0개 검사, 전체 생략은 성공으로 처리하지 않는다. pytest 로그에는 지원 형식을 적용하지 않는다.
+
+병렬 unittest 요약 바로 앞에 `unittest-test-skips=N`을 한 줄만 허용한다. `counts.skipped`는 fixture와 subTest를 포함한 전체 이벤트 수이고, `test_skips`는 통째로 생략된 시험 수다. 후자는 0 이상의 십진 정수로 전체 이벤트 수와 실행 수를 넘을 수 없다. 잘못된 값, 중복, 위치 오류가 있는 기록은 직렬 시험의 성공으로 해석하지 않는다. 시험 성공만으로 수학·화면·제품 전체가 검증되지는 않는다.
 
 `pm-packet`은 `~/Developer/task-planner/bin/task-planner pm-packet`을 그대로 실행한다. 검증 로직을 복제하지 않는다. fixture 허용은 명시적 `--allow-simulation`만 사용하며 결과의 simulation 및 execution_authorized=false를 보존한다. 실제 Beads 상태 재조회/claim과 실행 결정은 PM의 기존 절차다.
 

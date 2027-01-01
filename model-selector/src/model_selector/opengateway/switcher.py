@@ -9,31 +9,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 
-from .pricing import OPENGATEWAY_QUOTA_GROUP, extract_opengateway_model_id
+from .pricing import (
+    DEFAULT_WEIGHTS,
+    OPENGATEWAY_QUOTA_GROUP,
+    effective_agent_cost,
+    extract_opengateway_model_id,
+)
 
-# Calibrated from real OpenCode agentic runs (~1.62M input, ~0.62M output+reasoning, ~195M cache read).
-DEFAULT_WEIGHTS = (1.0, 0.4, 120.0)
-
-
-def effective_agent_cost(
-    entry: dict | None,
-    weights: tuple[float, float, float] = DEFAULT_WEIGHTS,
-) -> float | None:
-    """Compute weighted effective agent-loop cost for a model pricing entry."""
-    if not isinstance(entry, dict):
-        return None
-    try:
-        p_in = float(entry["prompt_per_1m"])
-        p_out = float(entry["completion_per_1m"])
-        p_cr = float(entry.get("cache_read_per_1m", p_in))
-    except (KeyError, TypeError, ValueError):
-        return None
-    if not all(math.isfinite(x) and x >= 0.0 for x in (p_in, p_out, p_cr)):
-        return None
-    w_in, w_out, w_cr = weights
-    return w_in * p_in + w_out * p_out + w_cr * p_cr
+__all__ = ["DEFAULT_WEIGHTS", "apply_opengateway_pricing", "effective_agent_cost", "ranking_summary"]
 
 
 def apply_opengateway_pricing(

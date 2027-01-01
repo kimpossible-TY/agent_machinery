@@ -269,6 +269,17 @@ class Case1McpContractTest(ObserverTestBase):
         self.assertEqual(result["structuredContent"]["schema_version"], 1)
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
 
+    def test_deliver_length_run_id_is_listed_and_retrievable(self) -> None:
+        run_id = "deliver-" + "a" * 143
+        self.add_run(run_id, canonical=self.root, current_sha=SHA_A)
+        self.assertEqual(self.reader().list_runs("lagrangian")["items"][0]["run_id"], run_id)
+        result = server_mod.RpcServer(self.config).handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_run", "arguments": {"run_id": run_id}},
+        })
+        self.assertEqual(result["result"]["structuredContent"]["item"]["run_id"], run_id)
+        self.assertEqual(server_mod.GET_RUN_SCHEMA["properties"]["run_id"]["maxLength"], len(run_id))
+
     def test_identity_paths_sql_and_unknown_arguments_are_rejected(self) -> None:
         self.add_run("run-a", canonical=self.root, current_sha=SHA_A)
         server = server_mod.RpcServer(self.config)
@@ -871,6 +882,16 @@ class Case4StateSemanticsTest(ObserverTestBase):
         self.assertEqual(item["state"], "BLOCKED")
         self.assertEqual(item["execution"]["status"], "failed")
 
+    def test_deliver_attempts_are_projected_and_match_active_states(self) -> None:
+        self.add_run("delivery", state="DELIVER_SYNC", owner_pid=os.getpid(), heartbeat_at=NOW)
+        steps = ["deliver_sync", "deliver_push", "deliver_publish"]
+        for index, step in enumerate(steps):
+            self.update_run("delivery", state=step.upper())
+            self.add_attempt("delivery", step, executor="omb-runner", finished_at=None)
+            item = self.reader().get_run("lagrangian", "delivery")["item"]
+            self.assertEqual(item["execution"]["stage"], step)
+            self.assertEqual([a["stage"] for a in item["attempts"]], steps[:index + 1])
+
     def test_dead_owner_is_stale_and_bad_heartbeat_is_unknown(self) -> None:
         dead_pid = 2_147_483_647
         self.add_run(
@@ -1027,6 +1048,31 @@ class Case4StateSemanticsTest(ObserverTestBase):
                 item = self.reader().get_run("lagrangian", run_id)["item"]
                 self.assertEqual(item["state"], state)
                 self.assertEqual(item["liveness"], "historical")
+
+    def test_interrupted_delivery_exposes_only_matching_stage_and_generation(self) -> None:
+        note = dict(generation=3, stage="VERIFYING", state="stopping", at=NOW,
+                    pending_remote=False, completed=False, remaining_groups=1)
+        for i, changes in enumerate(({}, {"stage": "EXECUTING"}, {"generation": 2},
+                                     {"generation": True}, {"remaining_groups": -1})):
+            run_id = f"interrupted-{i}"
+            self.add_run(run_id, state="VERIFYING", current_sha=SHA_A,
+                         context=dict(deliver_mode=True, delivery_generation=3,
+                                      delivery_interruption={**note, **changes, "private": "hidden"}))
+            item = self.reader().get_run("lagrangian", run_id)["item"]
+            if not changes:
+                self.assertEqual(item["liveness"], "stale")
+                self.assertEqual(item["delivery_interruption"], note)
+            else:
+                self.assertNotIn("delivery_interruption", item)
+
+    def test_delivery_attempts_are_visible_only_in_their_own_stage(self) -> None:
+        stages = {"DELIVER_SYNC": "deliver_sync", "DELIVER_PREPUSH": "deliver_prepush",
+                  "VERIFYING": "trusted_review", "DELIVER_PUBLISH": "deliver_publish"}
+        for state, step in stages.items():
+            self.assertIsNotNone(reader_mod.STEP_RE.fullmatch(step))
+            for other in stages:
+                self.assertEqual(reader_mod.Reader._attempt_matches_state(other, step), state == other)
+        self.assertIsNone(reader_mod.STEP_RE.fullmatch("deliver_prepush:arbitrary"))
 
     def test_schema_constants_match_the_runner_store(self) -> None:
         from omb_runner import store as runner_store
