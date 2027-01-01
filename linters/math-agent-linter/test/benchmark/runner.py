@@ -14,16 +14,15 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
-from math_agent_linter.catalog import (
-    ROUTER_CONDITIONS,
-    build_questions,
-)
+from math_agent_linter.catalog import build_questions
 from math_agent_linter.engine.decision_client import DecisionClient
 from math_agent_linter.engine.renderer import RenderError, render_typst_document
 from math_agent_linter.engine.scorer import (
     ScoringConfig,
+    _is_question_active,
+    _score_single_answer,
     aggregate_subsection_scores,
     score_document,
 )
@@ -553,31 +552,20 @@ def answer_to_quality_and_defect(
     spec: QuestionSpec,
     answer: DecisionAnswer,
 ) -> tuple[float, float]:
-    """Normalize a DecisionAnswer into (quality_score, defect_probability) in [0, 1]."""
-    if spec.direction == "requirement":
-        q = float(answer.noul if answer.noul is not None else 0.5)
-        q = max(0.0, min(1.0, q))
-        return q, 1.0 - q
-    if spec.direction == "defect":
-        d = float(answer.noul if answer.noul is not None else 0.5)
-        d = max(0.0, min(1.0, d))
-        return 1.0 - d, d
-    if spec.direction == "scale":
-        max_scale = (
-            float(max(len(spec.criteria) - 1, 1))
-            if isinstance(spec.criteria, list) and len(spec.criteria) >= 2
-            else 2.0
-        )
-        raw = float(answer.score if answer.score is not None else 1.0)
-        q = max(0.0, min(1.0, raw / max_scale))
-        return q, 1.0 - q
-    if spec.direction == "balance":
-        if "balanced" in answer.probabilities:
-            q = max(0.0, min(1.0, float(answer.probabilities["balanced"])))
-        else:
-            q = 1.0 if answer.choice == "balanced" else 0.0
-        return q, 1.0 - q
-    return 1.0, 0.0
+    """Normalize a scored answer using the same direction and defaults as the scorer."""
+    if spec.direction == "router":
+        return 1.0, 0.0
+    quality, defect, _ = _score_single_answer(spec, answer)
+    return quality, defect
+
+
+def _assessed_answers(
+    result: DocumentBenchmarkResult,
+) -> Iterator[tuple[QuestionSpec, DecisionAnswer]]:
+    answers = result.report.raw_answers
+    for spec in result.questions:
+        if spec.key in answers and _is_question_active(spec, answers):
+            yield spec, answers[spec.key]
 
 
 def compute_defect_recall(
@@ -636,24 +624,8 @@ def compute_template_discrimination(
     meta_by_tid: dict[str, tuple[str, str]] = {}
 
     for res in doc_results:
-        spec_by_key = {q.key: q for q in res.questions}
-        router_choices: dict[tuple[str, str], str] = {}
-        for q in res.questions:
-            if q.direction == "router":
-                ans = res.report.raw_answers.get(q.key)
-                if ans and ans.choice:
-                    router_choices[(q.block_id, q.template_id)] = ans.choice
-
         target_bucket = gold_stats if res.split == "gold_positive" else neg_stats
-        for key, ans in res.report.raw_answers.items():
-            spec = spec_by_key.get(key)
-            if spec is None or spec.direction == "router":
-                continue
-            cond = ROUTER_CONDITIONS.get(spec.template_id)
-            if cond is not None:
-                r_tpl, allowed = cond
-                if router_choices.get((spec.block_id, r_tpl)) not in allowed:
-                    continue
+        for spec, ans in _assessed_answers(res):
             quality, defect_prob = answer_to_quality_and_defect(spec, ans)
             target_bucket.setdefault(spec.template_id, []).append((quality, defect_prob))
             meta_by_tid[spec.template_id] = (spec.group, spec.direction)
@@ -738,8 +710,7 @@ def compute_benchmark_metrics(
                         ch3_failing_subsections.append(f"{res.doc_id}:{sid}")
             if is_ch3:
                 ch3_total_defects += len(res.report.defects)
-                non_router = sum(1 for q in res.questions if q.direction != "router")
-                ch3_total_evaluated_checks += non_router
+                ch3_total_evaluated_checks += sum(1 for _ in _assessed_answers(res))
         else:
             for sid, score in res.report.subsection_scores.items():
                 sub_meta = m_subs.get(sid, {})

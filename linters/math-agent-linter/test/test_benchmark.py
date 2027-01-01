@@ -271,6 +271,38 @@ class TestSyntheticPerturbations:
 
 
 class TestRunnerMetrics:
+    @pytest.mark.parametrize(("template", "probs", "active"), [
+        ("E_purpose_stated_before", {"simple_definition": .48, "operator_transfer": .44,
+                                     "nontrivial_derivation": .08}, True),
+        ("S_baseline_bottleneck", {"major_result": .55, "central_concept": .45}, True),
+        ("S_baseline_bottleneck", {"major_result": .96, "central_concept": .04}, False),
+    ])
+    def test_discrimination_uses_active_router_mass(self, template, probs, active) -> None:
+        group = template[0]
+        block = group + "01"
+        role = group + "_role"
+        router = QuestionSpec(key=f"{block}__{role}", block_id=block, template_id=role,
+                              group=group, direction="router", instructions="", qtype="choice")
+        item = QuestionSpec(key=f"{block}__{template}", block_id=block, template_id=template,
+                            group=group, direction="requirement", instructions="", qtype="noul")
+        answers = {
+            router.key: DecisionAnswer(key=router.key, qtype="choice", probabilities=probs,
+                                       choice=max(probs, key=probs.get)),
+            item.key: DecisionAnswer(key=item.key, qtype="noul", noul=.05),
+        }
+        report = EvaluationReport(
+            mode="document-check", target_path="input.typ", overall_score=.8, passed=True,
+            tier1_math_gate_passed=True, quantitative_signals=QuantitativeSignals(), raw_answers=answers,
+        )
+        doc = DocumentBenchmarkResult("ch3_mock", "input.typ", "gold_positive", True,
+                                      report, [router, item])
+        metrics = compute_benchmark_metrics({}, [doc])
+        rows = metrics["template_discrimination"]
+        assert len(rows) == metrics["ch3_total_evaluated_checks"] == int(active)
+        if active:
+            assert rows[0]["template_id"] == template
+            assert rows[0]["gold_mean_quality"] == pytest.approx(.05)
+
     def test_spans_overlap(self) -> None:
         assert spans_overlap(10, 20, 15, 25) is True
         assert spans_overlap(10, 20, 20, 30) is True
