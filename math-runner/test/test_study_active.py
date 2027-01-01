@@ -626,6 +626,11 @@ class Session(unittest.TestCase):
             trials.observe(ctx,step,self.session)
 
     def test_legacy_plan_replays_original_scoring_and_rejects_cross_version(self):
+        previous,files=plans.build(spec(),previous=True)
+        self.assertEqual(previous["fingerprint"],"4d501d0a38f13fdc575a589f5eb26f569e8106ec2439d213637c30e4215125a6")
+        self.assertFalse(plans.is_legacy(previous))
+        plans.publish(self.s/"previous-reader",files)
+        self.assertEqual(plans.restore(self.s/"previous-reader",previous["fingerprint"]),previous)
         lrun,lpin,laudit,lplan=self._fixture("legacy",True)
         self.assertEqual(lplan["protocol"]["runner"],"0.17.0")
         self.assertEqual(lplan["protocol"]["code"],_compat.ISSUED)

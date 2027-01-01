@@ -236,6 +236,9 @@ class Source(Example):
         self.assertEqual(current["code"], _compat.CURRENT_ACTIVE)
         self.assertNotEqual(current["code"], _compat.ISSUED)
         self.assertEqual(_compat.active_protocol(members)["code"], current["code"])
+        self.assertEqual(_compat.active_protocol(members, previous=True)["code"], _compat.PREVIOUS_ACTIVE)
+        with self.assertRaises(ValueError):
+            _compat.active_protocol(members, legacy=True, previous=True)
         self.assertNotEqual(_compat.active_protocol([("active/plans.py", "unrecognized")])["code"], _compat.ISSUED)
         historical = [(name, _compat._LEGACY_ACTIVE_FILES.get(name, sha)) for name, sha in members]
         self.assertEqual(digest(historical), _compat.CONSOLIDATED)
@@ -251,6 +254,8 @@ class Source(Example):
             self.assertNotEqual(_compat.active_protocol(changed)["code"], _compat.ISSUED)
             with self.assertRaises(ValueError):
                 _compat.active_protocol(changed, legacy=True)
+            with self.assertRaises(ValueError):
+                _compat.active_protocol(changed, previous=True)
         self.assertIn("local_transition", reader_policy.prompt())
         self.assertNotIn("posterior", reader_policy.prompt())
 

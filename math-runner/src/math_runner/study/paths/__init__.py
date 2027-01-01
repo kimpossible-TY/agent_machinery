@@ -58,20 +58,28 @@ DEADLINE_CORE = "45f2a1b5c0ae2a8cc35aec9fb0b115fb82d2696ba93101b403535ea57d002f4
 BALANCED_CODE = "f6069bf6f540e7321239f75594db2054319818ee54b510433cf60705572f76f7"
 
 
-def protocol(*,pilot=False):
+def reader_template(*,archived=False):
+    template=local_file(HERE,"reader.html").decode()
+    if archived:
+        # Rebuild the issued bytes, including the original tab classification.
+        check="    if(!prior&&performance.getEntriesByType('navigation')[0]?.type!=='navigate')return 'unknown';\n"
+        require(template.count(check)==1,"Changed reader navigation policy")
+        template=template.replace(check,"")
+    return template
+
+
+def protocol(*,pilot=False,previous=False):
     files = sorted([*HERE.glob("*.py"),HERE/"reader.html",HERE.parent/"behavior/collector.py",
                     HERE.parent/"files.py",HERE.parent/"receipt_transport.py"])
     members = [(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files]
     scope = {"mode":"natural_reading", "network":"one_explicit_receipt","identification":"no_personal_id"}
-    # The deadline fix only changes transport. These two known builds produce
-    # the same sealed v0.16 pages and use the same evidence and scoring rules.
-    legacy_core = preserved_code(digest([r for r in members if r[0]!="paths/__init__.py"])) in (
-        PILOT_CORE, DEADLINE_CORE,
-    )
-    if pilot:
-        require(legacy_core,"Pilot scoring, display template or collection code changed")
-        return {"runner":"0.16.0","code":PILOT_CODE,**scope}
-    if legacy_core:
+    if pilot or previous:
+        historical=[(name,digest(reader_template(archived=True).encode()) if name=="paths/reader.html" else sha)
+                    for name,sha in members if name!="paths/__init__.py"]
+        require(preserved_code(digest(historical)) in (PILOT_CORE,DEADLINE_CORE),
+                "Pilot scoring, display template or collection code changed")
+        if pilot:
+            return {"runner":"0.16.0","code":PILOT_CODE,**scope}
         return {"runner":"0.16.0","code":BALANCED_CODE,"layout":"balanced_math_v2",**scope}
     return {"runner":__version__,"code":digest(members),"layout":"balanced_math_v2",**scope}
 
@@ -87,17 +95,17 @@ def _display(template,markup):
     return template.replace("</style>",css+"</style>",1),markup
 
 
-def materialize(source=None,*,pilot=False):
+def materialize(source=None,*,pilot=False,previous=False):
     from . import article, events, sequence
     book = article.example() if source is None else source
     graph = article.graph(book)
-    body = {"format":PLAN, "protocol":protocol(pilot=pilot), "article":book, "graph":graph,
+    body = {"format":PLAN, "protocol":protocol(pilot=pilot,previous=previous), "article":book, "graph":graph,
             "limits":dict(events.LIMITS), "evaluation":dict(sequence.POLICY), **STATUS}
     plan = dict(body,fingerprint=digest(body))
     settings = {"fingerprint":plan["fingerprint"],"format":events.FORMAT,
                 "limits":plan["limits"], "dependencies":graph["dependencies"]}
     data = json.dumps(settings,ensure_ascii=True,separators=(",",":")).replace("<","\\u003c")
-    template = reader_transport(local_file(HERE,"reader.html").decode(), "payload")
+    template = reader_transport(reader_template(archived=pilot or previous), "payload")
     require(all(template.count(t)==1 for t in ("/*PLAN*/","<!--NOTE-->")), "Broken template")
     markup = article.render(book)
     if not pilot:
@@ -111,9 +119,11 @@ def restore(run,pin):
     run = corpus._directory(run)
     plan = decode(local_file(run,"plan.json",4<<20))
     pilot = plan["protocol"]["code"]==PILOT_CODE
-    require(plan["format"]==PLAN and plan["fingerprint"]==pin and plan["protocol"]==protocol(pilot=pilot),
+    previous = plan["protocol"]["code"]==BALANCED_CODE
+    require(plan["format"]==PLAN and plan["fingerprint"]==pin
+            and plan["protocol"]==protocol(pilot=pilot,previous=previous),
             "Incorrect or stale reader pin")
-    expected,html = materialize(plan["article"],pilot=pilot)
+    expected,html = materialize(plan["article"],pilot=pilot,previous=previous)
     require(json_bytes(plan)==json_bytes(expected) and local_file(run,"reader.html",2<<20)==html,
             "Changed article, graph, policy or display")
     return plan,html
