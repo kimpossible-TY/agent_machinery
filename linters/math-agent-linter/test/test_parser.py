@@ -260,6 +260,32 @@ Email "test@example.com" in a string must not be matched.
     assert "[Target_R04]" in doc.tagged_text
 
 
+@pytest.mark.parametrize("include_offsets", [False, True])
+@pytest.mark.parametrize("math", ["", " $ a\n= b $"])
+def test_same_line_statements_and_proofs_have_distinct_owners(include_offsets, math):
+    text = (f'#lemma[First.{math}] #proof[First proof.{math}] '
+            f'#lemma[Second.{math}] #proof[Second proof.{math}]')
+    blocks = extract_blocks(text, include_offsets=include_offsets)
+    statements = [b for b in blocks if b.kind == "B"]
+    paragraphs = [p for p in blocks if p.kind == "P"]
+    equations = [e for e in blocks if e.kind == "E"]
+    assert (len(statements), len(paragraphs), len(equations)) == (2, 4, 4 if math else 0)
+    for idx, stmt in enumerate(statements):
+        typed, proof = paragraphs[2 * idx:2 * idx + 2]
+        assert stmt.metadata["statement_paragraph_ids"] == [typed.block_id]
+        assert stmt.metadata["proof_paragraph_ids"] == [proof.block_id]
+        assert proof.metadata["proof_paragraph_count"] == 1
+        for para in (typed, proof):
+            assert para.metadata["parent_block_id"] == stmt.block_id
+            assert ("start_offset" in para.metadata) == include_offsets
+        for para, equation in zip((typed, proof), equations[2 * idx:2 * idx + 2]):
+            assert equation.metadata["parent_block_id"] == stmt.block_id
+            assert equation.metadata["parent_paragraph_id"] == para.block_id
+            assert para.metadata["equation_ids"] == [equation.block_id]
+    doc = parse_typst_text(text, target_path="inline.typ", mode="reader-check")
+    assert [p.metadata["parent_block_id"] for p in doc.blocks if p.kind == "P"] == ["B01", "B02"]
+
+
 def test_scoped_tags_shadow_and_restore_without_aliasing_global_labels(tmp_path):
     source = """#local-tag-scope(s => [
 #lemma[First statement.] #(s.tag)("step")
