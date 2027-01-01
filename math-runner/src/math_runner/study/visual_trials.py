@@ -86,9 +86,16 @@ def _block(data,prefix,seen):
             raise ValueError("Use the four distinct layout contrasts per context")
         combos[key]=arms
         a,b=(links[uid+s] for s in "AB")
-        if (a["term"]["source"]["sha256"]!=b["term"]["source"]["sha256"] or
+        term=a["term"]["source"]["sha256"]
+        if (not sha(term) or term!=b["term"]["source"]["sha256"] or
                 a["term"]["page"]!=i or b["term"]["page"]!=i):
             raise ValueError("Each pair must refer to the same term and page")
+        # Item IDs, declared task hashes and A/B order can all change without
+        # changing the measured stimulus. A term alone may recur in other work.
+        anchors={(kind,doc[kind],i,term) for kind in ("source_sha256","pdf_sha256")}
+        if seen.intersection(anchors):
+            raise ValueError("Use disjoint measured terms for training and holdout")
+        seen.update(anchors)
         for arm,side in zip(arms,(a,b),strict=True):
             if side["mode"]!=("mannot_cetz" if arm in ("near","far") else arm):
                 raise ValueError("Changed presentation of a visual link")

@@ -210,6 +210,17 @@ def replies(prefix,entries):
 
 
 class VisualStudy(unittest.TestCase):
+    def test_counterbalanced_holdout_must_use_separate_measured_terms(self):
+        p=pool()
+        doc=deepcopy(p["O"]["measurement"])
+        for link in doc["links"]:
+            old=link["id"]
+            link["id"]="P"+old[1:-1]+("B" if old.endswith("A") else "A")
+        fix(doc,"measurement_sha256")
+        p["P"]["measurement"]=doc
+        with self.assertRaisesRegex(ValueError,"disjoint measured"):
+            vt.plan(p)
+
     def test_different_estimands_and_heldout_exclusion(self):
         p=pool()
         a=vt.plan(p)
