@@ -253,6 +253,28 @@ class CommonTests(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertEqual(r['result']['test_status'], 'unverified')
 
+    def test_js_log_requires_consistent_counts_and_handles_crlf(self):
+        node = ('# tests 3\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n'
+                '# skipped 1\n# todo 1\n# duration_ms 8.1\n')
+        vitest = (' Test Files  1 passed (1)\n      Tests  1 passed | 1 skipped | 1 todo (3)\n'
+                  '   Start at  21:08:41\n   Duration  500ms\n')
+        for fmt, body, invalid in (
+            ('node-test', node, [node.replace('tests 3', 'tests 9'), node.replace('pass 1', 'pass 2'),
+                                 node.replace('8.1', '..'), node.replace('8.1', '8.')]),
+            ('vitest', vitest, [vitest.replace('(3)', '(4)'), vitest.replace('(1)', '(0)'),
+                                vitest.replace('1 passed (1)', '1 skipped (1)'),
+                                vitest.replace('1 todo', '1 passed'),
+                                vitest.replace('1 todo', '1 unknown'),
+                                vitest.replace('   Start at', '   Errors  incomplete\n   Start at')]),
+        ):
+            for value, want in [(body, 'passed'), (body.replace('\n', '\r\n'), 'passed'),
+                                *[(bad, 'unverified') for bad in invalid]]:
+                with self.subTest(fmt=fmt, value=value):
+                    p = self.put('js.log', value)
+                    rc, report = self.call('test-log', '--file', p, '--format', fmt, '--exit-code', '0')
+                    self.assertEqual(report['result']['test_status'], want)
+                    self.assertEqual(rc, 0 if want == 'passed' else 1)
+
     def test_node_test_log_parsing(self):
         spec_ok = (
             '✔ works (0.5ms)\n'

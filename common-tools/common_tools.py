@@ -15,7 +15,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-VERSION = '0.2.3'
+VERSION = '0.2.4'
 ROOT = Path(__file__).resolve().parent
 
 
@@ -300,16 +300,16 @@ def unittest_log(args):
 
 
 def node_test_log(args):
-    text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace'))
+    text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace')).replace('\r\n', '\n')
     pattern = (
-        r'^(?:ℹ|#) tests (\d+)\r?\n'
-        r'(?:ℹ|#) suites (\d+)\r?\n'
-        r'(?:ℹ|#) pass (\d+)\r?\n'
-        r'(?:ℹ|#) fail (\d+)\r?\n'
-        r'(?:ℹ|#) cancelled (\d+)\r?\n'
-        r'(?:ℹ|#) skipped (\d+)\r?\n'
-        r'(?:ℹ|#) todo (\d+)\r?\n'
-        r'(?:ℹ|#) duration_ms ([0-9.]+)[ \t]*$'
+        r'^(?:ℹ|#) tests ([0-9]{1,18})\n'
+        r'(?:ℹ|#) suites ([0-9]{1,18})\n'
+        r'(?:ℹ|#) pass ([0-9]{1,18})\n'
+        r'(?:ℹ|#) fail ([0-9]{1,18})\n'
+        r'(?:ℹ|#) cancelled ([0-9]{1,18})\n'
+        r'(?:ℹ|#) skipped ([0-9]{1,18})\n'
+        r'(?:ℹ|#) todo ([0-9]{1,18})\n'
+        r'(?:ℹ|#) duration_ms [0-9]+(?:\.[0-9]+)?[ \t]*$'
     )
     match = re.search(pattern, text, re.M)
     all_runs = list(re.finditer(r'^(?:ℹ|#) tests (\d+)[ \t]*$', text, re.M))
@@ -330,7 +330,7 @@ def node_test_log(args):
         if counts['fail'] > 0 or counts['cancelled'] > 0 or args.exit_code not in (None, 0):
             evidence = 'failed'
         elif (args.exit_code == 0 and total_tests > 0 and counts['pass'] > 0
-              and total_tests > counts['skipped'] + counts['todo']):
+              and total_tests == counts['pass'] + counts['skipped'] + counts['todo']):
             evidence = 'passed'
     elif args.exit_code not in (None, 0):
         evidence = 'failed'
@@ -338,6 +338,21 @@ def node_test_log(args):
             'test_status': evidence, 'exit_code': args.exit_code,
             'tests': total_tests, 'counts': counts,
             'note': 'One complete node --test run required. Supply its actual exit code; absent/truncated/multiple summaries are unverified.'}, evidence == 'passed'
+
+
+def _vitest_counts(line):
+    """Keep only complete, non-duplicated categories with a matching total."""
+    total_match = re.search(r'\(([0-9]{1,18})\)$', line.rstrip())
+    if not total_match or not line[:total_match.start()].endswith((' ', '\t')):
+        return {}, None
+    counts = {}
+    for entry in line[:total_match.start()].split('|'):
+        field = re.fullmatch(r'([0-9]{1,18})\s+(passed|failed|skipped|todo|errors)', entry.strip())
+        if not field or field.group(2) in counts:
+            return counts, None
+        counts[field.group(2)] = int(field.group(1))
+    total = int(total_match.group(1))
+    return counts, total if sum(counts.values()) == total else None
 
 
 def vitest_log(args):
@@ -357,21 +372,21 @@ def vitest_log(args):
     total_tests = None
     if terminal:
         files_line, tests_line, errors_line = match.group(1), match.group(2), match.group(3) or ''
-        counts = {k: int(v) for v, k in re.findall(r'(\d+)\s+(passed|failed|skipped|todo|errors)', tests_line)}
-        total_match = re.search(r'\((\d+)\)\s*$', tests_line)
-        total_tests = int(total_match.group(1)) if total_match else None
-        file_counts = {k: int(v) for v, k in re.findall(r'(\d+)\s+(passed|failed|skipped|todo)', files_line)}
-        err_match = re.search(r'(\d+)\s+error', errors_line)
+        counts, total_tests = _vitest_counts(tests_line)
+        file_counts, total_files = _vitest_counts(files_line)
+        err_match = re.fullmatch(r'\s*([0-9]{1,18})\s+errors?\s*', errors_line)
         errors_count = int(err_match.group(1)) if err_match else 0
         if file_counts.get('failed', 0):
             counts['files_failed'] = file_counts['failed']
         if errors_count:
             counts['errors'] = counts.get('errors', 0) + errors_count
         has_failures = (counts.get('failed', 0) > 0 or counts.get('errors', 0) > 0
-                        or file_counts.get('failed', 0) > 0 or errors_count > 0)
+                        or file_counts.get('failed', 0) > 0 or file_counts.get('errors', 0) > 0)
         if has_failures or args.exit_code not in (None, 0):
             evidence = 'failed'
         elif (args.exit_code == 0 and total_tests is not None and total_tests > 0
+              and total_files is not None and file_counts.get('passed', 0) > 0
+              and (not errors_line or err_match is not None)
               and counts.get('passed', 0) > 0
               and total_tests > counts.get('skipped', 0) + counts.get('todo', 0)):
             evidence = 'passed'
