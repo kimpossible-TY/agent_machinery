@@ -1151,6 +1151,11 @@ def _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
     return next_idx is not None
 
 
+def _execution_lease(conn, config, run, now_fn):
+    return store.TargetLease(conn, config, run, now_fn,
+                             owner_step=run["context"].get("execution_lease_step", "EXECUTION"))
+
+
 def _execute_cli_with_boundary(
     conn,
     config: MathRunnerConfig,
@@ -1218,6 +1223,8 @@ def _execute_cli_with_boundary(
         excluded_paths=_excluded_workspace_paths(config, ctx),
     )
 
+    lease = _execution_lease(conn, config, run, now_fn)
+    lease.renew(conn)
     started_at = now
     res = run_cli(
         CliRequest(
@@ -1240,8 +1247,9 @@ def _execute_cli_with_boundary(
     )
     finished_at = int(now_fn())
 
-    # Always verify SHA-256 repo write-boundary immediately after CLI exits
-    boundary = verify_and_rollback_if_violated(snapshot)
+    # A late owner must never roll back its successor's work.
+    with lease.fenced():
+        boundary = verify_and_rollback_if_violated(snapshot)
 
     if res.session_id and allow_session_resume:
         sessions = dict(ctx.get("resume_sessions") or {})
@@ -1571,9 +1579,12 @@ def _execute_aci_repair_step(
         executor=cand.get("executor"),
     )
 
+    lease = _execution_lease(conn, config, run, now_fn)
+    lease.renew(conn)
     started_at = now
     outcome = aci.execute_span_repair_aci(
         config,
+        write_guard=lease.fenced,
         run_id=run_id,
         step_name=step_name,
         attempt=attempt,
@@ -1593,7 +1604,8 @@ def _execute_aci_repair_step(
     )
     finished_at = int(now_fn())
 
-    boundary = verify_and_rollback_if_violated(snapshot)
+    with lease.fenced():
+        boundary = verify_and_rollback_if_violated(snapshot)
     res = outcome.cli_result
     has_fallback = False
     reset_ts: int | None = None
@@ -2783,8 +2795,7 @@ def drive(conn, config: MathRunnerConfig, run_id: str, *, now_fn=time.time) -> d
                        "SCOPED_FIX_LOOP": _handle_scoped_fix_loop}.get(st)
             if handler is None:
                 raise RunnerError(f"unexpected_run_state:{st}")
-            lease = store.TargetLease(conn, config, run, now_fn,
-                                      owner_step=run["context"].get("execution_lease_step", "EXECUTION"))
+            lease = _execution_lease(conn, config, run, now_fn)
             try:
                 with store.transaction(conn):
                     lease.renew(conn)

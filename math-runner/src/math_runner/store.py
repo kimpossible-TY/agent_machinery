@@ -635,6 +635,22 @@ def _claim_leases(conn, run_id, owner_step, resource_keys, ts, ttl_sec):
         """,
         (*ordered_keys, run_id),
     ).fetchall()
+    # Workers snapshot and can roll back the entire repository. Even
+    # different target files must not be edited under an overlapping
+    # snapshot. Check under the same write lock as a fresh or resumed claim.
+    if not conflicts and any(key.startswith("write:") for key in ordered_keys):
+        roots = conn.execute(
+            """SELECT l.resource_key, l.run_id, l.owner_step, l.expires_at,
+                      other.repo_root AS theirs, current.repo_root AS ours
+               FROM resource_leases l JOIN runs other ON other.run_id = l.run_id
+               JOIN runs current ON current.run_id = ?
+               WHERE l.run_id != ? AND l.resource_key LIKE 'write:%'""",
+            (run_id, run_id),
+        )
+        for row in roots:
+            ours, theirs = Path(row["ours"]), Path(row["theirs"])
+            if ours.is_relative_to(theirs) or theirs.is_relative_to(ours):
+                conflicts.append({k: row[k] for k in ("resource_key", "run_id", "owner_step", "expires_at")})
     if conflicts:
         return False, [dict(c) for c in conflicts]
     for key in ordered_keys:

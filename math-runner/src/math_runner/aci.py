@@ -1,6 +1,7 @@
 """SWE-agent style In-Memory Span-Splicing ACI with ~50ms Stage-1 AST/authoring preflight."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import difflib
 import os
@@ -858,6 +859,7 @@ def execute_span_repair_aci(
     log_dir: Path | None = None,
     timeout_sec: int = 360,
     allow_legacy_fallback: bool = True,
+    write_guard=nullcontext,
     now_fn=time.time,
 ) -> SpanRepairOutcome:
     """Execute read-only Span-Splicing ACI repair + ~50ms Stage-1 preflight + atomic write."""
@@ -1122,8 +1124,9 @@ def execute_span_repair_aci(
             effective_effort=eff_effort,
         )
 
-    _atomic_write_target(target_path, new_text)
-    sha_after = sha256_file(target_path)
+    with write_guard():
+        _atomic_write_target(target_path, new_text)
+        sha_after = sha256_file(target_path)
     return SpanRepairOutcome(
         cli_result=res,
         applied=True,

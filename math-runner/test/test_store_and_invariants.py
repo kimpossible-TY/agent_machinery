@@ -12,6 +12,23 @@ from helpers import cleanup_tree_with_unlink, make_case_dir
 
 
 class StoreAndInvariantsTests(unittest.TestCase):
+    def test_overlapping_rollback_snapshots_cannot_claim_different_files(self):
+        with closing(store.connect(self.db_path)) as conn:
+            def claim(rid, repo, filename, when):
+                file = str(self.case_dir / repo / filename)
+                store.create_run(conn, run_id=rid, target_file=file, repo_root=str(self.case_dir / repo),
+                                 scope_mode="section", base_sha256="abc", context={}, authorized=True, now=when)
+                return store.acquire_leases(conn, run_id=rid, owner_step="EXECUTION",
+                                            resource_keys=store.build_target_lease_keys(file),
+                                            now=when, ttl_sec=60)
+            self.assertTrue(claim("a", "repo", "a.typ", 100)[0])
+            self.assertTrue(claim("x", "other", "b.typ", 101)[0])
+            for rid, repo in (("b", "repo"), ("c", "repo/sub")):
+                ok, conflicts = claim(rid, repo, "b.typ", 102)
+                self.assertFalse(ok)
+                self.assertEqual([r["run_id"] for r in conflicts], ["a"])
+            self.assertTrue(claim("d", "repo", "b.typ", 161)[0])
+
     def setUp(self) -> None:
         self.case_dir = make_case_dir("store")
         self.db_path = self.case_dir / "state" / "math_runner.sqlite3"

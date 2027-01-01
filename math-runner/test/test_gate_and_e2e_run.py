@@ -616,6 +616,39 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.assertEqual(check.call_count, 2)
         self.assertEqual(counter.read_text(), "x")
 
+    def test_lost_workspace_cannot_roll_back_next_writer(self):
+        from math_runner import state_machine as sm, store
+
+        target = self.repo_dir / "new.typ"
+        other_file = self.repo_dir / "other.typ"
+        other_file.write_text("before")
+        clock = 1000
+        db = self.state_dir / "math_runner.sqlite3"
+
+        def takeover(*args, **kwargs):
+            nonlocal clock
+            clock += 3600
+            with closing(store.connect(db)) as other:
+                store.create_run(other, run_id="other", target_file=str(other_file),
+                                 repo_root=str(self.repo_dir), scope_mode="section", base_sha256="abc",
+                                 context={}, authorized=True, now=clock)
+                self.assertTrue(store.acquire_leases(
+                    other, run_id="other", owner_step="EXECUTION",
+                    resource_keys=store.build_target_lease_keys(str(other_file)), now=clock)[0])
+                other_file.write_text("other owner's draft")
+            return mock.Mock(session_id=None, status="completed", result_json={}, exit_code=0)
+
+        with mock.patch.object(sm, "run_cli", side_effect=takeover) as invoked:
+            code, out, err = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--model", "mock", "--prompt", "Draft", "--subsection", "S01",
+                 "--authorize", "--run-id", "owner", "--json"], now_fn=lambda: clock)
+            invoked.assert_called_once()
+        self.assertEqual(other_file.read_text(), "other owner's draft")
+        self.assertEqual(code, 1, out[:150] + err[:150])
+        with closing(store.connect(db)) as conn:
+            self.assertEqual(store.load_run(conn, "owner")["state"], "BLOCKED")
+
     def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
         from math_runner import store
 
