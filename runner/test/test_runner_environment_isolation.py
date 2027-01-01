@@ -49,6 +49,22 @@ def _child_environment(keys: tuple[str, ...]) -> dict[str, str | None]:
 
 
 class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
+    def test_planner_fixture_is_only_used_when_no_planner_is_configured_or_installed(self):
+        key = "OMB_TASK_PLANNER_BIN"
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop(key, None)
+            with mock.patch("omb_runner.config._resolve_task_planner", return_value="/nonexistent/planner"):
+                with _isolated_host_tuning():
+                    self.assertEqual(Path(RunnerConfig.from_env().task_planner_bin), _TEST_DIR / "fixtures/task-planner")
+                self.assertNotIn(key, os.environ)
+                os.environ[key] = "/explicit/path"
+                with _isolated_host_tuning():
+                    self.assertEqual(RunnerConfig.from_env().task_planner_bin, "/explicit/path")
+            os.environ.pop(key)
+            with mock.patch("omb_runner.config._resolve_task_planner", return_value=sys.executable):
+                with _isolated_host_tuning():
+                    self.assertEqual(RunnerConfig.from_env().task_planner_bin, sys.executable)
+
     def test_external_selector_paths_are_hidden_from_config_and_restored_on_error(self):
         external = {
             "OMB_DEFAULT_CATALOG": "/tmp/outside-test/catalog.json",

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import evolution, integrations, state_machine, store
 from omb_runner.cli import main as runner_main
@@ -20,7 +21,7 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-class EvolutionPipelineTests(unittest.TestCase):
+class EvolutionPipelineTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv: list[str], *, now_val: int = 2000) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):

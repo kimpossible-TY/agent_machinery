@@ -131,7 +131,11 @@ def _checkout_config_defaults():
 
 @contextmanager
 def _isolated_host_tuning():
+    from omb_runner.config import _resolve_task_planner
+
     isolation_keys = _isolation_env_keys()
+    use_planner_fixture = ("OMB_TASK_PLANNER_BIN" not in os.environ
+                           and not Path(_resolve_task_planner(_REPO_ROOT)).is_file())
     saved = {key: os.environ[key] for key in list(os.environ) if key in isolation_keys}
     for key in saved:
         os.environ.pop(key, None)
@@ -143,6 +147,8 @@ def _isolated_host_tuning():
     os.environ["OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB"] = "1"
     os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
     try:
+        if use_planner_fixture:
+            os.environ["OMB_TASK_PLANNER_BIN"] = str(_REPO_ROOT / "runner/test/fixtures/task-planner")
         with (
             _checkout_config_defaults(),
             mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1),
@@ -157,6 +163,8 @@ def _isolated_host_tuning():
         ):
             yield
     finally:
+        if use_planner_fixture:
+            os.environ.pop("OMB_TASK_PLANNER_BIN", None)
         for key in isolation_keys:
             os.environ.pop(key, None)
         os.environ.update(saved)
