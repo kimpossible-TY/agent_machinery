@@ -8,8 +8,9 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-import unittest
 from unittest.mock import patch
+
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import harness_capture as capture, harness_data, store, work_items
 from omb_runner.adapters import CliRequest
@@ -21,7 +22,7 @@ A, B = "a" * 40, "b" * 40
 SECRET = "private-DO-NOT-COPY"
 
 
-class CaptureTest(unittest.TestCase):
+class CaptureTest(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

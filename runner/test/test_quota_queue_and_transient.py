@@ -470,7 +470,7 @@ exit 1""",
         self.assertEqual(ctx["verification_results"]["code-reviewer"]["findings"], ["cli_timeout_expired"])
 
 
-class MergeGateRegressionTests(unittest.TestCase):
+class MergeGateRegressionTests(IsolatedRunnerTestCase):
     """Regressions for PR #14 merge-gate findings (diagnostics, parts, collisions)."""
 
     def setUp(self):
