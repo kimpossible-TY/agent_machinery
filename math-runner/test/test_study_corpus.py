@@ -308,6 +308,47 @@ class DataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"Artifact changed"):
             verify(self.root,SYNTAX,self.dest)
 
+    def test_partition_uses_the_same_lineage_as_the_manifest(self):
+        family=save(self.dir/"family",{"variants":[]})
+        a,b=self.paths[0],self.paths[3]
+        changed={"original":str(b.relative_to(self.root)),"variant":str(a.relative_to(self.root)),
+                 "original_sha256":digest(b.read_bytes()),"variant_sha256":digest(a.read_bytes())}
+        corpus.build(self.root,SYNTAX,self.dest,lineage=family)
+
+        def swap(path,*args,**kwargs):
+            data=read(path,*args,**kwargs)
+            if path==family:
+                save(path,{"variants":[changed]})
+            return data
+
+        with patch.object(corpus,"read",side_effect=swap):
+            corpus.build(self.root,SYNTAX,self.dest.parent/"second",lineage=family)
+        for name in ("manifest.json","splits.json"):
+            self.assertEqual((self.dest/name).read_bytes(),(self.dest.parent/"second"/name).read_bytes())
+
+    def test_build_and_verify_use_the_bytes_hashed_for_each_manifest(self):
+        family=save(self.dir/"family",{"variants":[]})
+        renders=save(self.dir/"renders",{"format":"math-corpus-renderings-v1","items":[]})
+        original={p:p.read_bytes() for p in (family,renders)}
+
+        def replace_after_read(path,*args,**kwargs):
+            raw=read(path,*args,**kwargs)
+            if path in original:
+                path.write_bytes(b"{}")
+            return raw
+
+        with patch.object(corpus,"read",side_effect=replace_after_read):
+            corpus.build(self.root,SYNTAX,self.dest,lineage=family,renderings=renders)
+        manifest=load(self.dest/"manifest.json")
+        for name,path in (("lineage",family),("renderings",renders)):
+            self.assertEqual(manifest[name+"_sha256"],digest(original[path]))
+            path.write_bytes(original[path])
+        with patch("math_runner.study.corpus.verify.read",side_effect=replace_after_read):
+            result=verify(self.root,SYNTAX,self.dest,lineage=family,renderings=renders)
+            self.assertEqual(result["split_violations"],0)
+        with self.assertRaisesRegex(ValueError,"Restore the bound"):
+            verify(self.root,SYNTAX,self.dest,lineage=family,renderings=renders)
+
     def test_hash_bound_variants_and_known_duplicates_never_cross_splits(self):
         a,b=self.paths[0],self.paths[3]
         def item(x,y):
