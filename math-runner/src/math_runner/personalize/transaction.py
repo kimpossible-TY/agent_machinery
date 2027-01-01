@@ -425,8 +425,17 @@ def _check_gate(report, info, pdfs, snapshot):
                 and stages["section_check"]["tier1_math_gate_passed"] is True,
                 "Missing section verification")
         reader = stages["reader_check"]
+        # The gate distinguishes no proof paragraphs from a full set of
+        # paragraphs explicitly marked as ineligible for scoring.
+        paragraphs = reader.get("reader_paragraphs") or []
+        skipped_all = (reader["status"] == "skipped" and isinstance(paragraphs, list)
+                       and len(paragraphs) > 0 and reader.get("scored_paragraph_count") == 0
+                       and len(paragraphs) == reader.get("paragraph_count") == reader.get("skipped_paragraph_count")
+                       and reader.get("defect_count") == 0
+                       and all(p.get("skipped") is True for p in paragraphs))
         require(reader["status"] == "passed" or
-                (reader["status"] == "skipped_no_proof_paragraphs" and reader["paragraph_count"] == 0),
+                (reader["status"] == "skipped_no_proof_paragraphs" and reader["paragraph_count"] == 0)
+                or skipped_all,
                 "Reader verification incomplete")
     stamps, actual = {}, {}
     for theme, path in pdfs.items():

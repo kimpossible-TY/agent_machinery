@@ -424,6 +424,24 @@ class Choices(Example):
 
 
 class Execution(Example):
+    def test_reader_may_skip_every_paragraph_only_with_coverage_evidence(self):
+        self.plan()
+        self.select()
+        def reported(*args, **kwargs):
+            report = synthetic_gate(*args, **kwargs)
+            check = report["subsection_results"][0]["stages"]["reader_check"]
+            check.update(status="skipped", paragraph_count=1, scored_paragraph_count=0,
+                         skipped_paragraph_count=1, defect_count=0,
+                         reader_paragraphs=[{"skipped": evidence}])
+            return report
+
+        self.mock.side_effect = reported
+        with self.connect() as conn:
+            evidence = False
+            self.assertEqual(self.start(conn, "missing")["state"], "BLOCKED")
+            evidence = True
+            self.assertEqual(self.start(conn, "complete")["state"], "DONE")
+
     def test_no_execution_before_approval_then_exact_install(self):
         self.plan()
         self.select()
