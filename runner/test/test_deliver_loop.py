@@ -37,7 +37,7 @@ def _write_exec(path: Path, body: str) -> str:
     return str(path)
 
 
-MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
+MODEL_SELECTOR_ROOT = Path(__file__).resolve().parents[2] / "model-selector"
 
 
 def _write_catalog(path: Path, *, codex_profile: str = "codex-sol-62") -> tuple[Path, Path]:

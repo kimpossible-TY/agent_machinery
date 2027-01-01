@@ -9,6 +9,8 @@ including suites that only invoke ``cli.main()`` or spawn ``omb-runner``.
 from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stdout
+from functools import wraps
+from inspect import signature
 import io
 import os
 from pathlib import Path
@@ -101,6 +103,33 @@ def _isolation_env_keys() -> frozenset[str]:
 
 
 @contextmanager
+def _checkout_config_defaults():
+    """Isolate a config class that a caller imported before this test helper."""
+    from omb_runner import config
+
+    if config.HUB_ROOT == _REPO_ROOT:
+        yield
+        return
+
+    # The dataclass captured its constructor defaults at import. Keep existing
+    # class references and all explicit arguments, including positional ones.
+    local = config.RunnerConfig.from_env()
+    original = config.RunnerConfig.__init__
+    params = signature(original)
+
+    @wraps(original)
+    def init(self, *args, **kwargs):
+        bound = params.bind(self, *args, **kwargs)
+        for key in ("task_planner_bin", "model_selector_root", "default_catalog",
+                    "default_readiness", "default_selector_state", "omb_common_bin"):
+            bound.arguments.setdefault(key, getattr(local, key))
+        original(*bound.args, **bound.kwargs)
+
+    with mock.patch.object(config, "HUB_ROOT", _REPO_ROOT), mock.patch.object(config.RunnerConfig, "__init__", init):
+        yield
+
+
+@contextmanager
 def _isolated_host_tuning():
     isolation_keys = _isolation_env_keys()
     saved = {key: os.environ[key] for key in list(os.environ) if key in isolation_keys}
@@ -115,6 +144,7 @@ def _isolated_host_tuning():
     os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
     try:
         with (
+            _checkout_config_defaults(),
             mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1),
             mock.patch(
                 "omb_runner.state_machine._VM_AUTOSTOP_BIN",

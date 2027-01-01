@@ -16,7 +16,7 @@ from omb_runner import store
 from omb_runner.cli import main as runner_main
 from omb_runner.config import RunnerConfig
 
-MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
+MODEL_SELECTOR_ROOT = Path(__file__).resolve().parents[2] / "model-selector"
 
 
 def _write_exec(path: Path, body: str) -> str:

@@ -2603,6 +2603,10 @@ class CandidateScopeIsolationTests(CandidateScopeTestCase):
                 **selector_env,
             }
             with mock.patch.dict(os.environ, ambient, clear=False):
+                if order == "config_first":
+                    from omb_runner.config import RunnerConfig
+                    before = RunnerConfig()
+                    assert str(before.model_selector_root) == selector_env["OMB_MODEL_SELECTOR_ROOT"]
                 if order == "candidate_first":
                     import test_candidate_scope
                     import test_capacity_policy
@@ -2615,9 +2619,20 @@ class CandidateScopeIsolationTests(CandidateScopeTestCase):
                 # The test context pins this checkout. Importing either test
                 # module, or leaving a suite, must restore the caller's root.
                 from runner_test_case import _isolated_host_tuning
+                import test_verifying_phase2
                 with _isolated_host_tuning():
                     assert os.environ.get("AGENT_MACHINERY_ROOT") == expected_root
+                    from pathlib import Path
+                    from omb_runner.config import RunnerConfig
+                    selector = Path(expected_root) / "model-selector"
+                    assert RunnerConfig().default_catalog == selector / "config/catalog.local.json"
+                    assert RunnerConfig().model_selector_root == selector
+                    assert test_verifying_phase2.MODEL_SELECTOR_ROOT == selector
+                    explicit = Path(alternate_root) / "custom.json"
+                    assert RunnerConfig(default_catalog=explicit).default_catalog == explicit
                 assert os.environ.get("AGENT_MACHINERY_ROOT") == alternate_root
+                if order == "config_first":
+                    assert RunnerConfig() == before
                 loader = unittest.TestLoader()
                 suite = unittest.TestSuite([
                     loader.loadTestsFromName(
@@ -2648,7 +2663,7 @@ class CandidateScopeIsolationTests(CandidateScopeTestCase):
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "HOME": tmp,
             }
-            for order in ("candidate_first", "capacity_first"):
+            for order in ("candidate_first", "capacity_first", "config_first"):
                 with self.subTest(order=order):
                     proc = subprocess.run(
                         [
