@@ -269,6 +269,19 @@ class Case1McpContractTest(ObserverTestBase):
         self.assertEqual(result["structuredContent"]["schema_version"], 1)
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
 
+    def test_named_runs_survive_snapshot_detail_and_event_projection(self):
+        names = {"_nightly", "review phase 2"}
+        for name in names:
+            self.paused_run(name)
+        reader = self.reader()
+        self.assertEqual({row["run_id"] for row in reader.list_runs("lagrangian")["items"]}, names)
+        self.assertEqual({row["run_id"] for row in reader.list_events("lagrangian")["items"]}, names)
+        for name in names:
+            self.assertEqual(reader.get_run("lagrangian", name)["item"]["run_id"], name)
+        for invalid in (" leading", "trailing ", "two\nlines", "a/b", "x" * 152):
+            with self.assertRaises(ObserverError):
+                reader.get_run("lagrangian", invalid)
+
     def test_deliver_length_run_id_is_listed_and_retrievable(self) -> None:
         run_id = "deliver-" + "a" * 143
         self.add_run(run_id, canonical=self.root, current_sha=SHA_A)
