@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,8 +26,9 @@ class ExperimentCLI(unittest.TestCase):
         env = {"HOME": str(self.root), "PATH": os.environ["PATH"]}
         if extra_env:
             env.update(extra_env)
+        command = [str(cli)] if cli == CLI else [sys.executable, "-B", str(cli)]
         p = subprocess.run(
-            [str(cli), *map(str, args)],
+            [*command, *map(str, args)],
             cwd=self.root,
             env=env,
             capture_output=True,
@@ -60,6 +62,8 @@ class ExperimentCLI(unittest.TestCase):
         for directory in ("bin", "src", "experiments"):
             shutil.copytree(ROOT / directory, self.root / directory)
         cli = self.root / "bin/experiment-manager"
+        # The merge test container mounts /tmp with noexec.
+        cli.chmod(0o600)
         registry = self.root / "experiments/registry.json"
         definitions = json.loads(registry.read_bytes())
         for row in definitions["entries"]:
