@@ -26,4 +26,3 @@ for every $u in H^(s)(RR^(n))$.
   $
   establishing completeness of $H^(s)(RR^(n))$.
 ]
-
