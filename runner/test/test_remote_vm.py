@@ -825,7 +825,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             _git("remote", "add", "origin", "https://example.invalid/team/project.git")
             _git("add", "route.json")
             _git("commit", "-qm", "base")
-            args = ["review", "--test-cmd", "one", "--test-cmd=two", "--repo", str(old), "--readiness=" + str(old / "route.json"),
+            args = ["review", "--base", "HEAD", "--test-cmd", "one", "--test-cmd=two", "--repo", str(old), "--readiness=" + str(old / "route.json"),
                     "--repo=" + str(current), "--readiness", str(current / "route.json")]
             _real_run = subprocess.run
             def _fake_run(argv, **kwargs):
@@ -853,7 +853,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                   patch.object(vm.subprocess, "run", side_effect=_fake_run) as ssh):
                 self.assertEqual(vm.run_remote_omb(self.cfg, args), 0)
             sync.assert_called_once_with(self.cfg, "192.0.2.1", str(current.resolve()),
-                                         preserve_refs=(), screened_repo=ANY)
+                                         preserve_refs=(_git("rev-parse", "HEAD").decode().strip(),), screened_repo=ANY)
             self.assertEqual([c.args[3] for c in uploads.call_args_list if len(c.args) > 3], [b"current"])
             command = shlex.split(ssh.call_args.args[0][-1])
             self.assertEqual(vm._extract_all_opt_values(command, "--test-cmd"), ["one", "two"])
@@ -1142,6 +1142,25 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             sync.assert_called_once_with(cfg, "192.0.2.1", str(repo))
             self.assertIn("/work/current", out.getvalue())
 
+    def test_ssh_probe_timeout_is_retried_within_boot_deadline(self):
+        running = {"status": "RUNNING", "nat_ip": "192.0.2.1"}
+        with (patch.object(vm, "_describe_instance", return_value=running),
+              patch.object(vm, "_ssh_exec", side_effect=[subprocess.TimeoutExpired("ssh", 8),
+                                                       subprocess.CompletedProcess([], 0)]) as probe,
+              patch.object(vm.time, "sleep") as pause):
+            self.assertEqual(vm.ensure_vm_running(self.cfg), running["nat_ip"])
+        self.assertEqual(probe.call_count, 2)
+        pause.assert_called_once()
+
+        with (patch.object(vm, "_describe_instance", return_value=running),
+              patch.object(vm, "_ssh_exec", side_effect=subprocess.TimeoutExpired("ssh", 1)) as probe,
+              patch.object(vm.time, "monotonic", side_effect=[0, 0, 0, 1, 1]),
+              patch.object(vm.time, "sleep")):
+            with self.assertRaisesRegex(RuntimeError, "Timed out waiting for SSH"):
+                vm.ensure_vm_running(self.cfg, wait_sec=1)
+        probe.assert_called_once()
+        self.assertLessEqual(probe.call_args.kwargs["timeout"], 1)
+
     def test_ensure_vm_running_starts_vm_that_finishes_stopping(self):
         from subprocess import CompletedProcess
         seq = [
@@ -1244,13 +1263,13 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             args[2] = str(repo)
             self.assertEqual(self._dispatch(args, db), "local")
             self.assertEqual(self._dispatch(
-                ["review", "--repo", str(repo), "--goal", "plain goal"], db), "vm")
+                ["review", "--base", "HEAD", "--repo", str(repo), "--goal", "plain goal"], db), "vm")
             with patch.object(vm, "ensure_vm_running") as start:
                 with self.assertRaisesRegex(ValueError, "missing value"):
                     vm.run_remote_omb(self.cfg, args)
                 start.assert_not_called()
             self.assertEqual(self._dispatch(
-                ["review", "--repo", str(repo), "--goal=--vm"], db), "vm")
+                ["review", "--base", "HEAD", "--repo", str(repo), "--goal=--vm"], db), "vm")
             # `check findings -- --vm` stays local and preserves `-- --vm`.
             target, cleaned = decide_dispatch(
                 check_args, remote_cfg=self.cfg, local_db=db, mirror_db=db,
@@ -1263,7 +1282,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             db = Path(tmp) / "d.sqlite3"
             _make_db(db, [])
             repo, _git = self._make_git_repo(Path(tmp))
-            base = ["review", "--repo", str(repo)]
+            base = ["review", "--base", "HEAD", "--repo", str(repo)]
             for argv in (
                 [*base, "--gui-artifact-path", "~/Applications/Foo.app/"],
                 [*base, "--gui-artifact-path", "/tmp/Foo.app/Contents/MacOS/foo"],
@@ -1325,7 +1344,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             clean.write_text(json.dumps([{"role": "c", "strategy": "code-test-isolated",
                                           "test_commands": ["python3 -m unittest"]}]))
             self.assertEqual(self._dispatch(
-                ["review", "--repo", str(repo), "--verify-spec", str(clean)], db), "vm")
+                ["review", "--base", "HEAD", "--repo", str(repo), "--verify-spec", str(clean)], db), "vm")
 
     def test_copy_ignored_cli_and_profile_route_local(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1455,7 +1474,12 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             repo, git = self._make_git_repo(root)
             base_sha = git("rev-parse", "HEAD").decode().strip()
             git("branch", "local-only-base")
-            (repo / ".omb-runner.json").write_text(json.dumps({"branch_base_ref": "local-only-base"}))
+            (repo / ".omb-runner.json").write_text(json.dumps({
+                "branch_base_ref": "local-only-base",
+                "verification_policy": {"version": 1, "merge_review_profile": "p",
+                                        "stages": {s: {"test_commands": ["true"]}
+                                                   for s in ("slice", "pr", "merge")}},
+            }))
             git("add", ".omb-runner.json")
             git("commit", "-qm", "profile")
             # `review` without --base pins and injects --base <sha>.
@@ -1600,7 +1624,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             (repo / "skills").mkdir()
             (repo / "skills" / "s.md").write_text("Design constraints")
             current = str(repo)
-            args = ["review", "--repo", current,
+            args = ["review", "--base", "HEAD", "--repo", current,
                     "--test-cmd", f"python3 {current}/run.py",
                     f"--test-cmd={current}/other.py --flag",
                     "--gui-build-cmd", f"make -C {current}",
@@ -2156,8 +2180,10 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             host_profile.unlink()
             git("rm", ".omb-runner.json")
             git("commit", "-qm", "no ordinary profile")
-            rc = vm.run_remote_omb(cfg, ["review", "--repo", str(repo), "--base", base, "--preview-policy"])
-            self.assertEqual(rc, 2, (launches[-1].stderr, launches[-1].stdout[:1800]))
+            launches_before = len(launches)
+            with self.assertRaisesRegex(ValueError, "verification_policy_required"):
+                vm.run_remote_omb(cfg, ["review", "--repo", str(repo), "--base", base, "--preview-policy"])
+            self.assertEqual(len(launches), launches_before)
             self.assertEqual(shared.read_text(), "{}")
 
     def test_oversized_profile_routes_local_before_vm_start(self):
@@ -2190,27 +2216,27 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             ])
             cases = [
                 ("goal_and_test_cmd", self.cfg, [
-                    "review", "--repo", str(repo),
+                    "review", "--base", "HEAD", "--repo", str(repo),
                     "--goal", "g" * 90000,
                     "--test-cmd", "t" * 50000,
                 ]),
                 ("large_multibyte", self.cfg, [
-                    "review", "--repo", str(repo),
+                    "review", "--base", "HEAD", "--repo", str(repo),
                     "--goal", "\uac00" * 40000,
                     "--test-cmd", "t" * 20000,
                 ]),
                 ("quote_heavy", self.cfg, [
-                    "review", "--repo", str(repo),
+                    "review", "--base", "HEAD", "--repo", str(repo),
                     "--goal", "'" * 30000,
                 ]),
                 ("repeated_args", self.cfg, [
-                    "review", "--repo", str(repo),
+                    "review", "--base", "HEAD", "--repo", str(repo),
                     "--test-cmd", "a" * 50000,
                     "--test-cmd", "b" * 50000,
                     "--test-cmd", "c" * 50000,
                 ]),
                 ("rewritten_alias", long_remote_cfg, [
-                    "review", "--repo", str(repo),
+                    "review", "--base", "HEAD", "--repo", str(repo),
                     "--test-cmd", local_workspace_ref,
                 ]),
             ]
@@ -2304,7 +2330,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 missing_args,
             )
 
-            small_repo_args = ["review", "--repo", str(repo), "--goal", "x"]
+            small_repo_args = ["review", "--base", "HEAD", "--repo", str(repo), "--goal", "x"]
             prepared = {}
             vm._validate_local_inputs(
                 vm._upload_arguments(small_repo_args), prepared=prepared, cfg=self.cfg,
@@ -2312,7 +2338,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
 
             def repo_command(n: int) -> str:
                 entries = vm._upload_arguments(
-                    ["review", "--repo", str(repo), "--goal", "x" * n])
+                    ["review", "--base", "HEAD", "--repo", str(repo), "--goal", "x" * n])
                 trial = dict(prepared, entries=entries)
                 command, _rewritten, _path_map = vm._build_remote_omb_command(
                     self.cfg, trial,
@@ -2327,8 +2353,8 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 len(repo_command(max_repo_n).encode("utf-8")) + 1,
                 vm._MAX_SSH_COMMAND_BYTES,
             )
-            repo_args = ["review", "--repo", str(repo), "--goal", "x" * max_repo_n]
-            repo_over = ["review", "--repo", str(repo), "--goal", "x" * (max_repo_n + 1)]
+            repo_args = ["review", "--base", "HEAD", "--repo", str(repo), "--goal", "x" * max_repo_n]
+            repo_over = ["review", "--base", "HEAD", "--repo", str(repo), "--goal", "x" * (max_repo_n + 1)]
             self.assertEqual(self._dispatch(repo_args, db), "vm")
             self.assertEqual(self._dispatch(repo_over, db), "local")
             with (patch.object(vm, "ensure_vm_running",
@@ -2385,7 +2411,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             staged_file = root / "catalog.json"
             staged_file.write_text("{}", encoding="utf-8")
             args_small = [
-                "review", "--repo", str(repo),
+                "review", "--base", "HEAD", "--repo", str(repo),
                 "--catalog", str(staged_file), "--goal", "x",
             ]
             prepared = {}
@@ -2395,7 +2421,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
 
             def staged_command(n: int, stage_dir: str | None = None) -> str:
                 entries = vm._upload_arguments([
-                    "review", "--repo", str(repo),
+                    "review", "--base", "HEAD", "--repo", str(repo),
                     "--catalog", str(staged_file), "--goal", "x" * n,
                 ])
                 trial = dict(prepared, entries=entries)
@@ -2419,7 +2445,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 vm._MAX_SSH_COMMAND_BYTES,
             )
             over_args = [
-                "review", "--repo", str(repo),
+                "review", "--base", "HEAD", "--repo", str(repo),
                 "--catalog", str(staged_file), "--goal", "x" * (max_staged_n + 1),
             ]
             self.assertEqual(self._dispatch(over_args, db), "local")
@@ -2442,13 +2468,13 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             goal = "goal 'quoted' \uac00\nsecond line"
             commands = ["one 'two'", 'three "four"', "five\\six"]
             normal_args = [
-                "review", "--repo", str(repo), "--goal", goal,
+                "review", "--base", _git("rev-parse", "HEAD").decode().strip(), "--repo", str(repo), "--goal", goal,
                 "--test-cmd", commands[0],
                 "--test-cmd", commands[1],
                 "--test-cmd", commands[2],
             ]
             expected_args = [
-                "review", "--repo", str(repo), "--goal", goal,
+                "review", "--base", _git("rev-parse", "HEAD").decode().strip(), "--repo", str(repo), "--goal", goal,
                 "--test-cmd", commands[0],
                 "--test-cmd", commands[1],
                 "--test-cmd", commands[2],
@@ -2760,21 +2786,21 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             local_spec = spec("local", ["local"])
             with patch.dict(os.environ, {"HOME": str(home), "AGENT_SKILLS_ROOT": str(hub)}):
                 reason = vm._dispatch_blocker_reason(
-                    ["review", "--repo", str(repo), "--verify-spec", host_spec])
+                    ["review", "--base", "HEAD", "--repo", str(repo), "--verify-spec", host_spec])
                 self.assertIsNotNone(reason)
                 self.assertIn("design_skill", reason)
                 reason = vm._dispatch_blocker_reason(
-                    ["review", "--repo", str(repo), "--gui-design-skill", "host-only"])
+                    ["review", "--base", "HEAD", "--repo", str(repo), "--gui-design-skill", "host-only"])
                 self.assertIsNotNone(reason)
                 with patch.object(vm, "ensure_vm_running") as start:
                     with self.assertRaises(ValueError):
                         vm.run_remote_omb(self.cfg, [
-                            "review", "--repo", str(repo), "--verify-spec", host_spec])
+                            "review", "--base", "HEAD", "--repo", str(repo), "--verify-spec", host_spec])
                     start.assert_not_called()
                 self.assertIsNone(vm._dispatch_blocker_reason(
-                    ["review", "--repo", str(repo), "--verify-spec", local_spec]))
+                    ["review", "--base", "HEAD", "--repo", str(repo), "--verify-spec", local_spec]))
                 self.assertEqual(self._dispatch(
-                    ["review", "--repo", str(repo), "--verify-spec", local_spec], db), "vm")
+                    ["review", "--base", "HEAD", "--repo", str(repo), "--verify-spec", local_spec], db), "vm")
             # Skill present only in the canonical worktree is not in the synced checkout.
             wt = root / "wt"
             git("worktree", "add", "-q", "-b", "feature", str(wt))
@@ -2783,7 +2809,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             canon_spec = spec("canon", ["canon"])
             with patch.dict(os.environ, {"HOME": str(home), "AGENT_SKILLS_ROOT": str(root / "empty-hub")}):
                 reason = vm._dispatch_blocker_reason(
-                    ["review", "--repo", str(wt), "--verify-spec", canon_spec])
+                    ["review", "--base", "HEAD", "--repo", str(wt), "--verify-spec", canon_spec])
                 self.assertIsNotNone(reason)
                 self.assertIn("design_skills", reason)
 
@@ -2973,7 +2999,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             spec.write_text(json.dumps([{
                 "role": "gui", "strategy": "gui-background", "acceptance_plan_path": "private/plan.json",
             }]))
-            argv = ["review", "--repo", str(repo)]
+            argv = ["review", "--base", "HEAD", "--repo", str(repo)]
             variants = (["--verify-spec", str(spec)], ["--gui-design-skill", str(skill)],
                         ["--gui-artifact-path", str(artifact)])
             for opts in variants:
@@ -3008,7 +3034,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 "design_skills": ["host/skill.md"], "acceptance_plan_path": "host/plan.json",
             }}))
             spec = root / "spec.json"
-            args = ["review", "--repo", str(repo), "--verify-spec", str(spec)]
+            args = ["review", "--base", "HEAD", "--repo", str(repo), "--verify-spec", str(spec)]
             db = root / "db"
             for strategy, field, value in (
                 ("gui-background", "acceptance_plan_path", "transfer.json"),
@@ -3036,7 +3062,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             with (patch.object(vm, "ensure_vm_running", side_effect=startup),
                   patch.object(vm, "_remote_checked") as transfer):
                 with self.assertRaisesRegex(ValueError, "checkout changed after VM screening"):
-                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+                    vm.run_remote_omb(self.cfg, ["review", "--base", "HEAD", "--repo", str(repo)])
             transfer.assert_not_called()
 
     def test_unknown_option_is_not_forwarded_to_remote_argparse(self):
@@ -3078,7 +3104,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             }]))
             cache = {}
             inputs = vm._upload_arguments(
-                ["review", "--repo", str(repo), "--verify-spec", str(good)])
+                ["review", "--base", "HEAD", "--repo", str(repo), "--verify-spec", str(good)])
             vm._validate_local_inputs(inputs, prepared=cache)
             self.assertEqual(cache["specs"], json.loads(good.read_text()))
             good.write_text("{not-json")
@@ -3176,7 +3202,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             git("worktree", "add", "-q", "--detach", str(wt2))
             db = root / "d.sqlite3"
             _make_db(db, [])
-            argv = ["review", "--repo", str(wt)]
+            argv = ["review", "--base", "HEAD", "--repo", str(wt)]
 
             # Repro A: profile acceptance plan described via canonical root.
             self.assertEqual(self._dispatch(argv, db), "vm")
@@ -3420,7 +3446,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             # Restoring the omitted file completes the tree, so the sparse
             # flag alone no longer blocks transfer.
             (repo / "omitted.txt").write_text("tracked\n")
-            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
+            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--base", "HEAD", "--repo", str(repo)]))
 
     def test_sparse_omission_created_during_vm_sync_is_blocked_before_return(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3562,7 +3588,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             (repo / "ignored" / "private.db").write_text("ignored\n")
             (repo / "untracked note.txt").write_text("upload me\n")
             (repo / "untracked note.txt").chmod(0o644)
-            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
+            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--base", "HEAD", "--repo", str(repo)]))
 
             cfg = RemoteVmConfig(
                 enabled=True, project="test",
@@ -3622,7 +3648,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertIn(b"100755 ",
                           git("ls-files", "--stage", "--", "staged override.sh"))
             self.assertFalse(staged.stat().st_mode & stat.S_IXUSR)
-            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
+            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--base", "HEAD", "--repo", str(repo)]))
 
             cfg = RemoteVmConfig(
                 enabled=True, project="test",
@@ -3677,7 +3703,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                   patch.object(vm, "_remote_checked",
                                side_effect=AssertionError("no transfer")) as transfer):
                 with self.assertRaisesRegex(ValueError, "core.fileMode=false.*use --local"):
-                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+                    vm.run_remote_omb(self.cfg, ["review", "--base", "HEAD", "--repo", str(repo)])
             start.assert_called_once_with(self.cfg)
             transfer.assert_not_called()
             self.assertEqual(vm.integrations.policy_snapshot(str(repo), head), before)
@@ -3900,6 +3926,48 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 repo_has_remote_fn=lambda _: True,
             )
             self.assertEqual(target, "local")
+
+    def test_auto_dispatch_keeps_registered_work_items_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            db = root / "local.sqlite3"
+            with closing(store.connect(db)) as conn:
+                store.register_work_item(conn, work_item_id="item", project_id="p",
+                                         title="Review", acceptance=["Review the change"])
+            args = ["review", "--repo", str(repo), "--base", git("rev-parse", "HEAD").decode().strip()]
+            self.assertEqual(self._dispatch(args, db), "vm")
+            self.assertEqual(self._dispatch(["--vm", *args, "--work-item-id", "item"], db), "vm")
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({"project_root": str(repo), "tasks": [
+                {"task_id": "a", "work_item_id": "item", "write_paths": ["a.txt"]},
+                {"task_id": "b", "write_paths": ["a.txt"]}]}))
+            planned = ["--plan", str(plan), "--task-id"]
+            self.assertEqual(self._dispatch([*args, *planned, "b"], db), "vm")
+            for request in ([*args, "--work-item-id=item"], [*args, *planned, "a"],
+                            ["start", "--repo", str(repo), *planned, "a"]):
+                with self.subTest(argv=request):
+                    self.assertEqual(self._dispatch(request, db), "local")
+
+    def test_vm_preflight_on_unprofiled_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            args = ["review", "--repo", str(repo)]
+            base = ["--base", git("rev-parse", "HEAD").decode().strip()]
+            self.assertIsNone(vm._dispatch_blocker_reason([*args, *base]))
+            for options, reason in (([], "review_base_required"),
+                                    ([*base, "--stage", "pr"], "verification_policy_required"),
+                                    ([*base, "--preview-policy"], "verification_policy_required")):
+                with self.subTest(options=options):
+                    self.assertEqual(vm._dispatch_blocker_reason([*args, *options]), reason)
+                    self.assertEqual(self._dispatch([*args, *options], root / "local.sqlite3"), "local")
+                    with patch.object(vm, "ensure_vm_running", side_effect=AssertionError("unexpected VM startup")):
+                        with self.assertRaisesRegex(ValueError, reason):
+                            vm.run_remote_omb(self.cfg, [*args, *options])
+            for option in (["--stage", "slice"], ["--preview-policy"]):
+                self.assertEqual(vm._dispatch_blocker_reason(["start", "--repo", str(repo), *option]),
+                                 "verification_policy_required")
 
     def test_vm_preflight_stage_and_base_match_local_runner_rules(self):
         with tempfile.TemporaryDirectory() as tmp:

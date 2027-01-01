@@ -404,8 +404,11 @@ def ensure_vm_running(cfg: RemoteVmConfig, *, wait_sec: int = 90) -> str:
     ip = ""
     last_status = ""
     acted_status = ""
-    while True:
+    while time.monotonic() < deadline:
         info = _describe_instance(cfg)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         status = str(info.get("status") or "UNKNOWN")
         if status == "UNKNOWN":
             raise RuntimeError("cannot determine VM state")
@@ -414,9 +417,14 @@ def ensure_vm_running(cfg: RemoteVmConfig, *, wait_sec: int = 90) -> str:
             acted_status = ""
             last_status = status
         if status == "RUNNING" and ip:
-            probe = _ssh_exec(cfg, ip, "true", timeout=8, connect_timeout=5)
-            if probe.returncode == 0:
-                return ip
+            try:
+                probe = _ssh_exec(cfg, ip, "true", timeout=min(8, remaining), connect_timeout=5)
+            except subprocess.TimeoutExpired:
+                # RUNNING can precede guest SSH readiness. Keep the original deadline.
+                pass
+            else:
+                if probe.returncode == 0:
+                    return ip
         elif status in {"TERMINATED", "SUSPENDED"} and acted_status != status:
             # Also handles a VM that finishes STOPPING/SUSPENDING mid-wait:
             # it transitions to TERMINATED inside the loop and is started here.
@@ -436,9 +444,10 @@ def ensure_vm_running(cfg: RemoteVmConfig, *, wait_sec: int = 90) -> str:
                 check=True,
             )
         # STOPPING/SUSPENDING/PROVISIONING etc.: wait for the transition.
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
-        time.sleep(3)
+        time.sleep(min(3, remaining))
     raise RuntimeError(f"Timed out waiting for SSH on {cfg.instance} ({ip})")
 
 
@@ -1315,6 +1324,7 @@ def _stage_base_blocker(
     profile: dict | None,
     head: str | None,
     preview_policy: bool,
+    explicit_stage: bool,
 ) -> str | None:
     """Mirror local Runner stage/base validation before any VM start."""
     if subcmd not in ("start", "review"):
@@ -1325,9 +1335,10 @@ def _stage_base_blocker(
     policy = (profile or {}).get("verification_policy")
     branch_base = (profile or {}).get("branch_base_ref")
     if subcmd == "start":
+        if (explicit_stage or preview_policy) and policy is None:
+            return "verification_policy_required"
         if stage == "merge":
-            return ("merge_stage_requires_review" if policy is not None
-                    else "verification_policy_required")
+            return "merge_stage_requires_review"
         if stage == "pr" and policy is not None and not (explicit_base or branch_base):
             return "review_base_required"
         return None
@@ -1343,7 +1354,9 @@ def _stage_base_blocker(
         return None
     if stage == "merge" and not preview_policy:
         return "merge_requires_candidate_sha"
-    if policy is not None and not (explicit_base or branch_base):
+    if (explicit_stage or preview_policy) and policy is None:
+        return "verification_policy_required"
+    if not (explicit_base or branch_base):
         return "review_base_required"
     return None
 
@@ -1473,7 +1486,7 @@ def _dispatch_blocker_reason(
         reason = _stage_base_blocker(
             subcmd, effective_stage, candidate_sha=candidate_sha,
             explicit_base=explicit_base, profile=profile, head=head,
-            preview_policy="--preview-policy" in flags,
+            preview_policy="--preview-policy" in flags, explicit_stage="--stage" in flags,
         )
         if reason:
             return reason
@@ -1515,7 +1528,7 @@ def _dispatch_blocker_reason(
         reason = _stage_base_blocker(
             subcmd, effective_stage, candidate_sha=candidate_sha,
             explicit_base=explicit_base, profile=profile, head=head,
-            preview_policy="--preview-policy" in flags,
+            preview_policy="--preview-policy" in flags, explicit_stage="--stage" in flags,
         )
         if reason:
             return reason
@@ -1642,10 +1655,21 @@ def decide_dispatch(
         return "local", cleaned
 
     if subcmd in ("start", "review"):
+        # Work items live in the host DB. Only an explicit VM target can
+        # select a separate VM-local registry.
+        if "--work-item-id" in cleaned_flags:
+            return "local", cleaned
         snapshot = {}
         try:
             repo = _validate_local_inputs(_upload_arguments(cleaned), prepared=snapshot, cfg=cfg)
         except (OSError, ValueError, subprocess.SubprocessError):
+            return "local", cleaned
+        task_id = _extract_opt_value(cleaned, "--task-id")
+        if task_id and any(
+            isinstance(task, dict) and (task.get("task_id") or task.get("id")) == task_id
+            and task.get("work_item_id") is not None
+            for task in snapshot.get("plan", {}).get("tasks", [])
+        ):
             return "local", cleaned
         if not repo or (repo_has_remote_fn is not None and not repo_has_remote_fn(repo)):
             return "local", cleaned
