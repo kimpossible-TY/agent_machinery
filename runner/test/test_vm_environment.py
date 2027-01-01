@@ -1442,7 +1442,7 @@ class CliTest(unittest.TestCase):
         self.assertIn(doc["status"], ("ok", "missing", "version_mismatch", "failed"))
         self.assertEqual([c["name"] for c in doc["checks"]], ["lean"])
         self.assertNotIn(SECRET, r.stdout)
-        self.assertNotIn(r.stderr, (SECRET,))
+        self.assertNotIn(SECRET, r.stderr)
 
 
 if __name__ == "__main__":
