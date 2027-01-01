@@ -434,6 +434,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
                             ))
                         except store.StaleRunError:
                             skipped.append({"run_id": run["run_id"], "reason": "run_changed"})
+                        except sm.ChangedModelError:
+                            skipped.append({"run_id": run["run_id"], "reason": "model_identity_changed"})
                 payload = {
                     "schema_version": 1,
                     "tool_version": __version__,
@@ -444,7 +446,9 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 human = f"math-runner resume --due: resumed {len(results)} run(s)"
                 if skipped:
                     payload["skipped"] = skipped
-                    human += f", skipped {len(skipped)} changed run(s)"
+                    human += f", skipped {len(skipped)} run(s)"
+                    for item in skipped:
+                        human += f"\n{item['run_id']}: {item['reason']}"
                 _emit(payload, as_json=args.as_json, human_text=human)
                 return 0
             finally:

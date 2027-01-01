@@ -127,8 +127,12 @@ Use `approve --run-now` for immediate execution. A plain `approve` records
 authorization and leaves the run in `PAUSED_APPROVAL` with
 `pause_reason=approved_pending_execution`. Use `resume --run-id <ID>` with the
 approved routing, or `cancel --run-id <ID>`. Scheduled `resume --due` handles
-quota pauses only. It skips runs changed since the queue was read and reports
-those IDs in `skipped`. If the manuscript changes while waiting, cancel the stale
+quota pauses only. It reports skipped IDs and reasons in `skipped`. A changed
+queue entry (`run_changed`) or an unavailable saved model identity
+(`model_identity_changed`) does not interrupt independent jobs. For a changed
+model, restore the catalog before retrying the queue or explicitly select a
+new route with `resume --run-id <ID>` where permitted.
+If the manuscript changes while waiting, cancel the stale
 run and start a new one so its scope matches the current version. A changed
 target detected during quota recovery is parked with `pause_reason=target_changed`
 and leaves the due queue.

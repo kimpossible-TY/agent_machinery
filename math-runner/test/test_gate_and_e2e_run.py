@@ -298,9 +298,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                 self.assertEqual(self._invoke_cli(["cancel", *args])[0], 0)
                 self.assertEqual(self._invoke_cli(["resume", *args], extra_env=env)[0], 2)
 
-    def test_due_snapshot_cannot_launch_a_deferred_approval_or_stop_after_a_cancel(self):
-        from math_runner import store
-
+    def _quota_until_ready(self):
         ready = self.case_dir / "ready"
         calls = self.case_dir / "worker-calls"
         worker = _write_executable(self.bin_dir / "quota", textwrap.dedent(f"""\
@@ -317,7 +315,54 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                 status="needs_input", changed_files=[], summary="Confirm text", question="Proceed?",
                 remaining_issues=[])))
         """))
-        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        return ready, calls, {"MATH_RUNNER_CODEX_BIN": str(worker)}
+
+    def test_changed_catalog_does_not_starve_an_independent_due_run(self):
+        ready, calls, env = self._quota_until_ready()
+        path = self.case_dir / "catalog.json"
+        profile = dict(id="codex-sol", executor="codex", model="gpt-6.1-sol", effort="high",
+                       quota_group="chatgpt-primary", capability_tier=3, usage_rank=3,
+                       latency_rank=3, priority=1, environment="local",
+                       tools=["repository", "shell"], availability="available")
+        original = json.dumps({"version": "test", "profiles": [profile]})
+        path.write_text(original)
+        for i, name in enumerate(("assigned", "edited", "independent")):
+            target = self.repo_dir / (name + ".typ")
+            target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+            route = ["--cli", "codex"] if name == "independent" else ["--catalog", str(path)]
+            rc, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), *route,
+                 "--readiness", str(self.case_dir / (name + ".json")), "--subsection", "S01",
+                 "--prompt", "Explain", "--authorize", "--run-id", name, "--json"],
+                extra_env=env, now_fn=lambda: 1700000000 + i)
+            self.assertEqual(rc, 10, out)
+        ready.touch()
+        path.write_text(original.replace("gpt-6.1-sol", "gpt-6.2-sol"))
+        edited = self.repo_dir / "edited.typ"
+        edited.write_text("// independent edit\n")
+
+        def invoke(*args):
+            rc, out, _ = self._invoke_cli([*args, "--json"], extra_env=env, now_fn=lambda: 1700001000)
+            return rc, json.loads(out)
+
+        before = invoke("status", "--run-id", "assigned", "--history")
+        self.assertEqual(invoke("resume", "--run-id", "assigned")[0], 2)
+        rc, batch = invoke("resume", "--due")
+        self.assertEqual(rc, 0, batch)
+        self.assertEqual(batch["skipped"], [{"run_id": "assigned", "reason": "model_identity_changed"}])
+        self.assertEqual(invoke("status", "--run-id", "assigned", "--history"), before)
+        self.assertEqual([(r["run_id"], r["pause_reason"]) for r in batch["runs"]],
+                         [("edited", "target_changed"), ("independent", "needs_input")])
+        self.assertEqual(edited.read_text(), "// independent edit\n")
+        self.assertEqual(calls.read_text().splitlines(), ["called"])
+        path.write_text(original)
+        self.assertEqual([r["run_id"] for r in invoke("resume", "--due")[1]["runs"]], ["assigned"])
+        self.assertEqual(calls.read_text().splitlines(), ["called", "called"])
+
+    def test_due_snapshot_cannot_launch_a_deferred_approval_or_stop_after_a_cancel(self):
+        from math_runner import store
+
+        ready, calls, env = self._quota_until_ready()
         for i, name in enumerate(("hold", "stop", "next")):
             target = self.repo_dir / (name + ".typ")
             target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())

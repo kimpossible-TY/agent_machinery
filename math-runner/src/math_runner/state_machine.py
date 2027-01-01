@@ -57,6 +57,10 @@ class RunnerError(RuntimeError):
     """Input, usage, or invalid lifecycle operation error (exit code 2)."""
 
 
+class ChangedModelError(RunnerError):
+    """The saved catalog route cannot be used until its identity is restored."""
+
+
 def _refresh_deferred_candidates(ctx: dict, now: int) -> None:
     """Promote deferred (cooling) peers that have recovered back into
     ``candidates`` at their ``candidate_order`` position, re-evaluated
@@ -2925,11 +2929,25 @@ def resume_run(
     ctx["blocked_quota_groups"] = sorted(ctx["runtime_cooldowns"])
     ctx["active_candidate_idx"] = 0
 
-    if not override_routing and ctx.get("routing_mode") == "catalog_default":
+    refresh_defaults = not override_routing and ctx.get("routing_mode") == "catalog_default"
+    if refresh_defaults:
         _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now, target_file=run["target_file"])
 
-        if ctx.get("prior_default_routes") and not ctx.get("candidates"):
-            raise RunnerError("Assigned model identity changed. Restore the catalog or specify an explicit routing override.")
+    if _paused_target_changed(run):
+        # Keep the last authorized routing in the record, even if the catalog
+        # also changed while this manuscript was waiting.
+        original = dict(run["context"])
+        original["question"] = "Target changed during cooldown. Cancel and start a new run."
+        store.commit_step(
+            conn, run_id, next_state="PAUSED_APPROVAL", reason="target_changed_during_quota_pause",
+            context=original, authorized=False, pause_reason="target_changed", resume_after=None,
+            now=now, expected_run=run,
+        )
+        return build_summary(conn, config, run_id)
+    if refresh_defaults and ctx.get("prior_default_routes") and not ctx.get("candidates"):
+        raise ChangedModelError(
+            "Assigned model identity changed. Restore the catalog or specify an explicit routing override."
+        )
 
     if override_routing or not ctx.get("candidates"):
         next_state = "SCOPE_VALIDATED"
@@ -2946,15 +2964,6 @@ def resume_run(
             )
             else "GATING"
         )
-    if _paused_target_changed(run):
-        # Stop this job without blocking unrelated due runs or retrying old edits.
-        ctx["question"] = "Target changed during cooldown. Cancel and start a new run."
-        store.commit_step(
-            conn, run_id, next_state="PAUSED_APPROVAL", reason="target_changed_during_quota_pause",
-            context=ctx, authorized=False, pause_reason="target_changed", resume_after=None,
-            now=now, expected_run=run,
-        )
-        return build_summary(conn, config, run_id)
     ctx["paused_from_state"] = None
     return _continue_paused(conn, config, run, ctx, next_state, "resumed_from_quota_pause", now, now_fn)
 
