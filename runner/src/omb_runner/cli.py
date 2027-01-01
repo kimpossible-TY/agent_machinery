@@ -51,6 +51,15 @@ def _emit(payload: dict) -> None:
 def _admitted_db_connection(config: RunnerConfig, *, read_only=False):
     """Open the DB under the shared admission fence. Only writers prepare the schema."""
     with sm._run_admission(config):
+        if read_only and not config.db_path.exists() and not config.db_path.is_symlink():
+            # On a new installation, preserve the no-history result without
+            # leaving a database or migrating a later writer's new file.
+            with closing(sqlite3.connect(":memory:")) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(store.SCHEMA_SQL)
+                conn.execute("PRAGMA query_only=ON")
+                yield conn
+            return
         with closing(store.connect(config.db_path, read_only=read_only)) as conn:
             yield conn
 
@@ -488,7 +497,9 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
             if config.db_path.is_symlink():
                 raise store.StoreError("refusing symlink database path")
             connection = sm._run_admission(config) if config.db_path.exists() else nullcontext()
-        elif args.command == "status":
+        elif args.command in ("status", "verify-push") or (
+            args.command in ("gc-runs", "recover") and args.dry_run
+        ):
             connection = _admitted_db_connection(config, read_only=True)
         else:
             connection = nullcontext() if preview else _admitted_db_connection(config)

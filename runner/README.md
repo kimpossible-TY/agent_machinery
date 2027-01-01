@@ -195,6 +195,10 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 ## 운영 수명주기 관리
 
+`status`, `list`, `verify-push`, `recover --dry-run`과 `gc-runs --dry-run`은
+실행 DB를 만들거나 스키마를 갱신하지 않습니다. 과거 기록의 조회에는
+읽기 전용 연결을 사용합니다. 실행 기록이 없으면 전송을 허용하지 않습니다.
+
 장기간 운영 시 좀비 런 정리, 디스크 용량 회수, 내장 범용 불변식 체크를 CLI에서 직접 수행할 수 있습니다.
 
 ### 좀비·중단 런 감지 및 회수 (`recover`)

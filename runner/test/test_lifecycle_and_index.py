@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
@@ -41,6 +42,33 @@ CREATE TABLE runs (
 
 
 class LifecycleAndIndexTests(IsolatedRunnerTestCase):
+    def test_maintenance_previews_and_push_checks_do_not_prepare_the_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "commit", "--allow-empty", "-qm", "Base"], cwd=repo, check=True)
+            for command, rc in ((["gc-runs", "--dry-run"], 0), (["recover", "--dry-run"], 0),
+                                (["verify-push", "--repo", str(repo)], 1)):
+                for source in ("missing", "old", "read-only"):
+                    with self.subTest(source=source, command=command[0]), redirect_stdout(io.StringIO()) as out:
+                        db = root / f"{source}-{command[0]}.sqlite3"
+                        opts = ["--state-dir", str(root / "state"), "--db", str(db)]
+                        if source != "missing":
+                            with closing(sqlite3.connect(db)) as raw:
+                                raw.executescript(LEGACY_RUNS_SQL)
+                        if source == "read-only":
+                            db.chmod(0o400)
+                        before = db.read_bytes() if db.exists() else None
+                        self.assertEqual(runner_cli.main(opts + command), rc, out.getvalue())
+                        result = json.loads(out.getvalue())
+                        if command[0] == "verify-push":
+                            self.assertEqual(result["reason"], "missing_done_run_for_sha")
+                        else:
+                            self.assertTrue(result["dry_run"])
+                        self.assertEqual(db.read_bytes() if db.exists() else None, before)
+
     def test_legacy_db_migration_is_idempotent_and_indexed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -92,6 +120,13 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
             )
             raw.commit()
             raw.close()
+
+            # Inspection must also find canonical worktree matches before a writer migrates.
+            before = db_path.read_bytes()
+            with closing(store.connect(db_path, read_only=True)) as conn:
+                hits = store.list_runs_for_canonical_repo(conn, str(repo_a), str(repo_a))
+                self.assertEqual([r["run_id"] for r in hits], ["legacy-with-ctx"])
+            self.assertEqual(db_path.read_bytes(), before)
 
             # Connect twice to confirm migration is idempotent.
             with closing(store.connect(db_path)) as conn:

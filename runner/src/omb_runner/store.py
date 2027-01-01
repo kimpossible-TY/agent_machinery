@@ -618,7 +618,10 @@ def list_runs_for_canonical_repo(
     seen_ids: set[str] = set()
     matched: list[dict] = []
 
-    if canon_matches:
+    # Pre-migration read-only snapshots store canonical paths in context_json.
+    # They use the same fallback as unindexed runs without a canonical path.
+    has_canonical = any(row[1] == "canonical_repo_root" for row in conn.execute("PRAGMA table_info(runs)"))
+    if has_canonical and canon_matches:
         c_ph = ",".join("?" for _ in canon_matches)
         for row in conn.execute(
             f"SELECT * FROM runs WHERE canonical_repo_root IN ({c_ph}) ORDER BY updated_at DESC",
@@ -640,9 +643,10 @@ def list_runs_for_canonical_repo(
                 matched.append(run)
 
     resolved_cache: dict[str, str] = {}
-    for row in conn.execute(
-        "SELECT * FROM runs WHERE canonical_repo_root IS NULL ORDER BY updated_at DESC"
-    ).fetchall():
+    fallback = "SELECT * FROM runs"
+    if has_canonical:
+        fallback += " WHERE canonical_repo_root IS NULL"
+    for row in conn.execute(fallback + " ORDER BY updated_at DESC").fetchall():
         if row["run_id"] in seen_ids:
             continue
         run = _row_to_run(row)
