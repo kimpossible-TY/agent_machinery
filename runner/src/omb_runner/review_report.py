@@ -193,7 +193,7 @@ def report(conn, *, run_id=None):
             # Keep the first completed observation of each head, even when filtering
             # by run. Retried calls still contribute to the usage denominator.
             if conn.execute("""SELECT 1 FROM review_rounds WHERE lineage_key=? AND head_sha=?
-                               AND status IN ('complete','synth_skipped') AND snapshot_matched=1
+                               AND status='complete' AND snapshot_matched=1
                                AND (finished_at,id)<(?,?) LIMIT 1""",
                             (row["lineage_key"], row["head_sha"], row["finished_at"], row["id"])).fetchone():
                 counts["repeated_heads"] += 1

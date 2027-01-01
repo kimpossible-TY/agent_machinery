@@ -268,6 +268,22 @@ class CaptureTest(unittest.TestCase):
                             AND path IN ('service.py','extra.md') ORDER BY path""", self.latest()["id"]),
                          [("extra.md", 0.0), ("service.py", 1.65)])
 
+    def test_skipped_synthesis_does_not_consume_the_first_completed_comparison(self):
+        self.verify(self.start("initial"))
+        self.head = self.commit({"service.py": "value = 2\n"})
+        self.findings = []
+        self.verify(self.start("fast", specs=[SPEC]))
+        self.assertEqual(self.latest()["status"], "synth_skipped")
+        self.findings = ["SHOULD_FIX service.py:1 missed guard"]
+        self.verify(self.start("full"))
+        report = review_report.report(self.conn, run_id="full")
+        self.assertIn("comparison", report["rounds"][0])
+        self.assertEqual(report["comparison"]["anchors"], 1)
+        self.verify(self.start("repeat"))
+        total = review_report.report(self.conn)
+        self.assertEqual(total["comparison"], report["comparison"])
+        self.assertEqual(total["selection_notes"]["repeated_heads"], 1)
+
     def test_disabled_capture_shadow_and_storage_errors_do_not_change_verification(self):
         db = self.cfg.db_path
         controls = []
