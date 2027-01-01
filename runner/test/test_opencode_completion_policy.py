@@ -18,6 +18,7 @@ from test_opencode_message_contract import (  # noqa: F401
     MessageContractTableTests,
     OverflowAttributionTableTests,
     RecordValidationParityTests,
+    RuntimeIntLimitParityTests,
 )
 
 
