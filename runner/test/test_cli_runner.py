@@ -22,6 +22,34 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(IsolatedRunnerTestCase):
+    def test_repeated_attempt_without_final_message_cannot_reuse_verdict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            verdict = dict(role="code-reviewer", verdict="pass", checked_sha="a" * 40,
+                           findings=[], evidence=[], unverified_items=[], next_action=None)
+            mock = _write_exec(root / "codex", f"""
+import json, sys
+from pathlib import Path
+first = not Path("seen").exists()
+if first:
+    Path("seen").touch()
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({verdict!r}))
+print(json.dumps(dict(type="thread.started", thread_id="first" if first else "second")))
+""")
+            cfg = RunnerConfig(state_dir=root / "state", codex_bin=mock)
+            req = CliRequest(run_id="same", step_name="verify", repo_root=str(root),
+                             executor="codex", model="test", effort=None, prompt="verify",
+                             result_kind="verifier", read_only=True)
+            first = run_cli(req, cfg)
+            self.assertEqual(first.status, "ok", first)
+            second = run_cli(req, cfg)
+            self.assertEqual(second.session_id, "second")
+            self.assertEqual(second.status, "invalid_output", second)
+            self.assertIsNone(second.structured_output)
+            self.assertNotEqual(first.stdout_log_path, second.stdout_log_path)
+            self.assertIn('"first"', Path(first.stdout_log_path).read_text())
+            self.assertIn('"second"', Path(second.stdout_log_path).read_text())
+
     def test_oversize_review_snapshot_is_not_parsed(self):
         from omb_runner.adapters.opencode import read_review_progress
         with tempfile.TemporaryDirectory() as root:

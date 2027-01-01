@@ -59,12 +59,13 @@ def _logs(root, run_id, row, enabled, duplicates):
         return "unsafe", None
     step = row["step_name"]
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", step)
-    hashed = safe[:110] + "-" + hashlib.sha256(step.encode()).hexdigest()
+    hashed = safe[:110] + "-" + hashlib.sha256(step.encode("utf-8", "surrogatepass")).hexdigest()
     name = Path(path).name
-    # Both names have existed in the verifier log layout.
+    # Restarts can reserve a fresh stream for the same logical attempt.
+    original = re.sub(r"\.run-[0-9a-f]{16}(?=\.stdout\.log\Z)", "", name)
     if (Path(path).parts[-4:] != ("runs", run_id, "logs", name)
-            or name not in (f"{safe}-attempt-{row['attempt']}.stdout.log",
-                            f"{hashed}-attempt-{row['attempt']}.stdout.log")):
+            or original not in (f"{safe}-attempt-{row['attempt']}.stdout.log",
+                                f"{hashed}-attempt-{row['attempt']}.stdout.log")):
         return "unsafe", None
     if name in duplicates:
         return "ambiguous", None

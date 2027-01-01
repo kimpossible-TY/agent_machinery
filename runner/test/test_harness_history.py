@@ -260,9 +260,9 @@ class HistoricalCapture(unittest.TestCase):
         self.assertEqual([c["reused"] for a in attempts for c in a["command_evidence"]], [False, True, False])
         self.assertEqual(report["totals"]["reused_command_records"], 1)
 
-    def log_attempt(self, *, executor="opencode", exit_code=0):
+    def log_attempt(self, *, executor="opencode", exit_code=0, suffix=""):
         self.ready()
-        expected = self.root / "runs" / "r" / "logs" / "exec-attempt-1.stdout.log"
+        expected = self.root / "runs" / "r" / "logs" / f"exec-attempt-1{suffix}.stdout.log"
         expected.parent.mkdir(parents=True)
         # Stored prefix can be obsolete. It must never be opened.
         original = self.root / "old" / "runs" / "r" / "logs" / expected.name
@@ -270,6 +270,12 @@ class HistoricalCapture(unittest.TestCase):
                                                exit_code=exit_code, stdout_log_path=str(original)))
         self.make_old()
         return expected, original
+
+    def test_usage_from_log_reserved_after_a_restarted_attempt(self):
+        path, _ = self.log_attempt(executor="codex", suffix=".run-0123456789abcdef")
+        path.write_text(json.dumps(dict(type="turn.completed", usage={"input_tokens": 42, "output_tokens": 3})))
+        os.utime(path, (110, 110))
+        self.assertEqual(self.command("--with-usage")["model_attempts"]["full_tokens"], 1)
 
     def test_log_usage_is_opt_in_and_does_not_create_a_fake_request(self):
         path, _ = self.log_attempt()

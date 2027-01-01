@@ -13,6 +13,22 @@ from math_runner.config import MathRunnerConfig
 
 
 class CliRunnerProcessGroupTests(unittest.TestCase):
+    def test_reused_attempt_ignores_previous_worker_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mock = root / "codex"
+            mock.write_text(f"#!{sys.executable} -B\nprint('{{}}')\n")
+            mock.chmod(0o755)
+            msg = root / "exec-attempt-1.last-message.json"
+            previous = '{"status":"blocked","summary":"earlier attempt"}'
+            msg.write_text(previous)
+            req = CliRequest(run_id="same", step_name="exec", repo_root=str(root),
+                             executor="codex", model="test", effort=None, prompt="work", log_dir=str(root))
+            result = run_cli(req, MathRunnerConfig(state_dir=root / "state", codex_bin=str(mock)))
+            self.assertEqual(result.structured_output["summary"], "cli_exited_0")
+            self.assertEqual(msg.read_text(), previous)
+            self.assertNotEqual(Path(result.stdout_log_path).name, "exec-attempt-1.stdout.log")
+
     def test_run_cli_terminates_process_group_on_wait_keyboard_interrupt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

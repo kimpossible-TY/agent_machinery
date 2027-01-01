@@ -78,9 +78,7 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_step = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.step_name)
     prefix = f"{safe_step}-attempt-{req.attempt}"
-    stdout_path = log_dir / f"{prefix}.stdout.log"
-    stderr_path = log_dir / f"{prefix}.stderr.log"
-    last_msg_path = log_dir / f"{prefix}.last-message.json"
+    stdout_path, stderr_path, last_msg_path = harness_capture.reserve_log_paths(log_dir, prefix)
 
     schema_path = req.output_schema_path or str(config.worker_schema_path)
     req_with_schema = CliRequest(
@@ -99,10 +97,6 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
         attempt=req.attempt,
     )
     cmd = adapter.build_command(req_with_schema, config, str(last_msg_path))
-
-    for p in (stdout_path, stderr_path):
-        fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
 
     timed_out = False
     exit_code: int | None = None
