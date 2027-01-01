@@ -6,7 +6,9 @@ import json
 from math import log1p
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from math_runner.cli import main
 from math_runner.study import design_audit as da, design_results as dr, events
@@ -14,9 +16,9 @@ from math_runner.study import structure_profile as sp, structure_model as sm
 from math_runner.study.files import digest
 from math_runner.study.numeric import dot
 if __package__:
-    from .test_study_structure_profile import dump, passage
+    from .test_study_structure_profile import SYNTAX, dump, passage
 else:
-    from test_study_structure_profile import dump, passage
+    from test_study_structure_profile import SYNTAX, dump, passage
 
 
 def pool_for(*specs):
@@ -294,6 +296,61 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(first["fit"]["prior"]["retired"],fit["prior"]["retired"])
         self.assertEqual(fit["direction_design"]["rows"],5)
         self.assertEqual(second["fit"]["prior"]["selections"][-1]["id"],"J01")
+
+    def test_design_rejects_an_unreadable_output_before_publication(self):
+        from math_runner import study
+        from math_runner.study import analysis
+        with TemporaryDirectory() as tmp, patch.object(analysis,"DESIGN_FILE_LIMIT",100), \
+             patch.object(analysis,"analyze",return_value={"label":"글"*60}):
+            path=Path(tmp)/"plan"
+            with self.assertRaisesRegex(ValueError,"Design file exceeds"):
+                study.run(SimpleNamespace(study_command="design-audit",output=path),None)
+            self.assertFalse(path.exists())
+
+    def test_design_loads_its_own_expanded_plan_and_updated_profile(self):
+        from math_runner.study.measure import measure
+
+        def run(*parts):
+            stream=StringIO()
+            with redirect_stdout(stream):
+                rc=main(["study",*map(str,parts)])
+            self.assertEqual(rc,0,stream.getvalue()[:300])
+            return json.loads(stream.getvalue())
+
+        pool={"format":da.POOL,"pairs":[],"by_passage":{}}
+        for i in range(40):
+            topic=f"Group{i}"
+            keys=[]
+            for style in (0,1):
+                text=f"{topic} variant {style}. "+"The quantity is fixed. "*120+"\n\n$ x = 1 $"
+                marker={"source_sha256":digest(text.encode()),"lines":[1,3],"rubric":topic,
+                        "context":{"problem_latency":0,"physical_intuition":0},
+                        "steps":[{"id":"step","formula":"x = 1" if style else None,
+                                  "verbal":None if style else f"{topic} variant {style}."}]}
+                item=measure(text,SYNTAX,steps=marker,structure=True)
+                keys.append(item["writing"]["passage_sha256"])
+                pool["by_passage"][keys[-1]]=item
+            pool["pairs"].append({"id":topic,"topic":topic,"a":keys[0],"b":keys[1]})
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            previous=dump(root/"previous",self.profile)
+            corpus=dump(root/"corpus",self.corpus)
+            source=dump(root/"source",pool)
+            plan,answers,updated=root/"plan",root/"answers",root/"updated"
+            common=["--corpus",corpus,"--pool",source]
+            self.assertLess(source.stat().st_size,8<<20)
+            run("design-audit",previous,*common,"--output",plan)
+            self.assertGreater(plan.stat().st_size,8<<20)
+            saved=json.loads(plan.read_text())
+            answers.write_bytes(choices(saved,*(["A","B"]*20)))
+            args=[plan,"--answers",answers,"--profile",previous,*common]
+            summary=run("design-assess",*args,"--output",root/"result")
+            self.assertEqual(summary["scores"]["n"],40)
+            run("design-update",*args,"--individual",*self.anchor,"--output",updated)
+            q=saved["selected"][0]
+            traits=dump(root/"traits",{"format":sp.CORPUS,"by_passage":saved["records"]})
+            prediction=run("predict",updated,q["a"],q["b"],"--traits",traits)
+            self.assertEqual(prediction["observed_pair"]["choice"],"A")
 
     def test_cli_chain_private_summary_and_unchanged_predict(self):
         def run(*parts):

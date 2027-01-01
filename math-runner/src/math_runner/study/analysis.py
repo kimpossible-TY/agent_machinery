@@ -150,6 +150,15 @@ def _load(path):
     return decode(read(path)) if path else None
 
 
+# Saved plans and profiles include the measured passages plus derived data
+# and indentation. Keep raw source pools and other study inputs at 8 MiB.
+DESIGN_FILE_LIMIT = 32 << 20
+
+
+def _design_file(path):
+    return decode(read(path, DESIGN_FILE_LIMIT))
+
+
 def _reader(args, reports):
     key, answers = getattr(args, "reader_key", None), getattr(args, "answers", None)
     if not key and not answers and not getattr(args,"clarifications",None) and not getattr(args,"extra_reader",None):
@@ -181,15 +190,15 @@ def analyze(args,config=None):
                                   close_after=args.close_after,fit=mode=="role-fit")
     if mode in ("design-assess","design-update"):
         from .design_results import assess, update
-        inputs = dict(profile=_load(args.profile),corpus=_load(args.corpus),pool=_load(args.pool),
-                      plan=_load(args.plan),raw=read(args.answers),qualified=_load(args.qualified),
+        inputs = dict(profile=_design_file(args.profile),corpus=_load(args.corpus),pool=_load(args.pool),
+                      plan=_design_file(args.plan),raw=read(args.answers),qualified=_load(args.qualified),
                       close_after=args.close_after)
         if mode=="design-assess":
             return assess(**inputs)
         return update(**inputs,individual=args.individual)
     if mode == "design-audit":
         from .design_audit import audit
-        return audit(_load(args.profile),_load(args.corpus),_load(args.pool),count=args.count,
+        return audit(_design_file(args.profile),_load(args.corpus),_load(args.pool),count=args.count,
                      seed=args.seed,prefix=args.prefix,purpose=args.purpose,balance_order=args.balance_order)
     if mode == "structure-fit":
         from .structure_profile import profile
@@ -212,7 +221,7 @@ def analyze(args,config=None):
     if mode in ("profile","predict"):
         from .preference import predict, profile
         from .writing import bundle
-        saved = _load(args.profile) if mode=="predict" else None
+        saved = _design_file(args.profile) if mode=="predict" else None
         if mode=="predict":
             from . import structure_profile, role_model
             if isinstance(saved,dict) and saved.get("format") in (structure_profile.FORMAT,role_model.FORMAT):
