@@ -136,7 +136,7 @@ def provenance():
         for p in (
             [HERE / (s + ".py") for s in ("sources", "extract", "policies", "study")]
             + [HERE / "PLAN.md", CACHE / "replay.json"]
-            + [src / "review_graph.py", src / "review_tokens.py"]
+            + [src / "review_graph.py", src / "review_tokens.py", src / "review_locations.py"]
         )
     }
 

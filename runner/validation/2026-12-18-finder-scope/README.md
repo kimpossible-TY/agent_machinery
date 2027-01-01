@@ -111,6 +111,8 @@ score = 종류 가중치 × (1 + 정규화 PPR + 정규화 인용 이력)
 
 ## 재현과 근거
 
+기존 선택과 입력은 고정한다. 새 추출은 Runner의 [경로와 심각도 해석](../../src/omb_runner/review_locations.py)을 사용하므로 이전과 결과가 달라질 수 있다. 원래 고정 입력과 다른 추출을 시험할 때는 별도 체크아웃을 쓴다. 추출기가 고정된 사본 교체를 거부하며, `study.py select`는 입력·코드와 선택을 검증한 뒤에만 점수표를 갱신한다. 보존된 입력을 재생할 때는 추출 단계를 생략한다.
+
 실행 위치는 이 디렉터리다. Python 3.13.15, `requirements.txt`의 버전, `o200k_base`를 사용했다. 전체 추출에는 로컬 SQLite 두 개(읽기 전용), 해당 시점의 로그와 Git 객체가 필요하다. `OMB_STUDY_STATE`로 `runner/state`를, `LAGRANGIAN_REPO`, `OMB_STUDY_OBJECTS`로 두 Git 저장소의 위치를 지정할 수 있다. `TIKTOKEN_CACHE_DIR`에는 미리 준비한 [오프라인 사전](../../REVIEW_DATA.md)이 있어야 한다. 개인 자료, `.cache/`, 전환별 상세 표는 공개하지 않는다.
 
 이식한 [static v2](../../src/omb_runner/review_graph.py)와 [토큰 계산](../../src/omb_runner/review_tokens.py)을 운영 코드와 공유한다. 최초 실험에서 사용한 v1과 v2 스크립트의 SHA-256은 각각 `434e3c4a3514bb3d3751dd919361ac03b22499b8b2417209f08aa7cd86aaaa7d`, `f5208f097a2c322524eec31d1000fb496bde0a971be3c4669400a3bb3bcc9b13`이다. 지금은 두 외부 스크립트 없이 같은 입력을 추출한다. [이식 후 해시](results/reproduction.json)는 원래 선택 기록과 별개로 검증한다.

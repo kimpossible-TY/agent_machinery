@@ -139,6 +139,38 @@ class Inputs(unittest.TestCase):
         self.assertTrue(nearby(b"@@ -10,2 +23,2 @@ x", 16, 5))
         self.assertFalse(nearby(b"@@ -10,2 +23,2 @@ x", 23, 5))
 
+    def test_runner_citation_syntax_and_primary_file(self):
+        command, module = "runner/bin/omb-runner", "runner/src/omb_runner/state_machine.py"
+        findings = [f"BLOCKER: `{command}:10` calls {module}:52", f"1. SHOULD_FIX: {module}:52"]
+        review = SimpleNamespace(
+            files=[command, module], synth={"findings": findings},
+            finders={"a": {"findings": findings, "evidence": [f"{command}:10"]}},
+        )
+        parsed, evidence, finder = citations(review, set())
+        self.assertEqual(list(parsed[0][1].items()), [(command, 10), (module, 52)])
+        self.assertEqual(parsed[1], ("SHOULD_FIX", {module: 52}))
+        self.assertEqual(finder["a"], {command, module})
+        self.assertEqual(evidence, {command: 1})
+
+    def test_changed_extraction_preserves_frozen_replay(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import extract
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            replay = root / "replay.json"
+            replay.write_bytes(b'[{"id":1}]')
+            (root / "results").mkdir()
+            pin = {"provenance": {"replay.json": sha256(replay.read_bytes()).hexdigest()}}
+            (root / "results/selection.json").write_text(json.dumps(pin))
+            with patch.multiple(extract, CACHE=root, HERE=root, REPOS={}):
+                with self.assertRaisesRegex(RuntimeError, "frozen replay"):
+                    extract.extract()
+                self.assertEqual(replay.read_bytes(), b'[{"id":1}]')
+                self.assertFalse((root / "repeats.json").exists())
+
 
 class Methods(unittest.TestCase):
     def test_walk(self):
