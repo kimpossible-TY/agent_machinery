@@ -428,6 +428,33 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(self.scope.inspect()["state"], "stopped")
         self.assertFalse(self.push.called or self.gh.statuses)
 
+    def test_managed_prepush_honors_required_branch_review(self):
+        source = fixtures.FakeGitHubFixture(self.tmp)
+        profile = {"require_branch_review_on_push": True}
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        target = dict(base=source.base_sha(), before=source.base_sha(), after=source.head_sha())
+        with patch.object(pre, "_target", return_value=(source.seed, profile, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}), \
+                self.assertRaisesRegex(pre.Recheck, "branch_review_required_before_push"):
+            pre.plan(None, None, {}, {})
+
+    def test_managed_prepush_passes_the_trusted_missing_ledger_policy(self):
+        config = RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db)
+        source = fixtures.FakeGitHubFixture(self.tmp)
+        profile = dict(missing_ledger="block", invariant_rules=[
+            dict(name="ledger", when_paths=["app.py"], commands=['test "$OMB_MISSING_LEDGER" = block'],
+                 scope="push", enforcement="block")])
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        target = dict(base=source.base_sha(), before=source.base_sha(), after=source.head_sha())
+        run = dict(repo_root=str(source.seed), run_id="ledger")
+        with patch.object(pre, "_target", return_value=(source.seed, profile, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}):
+            decision = pre.plan(None, config, run, {})
+        with self.scope.claim("ledger", run_key="test", detached=True):
+            out = pre.check(config, run, decision, 1)
+            self.assertEqual(len(out["invariants"]), 1)
+            self.assertTrue(out["passed"], out["failures"])
+
     def test_invariants_companions_and_log_bytes_are_all_required(self):
         config = RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db)
         commands = ["echo passed"]

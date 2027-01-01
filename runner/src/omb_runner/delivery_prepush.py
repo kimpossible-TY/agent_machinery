@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import shlex
 import subprocess
 
 from . import (deliver, delivery_owner, integrations, merge_contract, pr_ownership,
@@ -87,6 +88,7 @@ def plan(conn, config, run, ctx, *, expected_candidate=None):
 
 def _obligations(conn, config, run, ctx, expected_candidate):
     tree, profile, policy, target = _target(config, run, ctx, expected_candidate=expected_candidate)
+    _require(not profile.get("require_branch_review_on_push"), "branch_review_required_before_push")
     base, sha = target["base"], target["after"]
     touched = deliver.clean_git(tree, "diff", "--no-renames", "--name-only", "-z",
                                 "--ignore-submodules=none", base, sha, "--").stdout
@@ -114,6 +116,8 @@ def _obligations(conn, config, run, ctx, expected_candidate):
     result = dict(target=target, paths=paths, stages=checks, commands=commands, required=required,
                   companions=_all_rules(repo_profile.evaluate_companion_path_rules, profile, paths),
                   rules=_all_rules(repo_profile.match_invariant_rules, profile, paths))
+    if profile.get("missing_ledger", "warn") != "warn":
+        result["missing_ledger"] = profile["missing_ledger"]
     return tree, result, inherited
 
 
@@ -237,9 +241,10 @@ def _check_isolated(config, run, decision, target, logs, env, attempt, root):
         if not companion["passed"] and companion.get("enforcement") != "warn":
             failures.append(dict(gate="companion_paths", reason="missing_required_companion_path",
                                  rule=companion["rule"], message=companion["message"]))
+    ledger_policy = shlex.quote(decision.get("missing_ledger", "warn"))
     invariants, warnings, errors = repo_profile.run_invariant_rules(
         rules=decision["rules"], config=config, repo_root=root,
-        command_prefix=f"export OMB_DIFF_BASE={target['base']}; ",
+        command_prefix=f"export OMB_DIFF_BASE={target['base']} OMB_MISSING_LEDGER={ledger_policy}; ",
         log_path_fn=lambda i: logs / f"deliver-prepush-inv-{attempt}-{i}.log",
         run_command_fn=_run_command, env_overrides=env, include_log_path=True, gate_name="repo_invariants")
     for record in invariants:
