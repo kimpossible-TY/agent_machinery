@@ -1002,6 +1002,33 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                                 runtime_cooldowns=runtime, profile_id="codex-sol", **request)
             self.assertEqual(result["resume_after"], 1200, result)
 
+    def test_legacy_pin_keeps_normalized_deferred_peer(self):
+        from math_runner.selector import checked_math_candidates
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        profiles = [dict(id="primary", model="first", executor="codex", capability_tier=2),
+                    dict(id="peer", model="second", executor="agy", capability_tier=2)]
+        path.write_text(json.dumps({"profiles": profiles}))
+        request = dict(catalog_path=str(path), profile_id="primary")
+        timers = {"agy-default": 1200}
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            runtime_cooldowns=timers, **request)
+        self.assertEqual(result["status"], "assigned", result)
+        self.assertEqual([p["id"] for p in result["candidates"]], ["primary"])
+        self.assertEqual([p["id"] for p in result["deferred_candidates"]], ["peer"])
+        self.assertEqual(result["deferred_fallback_resets"], {"peer": 1200})
+        candidates = result["candidates"] + result["deferred_candidates"]
+        def dispatch(now):
+            active, _ = checked_math_candidates(cfg, self.run_dir, request, candidates, now,
+                                                assignment=result["dispatch_assignment"], runtime=timers)
+            return [p["id"] for p in active]
+        self.assertEqual(dispatch(1199), ["primary"])
+        self.assertEqual(dispatch(1200), ["primary", "peer"])
+        profiles[1]["model"] = "replacement"
+        path.write_text(json.dumps({"profiles": profiles}))
+        self.assertEqual(dispatch(1201), ["primary"])
+
     def test_offline_pin_respects_explicit_selector_state(self):
         path = self.case_dir / "catalog.json"
         path.write_text(json.dumps(_sample_catalog()))
