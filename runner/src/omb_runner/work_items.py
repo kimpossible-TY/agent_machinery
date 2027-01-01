@@ -434,7 +434,6 @@ def add_commands(sub):
 
 def command(args, db, now):
     from contextlib import closing
-    import sqlite3
     from . import store
 
     action = args.work_command
@@ -466,9 +465,7 @@ def command(args, db, now):
 
     if db.is_symlink():
         raise ValueError("refusing symlink database path")
-    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
+    with closing(store.connect(db, read_only=True)) as conn:
         if action == "events":
             rows = conn.execute("""SELECT * FROM work_item_events WHERE cursor>? AND
                 (? IS NULL OR work_item_id=?) ORDER BY cursor LIMIT 200""", (args.after, args.id, args.id))

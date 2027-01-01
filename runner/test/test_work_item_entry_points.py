@@ -109,8 +109,14 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
     def test_legacy_item_read_does_not_migrate_and_unlinked_plan_stays_unlinked(self):
         with closing(store.connect(self.db)) as conn:
             conn.execute("DROP TABLE work_item_display")
-        item = self.invoke("work-item", "status", "--id", "W1")
-        self.assertNotIn("display_title", item)
+        self.db.chmod(0o400)
+        try:
+            item = self.invoke("work-item", "status", "--id", "W1")
+            self.assertNotIn("display_title", item)
+            for suffix in ("-wal", "-shm"):
+                self.assertFalse(Path(str(self.db) + suffix).exists())
+        finally:
+            self.db.chmod(0o600)
         import sqlite3
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='work_item_display'").fetchone())

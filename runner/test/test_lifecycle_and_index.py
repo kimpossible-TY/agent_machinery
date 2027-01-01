@@ -69,7 +69,7 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                         opts = ["--state-dir", str(root / "state"), "--db", str(db)]
                         if source != "missing":
                             with closing(sqlite3.connect(db)) as raw:
-                                raw.executescript(LEGACY_RUNS_SQL)
+                                raw.executescript("PRAGMA journal_mode=WAL;" + LEGACY_RUNS_SQL)
                         if source == "read-only":
                             db.chmod(0o400)
                         before = db.read_bytes() if db.exists() else None
@@ -82,6 +82,14 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                         else:
                             self.assertTrue(result["dry_run"])
                         self.assertEqual(db.read_bytes() if db.exists() else None, before)
+                        if source == "read-only":
+                            for suffix in ("-wal", "-shm"):
+                                self.assertFalse(Path(str(db) + suffix).exists())
+                            db.chmod(0o600)
+                            with closing(sqlite3.connect(db)) as writer:
+                                writer.execute("BEGIN IMMEDIATE")
+                                writer.execute("DELETE FROM runs")
+                                writer.rollback()
 
     def test_handoff_inspection_reads_new_commits_but_cannot_write(self):
         with tempfile.TemporaryDirectory() as tmp:

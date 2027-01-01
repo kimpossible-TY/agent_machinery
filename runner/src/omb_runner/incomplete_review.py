@@ -19,6 +19,7 @@ from . import (deliver, delivery_owner, delivery_recheck as rr, integrations, me
                pr_ownership as po, pr_publication, review_budget_store as funds, store, trusted_review)
 from .delivery_recheck import _hash, _need
 from .merge_contract import digest
+from .sqlite_readonly import open_reader
 
 KIND = "command_timeout"
 NEGATIVE_REVIEW = "read-only recheck did not pass, no repair or publication allowed"
@@ -44,7 +45,7 @@ def _worker(directory, result, limit):
     """Match the interrupted command against the worker's own durable attempts."""
     path = directory / "review.sqlite3"
     _need(path.is_file() and not path.is_symlink(), "missing trusted review database")
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(open_reader(path)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
@@ -273,7 +274,7 @@ def check(config, run, item, *, conn=None):
     if child:
         from . import timeout_handoff
         if conn is None:
-            with closing(sqlite3.connect(config.db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            with closing(open_reader(config.db_path.resolve())) as db:
                 db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
                 timeout_handoff.check_parent(db, item)

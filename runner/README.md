@@ -198,8 +198,12 @@ omb-runner install-hook --repo /abs/repo [--force]
 `status`, `list`, `verify-push`, `recover --dry-run`, `gc-runs --dry-run`과
 인계 조회 명령 `inspect-prepush`, `inspect-timeout`, `inspect-reviewed-failure`는
 실행 DB를 만들거나 스키마를 갱신하지 않습니다. 상태와 이력은 같은 시점의
-기록을 읽습니다. 인계 조회에서 원본을 다시 읽을 때는 그 사이에 확정된
-변경도 확인합니다. 실행 기록이 없으면 전송을 허용하지 않습니다.
+기록을 읽습니다. 쓰기 가능한 DB는 인계 조회 중에도 다시 읽을 때 그 사이
+확정된 변경을 확인합니다. 실행 기록이 없으면 전송을 허용하지 않습니다.
+
+쓰기 권한 비트가 모두 꺼진 보관본은 DB와 WAL을 비공개 임시 디렉터리에
+함께 복사해 읽습니다. 조회가 끝나면 사본을 정리합니다. 복사 중 원본이
+바뀌면 조회를 중단합니다. `work-item`과 `harness-data`의 조회에도 적용합니다.
 
 장기간 운영 시 좀비 런 정리, 디스크 용량 회수, 내장 범용 불변식 체크를 CLI에서 직접 수행할 수 있습니다.
 

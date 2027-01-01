@@ -9,6 +9,7 @@ import time
 
 from . import evolution, harness_capture, review_capture, work_items
 from .catalog_schema import json_text
+from .sqlite_readonly import open_reader
 from .repo_profile import resolve_canonical_repo_root
 from .utf8_safe import sanitize_utf8_text, sanitize_utf8_value
 
@@ -323,9 +324,7 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if read_only:
         if not db_path.is_file():
             raise StoreError("database does not exist or is not a regular file")
-        # Keep committed WAL entries visible and read the run and history together.
-        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True,
-                               isolation_level=None)
+        conn = open_reader(db_path)
     else:
         db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not db_path.exists():
@@ -336,6 +335,7 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
         if read_only:
+            conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
         # Both runners have a runs table. Check its original, pre-migration
         # columns before changing journal mode or installing any schema.

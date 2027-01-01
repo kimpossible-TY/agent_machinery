@@ -51,7 +51,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         db.parent.chmod(0o750)
         with closing(sqlite3.connect(db)) as conn:
             conn.row_factory = sqlite3.Row
-            conn.executescript(store.SCHEMA_SQL)
+            conn.executescript("PRAGMA journal_mode=WAL;" + store.SCHEMA_SQL)
         before = db.read_bytes()
         db.chmod(0o400)
         rc, out, _ = self._invoke_cli([*args, "list", "--json"])
@@ -61,9 +61,22 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertIn("no runs", json.loads(out)["error"])
         self.assertEqual(db.read_bytes(), before)
         self.assertEqual(stat.S_IMODE(db.parent.stat().st_mode), 0o750)
+        self.assertEqual(list(db.parent.iterdir()), [db])
         db.chmod(0o600)
         with closing(store.connect(db)) as conn:
             conn.execute("SELECT * FROM harness_events")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE committed_after_checkpoint (id INTEGER)")
+            archive = db.with_name("archive.db")
+            archive.write_bytes(db.read_bytes())
+            Path(str(archive) + "-wal").write_bytes(Path(str(db) + "-wal").read_bytes())
+        archive.chmod(0o400)
+        with closing(store.connect(archive, read_only=True)) as reader:
+            reader.execute("SELECT * FROM committed_after_checkpoint")
+        self.assertFalse(Path(str(archive) + "-shm").exists())
+        archive.chmod(0o600)
+        with closing(store.connect(archive)) as writer:
+            writer.execute("INSERT INTO committed_after_checkpoint VALUES (1)")
         self.assertEqual(stat.S_IMODE(db.parent.stat().st_mode), 0o750)
 
     def _invoke_cli(

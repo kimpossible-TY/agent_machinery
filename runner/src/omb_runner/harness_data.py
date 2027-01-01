@@ -9,6 +9,7 @@ import sys
 import time
 
 from . import harness_capture as capture
+from .sqlite_readonly import open_reader
 
 
 def _label_only(action, table, column, database, caller):
@@ -22,8 +23,10 @@ def _label_only(action, table, column, database, caller):
 def _connect(path, writable):
     if path.is_symlink() or not path.is_file():
         raise ValueError("expected an existing, non-symlink runner database")
-    mode = "rw" if writable else "ro"
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True, isolation_level=None)
+    if writable:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None)
+    else:
+        conn = open_reader(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA trusted_schema=OFF")
     if writable:

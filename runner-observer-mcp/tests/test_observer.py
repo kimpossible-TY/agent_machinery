@@ -591,6 +591,26 @@ class Case2ScopeAllowlistTest(ObserverTestBase):
         self.assertEqual(before, after)
         self.assertFalse(Path(str(self.db) + "-wal").exists())
 
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        finally:
+            conn.close()
+        self.db.chmod(0o400)
+        try:
+            reader.get_run("lagrangian", "run-a")
+            for suffix in ("-wal", "-shm"):
+                self.assertFalse(Path(str(self.db) + suffix).exists())
+        finally:
+            self.db.chmod(0o600)
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE probe (id INTEGER)")
+            conn.rollback()
+        finally:
+            conn.close()
+
     def test_deadline_is_enforced_per_call(self) -> None:
         ticks = iter([0.0, 0.0, 3.0, 3.0, 3.0])
         reader = Reader(self.config, time_fn=self.clock.time, monotonic_fn=lambda: next(ticks))

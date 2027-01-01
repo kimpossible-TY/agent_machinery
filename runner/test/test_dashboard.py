@@ -137,6 +137,24 @@ class DashboardTests(IsolatedRunnerTestCase):
                 self.assertIn("run-active-1", out.getvalue())
                 self.assertEqual(db.read_bytes(), before)
                 self.assertEqual(db.parent.stat().st_mode & 0o777, 0o750)
+                self.assertEqual(list(db.parent.iterdir()), [db])
+            db.chmod(0o600)
+            with closing(store.connect(db)) as writer:
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("UPDATE runs SET updated_at=54321 WHERE run_id='run-active-1'")
+                # A copied WAL may hold newer committed rows than the main file.
+                copy = db.with_name("archive.db")
+                copy.write_bytes(db.read_bytes())
+                wal = Path(str(copy) + "-wal")
+                wal.write_bytes(Path(str(db) + "-wal").read_bytes())
+            copy.chmod(0o400)
+            with closing(store.connect(copy, read_only=True)) as reader:
+                self.assertEqual(reader.execute(
+                    "SELECT updated_at FROM runs WHERE run_id='run-active-1'").fetchone()[0], 54321)
+            self.assertFalse(Path(str(copy) + "-shm").exists())
+            copy.chmod(0o600)
+            with closing(store.connect(copy)) as writer:
+                writer.execute("UPDATE runs SET updated_at=54322 WHERE run_id='run-active-1'")
 
     def test_snapshot_sorting_active_filter_and_verifier_inference(self):
         with tempfile.TemporaryDirectory() as directory:

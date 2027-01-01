@@ -15,6 +15,7 @@ from . import (delivery_recheck as rr, incomplete_review as timeout, pr_publicat
                store, trusted_review)
 from .delivery_recheck import _hash, _need
 from .merge_contract import digest
+from .sqlite_readonly import open_reader
 
 
 def _file(path, directory):
@@ -96,7 +97,7 @@ def _worker(config, run, item, target, logs):
     path = directory / "review.sqlite3"
     _need(path.is_file() and not path.is_symlink(), "missing review database")
     worker_id = result["run_id"]
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as db:
+    with closing(open_reader(path)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")

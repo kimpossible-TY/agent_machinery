@@ -123,6 +123,9 @@ math-runner cancel --run-id <ID> [--reason <text>] [--json]
 ```
 
 `list` and `status` read an existing database without installing new tables.
+For archives with all write bits cleared, reads use a private temporary copy
+including the WAL. Changes during copying abort the read. Closing the reader
+removes the copy. Writable databases use SQLite's live read transactions.
 Use `approve --run-now` for immediate execution. A plain `approve` records
 authorization and leaves the run in `PAUSED_APPROVAL` with
 `pause_reason=approved_pending_execution`. Use `resume --run-id <ID>` with the

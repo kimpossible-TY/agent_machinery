@@ -405,3 +405,14 @@ print(json.dumps(dict(conversation_id={SECRET!r}, status="SUCCESS", duration_sec
         self.assertFalse(self.db.exists())
         self.db.symlink_to(original)
         self.cli("status", code=2)
+        self.db = original
+        self.start()
+        self.conn.close()
+        self.db.chmod(0o400)
+        try:
+            self.assertEqual(self.cli("status")[0]["runs"], 1)
+            self.assertEqual(self.cli("export")[0]["kind"], "run.created")
+            for suffix in ("-wal", "-shm"):
+                self.assertFalse(Path(str(self.db) + suffix).exists())
+        finally:
+            self.db.chmod(0o600)

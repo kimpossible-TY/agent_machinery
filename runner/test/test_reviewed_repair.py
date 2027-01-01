@@ -122,7 +122,8 @@ class ReviewedRepairTests(unittest.TestCase):
 
     def test_one_successor_uses_failure_once_and_reviews_new_candidate(self):
         self.negative()
-        record = self.inspect()
+        with prior.protected_reviews(self.db):
+            record = self.inspect()
         result = self.call("adopt-reviewed-repair", *self.adoption)
         self.assertEqual(result["max_retries"], 1)
         self.assertEqual(self.scope.inspect()["reviewed_repair"],

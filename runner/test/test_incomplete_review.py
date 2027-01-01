@@ -1,6 +1,6 @@
 """Real CLI, permission boundary, supervisor, subprocess deadline and isolated Git fixtures."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -12,6 +12,28 @@ from omb_runner import (delivery_owner, delivery_recheck as rr, delivery_supplem
                         merge_contract as contract, pr_ownership as po, review_budget_store as funds, store)
 import test_delivery_recheck as rechecks
 import test_deliver_loop as fixtures
+
+
+@contextmanager
+def protected_reviews(db):
+    """Inspection must not leave read-only sidecars behind for adoption."""
+    workers = list((db.parent / "deliver").rglob("review.sqlite3"))
+    assert workers
+    modes = {p: p.stat().st_mode & 0o777 for p in [db, *workers]}
+
+    def sidecars():
+        return {p: p.stat().st_mode for src in modes
+                for p in src.parent.glob(src.name + "-*")}
+
+    before = sidecars()
+    try:
+        for path in modes:
+            path.chmod(0o400)
+        yield
+        assert sidecars() == before
+    finally:
+        for path, mode in modes.items():
+            path.chmod(mode)
 
 
 class TimeoutTests(unittest.TestCase):
@@ -199,7 +221,8 @@ class TimeoutTests(unittest.TestCase):
                 "--expected-base", parent["base_sha"], "--expected-head", self.gh.head_sha(),
                 "--expected-candidate", parent["current_sha"], "--expected-review", ctx["trusted_review_id"],
                 "--expected-log-sha256", rr._hash(log.read_bytes()), "--expected-tests", "1"]
-        got = self.call("inspect-timeout", *pins)
+        with protected_reviews(self.db):
+            got = self.call("inspect-timeout", *pins)
         self.assertFalse(got["recorded"])
         child = "deadline-child"
         grant = [*pins, "--expected-evidence-sha256", got["evidence_sha256"], "--authorize", "--successor", child]
