@@ -582,14 +582,13 @@ def init_repo(
 
     if not install_hook:
         hook_info: dict = {"status": "skipped", "reason": "disabled"}
-    elif dry_run:
-        hook_info = {"status": "dry_run", "would_install": True}
     else:
         try:
             hook_info = push_gate.install_pre_push_hook(
                 config,
                 repo_root=str(repo_path),
                 force=force,
+                dry_run=dry_run,
             )
         except push_gate.RunnerError as exc:
             hook_info = {"status": "skipped", "error": str(exc)}

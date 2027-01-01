@@ -494,6 +494,7 @@ def install_pre_push_hook(
     *,
     repo_root: str,
     force: bool = False,
+    dry_run: bool = False,
 ) -> dict:
     _repo_profile = _collab("repo_profile", repo_profile)
     _shutil = _collab("shutil", shutil)
@@ -512,11 +513,23 @@ def install_pre_push_hook(
     hooks_dir = git_common_dir / "hooks"
     if hooks_dir.is_symlink():
         raise _err_cls(f"refusing_symlink_hooks_dir:{hooks_dir}")
-    hooks_dir.mkdir(parents=True, exist_ok=True)
-
     hook_path = hooks_dir / "pre-push"
     if hook_path.is_symlink():
         raise _err_cls(f"refusing_symlink_pre_push_hook:{hook_path}")
+
+    # Custom hook directories may be shared or tracked. Never install into
+    # them, and never claim the default path is active without asking Git.
+    try:
+        effective = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(repo_path), "rev-parse",
+             "--path-format=absolute", "--git-path", "hooks"],
+            env=_repo_profile.clean_git_env(), stderr=subprocess.PIPE, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _err_cls("could_not_resolve_pre_push_hook") from exc
+    active = Path(os.fsdecode(effective).removesuffix("\n"))
+    if active != hooks_dir:
+        raise _err_cls(f"unsupported_core.hooksPath:{active}")
 
     marker = "# omb-runner-managed-pre-push"
     existed = hook_path.exists()
@@ -526,6 +539,10 @@ def install_pre_push_hook(
         existing_text = hook_path.read_text(encoding="utf-8", errors="replace")
         if not force and marker not in existing_text:
             raise _err_cls(f"existing_pre_push_hook_refused_without_force:{hook_path}")
+
+    if dry_run:
+        return {"status": "dry_run", "would_install": True}
+    hooks_dir.mkdir(parents=True, exist_ok=True)
 
     local_bin = (config.runner_root / "bin" / "omb-runner").resolve()
     runner_bin = str(local_bin) if local_bin.is_file() else (_shutil.which("omb-runner") or str(local_bin))

@@ -686,6 +686,36 @@ class RepoProfilesAndPushGateTests(IsolatedRunnerTestCase):
             self.assertEqual(len(out["invariant_results"]), 1)
             self.assertEqual(out["invariant_results"][0]["rule"], "push-guard")
 
+    def test_custom_hooks_directory_never_reports_an_inactive_installation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, state = root / "project", root / "state"
+            _init_git_repo(repo)
+            active = repo / ".githooks" / "pre-push"
+            active.parent.mkdir()
+            active.write_text("#!/bin/sh\nexit 0\n")
+            unused = repo / ".git/hooks/pre-push"
+            common = ["--state-dir", str(state), "--db", str(state / "db")]
+            for custom in [".githooks", str(active.parent), os.devnull]:
+                _git(repo, "config", "core.hooksPath", custom)
+                with self.subTest(path=custom, entry="install-hook"):
+                    code, report = self._run_cli([*common, "install-hook", "--repo", str(repo), "--force"])
+                    self.assertEqual(code, 2, report)
+                    self.assertIn("core.hooksPath", str(report))
+                for flags in (["--dry-run"], []):
+                    with self.subTest(path=custom, flags=flags):
+                        code, report = self._run_cli([*common, "init", "--repo", str(repo), "--external", *flags])
+                        self.assertEqual(code, 0, report)
+                        self.assertEqual(report["hook"]["status"], "skipped")
+                        self.assertIn("core.hooksPath", report["hook"]["error"])
+                        self.assertFalse(report["hook"].get("would_install"))
+            self.assertEqual(active.read_text(), "#!/bin/sh\nexit 0\n")
+            self.assertFalse(unused.exists())
+            _git(repo, "config", "core.hooksPath", str(unused.parent))
+            code, report = self._run_cli([*common, "install-hook", "--repo", str(repo)])
+            self.assertEqual(code, 0, report)
+            self.assertTrue(unused.is_file())
+
     def test_install_hook_safety_and_real_git_push_enforcement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

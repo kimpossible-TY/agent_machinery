@@ -103,7 +103,7 @@ omb-runner init --repo /path/to/repo --preset minimal
 omb-runner init --repo /path/to/repo --preset strict
 
 # 저장소 내부에 파일을 남기지 않고 runner state 디렉터리에 외부 프로필만 생성
-omb-runner init --repo /path/to/repo --external
+omb-runner init --repo /path/to/repo --external --no-hook
 ```
 
 추가 옵션: `--with-checks`(사용자 정의 체크 스크립트 템플릿 `.omb/checks/check-example.py` 생성), `--no-hook`(`pre-push` 훅 설치 생략), `--force`(기존 파일/훅 덮어쓰기).
@@ -942,7 +942,8 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 ### `verify-push` 및 `install-hook`
 
 - **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, dirty 상태에서 수행된 `review` 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
-- **`omb-runner install-hook --repo <PATH> [--force]`**: `<git-common-dir>/hooks/pre-push`에 실행 가능한 관리형 훅(`# omb-runner-managed-pre-push`)을 설치해 `git push` 시 각 ref의 `local_sha`(삭제용 all-zero SHA 제외)에 대해 `verify-push`를 물리적으로 강제합니다. 기존 비관리 훅은 `--force` 없이 덮어쓰지 않으며 심볼릭 링크를 거부합니다.
+- **`omb-runner install-hook --repo <PATH> [--force]`** 명령은 `<git-common-dir>/hooks/pre-push`에 관리형 훅을 설치합니다. 훅은 `git push` 시 삭제하는 ref를 제외하고 각 `local_sha`에 대해 `verify-push`를 실행합니다. 기존 비관리 훅을 덮어쓰려면 `--force`가 필요합니다. 심볼릭 링크는 거부합니다.
+- Git이 `core.hooksPath`로 다른 경로를 사용하면 `--force`를 줘도 `install-hook`은 종료 코드 2로 중단합니다. `init`은 프로필을 생성하고 훅을 `skipped`로 표시합니다. `init --dry-run`으로 먼저 확인할 수 있습니다. 기존 훅을 관리하는 저장소에서는 `--no-hook`으로 프로필을 만들고 현재 훅에서 `verify-push`를 호출할 수 있습니다.
 
 ## 특화 검수 전략 (`VERIFYING` 0.4.0)
 
