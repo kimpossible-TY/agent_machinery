@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -447,6 +448,20 @@ class TestRunnerMetrics:
         assert disc[0]["negative_mean_quality"] == pytest.approx(0.10)
         assert disc[0]["discrimination_delta"] == pytest.approx(0.85)
         assert disc[0]["status"] == "strong"
+
+        # Even identical line ranges, template and label IDs refer to distinct files.
+        missed = replace(
+            neg_res, doc_id="other", relative_path="other.typ",
+            report=neg_res.report.model_copy(update={"target_path": "other.typ", "defects": []}),
+        )
+        other = dict(mini_manifest["documents"][1], id="other", relative_path="other.typ")
+        mini_manifest["documents"].append(other)
+        recall = compute_benchmark_metrics(mini_manifest, [neg_res, missed])["labeled_defect_recall"]
+        assert recall["recall"] == 0.5
+        assert recall["matched_defect_ids"] == recall["missed_defect_ids"] == ["neg_1"]
+        assert [(r["doc_id"], r["matched"]) for r in recall["details"]] == [
+            ("ch4_mock", True), ("other", False)
+        ]
 
 
 # ---------------------------------------------------------------------------

@@ -585,8 +585,6 @@ def compute_defect_recall(
     predicted_defects: list[DefectItem],
 ) -> dict[str, Any]:
     """Compute span-overlap + template_id recall against labeled ground-truth defects."""
-    matched_ids: list[str] = []
-    missed_ids: list[str] = []
     details: list[dict[str, Any]] = []
 
     for label in labeled_defects:
@@ -597,10 +595,6 @@ def compute_defect_recall(
             and spans_overlap(d.line_start, d.line_end, label["line_start"], label["line_end"])
         ]
         matched = len(matches) > 0
-        if matched:
-            matched_ids.append(label["defect_id"])
-        else:
-            missed_ids.append(label["defect_id"])
         details.append(
             {
                 "defect_id": label["defect_id"],
@@ -615,7 +609,13 @@ def compute_defect_recall(
             }
         )
 
-    total = len(labeled_defects)
+    return _recall_summary(details)
+
+
+def _recall_summary(details: list[dict[str, Any]]) -> dict[str, Any]:
+    matched_ids = [d["defect_id"] for d in details if d["matched"]]
+    missed_ids = [d["defect_id"] for d in details if not d["matched"]]
+    total = len(details)
     recall = (len(matched_ids) / total) if total > 0 else 1.0
     return {
         "total_labeled": total,
@@ -721,8 +721,7 @@ def compute_benchmark_metrics(
     ch3_total_defects = 0
     ch3_total_evaluated_checks = 0
 
-    all_labeled_neg: list[dict[str, Any]] = []
-    all_pred_neg: list[DefectItem] = []
+    recall_details: list[dict[str, Any]] = []
 
     for res in doc_results:
         m_doc = manifest_by_id.get(res.doc_id, {})
@@ -746,8 +745,8 @@ def compute_benchmark_metrics(
                 sub_meta = m_subs.get(sid, {})
                 if sub_meta.get("expected_defective", sid != "S00"):
                     neg_defective_sub_scores.append(score)
-            all_labeled_neg.extend(m_doc.get("labeled_defects", []))
-            all_pred_neg.extend(res.report.defects)
+            local = compute_defect_recall(m_doc.get("labeled_defects", []), res.report.defects)
+            recall_details.extend({"doc_id": res.doc_id, **item} for item in local["details"])
 
     gold_min = min(gold_sub_scores) if gold_sub_scores else 0.0
     gold_mean = (sum(gold_sub_scores) / len(gold_sub_scores)) if gold_sub_scores else 0.0
@@ -766,7 +765,7 @@ def compute_benchmark_metrics(
         else 0.0
     )
 
-    recall_summary = compute_defect_recall(all_labeled_neg, all_pred_neg)
+    recall_summary = _recall_summary(recall_details)
     discrimination_table = compute_template_discrimination(doc_results)
 
     return {
