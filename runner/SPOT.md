@@ -59,7 +59,7 @@
   "standard_id": "1234567890123456789",
   "standard_key": "ssh-ed25519 REPLACE_WITH_VERIFIED_HOST_PUBLIC_KEY",
   "commands": [
-    "cd runner && env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test"
+    "cd runner && if [ -n \"$OMB_DIFF_BASE\" ] && parallel_unittest=$(git --no-replace-objects show \"${OMB_DIFF_BASE}:runner/scripts/parallel_unittest.py\") && [ -n \"$parallel_unittest\" ]; then exec env -u OMB_DIFF_BASE python3 -I -B -c \"$parallel_unittest\"; else exec env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test; fi"
   ],
   "local_commands": [
     "git diff --check \"$OMB_DIFF_BASE\""
@@ -69,6 +69,10 @@
   "reuse": true
 }
 ```
+
+위 `commands`는 이 저장소의 PR 규칙 `runner integration`과 일치합니다.
+허용 목록은 공백과 따옴표까지 전체 명령을 비교합니다. 기준 정책이 바뀌면 신뢰하는
+기준 커밋의 `.omb-runner.json`에서 실행할 명령을 검토하고 허용 목록을 갱신하세요.
 
 `repo`는 심볼릭 링크를 해소한 단일 체크아웃 경로입니다. `key`는 비대화식 SSH에 쓸 전용 키 경로입니다.
 같은 경로에 `.pub`를 붙인 파일도 준비합니다. 개인 키 내용은 설정에 적지 마세요.
