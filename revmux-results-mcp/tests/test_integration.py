@@ -26,12 +26,15 @@ PRODUCER = Path(
         str(ROOT.parent / 'revmux-manual-runner'),
     )
 )
-PINS = {
+FROZEN_PINS = {
     'runner.py': '13f180ce2d1226f021fdc119ae34db1e15c0a71080ec3245d06c3f2cae84b2aa',
     'contract.schema.json': '8edbc3a3aa893eb47999f09e1e2f2115392d32b1fa80657dce83e55656fcf522',
     'fixtures/source.txt': '24cd4bd39ffbd81cfce72aa3c5de1e1d4efd74355176c7a4603ab3a7fd387b7c',
     'fixtures/patch.diff': 'b40edfb514972c716d700a4b5b53c680be3ea35e4166cb751ccd588129e92c1c',
 }
+# The original snapshot is immutable. Only the live producer's publication
+# logic changed. Its schema, patch, source and output bytes must still match.
+PINS = {**FROZEN_PINS, 'runner.py': '62b132ab71e56892015e65d19b994a509c2833f6e992602107a6137cb4f8b851'}
 OLD_IDENTITY = {
     'review_id': 'mock-review-01', 'task_id': 'mock-synthetic-only', 'run_id': 'mock-01',
     'revision': '6ebc754ec82737e1fd8bef73857791f167901fa4e752c2493feb3da446021011',
@@ -123,7 +126,8 @@ class OfflineIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'identity mismatch'):
             server.validate_mock_result(current, expected=OLD_IDENTITY)
         provenance = json.loads((ROOT / 'MOCK_PROVENANCE.json').read_bytes())
-        self.assertEqual(provenance['producer_files_sha256'], PINS)
+        self.assertEqual(provenance['producer_files_sha256'], FROZEN_PINS)
+        self.assertEqual(server.GENERATED_RUNNER_SHA256, PINS['runner.py'])
         self.assertEqual(provenance['expected_identity_from_pinned_inputs'], self.expected)
         self.assertEqual(server.MOCK_IDENTITY, self.expected)
         self.assertEqual((ROOT / 'fixtures/mock-synthetic.patch').read_bytes(), self.inputs['fixtures/patch.diff'])

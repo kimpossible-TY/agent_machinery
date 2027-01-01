@@ -237,7 +237,16 @@ class BoundaryTests(unittest.TestCase):
     def test_no_process_network_or_environment_surface_in_source(self):
         tree = ast.parse((ROOT / "server.py").read_text())
         imports = {n.name for node in ast.walk(tree) if isinstance(node, ast.Import) for n in node.names}
-        self.assertEqual(imports, {"sys", "hashlib", "json", "os", "stat"})
+        self.assertEqual(imports, {"sys", "hashlib", "json", "os", "stat", "fcntl"})
+        # The generated result may take one nonblocking shared lock. No
+        # exclusive lock, descriptor changes, or process control is needed.
+        lock_calls = [ast.unparse(node) for node in ast.walk(tree)
+                      if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                      and isinstance(node.func.value, ast.Name) and node.func.value.id == "fcntl"]
+        self.assertEqual(lock_calls, ["fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)"])
+        self.assertEqual({node.attr for node in ast.walk(tree)
+                          if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                          and node.value.id == "fcntl"}, {"flock", "LOCK_SH", "LOCK_NB"})
         attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(attrs & {"system", "popen", "spawn", "execv", "environ", "getenv", "write_text", "write_bytes"})
         self.assertFalse({n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} & {"eval", "exec", "compile"})

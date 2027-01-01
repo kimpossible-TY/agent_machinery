@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -116,6 +117,13 @@ def _read(directory_fd, name):
     try:
         info = os.fstat(fd)
         _trusted(info)
+        if name == "result.json":
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                # The publisher has linked the name but is still syncing it.
+                raise FileNotFoundError(name) from exc
+            _trusted(os.fstat(fd))
         if info.st_size > _BYTE_LIMIT:
             raise RunnerError("file_too_large")
         chunks = []
@@ -147,17 +155,28 @@ def _publish(directory_fd, name, value):
     temp_name = ".pending-" + secrets.token_hex(16)
     fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                  0o600, dir_fd=directory_fd)
-    try:
-        with os.fdopen(fd, "wb") as stream:
+    with os.fdopen(fd, "wb") as stream:
+        try:
             stream.write(_canonical(value))
             stream.flush()
-            os.fsync(stream.fileno())
-        # Same-directory hard link is an atomic create-if-absent, unlike replace().
-        os.link(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
-                follow_symlinks=False)
-    finally:
-        os.unlink(temp_name, dir_fd=directory_fd)
-    os.fsync(directory_fd)
+            os.fsync(fd)
+            if name == "result.json":
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Same-directory hard link is an atomic create-if-absent, unlike replace().
+            os.link(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
+                    follow_symlinks=False)
+        finally:
+            os.unlink(temp_name, dir_fd=directory_fd)
+        try:
+            os.fsync(directory_fd)
+        except OSError:
+            # Withdraw only our own failed publication before releasing the lock.
+            # Never remove a replacement or the permanent one-shot claim.
+            if name == "result.json" and os.path.samestat(
+                    os.fstat(fd), os.stat(name, dir_fd=directory_fd, follow_symlinks=False)):
+                os.unlink(name, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            raise
 
 
 @dataclass(frozen=True)

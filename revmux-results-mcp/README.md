@@ -195,6 +195,12 @@ python3 -B -m unittest discover -s tests -p test_integration.py -v
 
 동결 사본 통합 시험은 인접한 `$AGENT_MACHINERY_ROOT/revmux-manual-runner`에서 고정 입력 4개를 읽고 해시를 검증합니다. 이 원본이 없거나 바뀌면 명시적으로 실패합니다. 기대 식별자는 반환 결과에서 가져오지 않고 고정된 코드 상수·계약 스키마·패치 바이트에서 도출합니다. 실행할 때만 이 MCP 폴더 아래에 임시 사본을 만들고 종료 후 정리하며, 원본 실행기의 one-shot claim/state는 소비하지 않습니다. 원본 파일 트리의 내용 불변도 검사합니다. MCP 서버 자체는 통합 시험 코드를 import하거나 실행하지 않습니다.
 
+동결 사본의 원본 해시는 `MOCK_PROVENANCE.json`에 보존합니다. 개발용 조회가 읽는
+현재 실행기는 결과 공개 도중에 파일을 잠그므로 별도의 해시로 대조합니다.
+실행기가 디렉터리 동기화를 완료할 때까지 결과 읽기는 POSIX `flock`의
+비차단 공유 잠금을 사용하며 잠금 경합은 `incomplete`로 표시합니다.
+모의 입력, 식별자, 스키마 및 성공 출력 바이트는 동결 사본과 동일해야 합니다.
+
 ## 프로토콜과 거부 동작
 
 구현 대상은 MCP `2025-11-25`의 stdio 부분입니다. 다른 버전으로 초기화하면 지원 버전을 반환하므로 클라이언트가 수용 여부를 판단해야 합니다. `tools`만 capability로 광고하고 `listChanged: false`, `taskSupport: forbidden`을 명시합니다. 입력/출력은 UTF-8 줄 단위 JSON이며 stdout에는 프로토콜 메시지만 기록합니다. JSON Schema 2020-12의 고정 입력 스키마를 게시하고 코드로 이 스키마의 필드·타입·허용 값을 검사합니다. 일반 JSON Schema 엔진은 제공하지 않습니다.

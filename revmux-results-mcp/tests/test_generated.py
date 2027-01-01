@@ -192,6 +192,28 @@ class GeneratedMockTests(unittest.TestCase):
             self.assertEqual(len(observations), 1)
             self.assert_observation(self.read(client), "terminal", True)
 
+    def test_unsynced_result_is_never_a_terminal_observation(self):
+        actual = os.fsync
+        observed = []
+        result = self.claim / "result.json"
+        with self.client() as client:
+            client.initialize()
+            self.assert_observation(self.read(client), "not_started")
+
+            def fail_result_sync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode) and result.exists() and result.stat().st_nlink == 1:
+                    observed.append(self.read(client))
+                    raise OSError("simulated directory sync failure")
+                actual(fd)
+
+            with patch.object(self.runner.os, "fsync", side_effect=fail_result_sync):
+                with self.assertRaises(OSError):
+                    self.runner.run(self.expected["review_id"])
+            self.assertEqual(len(observed), 1)
+            for when, response in (("during", observed[0]), ("after", self.read(client))):
+                with self.subTest(when=when):
+                    self.assert_observation(response, "incomplete")
+
     def test_failure_timeout_and_missing_finder_return_false_success_flag(self):
         for scenario, terminal in (("failure", "failed"), ("timeout", "timed_out"), ("incomplete", "failed")):
             with self.subTest(scenario=scenario), self.client() as client:
