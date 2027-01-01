@@ -234,7 +234,11 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
         if context["impact"] >= 3 and assessment.get("independent_verification_recommended") is not True:
             # An older recommendation cannot silently skip the new review.
             return []
-    profiles = {p["id"]: p for p in eligible(task, catalog)
+    # Stored math assignments still require verified readiness if inference
+    # is later disabled. A saved non-math label must not relax a current gate.
+    eligibility_task = (dict(task, routing_intent="math")
+                        if assessment.get("routing_intent") == "math" else task)
+    profiles = {p["id"]: p for p in eligible(eligibility_task, catalog)
                 if not task.get("requested_profile") or p["id"] == task["requested_profile"]
                 or (p["id"] in fallback_ids and not p.get("fallback_only"))}
     current = []

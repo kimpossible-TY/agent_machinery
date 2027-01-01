@@ -248,6 +248,28 @@ class VerifiedReadinessBypassTests(unittest.TestCase):
                                    Path(tmp) / "state.sqlite3", now=1000)
         self.assertEqual(result["status"], "unavailable")
 
+    def test_saved_math_intent_survives_disabling_inference(self):
+        task = self._task()
+        task.pop("routing_intent")
+        task["goal"] = "Prove convergence"
+        catalog = dict(self._catalog(), infer_intent=True)
+        readiness = dict(schema_version=1, updated_at=950, quota_groups={}, profiles={
+            "p1": dict(availability="available", verified_by="operator", verified_at=950)})
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.sqlite3"
+            result = cli.recommend(task, catalog, None, db, now=1000, readiness=readiness)
+            self.assertEqual(result["assessment"]["routing_intent"], "math")
+            catalog["infer_intent"] = False
+            resumed = cli.recommend(task, catalog, None, db, now=1001)
+            snapshot = cli.resolve_catalog(catalog, None, now=1001)
+            with self.subTest("dispatch"):
+                self.assertFalse(cli.current_candidates(task, snapshot, [result["selection"]], result["assessment"]))
+            with self.subTest("resume"):
+                self.assertEqual(resumed["status"], "needs_review")
+            recovered = cli.recommend(task, catalog, None, db, now=1002, readiness=readiness)
+            self.assertTrue(recovered["reused"])
+            self.assertNotIn("routing_intent", task)
+
 
 class ProtectedMergeHintTests(unittest.TestCase):
     def test_protected_merge_ignores_routing_intent_and_goal_stdin(self):
