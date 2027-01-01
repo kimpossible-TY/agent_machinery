@@ -1,8 +1,10 @@
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from runner_test_case import IsolatedRunnerTestCase
 from contextlib import closing, redirect_stdout
 
@@ -180,6 +182,23 @@ class DashboardTests(IsolatedRunnerTestCase):
 
             snap_active = dashboard.collect_runs_snapshot(cfg, active_only=True, now=1200)
             self.assertEqual([r["run_id"] for r in snap_active["runs"]], ["run-active-1", "run-paused-1"])
+
+    def test_snapshot_history_respects_the_sql_variable_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdir, db = self._seed_db(Path(directory))
+            cfg = RunnerConfig(state_dir=sdir, db_path=db)
+            connect = dashboard._connect_ro
+
+            def limited(path):
+                conn = connect(path)
+                conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+                return conn
+
+            for filters in ({}, {"active_only": True}, {"state_filter": "DONE", "active_only": True}):
+                expected = dashboard.collect_runs_snapshot(cfg, now=1200, **filters)
+                with self.subTest(filters=filters), patch.object(dashboard, "_connect_ro", limited):
+                    observed = dashboard.collect_runs_snapshot(cfg, now=1200, **filters)
+                    self.assertEqual(observed, expected)
 
     def test_cli_list_active_and_watch_once_list_and_detail(self):
         with tempfile.TemporaryDirectory() as directory:

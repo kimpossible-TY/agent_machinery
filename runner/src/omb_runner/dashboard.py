@@ -235,18 +235,33 @@ def collect_runs_snapshot(
         else:
             rows = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC").fetchall()
 
+        # Totals describe the selected state before hiding completed runs.
+        states = [r["state"] for r in rows]
+        counts = {
+            "active": sum(s not in store.TERMINAL_STATES and s not in store.PAUSED_STATES for s in states),
+            "paused": sum(s in store.PAUSED_STATES for s in states),
+            "done": states.count("DONE"),
+            "blocked": states.count("BLOCKED") + states.count("FAILED"),
+            "total": len(rows),
+        }
+        if active_only:
+            rows = [r for r in rows if r["state"] not in store.TERMINAL_STATES]
         run_ids = [r["run_id"] for r in rows]
         attempts_by_run: dict[str, list[dict]] = {rid: [] for rid in run_ids}
         transitions_by_run: dict[str, list[dict]] = {rid: [] for rid in run_ids}
 
-        if run_ids:
-            placeholders = ",".join("?" for _ in run_ids)
+        # One variable per run. Keep each run's history together and use the
+        # same read transaction for every batch.
+        batch_size = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        for start in range(0, len(run_ids), batch_size):
+            batch = run_ids[start:start + batch_size]
+            placeholders = ",".join("?" for _ in batch)
             for arow in conn.execute(
                 f"SELECT id, run_id, step_name, attempt, executor, profile_id, model, quota_group, "
                 f"exit_code, status, started_at, finished_at FROM step_attempts "
                 f"WHERE run_id IN ({placeholders}) ORDER BY id ASC",
-                run_ids,
-            ).fetchall():
+                batch,
+            ):
                 d = dict(arow)
                 d["duration_sec"] = (
                     max(0, int(d["finished_at"]) - int(d["started_at"]))
@@ -258,8 +273,8 @@ def collect_runs_snapshot(
             for trow in conn.execute(
                 f"SELECT seq, run_id, at, from_state, to_state, reason FROM transition_events "
                 f"WHERE run_id IN ({placeholders}) ORDER BY seq ASC",
-                run_ids,
-            ).fetchall():
+                batch,
+            ):
                 td = dict(trow)
                 transitions_by_run[td["run_id"]].append(td)
 
@@ -274,17 +289,6 @@ def collect_runs_snapshot(
         )
         for row in rows
     ]
-
-    counts = {
-        "active": sum(1 for i in items if i["is_active"] and not i["is_paused"]),
-        "paused": sum(1 for i in items if i["is_paused"]),
-        "done": sum(1 for i in items if i["state"] == "DONE"),
-        "blocked": sum(1 for i in items if i["state"] in ("BLOCKED", "FAILED")),
-        "total": len(items),
-    }
-
-    if active_only:
-        items = [i for i in items if i["is_active"]]
 
     # Sort: actively running first, then paused, then newest updated_at desc
     def _sort_key(item: dict):
