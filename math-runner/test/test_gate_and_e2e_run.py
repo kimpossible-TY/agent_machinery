@@ -649,6 +649,40 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         with closing(store.connect(db)) as conn:
             self.assertEqual(store.load_run(conn, "owner")["state"], "BLOCKED")
 
+    def test_scoped_recheck_survives_quota_and_keeps_both_attempts(self):
+        from math_runner import state_machine as sm, store
+
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        env = {"MATH_RUNNER_MATH_LINTER_BIN": str(self._build_mock_math_linter())}
+        db = self.state_dir / "math_runner.sqlite3"
+        window = dict(subsection_id="S01", line_start=5, line_end=9)
+        for rid in ("passed", "quota"):
+            self.assertEqual(self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--dry-run", "--run-id", rid, "--json"], extra_env=env)[0], 11)
+            with closing(store.connect(db)) as conn:
+                ctx = store.load_run(conn, rid)["context"]
+                ctx["pending_recheck_lines"] = window
+                conn.execute("UPDATE runs SET context_json=? WHERE run_id=?", (json.dumps(ctx), rid))
+            approve = ["approve", "--run-id", rid, "--run-now", "--json"]
+            if rid == "quota":
+                with mock.patch.object(sm, "run_gate", side_effect=sm.GateQuotaError("wait")):
+                    self.assertEqual(self._invoke_cli(approve, extra_env=env)[0], 10)
+                with closing(store.connect(db)) as conn:
+                    paused = store.load_run(conn, rid)
+                    self.assertEqual(paused["context"]["pending_recheck_lines"], window)
+                approve = ["resume", "--run-id", rid, "--json"]
+            code, out, err = self._invoke_cli(approve, extra_env=env)
+            self.assertEqual(code, 0, out[:200] + err[:100])
+            with closing(store.connect(db)) as conn:
+                rows = store.list_step_attempts(conn, rid)
+                attempts = [(a["step_name"], a["status"]) for a in rows if a["step_name"].startswith("gate")]
+                narrow = "gate:recheck:S01:L5-9"
+                expected = [(narrow, "quota_429")] if rid == "quota" else []
+                self.assertEqual(attempts, expected + [(narrow, "passed"), ("gate:subsection", "passed")])
+                self.assertIsNone(store.load_run(conn, rid)["context"]["pending_recheck_lines"])
+
     def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
         from math_runner import store
 

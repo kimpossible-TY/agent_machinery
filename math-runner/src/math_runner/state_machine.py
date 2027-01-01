@@ -1849,7 +1849,6 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         # Step 0: If returning from a semantic SCOPED_FIX_LOOP on subsection/section, re-verify repaired --lines window FIRST
         recheck = ctx.get("pending_recheck_lines")
         if isinstance(recheck, dict):
-            ctx["pending_recheck_lines"] = None
             r_sid = str(recheck["subsection_id"])
             r_ls = int(recheck["line_start"])
             r_le = int(recheck["line_end"])
@@ -1916,6 +1915,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 subsection_result=recheck_sub_res,
                 document_result=recheck_report.get("document_result"),
             )
+            ctx["pending_recheck_lines"] = None
             if recheck_decision.next_state != "GATING":
                 ctx["remaining_defects"] = recheck_report["defects"]
                 ctx["repair_targets"] = recheck_report["repair_targets"]
@@ -1936,6 +1936,12 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     attempt_record=att_rec,
                     now=finished_at,
                 )
+            # Record the successful narrow check before starting the full
+            # pass. A later quota pause must not discard its audit trail.
+            return store.commit_step(
+                conn, run_id, next_state="GATING", reason=recheck_decision.reason,
+                context=ctx, current_sha256=cur_sha, attempt_record=att_rec, now=finished_at,
+            )
 
         sc_args = ctx["scope_args"]
         eff_lines_arg = ctx.get("effective_lines_arg") or sc_args.get("lines_arg")
@@ -2729,6 +2735,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         finished_at = int(now_fn())
         resume_ts = finished_at + config.default_quota_cooldown_sec
         ctx["paused_from_state"] = "GATING"
+        quota_step = step_name if isinstance(ctx.get("pending_recheck_lines"), dict) else "gate"
         return store.commit_step(
             conn,
             run_id,
@@ -2738,8 +2745,8 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             pause_reason="quota_exhausted",
             resume_after=resume_ts,
             attempt_record=store.AttemptRecord(
-                step_name="gate",
-                attempt=store.next_attempt_number(conn, run_id, "gate"),
+                step_name=quota_step,
+                attempt=store.next_attempt_number(conn, run_id, quota_step),
                 executor="math-agent-linter",
                 status="quota_429",
                 exit_code=10,
