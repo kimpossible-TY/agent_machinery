@@ -1,4 +1,5 @@
 """Merge-gate regressions for OpenCode completion and EGM evidence."""
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import tempfile
@@ -11,15 +12,16 @@ from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
 from omb_runner.cli_runner import run_cli
 from omb_runner.config import RunnerConfig
 from omb_runner.opencode_stream import worker_output
+import test_opencode_message_contract as message_contract
 from test_pr39_rework import VERIFIER, WORKER, _stream, _write_exec
-# Re-export the message-contract tables so the targeted verification module
-# executes them in addition to unittest discover picking up their own file.
-from test_opencode_message_contract import (  # noqa: F401
-    MessageContractTableTests,
-    OverflowAttributionTableTests,
-    RecordValidationParityTests,
-    RuntimeIntLimitParityTests,
-)
+
+
+def load_tests(loader, tests, pattern):
+    # Targeted policy discovery needs the entire contract. Full discovery
+    # already includes the same file, so do not execute those cases twice.
+    if pattern is None or not fnmatchcase(Path(message_contract.__file__).name, pattern):
+        tests.addTests(loader.loadTestsFromModule(message_contract))
+    return tests
 
 
 def _event(kind, **fields):
