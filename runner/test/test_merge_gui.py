@@ -227,6 +227,27 @@ class MergeGuiTest(IsolatedRunnerTestCase):
         (self.folder / "artifact-id").write_text("sha256:" + "c" * 64)
         self.assertEqual(self.blocked(self.sha), "gui_artifact_id_mismatch")
 
+    def test_dotted_external_role_requires_its_own_signed_evidence(self):
+        from omb_runner import merge_gui
+        from omb_runner.config import RunnerConfig
+
+        def verify(role):
+            spec = dict(role=role, strategy="gui-external", acceptance_plan_path="plan.json")
+            return merge_gui.check(None, RunnerConfig.from_env(state_dir=self.state), str(self.repo),
+                                   dict(base_sha=self.base_sha, candidate_sha=self.sha), {}, [spec])[role]
+
+        self.sign(self.report)
+        role = "audit.native"
+        self.assertEqual(verify(role)["reason"], "missing_gui_evidence")
+        self.folder.rename(self.folder.with_name(role))
+        self.assertEqual(verify(role)["reason"], "untrusted_gui_evidence")
+        allowed = self.state / "merge-gui/allowed_signers"
+        allowed.write_text(allowed.read_text().replace("dogfood-eater", role))
+        self.assertEqual(verify(role)["verdict"], "pass")
+        for invalid in (".", "..", "bad/name"):
+            with self.subTest(role=invalid):
+                self.assertEqual(verify(invalid)["reason"], "missing_or_invalid_base_gui_contract")
+
     def test_mirror_cannot_supply_its_own_trust_anchor(self):
         from omb_runner import merge_gui
         from omb_runner.config import RunnerConfig
