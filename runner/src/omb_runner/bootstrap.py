@@ -164,6 +164,7 @@ def _check_directory(config: RunnerConfig, filename: str) -> Path:
 
     # Wheel data lives outside site-packages. Follow this installation's
     # RECORD, including for --user installs, never another runner on PATH.
+    import csv
     from importlib.metadata import PackageNotFoundError, distribution
 
     try:
@@ -173,14 +174,14 @@ def _check_directory(config: RunnerConfig, filename: str) -> Path:
     if Path(installed.locate_file("omb_runner/bootstrap.py")).resolve() != module:
         return source
     relative = "share/omb-runner/checks"
-    for entry in installed.files or ():
-        if entry.match(f"{relative}/{filename}"):
-            # pip --target relocates share/ next to the package, but the
-            # RECORD path can still refer to pip's temporary install tree.
+    # pip --target moves share/ next to the package. Python 3.12+ can
+    # filter relocated entries out of Distribution.files, so read RECORD.
+    for row in csv.reader((installed.read_text("RECORD") or "").splitlines()):
+        if row and PurePosixPath(row[0]).match(f"{relative}/{filename}"):
             adjacent = Path(installed.locate_file(relative))
             if adjacent.exists() or adjacent.is_symlink():
                 return adjacent
-            return Path(entry.locate()).parent
+            return Path(installed.locate_file(row[0])).parent
     raise FileNotFoundError(f"built-in check script missing from installation: {filename}")
 
 
