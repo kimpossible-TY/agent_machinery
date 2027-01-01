@@ -853,24 +853,36 @@ class ScopeGateAndRecheckFixTests(unittest.TestCase):
                 tpath = Path({str(target)!r})
                 txt = tpath.read_text(encoding="utf-8")
 
-                if "Early dirty title; Taylor 1.0" in prompt:
+                # The context window includes neighboring lines for orientation.
+                # Simulate a worker that edits only the ranges it was assigned.
+                import re
+                header = next(line for line in prompt.splitlines() if line.startswith("Allowed Editable Line Spans"))
+                spans = re.findall(r"L([0-9]+)-L([0-9]+)", header)
+                assert spans
+                editable = "\\n".join(row for lo,hi in spans for row in txt.splitlines()[int(lo)-1:int(hi)])
+                def requested(fragment):
+                    return fragment in prompt and fragment in editable
+
+                if requested("Early dirty title; Taylor 1.0"):
                     # Document-stage file-wide Stage 1 repair above line 17!
                     txt = txt.replace("Early dirty title; Taylor 1.0", "Early clean definition")
                 else:
-                    if "Compressed S01 tail proof paragraph." in prompt:
+                    if requested("Compressed S01 tail proof paragraph."):
                         txt = txt.replace(
                             "  Compressed S01 tail proof paragraph.",
                             "  Expanded S01 roadmap line 1.\\n  Expanded S01 roadmap line 2.\\n  Expanded S01 roadmap line 3.\\n  Expanded S01 roadmap line 4.",
                         )
-                    if "Difference quotients; Taylor 1.1" in prompt:
+                    if requested("Difference quotients; Taylor 1.1"):
                         txt = txt.replace("Difference quotients; Taylor 1.1", "Difference quotients")
-                    if "Proof body in S03." in prompt:
+                    if requested("Proof body in S03."):
                         txt = txt.replace(
                             "  Proof body in S03.",
                             "  Symbolic S03 line 1.\\n  Symbolic S03 line 2.\\n  Symbolic S03 line 3.\\n  Symbolic S03 line 4.\\n  Symbolic S03 line 5.",
                         )
-                    if "Trace theorem; Taylor 1.6" in prompt:
-                        txt = txt.replace("Trace theorem; Taylor 1.6", "Trace theorem").replace("Extension; Taylor 1.7", "Extension of boundary data")
+                    if requested("Trace theorem; Taylor 1.6"):
+                        txt = txt.replace("Trace theorem; Taylor 1.6", "Trace theorem")
+                    if requested("Extension; Taylor 1.7"):
+                        txt = txt.replace("Extension; Taylor 1.7", "Extension of boundary data")
 
                 tpath.write_text(txt, encoding="utf-8")
                 out_idx = sys.argv.index("-o") + 1
@@ -922,6 +934,8 @@ class ScopeGateAndRecheckFixTests(unittest.TestCase):
         self.assertTrue(out_dark.is_file())
         final_text = target.read_text(encoding="utf-8")
         self.assertIn("Early clean definition", final_text)
+        self.assertIn("Expanded S01 roadmap line 4.", final_text)
+        self.assertIn("Symbolic S03 line 5.", final_text)
         self.assertGreater(len(final_text.splitlines()), total_lines + 5)
 
     def test_local_tag_scope_preserves_subsections_after_half_open_math_interval(self) -> None:

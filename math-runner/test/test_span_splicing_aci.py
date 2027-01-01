@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import textwrap
 import unittest
+from unittest.mock import patch
 
 from math_runner.aci import (
     SPAN_PATCH_SCHEMA_PATH,
@@ -18,6 +19,7 @@ from math_runner.aci import (
 from math_runner.adapters.agy import AgyAdapter
 from math_runner.adapters.base import (
     CliRequest,
+    CliResult,
     looks_like_span_patch_result,
     normalize_worker_result,
 )
@@ -737,6 +739,63 @@ class SpanSplicingAciTests(unittest.TestCase):
         log_dir = self.state_dir / "runs" / "run-aci-1" / "logs"
         leftover_preflight = [p.name for p in log_dir.iterdir() if p.name.startswith(".aci-preflight-")]
         self.assertEqual(leftover_preflight, [])
+
+    def _exercise_worker(self, worker):
+        with patch("math_runner.aci.run_cli",side_effect=worker):
+            return execute_span_repair_aci(
+                self._make_config(),run_id="test",step_name="scoped_fix",attempt=1,
+                mode="patch_local",target_file=self.repo_dir/"case.typ",repo_root=self.repo_dir,
+                candidate={"id":"test","executor":"codex","model":"test","effort":"high"},
+                scope_info={"mode":"subsection","subsection_ids":["S01"]},
+                allowed_spans=[(2,2)],repair_targets=[],
+            )
+
+    def test_editor_save_during_structured_patch_survives(self):
+        path=self.repo_dir/"case.typ"
+        path.write_bytes(b"first\nsecond\nlast\n")
+        def editor(*_args,**_kwargs):
+            path.write_bytes(b"first\nsecond\neditor\n")
+            return CliResult("ok",0,None,{"patches":[
+                {"line_start":2,"line_end":2,"replacement_text":"worker"}]},"","",None,None)
+        out=self._exercise_worker(editor)
+        self.assertFalse(out.applied)
+        self.assertEqual(out.rejection_reason,"target_changed_during_repair")
+        self.assertEqual(path.read_bytes(),b"first\nsecond\neditor\n")
+
+    def test_unclaimed_editor_save_is_not_a_legacy_patch(self):
+        path = self.repo_dir / "case.typ"
+        path.write_bytes(b"first\nsecond\nlast\n")
+
+        def editor(*_args, **_kwargs):
+            path.write_bytes(b"first\nsecond\neditor\n")
+            return CliResult("ok", 0, None, {"changed_files": []}, "", "", None, None)
+
+        out = self._exercise_worker(editor)
+        self.assertFalse(out.applied)
+        self.assertEqual(out.rejection_reason, "target_changed_during_repair")
+        self.assertEqual(path.read_bytes(), b"first\nsecond\neditor\n")
+
+    def test_direct_and_compatibility_edits_obey_scope_and_preflight(self):
+        path=self.repo_dir/"case.typ"
+        initial=b"first\nsecond\nlast\n"
+        for retry in (False,True):
+            for after in (b"first\nsecond\nchanged\n",b"first\n$ widehat(x) $\nlast\n",
+                          b"first\nsecond\n",b"first\r\nnew\r\nlast\r\n"):
+                with self.subTest(retry=retry,after=after):
+                    path.write_bytes(initial)
+                    calls=[]
+                    def legacy(request,*_args,**_kwargs):
+                        calls.append(request.read_only)
+                        if not retry or not request.read_only:
+                            path.write_bytes(after)
+                        return CliResult("ok",0,None,{"changed_files":[path.name]},"","",None,None)
+                    out=self._exercise_worker(legacy)
+                    self.assertEqual(calls,[True,False] if retry else [True])
+                    self.assertFalse(out.applied)
+                    self.assertTrue(out.used_legacy_direct_edit)
+                    self.assertFalse(out.preflight_stage1_passed)
+                    self.assertTrue(out.preflight_defects)
+                    self.assertEqual(path.read_bytes(),initial)
 
     def test_legacy_direct_edit_mock_compatibility_and_quota_propagation(self) -> None:
         target = self.repo_dir / "legacy.typ"
