@@ -366,14 +366,17 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
                 run["context"].update(task_snapshot={}, work_item_verified_checkout=A,
                                       verification_preflight={"candidate_sha": A, "dirty": False,
                                                               "snapshot_version": state_machine.integrations.POLICY_SNAPSHOT_VERSION,
+                                                              "results": [], "failures": [], "warnings": [],
+                                                              "invariant_rules": [], "invariant_results": [],
                                                               "fingerprint": empty},
-                                      verification_policy={},
+                                      verification_policy={}, verification_plan={"test_commands": []},
                                       verification_specs=[dict(role="gui", strategy="gui-background",
                                                                read_only=False, resources=[])])
                 with (patch.object(state_machine, "_policy_snapshot", side_effect=[empty, empty, "hidden" if name == "hidden" else empty]),
                       patch.object(state_machine.integrations, "repo_status", side_effect=[clean, after]),
-                      patch.object(state_machine.verifiers, "run_specialized_verifier", verify)):
+                      patch.object(state_machine.verifiers, "run_specialized_verifier", side_effect=verify) as verifier):
                     state_machine._handle_verifying(conn, RunnerConfig(), run, lambda: 12)
+                verifier.assert_called_once()
                 goal = self.cli("status", "--id", self.item)
                 self.assertEqual(goal["state"], "reached" if name == "clean" else "in_progress")
                 replay = self.cli("attach", "--id", self.item, "--run-id", name)
