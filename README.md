@@ -106,6 +106,8 @@ See [`runner/README.md`](./runner/README.md) for the full state machine referenc
 
 ## Running Tests
 
+GitHub Actions runs the Runner test suite on every pull request, regardless of which files changed. Merging into `main` requires the `unittest (ubuntu-latest)` check to pass.
+
 ```sh
 # runner
 PYTHONPATH=runner/src python3 -B -m unittest discover -s runner/test -v
