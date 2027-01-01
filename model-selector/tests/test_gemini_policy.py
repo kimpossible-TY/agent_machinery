@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from model_selector.cli import recommend
 from model_selector.core import InvalidInput, route
+from model_selector.readiness import resolve_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,11 +36,10 @@ class GeminiPolicyTests(unittest.TestCase):
         self.base_task = json.loads((ROOT / "examples/task.json").read_text())
 
     def activated_catalog(self, ids=None):
-        catalog = copy.deepcopy(self.local_catalog)
-        for profile in catalog["profiles"]:
-            if ids is None or profile["id"] in ids:
-                profile["availability"] = "available"
-        return catalog
+        profiles = {p["id"]: dict(availability="available", verified_by="operator", verified_at=100)
+                    for p in self.local_catalog["profiles"] if ids is None or p["id"] in ids}
+        readiness = dict(schema_version=1, profiles=profiles, quota_groups={}, updated_at=100)
+        return resolve_catalog(self.local_catalog, readiness, now=100)
 
     def test_local_catalog_structure_inactivity_and_removed_models(self):
         profiles = self.local_catalog["profiles"]
