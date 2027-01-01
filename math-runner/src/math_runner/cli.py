@@ -454,7 +454,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     pass
                 os.close(lock_fd)
 
-        if args.command == "list" and not config.db_path.exists():
+        if args.command == "list" and not config.db_path.exists() and not config.db_path.is_symlink():
             payload = {
                 "schema_version": 1,
                 "tool_version": __version__,
@@ -465,7 +465,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
             _emit(payload, as_json=args.as_json, human_text="math-runner list: 0 runs")
             return 0
 
-        with closing(store.connect(config.db_path)) as conn:
+        inspect_only = args.command in {"status", "list"}
+        with closing(store.connect(config.db_path, read_only=inspect_only)) as conn:
             if args.command == "run":
                 run_id = args.run_id or _default_run_id(args.file)
                 summary = sm.start_run(

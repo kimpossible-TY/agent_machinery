@@ -112,6 +112,32 @@ class DashboardTests(IsolatedRunnerTestCase):
         (log_dir / "verify_code-tester.stdout.log").write_text("running isolated tests\nall ok\n", encoding="utf-8")
         return sdir, db_path
 
+    def test_inspection_never_creates_or_migrates_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "shared" / "기록 ?#.db"
+            args = ["--state-dir", str(root / "state"), "--db", str(db)]
+            for cmd, rc in ((["status", "--run-id", "x"], 2), (["list"], 0)):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(runner_cli.main(args + cmd), rc)
+                self.assertFalse(db.parent.exists())
+            db.parent.mkdir()
+            db.parent.chmod(0o750)
+            _, seeded = self._seed_db(root)
+            seeded.rename(db)
+            with closing(store.connect(db)) as conn:
+                conn.execute("DROP TABLE harness_events")
+            self.assertEqual(db.parent.stat().st_mode & 0o777, 0o750)
+            db.chmod(0o400)
+            before = db.read_bytes()
+            for cmd in (["status", "--run-id", "run-active-1", "--history"], ["list"]):
+                with redirect_stdout(io.StringIO()) as out:
+                    rc = runner_cli.main(args + cmd)
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertIn("run-active-1", out.getvalue())
+                self.assertEqual(db.read_bytes(), before)
+                self.assertEqual(db.parent.stat().st_mode & 0o777, 0o750)
+
     def test_snapshot_sorting_active_filter_and_verifier_inference(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

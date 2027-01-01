@@ -48,10 +48,10 @@ def _emit(payload: dict) -> None:
 
 
 @contextmanager
-def _admitted_db_connection(config: RunnerConfig):
-    """Open (and prepare WAL/schema for) the DB only under the shared admission fence."""
+def _admitted_db_connection(config: RunnerConfig, *, read_only=False):
+    """Open the DB under the shared admission fence. Only writers prepare the schema."""
     with sm._run_admission(config):
-        with closing(store.connect(config.db_path)) as conn:
+        with closing(store.connect(config.db_path, read_only=read_only)) as conn:
             yield conn
 
 
@@ -483,6 +483,13 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
         preview = getattr(args, "preview_policy", False)
         if args.command == "status" and status_snapshot is not None:
             connection = nullcontext(status_snapshot)
+        elif args.command == "list":
+            # The dashboard opens its own read transaction. Do not migrate first.
+            if config.db_path.is_symlink():
+                raise store.StoreError("refusing symlink database path")
+            connection = sm._run_admission(config) if config.db_path.exists() else nullcontext()
+        elif args.command == "status":
+            connection = _admitted_db_connection(config, read_only=True)
         else:
             connection = nullcontext() if preview else _admitted_db_connection(config)
         with connection as conn:

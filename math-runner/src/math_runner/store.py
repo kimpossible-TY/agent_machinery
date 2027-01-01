@@ -195,14 +195,23 @@ class AttemptRecord:
     request_metadata: tuple[dict, ...] = ()
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
+def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if db_path.is_symlink():
         raise StoreError("refusing symlink database path")
+    if read_only:
+        if not db_path.is_file():
+            raise StoreError("database does not exist or is not a regular file")
+        # Keep committed WAL entries visible and read the run and history together.
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True,
+                               isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(db_path.parent, 0o700)
-    except OSError:
-        pass
     if not db_path.exists():
         fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)

@@ -39,6 +39,33 @@ class GateAndEndToEndRunTests(unittest.TestCase):
     def tearDown(self) -> None:
         cleanup_tree_with_unlink(self.case_dir)
 
+    def test_inspection_does_not_initialize_or_upgrade_an_archive(self):
+        from math_runner import store
+
+        db = self.case_dir / "shared" / "기록 ?#.db"
+        args = ["--db", str(db)]
+        for cmd, rc in (("status", 2), ("list", 0)):
+            self.assertEqual(self._invoke_cli([*args, cmd, "--json"])[0], rc)
+            self.assertFalse(db.parent.exists())
+        db.parent.mkdir()
+        db.parent.chmod(0o750)
+        with closing(sqlite3.connect(db)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript(store.SCHEMA_SQL)
+        before = db.read_bytes()
+        db.chmod(0o400)
+        rc, out, _ = self._invoke_cli([*args, "list", "--json"])
+        self.assertEqual((rc, json.loads(out).get("count")), (0, 0))
+        rc, out, _ = self._invoke_cli([*args, "status", "--json"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no runs", json.loads(out)["error"])
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(db.parent.stat().st_mode), 0o750)
+        db.chmod(0o600)
+        with closing(store.connect(db)) as conn:
+            conn.execute("SELECT * FROM harness_events")
+        self.assertEqual(stat.S_IMODE(db.parent.stat().st_mode), 0o750)
+
     def _invoke_cli(
         self,
         argv: list[str],
