@@ -2933,7 +2933,10 @@ def resume_run(
     if refresh_defaults:
         _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now, target_file=run["target_file"])
 
-    if _paused_target_changed(run):
+    changed_model = refresh_defaults and bool(ctx.get("prior_default_routes")) and not ctx.get("candidates")
+    # Reject an invalid manual route before touching the paused run. Scheduled
+    # recovery must still remove an edited manuscript from the due queue.
+    if (scheduled_run is not None or not changed_model) and _paused_target_changed(run):
         # Keep the last authorized routing in the record, even if the catalog
         # also changed while this manuscript was waiting.
         original = dict(run["context"])
@@ -2944,7 +2947,7 @@ def resume_run(
             now=now, expected_run=run,
         )
         return build_summary(conn, config, run_id)
-    if refresh_defaults and ctx.get("prior_default_routes") and not ctx.get("candidates"):
+    if changed_model:
         raise ChangedModelError(
             "Assigned model identity changed. Restore the catalog or specify an explicit routing override."
         )
