@@ -127,6 +127,41 @@ class MergeGuiTest(IsolatedRunnerTestCase):
         self.assertEqual(self.blocked(self.sha), "untrusted_gui_evidence")
         self.blocked(self.commit("docs/next.md", "new SHA"))
 
+    def sign_candidate(self, candidate):
+        candidate_folder = self.folder.parents[1] / candidate / "dogfood-eater"
+        candidate_folder.mkdir(parents=True)
+        artifact = self.report["artifact_id"]
+        (candidate_folder / "artifact-id").write_text(artifact)
+        bound_plan = self.state / "candidate-bound.json"
+        bound_plan.write_text(json.dumps(dict(self.plan, stage="bound", revision=candidate, artifact_id=artifact)))
+        checked = subprocess.check_output([ROOT / "common-tools/bin/omb-common", "acceptance-check",
+                                           "--plan", bound_plan])
+        contract = json.loads(checked)["result"]["case_contract_sha256"]["open"]
+        case = dict(self.report["cases"][0], revision=candidate, contract_sha256=contract)
+        with patch.object(self, "folder", candidate_folder):
+            self.sign(dict(self.report, revision=candidate, cases=[case]))
+
+    def test_gui_only_publisher_checks_signed_results_without_runner_databases(self):
+        from test_lagrangian_gui_gate import gate
+
+        candidate = self.git("commit-tree", "HEAD^{tree}", "-p", self.base_sha, "-p", self.sha, "-m", "merge")
+        self.sign_candidate(candidate)
+        local = self.state.parent / "local"
+        (local / "merge-gui").mkdir(parents=True)
+        args = self.base_sha, self.sha, candidate
+        with patch.object(gate, "LOCAL", self.repo), patch.dict(os.environ, OMB_RUNNER_REMOTE_MIRROR_DIR=""):
+            for path in [self.state / "missing.db", Path("relative.db")]:
+                with self.subTest(path=path):
+                    config = RunnerConfig.from_env(state_dir=self.state, db_path=path)
+                    self.assertEqual(gate.evaluate(config, *args)[0], "success")
+            os.environ["OMB_RUNNER_REMOTE_MIRROR_DIR"] = str(self.state)
+            config = RunnerConfig.from_env(state_dir=local, db_path=local / "missing.db")
+            self.assertEqual(gate.evaluate(config, *args)[0], "pending")
+            (local / "merge-gui/allowed_signers").write_bytes((self.state / "merge-gui/allowed_signers").read_bytes())
+            self.assertEqual(gate.evaluate(config, *args)[0], "success")
+        self.assertFalse((local / "missing.db").exists())
+        self.assertFalse((self.state / "missing.db").exists())
+
     def test_shared_publisher_requires_signed_gui_evidence_for_the_exact_merge_candidate(self):
         remote = self.state / "github-fixture"
         remote.mkdir()
@@ -151,18 +186,7 @@ class MergeGuiTest(IsolatedRunnerTestCase):
             self.assertEqual(rejected["state"], "BLOCKED", rejected)
             self.assertFalse(github.statuses)
 
-            candidate_folder = self.folder.parents[1] / candidate / "dogfood-eater"
-            candidate_folder.mkdir(parents=True)
-            artifact = self.report["artifact_id"]
-            (candidate_folder / "artifact-id").write_text(artifact)
-            bound_plan = remote / "bound.json"
-            bound_plan.write_text(json.dumps(dict(self.plan, stage="bound", revision=candidate, artifact_id=artifact)))
-            checked = subprocess.check_output([ROOT / "common-tools/bin/omb-common", "acceptance-check",
-                                               "--plan", bound_plan])
-            contract = json.loads(checked)["result"]["case_contract_sha256"]["open"]
-            case = dict(self.report["cases"][0], revision=candidate, contract_sha256=contract)
-            with patch.object(self, "folder", candidate_folder):
-                self.sign(dict(self.report, revision=candidate, cases=[case]))
+            self.sign_candidate(candidate)
             published = state_machine.start_deliver_run(conn, config, run_id="gui-published", **opts)
 
         self.assertEqual(published["state"], "DONE", published)

@@ -57,6 +57,29 @@ class GateTest(IsolatedRunnerTestCase):
         self.commit("README", "docs")
         self.assertEqual(gate.evaluate(self.config, *self.merge())[0], "success")
 
+    def test_runner_evidence_still_requires_the_local_read_only_database(self):
+        self.commit("reader/button.js", "new")
+        self.config.db_path = Path(gate.os.path.relpath(self.config.db_path))
+        plan = {"verification_specs": [{"strategy": "gui-background", "role": "reader",
+                                         "runner_gui_profile": "background"}]}
+
+        def verify(db, *args, **kwargs):
+            self.assertTrue(db.in_transaction)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                db.execute("CREATE TABLE attempted_write (id INTEGER)")
+            return {"reason": "missing_gui_evidence"}
+
+        with (patch.object(gate.verification_policy, "build_plan", return_value=plan),
+              patch.object(gate.merge_gui, "_verify", side_effect=verify) as check,
+              patch.dict(gate.os.environ, OMB_RUNNER_REMOTE_MIRROR_DIR=str(self.repo))):
+            values = self.merge()
+            self.assertEqual(gate.evaluate(self.config, *values)[0], "pending")
+            check.assert_called_once()
+            self.config.db_path = self.repo / "missing.sqlite3"
+            with self.assertRaises(sqlite3.OperationalError):
+                gate.evaluate(self.config, *values)
+            self.assertFalse(self.config.db_path.exists())
+
     def test_design_only_policy_requires_independent_evidence(self):
         self.commit("reader/button.js", "new")
         plan = {"verification_specs": [{"strategy": "gui-design", "role": "designer",

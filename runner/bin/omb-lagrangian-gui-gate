@@ -61,14 +61,16 @@ def evaluate(config, base, head, candidate):
     if not specs:
         return "success", "No mandatory GUI cases in the trusted merge policy for this diff"
     identity = dict(base_sha=base, candidate_sha=candidate, policy_commit=policy_ref)
-    with closing(sqlite3.connect(config.db_path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
-        checks = merge_gui.check(db, config, str(LOCAL), identity, profile, specs, publisher=True)
+    if any(spec.get("runner_gui_profile") for spec in specs):
+        with closing(sqlite3.connect(config.db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            checks = merge_gui.check(db, config, str(LOCAL), identity, profile, specs, publisher=True)
+    else:
+        checks = merge_gui.check(None, config, str(LOCAL), identity, profile, specs, publisher=True)
 
     mirror_setting = os.environ.get("OMB_RUNNER_REMOTE_MIRROR_DIR")
     mirror_dir = Path(mirror_setting or ".")
-    mirror_db = mirror_dir / "runner.sqlite3"
 
     def _spec_passed(proof):
         return (
@@ -79,14 +81,13 @@ def evaluate(config, base, head, candidate):
             and not proof.get("unverified_items")
         )
 
-    missing_specs = [spec for spec in specs if not _spec_passed(checks.get(spec["role"]) or {})]
-    if mirror_setting and missing_specs and mirror_db.is_file() and not mirror_db.is_symlink():
-        mirror_cfg = RunnerConfig.from_env(state_dir=mirror_dir, db_path=mirror_db)
-        with closing(sqlite3.connect(mirror_db.resolve().as_uri() + "?mode=ro", uri=True)) as mdb:
-            mdb.row_factory = sqlite3.Row
-            mdb.execute("BEGIN")
-            mirror_checks = merge_gui.check(mdb, mirror_cfg, str(LOCAL), identity, profile, missing_specs,
-                                            trusted_state_dir=config.state_dir, publisher=True)
+    # A mirror supplies only signed files. Run histories and signer policy stay local.
+    missing_specs = [spec for spec in specs if not spec.get("runner_gui_profile")
+                     and not _spec_passed(checks.get(spec["role"]) or {})]
+    if mirror_setting and missing_specs and mirror_dir.is_dir() and not mirror_dir.is_symlink():
+        mirror_cfg = RunnerConfig.from_env(state_dir=mirror_dir, db_path=mirror_dir / "runner.sqlite3")
+        mirror_checks = merge_gui.check(None, mirror_cfg, str(LOCAL), identity, profile, missing_specs,
+                                        trusted_state_dir=config.state_dir, publisher=True)
         for spec in missing_specs:
             mproof = mirror_checks.get(spec["role"]) or {}
             if _spec_passed(mproof):
