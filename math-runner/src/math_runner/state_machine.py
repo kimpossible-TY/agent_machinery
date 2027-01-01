@@ -1088,14 +1088,18 @@ def _handle_model_selected(conn, config: MathRunnerConfig, run: dict[str, Any], 
             now=now,
         )
 
-    next_state = "AUTHORING" if ctx.get("authoring_prompt") else "GATING"
+    # A change of worker during a quota pause must not replay a completed
+    # authoring step. Consume this only after selection and lease acquisition.
+    next_state = ctx.pop("resume_after_selection", None)
+    if next_state not in ("GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
+        next_state = "AUTHORING" if ctx.get("authoring_prompt") else "GATING"
     if not ctx.get("personalization"):
         ctx["execution_lease_step"] = "EXECUTION"
     return store.commit_step(
         conn,
         run_id,
         next_state=next_state,
-        reason="authorized_start_authoring" if next_state == "AUTHORING" else "authorized_start_gating",
+        reason=f"authorized_start_{next_state.lower()}",
         context=ctx,
         now=now,
     )
@@ -2977,6 +2981,8 @@ def resume_run(
         )
 
     if override_routing or not ctx.get("candidates"):
+        if ctx.get("paused_from_state") in ("GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
+            ctx["resume_after_selection"] = ctx["paused_from_state"]
         next_state = "SCOPE_VALIDATED"
     else:
         resumed_from = ctx.get("paused_from_state") or "SCOPED_FIX_LOOP"

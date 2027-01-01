@@ -584,6 +584,38 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertEqual(self._invoke_cli(["resume", "--run-id", "draft"], extra_env=env)[0], 2)
         self.assertTrue(target.read_text().endswith("// newer"))
 
+    def test_rerouting_after_gate_quota_does_not_repeat_authoring(self):
+        from math_runner import state_machine as sm
+
+        target = self.repo_dir / "new.typ"
+        draft = (FIXTURES_DIR / "completeness_repaired.typ").read_text()
+        counter = self.case_dir / "authoring-calls"
+        worker = _write_executable(self.bin_dir / "author", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            sys.stdin.read()
+            with open({str(counter)!r}, "a") as stream:
+                stream.write("x")
+            Path({str(target)!r}).write_text({draft!r})
+            Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps({{
+                "status": "completed", "question": None, "changed_files": ["new.typ"],
+                "summary": "Draft ready", "remaining_issues": []}}))
+        """))
+        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        with mock.patch.object(sm, "run_gate", side_effect=sm.GateQuotaError("slow down")) as check:
+            code, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--model", "before", "--prompt", "Draft", "--subsection", "S01",
+                 "--authorize", "--run-id", "quota", "--json"], extra_env=env)
+            self.assertEqual(code, 10, out)
+            code, out, _ = self._invoke_cli(
+                ["resume", "--run-id", "quota", "--cli", "codex", "--model", "after", "--json"],
+                extra_env=env)
+            self.assertEqual(code, 10, out)
+            self.assertEqual(check.call_count, 2)
+        self.assertEqual(counter.read_text(), "x")
+
     def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
         from math_runner import store
 
