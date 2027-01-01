@@ -123,25 +123,37 @@ def _infer_current_step(run: dict, ctx: dict, verifiers: list[dict], attempts: l
 
 def _list_reports(config: RunnerConfig, run_id: str) -> list[str]:
     rdir = config.state_dir / "runs" / run_id / "reports"
-    if not rdir.is_dir():
+    try:
+        return sorted(p.name for p in rdir.iterdir() if p.is_file())
+    except OSError:
         return []
-    return sorted(p.name for p in rdir.iterdir() if p.is_file())
 
 
 def _read_latest_log_tail(config: RunnerConfig, run_id: str, max_lines: int = 8) -> tuple[str | None, list[str]]:
     ldir = config.state_dir / "runs" / run_id / "logs"
-    if not ldir.is_dir():
-        return None, []
-    candidates = [p for p in ldir.iterdir() if p.is_file() and p.stat().st_size > 0]
-    if not candidates:
-        return None, []
-    newest = max(candidates, key=lambda p: p.stat().st_mtime)
     try:
-        raw = newest.read_bytes()[-4096:].decode("utf-8", errors="replace")
+        entries = list(ldir.iterdir())
     except OSError:
-        return newest.name, []
-    lines = [line.rstrip() for line in raw.splitlines() if line.strip()]
-    return newest.name, lines[-max_lines:]
+        return None, []
+    candidates = []
+    for path in entries:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            candidates.append((info.st_mtime_ns, path))
+    # gc-runs can prune a log at any point, including after the stat.
+    for _, path in sorted(candidates, reverse=True):
+        try:
+            with path.open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4096))
+                raw = stream.read(4096).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = [line.rstrip() for line in raw.splitlines() if line.strip()]
+        return path.name, lines[-max_lines:]
+    return None, []
 
 
 def _build_run_item(config: RunnerConfig, row: sqlite3.Row, attempts: list[dict], transitions: list[dict], now: int, *, include_log_tail: bool = False) -> dict:

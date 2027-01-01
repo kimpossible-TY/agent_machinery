@@ -248,6 +248,29 @@ class DashboardTests(IsolatedRunnerTestCase):
         self.assertIn("[✓ VERIFY]", line)
         self.assertIn("[✓ DONE]", line)
 
+    def test_watch_detail_survives_concurrent_log_cleanup(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            sdir, db_path = self._seed_db(Path(directory))
+            logs = sdir / "runs" / "run-done-1" / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            older, latest = logs / "first", logs / "last"
+            older.write_text("previous log")
+            latest.write_text("just cleaned")
+            stat = Path.stat
+
+            def cleaned(path, *args, **kwargs):
+                info = stat(path, *args, **kwargs)
+                if path == latest:
+                    latest.unlink()
+                return info
+
+            cfg = RunnerConfig(state_dir=sdir, db_path=db_path)
+            with patch.object(Path, "stat", cleaned):
+                snap = dashboard.collect_runs_snapshot(cfg, run_id="run-done-1", include_log_tail=True, now=1200)
+            self.assertIn("previous log", str(snap["runs"][0]))
+            self.assertFalse(latest.exists())
+
     def test_missing_db_gracefully_renders_empty_dashboard(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
