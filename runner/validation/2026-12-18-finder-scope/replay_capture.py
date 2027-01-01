@@ -42,7 +42,7 @@ def project(db, cfg, review):
                (rid, run["repo_root"], base, target, review.started, review.finished))
     binding = review_capture.freeze(db, cfg, run, ctx, SPEC, bundle, identity, review.started)
     assert binding is not None
-    ctx["verification_results"] = {SPEC["role"]: {"verdict": review.synth["verdict"]}}
+    ctx["verification_results"] = {SPEC["role"]: dict(review.synth)}
     attempt = store.AttemptRecord(
         step_name="verify:code-reviewer:synth", attempt=1, status="ok", started_at=review.started,
         finished_at=review.finished, result_json=review.synth, review=binding,
@@ -51,7 +51,6 @@ def project(db, cfg, review):
                       now=review.finished, attempt_record=attempt)
     row = db.execute("SELECT * FROM review_rounds WHERE id=?", (binding.round_id,)).fetchone()
     assert not row["measurement_error"], (rid, row["measurement_error"])
-    assert row["status"] == "complete"
     return row
 
 
@@ -96,6 +95,8 @@ def compare(db):
                 row = project(db, cfg, review)
                 ref = expected.pop((group, review.id), None)
                 if ref:
+                    if row["status"] != "complete":
+                        raise ValueError(f"frozen round {review.id} has status {row['status']}")
                     counts["files"] += verify(db, row, ref, primary)
                     results.append(review_report._score(db, row, counts))
     assert not db.execute("PRAGMA foreign_key_check").fetchall()

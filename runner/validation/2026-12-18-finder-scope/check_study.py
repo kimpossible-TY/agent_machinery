@@ -1,5 +1,7 @@
 import csv
+import sqlite3
 import unittest
+from contextlib import closing
 from itertools import permutations
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,6 +26,30 @@ from study import BUDGETS, RESULTS, hard, labels, mid_score, read
 
 
 class Inputs(unittest.TestCase):
+    def test_capture_preserves_unverified_items_and_excludes_the_round_from_history(self):
+        import replay_capture as capture
+
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(capture.store.SCHEMA_SQL + capture.harness_capture.SCHEMA)
+            capture.review_capture.install(db)
+            review = SimpleNamespace(
+                repo="lg", id=1, base="1"*40, head="2"*40, started=10, finished=11,
+                files=["one.py"], synth={"verdict": "pass", "unverified_items": ["gap"]},
+            )
+            with patch.object(sources, "diff", return_value=b"diff"), patch.object(
+                capture.review_capture, "_analyze", return_value={"matched": True}
+            ):
+                row = capture.project(db, capture.RunnerConfig(finder_shadow=False), review)
+                self.assertEqual(row["status"], "unverified")
+                self.assertFalse(capture.review_capture._prior(db, row["lineage_key"], 12))
+                review.id = 2
+                review.synth = {"verdict": "pass", "unverified_items": []}
+                row = capture.project(db, capture.RunnerConfig(finder_shadow=False), review)
+                self.assertEqual(row["status"], "complete")
+                self.assertEqual(capture.review_capture._prior(db, row["lineage_key"], 12),
+                                 [(row["id"], review.head)])
+
     def test_selection_validates_inputs_before_scoring_or_writing(self):
         import study
 
