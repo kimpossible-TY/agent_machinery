@@ -52,6 +52,8 @@ def _docker(command, image):
 
 def purpose(command, image, script, *, version=None, name=None):
     """Return one unambiguous role for a single operator-pinned command."""
+    from .merge_comparison import _PYTHON_BOOL_FLAGS
+
     _need(isinstance(command, str) and isinstance(image, str) and _IMAGE.fullmatch(image)
           and isinstance(script, str) and _SCRIPT.fullmatch(script) and not script.startswith("-")
           and not set(script.split("/")).intersection({"", ".", ".."}), "invalid control identity")
@@ -70,7 +72,7 @@ def purpose(command, image, script, *, version=None, name=None):
         return "unittest"
     _need(args[0] in ("python", "python3"), "unsupported program")
     index = 1
-    while index < len(args) and args[index] in ("-I", "-B"):
+    while index < len(args) and args[index] in _PYTHON_BOOL_FLAGS:
         index += 1
     _need(index < len(args), "missing Python execution target")
     target = args[index]
@@ -153,8 +155,12 @@ def observe(ctx, preview, *, result=None):
         from .merge_comparison import _regular_blob
         text = _regular_blob(ctx["deliver_objects_dir"], head, ".omb-runner.json")
         stage = json.loads(text)["verification_policy"]["stages"]["merge"]
-        commands = {hashlib.sha256(c.encode()).hexdigest(): c for rule in [stage, *stage.get("rules", [])]
-                    for c in rule.get("test_commands", [])}
+        # The trusted preview selects the applicable controls. Reconstruct
+        # their exact normalized text as verification_policy.build_plan does.
+        groups = [stage.get("documentation_test_commands", []), stage.get("test_commands", [])]
+        groups.extend(rule.get("test_commands", []) for rule in stage.get("rules", []))
+        normalized = (command.strip() for group in groups for command in group)
+        commands = {hashlib.sha256(c.encode()).hexdigest(): c for c in normalized}
         selected = [commands[spec["command_sha256"]] for spec in contract["controls"]]
         purposes = bind(contract, selected)
         packet_sha = hashlib.sha256(raw).hexdigest()

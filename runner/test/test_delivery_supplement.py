@@ -92,6 +92,15 @@ class PurposeTests(unittest.TestCase):
         bound = cp.observe(ctx, preview)
         self.assertEqual(bound["purposes"], roles)
         self.assertEqual(cp.observe(ctx, preview, result=result), bound)
+        for location, recorded in (
+            ("test_commands", [f"  {c}  " for c in commands]),
+            ("documentation_test_commands", commands),
+        ):
+            variant = dict(verification_policy=dict(stages=dict(merge={location: recorded})))
+            with self.subTest(location=location), patch(
+                "omb_runner.merge_comparison._regular_blob", return_value=json.dumps(variant).encode()
+            ):
+                self.assertEqual(cp.observe(ctx, preview, result=result), bound)
         with patch.dict(os.environ, OMB_MERGE_COMPARISON="{}"), self.assertRaises(merge_contract.Recheck):
             cp.observe(ctx, preview)
         other = deepcopy(result)
@@ -105,6 +114,15 @@ class PurposeTests(unittest.TestCase):
         path.symlink_to(path)
         with self.assertRaises(merge_contract.Recheck):
             cp.observe(ctx, preview)
+
+    def test_purpose_recognizes_the_same_python_options_on_preview_and_receipt(self):
+        from omb_runner import merge_comparison
+        for flags in ("-u -B", "-E -s", "-I -P", "-q -B"):
+            command = f"docker run {probe.IMAGE} python3 {flags} -m unittest discover"
+            with self.subTest(flags=flags):
+                self.assertEqual(merge_comparison._classify_command_purpose(
+                    command, probe.IMAGE, probe.SCRIPT), "unittest")
+                self.assertEqual(cp.purpose(command, probe.IMAGE, probe.SCRIPT), "unittest")
 
     def test_unrelated_or_partial_output_is_never_decisive(self):
         spec = probe.cases(extended=False)
