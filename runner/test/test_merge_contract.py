@@ -82,6 +82,22 @@ class MergeContractTest(unittest.TestCase):
             self.check(ctx)
         self.assertTrue(contract.stale_checkpoint(ctx, completed=True))
 
+    def test_required_design_needs_the_original_independent_gui_evidence(self):
+        ctx = self.result
+        ctx["verification_specs"] = ctx["verification_plan"]["verification_specs"]
+        for obj in self.preview, ctx:
+            obj["verification_plan"]["verification_specs"][0]["strategy"] = "gui-design"
+        gui = dict(checked_sha=self.c.merge, evidence=["design.json"], verdict="pass", unverified_items=[])
+        checks = ctx["gate_summary"]["checks"]
+        checks["merge_gui"] = {"code-reviewer": gui}
+        ctx["merge_candidate"]["gui_sha256"] = contract.digest(checks["merge_gui"])
+        self.assertEqual(self.check(ctx), "success")
+        self.assertFalse(contract.stale_checkpoint(ctx, completed=True))
+        del checks["merge_gui"]
+        with self.assertRaises(contract.Recheck):
+            self.check(ctx)
+        self.assertTrue(contract.stale_checkpoint(ctx, completed=True))
+
     def test_preflight_must_match_commands_logs_and_return_code(self):
         row = self.result["gate_summary"]["checks"]["verification"][0]
         for name, value in (("command", "true"), ("exit_code", False), ("timed_out", True),
