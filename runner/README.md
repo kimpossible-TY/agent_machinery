@@ -1066,6 +1066,9 @@ omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
 같은 작업의 과거 실행을 명시적으로 연결하려면
 `work-item relate --id ID --run-id NEW --kind parent|supersedes --related-run-id OLD`를 사용합니다.
 대체된 실행의 미완료 후보 근거는 현재 판정에서 제외하고 이력을 보존합니다.
+같은 역할을 검증한 다른 실행이 있으면 현재 후보를 시작하거나 재개한 이후의 유효한 실행 중
+마지막으로 기록한 판정을 사용합니다. 실패나 미검증도 그대로 반영하며, 남은 근거가 없으면
+`no_evidence`로 표시합니다. 같은 SHA로 재개하더라도 재개 전 근거는 쓰지 않습니다.
 
 이미 실행 중이던 run을 시범 적용할 때는
 `work-item attach --id ID --run-id RUN_ID`로 하나를 명시합니다. 현재 후보 SHA가 일치해야 하며,

@@ -148,6 +148,55 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         goal = self.cli('status', '--id', self.item)
         self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'new'})
 
+    def supersede(self, old, new='replacement'):
+        return self.cli('relate', '--id', self.item, '--run-id', new,
+                        '--kind', 'supersedes', '--related-run-id', old)
+
+    def test_replacing_one_review_preserves_other_evidence_and_original_transition(self):
+        for name in ('first', 'second', 'replacement'):
+            self.run_for(name, A)
+        self.result('first', 'code', A)
+        original = self.cli('status', '--id', self.item)['checks'][0]
+        self.result('second', 'code', A)
+        updated = self.supersede('second')
+        self.assertEqual(updated['checks'][0], original)
+        self.assertEqual(updated['events'][-1]['check'], original)
+        self.assertEqual(self.supersede('second')['as_of_seq'], updated['as_of_seq'])
+        self.result('replacement', 'gui', A)
+        goal = self.cli('status', '--id', self.item)
+        self.assertEqual(goal['state'], 'reached')
+        self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'first', 'replacement'})
+        self.assertEqual(sum(e['type'] == 'work_item.goal_reached' for e in goal['events']), 1)
+
+    def test_supersession_keeps_latest_remaining_verdict_even_if_unverified(self):
+        for name in ('first', 'uncertain', 'latest', 'replacement'):
+            self.run_for(name, A)
+        self.result('first', 'code', A)
+        self.result('uncertain', 'code', A, unverified_items=['manual step'])
+        self.result('latest', 'code', A)
+        remaining = self.supersede('latest')
+        self.assertEqual(remaining['checks'][0]['status'], 'unverified')
+        self.result('replacement', 'gui', A)
+        self.assertEqual(self.cli('status', '--id', self.item)['state'], 'in_progress')
+        goal = self.supersede('uncertain')
+        self.assertEqual(goal['state'], 'reached')
+        self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'first', 'replacement'})
+
+    def test_supersession_never_revives_a_past_epoch_or_another_superseded_run(self):
+        self.run_for('past', A)
+        self.result('past', 'code', A)
+        previous = self.cli('status', '--id', self.item)
+        self.cli('reopen', '--id', self.item, '--candidate-sha', A, '--requested-by', 'pm',
+                 '--expected-seq', str(previous['as_of_seq']), '--reason', 'fresh evidence required')
+        for name in ('first', 'second', 'replacement'):
+            self.run_for(name, A)
+        self.result('first', 'code', A)
+        self.result('second', 'code', A)
+        self.supersede('first')
+        self.assertEqual(self.supersede('second')['checks'][0]['status'], 'no_evidence')
+        self.result('replacement', 'gui', A)
+        self.assertIsNone(self.cli('status', '--id', self.item)['last_reached'])
+
     def test_temp_admission_lock_gates_writes_but_not_reads(self):
         lock = self.state / "locks" / "admission.lock"
         self.assertTrue(lock.is_file())

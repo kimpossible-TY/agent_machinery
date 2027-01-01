@@ -219,6 +219,28 @@ def _activity(runs, checks, state):
     return "in_progress"
 
 
+def _remaining_checks(current):
+    """Find each active role's last verdict since the most recent start or reopen."""
+    active = {r["run_id"] for r in current["progress"]}
+    remaining = {}
+    for event in reversed(current["events"]):
+        if event["type"] in ("work_item.started", "work_item.reopened"):
+            break
+        if event["type"] != "work_item.checked" or event["candidate_sha"] != current["candidate_sha"]:
+            continue
+        check = event["check"]
+        if check["evidence"] and all(e["run_id"] in active for e in check["evidence"]):
+            # The latest remaining verdict wins, including failures and unknowns.
+            remaining.setdefault(check["criterion"], check)
+    return remaining
+
+
+def _record_goal_if_complete(conn, item, sha, checks, now):
+    if checks and all(c["status"] == "pass" for c in checks.values()):
+        append(conn, item, "goal_reached", sha, {"evidence": [
+            dict(criterion=c["criterion"], **c["evidence"][0]) for c in checks.values()]}, now)
+
+
 def relate(conn, item, run, kind, other, now):
     ids = [r[0] for r in conn.execute("""SELECT r.run_id FROM work_item_runs l JOIN runs r USING(run_id)
         WHERE work_item_id=? AND run_id IN (?,?) ORDER BY r.rowid""", (item, run, other))]
@@ -226,13 +248,21 @@ def relate(conn, item, run, kind, other, now):
         raise ValueError("relationship requires an earlier linked run of this work item")
     inserted = conn.execute("INSERT OR IGNORE INTO work_item_relations VALUES (?,?,?,?)",
                             (item, run, kind, other)).rowcount
-    if inserted and kind == "supersedes":
-        current = status(conn, item, now)
-        if current["state"] != "reached":
-            for check in current["checks"]:
-                if any(e["run_id"] == other for e in check["evidence"]):
-                    cleared = dict(criterion=check["criterion"], status="no_evidence", evidence=[])
-                    append(conn, item, "checked", current["candidate_sha"], {"check": cleared}, now)
+    if not inserted or kind != "supersedes":
+        return
+    current = status(conn, item, now)
+    if current["state"] == "reached":
+        return
+    checks = {c["criterion"]: c for c in current["checks"]}
+    affected = [role for role, c in checks.items() if any(e["run_id"] == other for e in c["evidence"])]
+    if not affected:
+        return
+    remaining = _remaining_checks(current)
+    sha = current["candidate_sha"]
+    for role in affected:
+        checks[role] = remaining.get(role, dict(criterion=role, status="no_evidence", evidence=[]))
+        append(conn, item, "checked", sha, {"check": checks[role]}, now)
+    _record_goal_if_complete(conn, item, sha, checks, now)
 
 
 def select_candidate(conn, item, sha, roles, actor, reason, now, expected_seq=None):
@@ -358,9 +388,7 @@ def record_results(conn, run, sha, records, results, previous, now, only_item=No
             if checks[role] != check:
                 checks[role] = check
                 append(conn, item, "checked", sha, {"check": check}, now)
-        if checks and all(c["status"] == "pass" for c in checks.values()):
-            append(conn, item, "goal_reached", sha, {"evidence": [
-                dict(criterion=c["criterion"], **c["evidence"][0]) for c in checks.values()]}, now)
+        _record_goal_if_complete(conn, item, sha, checks, now)
 
 
 def attach_existing(conn, item, run_id, now):
