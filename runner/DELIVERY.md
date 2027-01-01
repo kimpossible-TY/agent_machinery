@@ -44,8 +44,10 @@ omb-runner ownership stop --repo-id "$id" --pr "$pr" --generation "$gen"
 - VM 게시 경로는 동일한 호스트와 작업 ID로 발급한 하위 실행 종료 확인을 기다립니다. SSH가 끊긴 뒤 `review:remote`가 남으면 원래의 고정 호스트와 `groups`에 표시된 `unit`으로 아래 명령을 실행하세요. 이 명령은 종료 기록만 대조합니다. 검수 실행, 상태 게시, 병합을 수행하지 않습니다. 증거가 없으면 원격 실행과 기록을 확인할 때까지 인수할 수 없습니다.
 
 ```sh
-omb-vm-merge-gate "$pr" --publish --takeover "$gen" --reconcile-review "$unit"
+omb-vm-merge-gate "$pr" --host "$host" --publish --takeover "$gen" --reconcile-review "$unit"
 ```
+
+`$host`에는 중단된 작업의 `groups`에 기록된 SSH 별칭을 지정합니다. 처음 실행할 때 별도 SSH 설정 파일을 썼다면 같은 `--ssh-config`를 지정합니다.
 
 검수 전용 VM 호출과 별도 작업 지시에는 게시 소유권을 부여하지 않습니다. 이 기능을 도입하기 전의 실행에는 그룹 등록 기록이 없으므로 인수 전에 이전 작업기와 하위 실행의 종료를 별도로 확인해야 합니다.
 
@@ -89,13 +91,13 @@ omb-runner merge-verified --pr "$pr" --after-pr "$previous" --authorize --owner-
 `preflight_recheck_required`로 보류되면 `status --run-id "$run"`의 `pending_preflight_recheck`에서 원래 검수 ID, 실패한 명령과 하위 사례, 이전 결과, 정책 대상과 로그를 대조하세요. 사전 시험 기록이 없거나 내용이 달라지면 수리를 승인하지 마세요. 보류를 해제할 때는 기존 수리 지시를 유지하고 다른 승인과 분리합니다.
 
 ```sh
-omb-runner approve --run-id "$run" --confirm-recheck "$review_id" --run-now
+omb-runner approve --run-id "$run" --owner-session "$session" --confirm-recheck "$review_id" --run-now
 ```
 
 **도입 전에 이미 수리 요청이 발행된 경우** 해당 요청에 응답하기 전에 명시적으로 중지했고 실행 그룹과 전송이 모두 정리된 경우에만 아래 명령으로 인수합니다. `ownership status --history`의 마지막 수리 요청 ID·판정 해시와 원래 실행 당시 확보한 세 SHA, 명령 순서대로 계산한 로그의 SHA-256, 저장된 `human_note` 문자열의 UTF-8 SHA-256이 필요합니다. 로그가 여럿이면 `--expected-log-sha256`을 반복합니다. 이미 승인했거나 예산을 예약한 작업, 미전송 작업은 인수할 수 없습니다.
 
 ```sh
-omb-runner adopt-verification --run-id "$run" --takeover "$stopped_generation" \
+omb-runner adopt-verification --run-id "$run" --owner-session "$session" --takeover "$stopped_generation" \
   --expected-base "$base" --expected-head "$head" --expected-candidate "$candidate" \
   --recheck-request "$operation_id" --expected-review-sha256 "$review_sha256" \
   --expected-log-sha256 "$log_sha256" --expected-note-sha256 "$note_sha256" --authorize --park
@@ -110,18 +112,18 @@ omb-runner adopt-verification --run-id "$run" --takeover "$stopped_generation" \
 `pending_preflight_recheck.kind`가 `command_timeout`이면, 고정된 후보에서 해당 명령의 unittest 시험 목록을 동일한 정책과 이미지로 따로 확인합니다. 잘린 로그에서 시험 수를 추정하지 마세요. 같은 소유 세션에서 원본 검수 ID와 확인한 시험 수로 승인합니다.
 
 ```sh
-omb-runner approve --run-id "$run" --confirm-recheck "$review_id" --expected-tests "$count" --run-now
+omb-runner approve --run-id "$run" --owner-session "$session" --confirm-recheck "$review_id" --expected-tests "$count" --run-now
 ```
 
 **이전 버전에서 푸시 후 이미 종료된 경우** 전송이 확인되고 소유자가 반환된 `BLOCKED` 실행만 아래 절차를 사용합니다. 원본 실행과 같은 상태 DB·디렉터리 및 소유 세션을 사용하고, 원본의 검수 ID와 확인한 로그의 SHA-256을 고정합니다. `inspect-timeout`은 인수 기록을 생성하지 않습니다. 반환된 근거와 기존 수리 장부를 대조한 뒤 `evidence_sha256`을 사용합니다.
 
 ```sh
-set -- --run-id "$run" --repo-id "$id" --pr "$pr" --expected-generation "$generation" \
+set -- --run-id "$run" --owner-session "$session" --repo-id "$id" --pr "$pr" --expected-generation "$generation" \
   --expected-base "$base" --expected-head "$head" --expected-candidate "$candidate" \
   --expected-review "$review_id" --expected-log-sha256 "$log_sha256" --expected-tests "$count"
 omb-runner inspect-timeout "$@"
 omb-runner adopt-timeout "$@" --expected-evidence-sha256 "$digest" --successor "$child" --authorize
-omb-runner resume --run-id "$child"
+omb-runner resume --run-id "$child" --owner-session "$session"
 ```
 
 원본은 종료 상태로 보존합니다. 인수 도중 중단되어 장부에 `preparing`이 남으면 정확히 같은 인수 명령만 마무리할 수 있습니다. 인수가 끝나면 후속 실행이 `INIT`에서 대기합니다. 미리보기 후 `armed`로 준비하고 첫 시험 프로세스에 시작 신호를 보내기 직전에 `started`로 기록합니다. 이 기록은 실행 ID와 상태 DB를 바꾸어도 유지됩니다. 같은 입력에 대해 별도의 `deliver --no-fix` 실행과 로컬 및 VM 병합 검수도 새 시험을 시작하지 못합니다. 집계·실행 범위 또는 장부가 변하거나, 다시 중단되거나, 새 지적이 나오면 자동 진행하지 않습니다. 시험과 독립 검수를 모두 통과한 새 결과만 후보와 헤드의 성공 상태를 게시할 수 있습니다. 병합에는 별도 필수 검사와 최종 대상 확인이 필요합니다.
@@ -133,7 +135,7 @@ omb-runner resume --run-id "$child"
 같은 소유 세션과 상태 DB·디렉터리를 사용합니다. 종료된 **재검수** 실행 ID와 세대, 새 검수 ID, 실패 판정의 `review_sha256`, 공식 시험 로그별 SHA-256, 기준·헤드·후보와 현재 PR 장부 버전을 고정합니다. 명령이 여러 개면 검수 계획 순서대로 `--expected-log-sha256`을 반복합니다.
 
 ```sh
-set -- --run-id "$recheck" --repo-id "$id" --pr "$pr" --expected-generation "$generation" \
+set -- --run-id "$recheck" --owner-session "$session" --repo-id "$id" --pr "$pr" --expected-generation "$generation" \
   --expected-base "$base" --expected-head "$head" --expected-candidate "$candidate" \
   --expected-review "$review_id" --expected-review-sha256 "$failure_sha256" \
   --expected-log-sha256 "$log_sha256" --expected-pr-version "$version"
@@ -145,7 +147,7 @@ omb-runner inspect-reviewed-failure "$@"
 ```sh
 omb-runner adopt-reviewed-repair "$@" --expected-evidence-sha256 "$digest" \
   --successor "$repair" --change-id "$change" --note="$instructions" --authorize
-omb-runner resume --run-id "$repair"
+omb-runner resume --run-id "$repair" --owner-session "$session"
 ```
 
 인수 중 `preparing`에서 멈추면 같은 인수 명령으로만 마무리합니다. `ready`이면 이미 PR 한도 변경과 후속 실행의 예산 등록이 끝났습니다. 기존 실행과 검수 기회 사용 기록은 유지합니다. 후속 실행은 실패 판정과 지적 원문을 `FIX_LOOP`으로 넘깁니다. 소유자가 해당 수리 요청을 확인하고 실제 수리를 시작할 때만 1회를 사용하고 `admitted`가 됩니다. 이전 후보에서 시험이나 검수 기회를 더 쓰지 않습니다.
