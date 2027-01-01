@@ -34,7 +34,7 @@ from .state_locks import ensure_locks_dir
 from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS, initial_session_id
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
-from .provider_diagnostics import parse_retry_after_sec, provider_failure
+from .provider_diagnostics import codex_diagnostics, parse_retry_after_sec, provider_failure
 
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
@@ -697,7 +697,8 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
         owner.require_drained()
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
-    combined_tail = f"{stderr_tail}\n{stdout_tail}"
+    combined_tail = (codex_diagnostics(stdout_tail, stderr_tail) if req.executor == "codex"
+                     else f"{stderr_tail}\n{stdout_tail}")
     progress = None
     # Every OpenCode verifier is bound to the bounded parent-session
     # snapshot; the legacy 16 MiB tail parse must never re-derive

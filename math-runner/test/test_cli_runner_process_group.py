@@ -83,6 +83,13 @@ class CliRunnerProcessGroupTests(unittest.TestCase):
         self.assertEqual(result.status, "auth_error")
         self.assertIsNone(result.structured_output)
 
+    def test_codex_terminal_failure_is_not_quota_text_from_a_tool(self):
+        result = self._run_events("codex", [
+            dict(type="item.completed", item=dict(type="command_execution", output="HTTP 429")),
+            dict(type="turn.failed", error=dict(message="review stopped")),
+        ], 1)
+        self.assertEqual(result.status, "nonzero_exit")
+
     def test_opencode_child_error_is_not_a_parent_cooldown(self):
         for code in (1, 0):
             with self.subTest(code=code):

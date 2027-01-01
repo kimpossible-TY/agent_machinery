@@ -18,7 +18,7 @@ from .opencode_stream import diagnostic_tail as _diagnostic_tail, read_tail as _
 from .config import MathRunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
-from .provider_diagnostics import parse_retry_after_sec, provider_failure
+from .provider_diagnostics import codex_diagnostics, parse_retry_after_sec, provider_failure
 
 
 
@@ -147,7 +147,8 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
     stdout_tail = _read_tail(stdout_path)
     harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
     stderr_tail = _read_tail(stderr_path)
-    combined_tail = f"{stderr_tail}\n{stdout_tail}"
+    combined_tail = (codex_diagnostics(stdout_tail, stderr_tail) if req.executor == "codex"
+                     else f"{stderr_tail}\n{stdout_tail}")
     parent = failure = None
     if req.executor == "opencode":
         parent, stdout_tail, failure = (

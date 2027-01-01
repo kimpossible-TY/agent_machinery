@@ -22,6 +22,28 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(IsolatedRunnerTestCase):
+    def test_codex_mcp_warning_cannot_demote_a_failed_verifiers_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            req = CliRequest(run_id="warning", step_name="review", repo_root=str(root),
+                             executor="codex", model="test", effort=None, prompt="check",
+                             result_kind="verifier", read_only=True)
+            for message, expected in (("review stopped", "nonzero_exit"),
+                                      ("authentication failed", "auth_error"),
+                                      ("429 Retry-After: 12", "quota_429")):
+                with self.subTest(message=message):
+                    binary = _write_exec(root / "codex", f"""
+import json, sys
+print("2027-01-01T10:00:00Z WARN codex_mcp_startup: MCP server unavailable authentication required", file=sys.stderr)
+print("WARN codex_mcp::rmcp_client: MCP startup failed: session has expired", file=sys.stderr)
+print(json.dumps(dict(type="turn.failed", error=dict(message={message!r}))))
+sys.exit(1)
+""")
+                    result = run_cli(req, RunnerConfig(state_dir=root / "state", codex_bin=binary))
+                    self.assertEqual(result.status, expected)
+                    self.assertNotEqual(result.exit_code, 0)
+                    self.assertIn("MCP server", Path(result.stderr_log_path).read_text())
+
     def test_large_codex_stream_keeps_session_from_thread_start(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
