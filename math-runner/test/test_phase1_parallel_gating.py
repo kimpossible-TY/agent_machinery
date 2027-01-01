@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import sys
 import textwrap
-import time
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +85,7 @@ def _write_sleep_logging_linter(
     log_path: Path,
     *,
     delay_sec: float = 0.30,
+    concurrent_calls: int = 1,
     fail_sub_until_token: tuple[str, str] | None = None,
     quota_on_sub: str | None = None,
 ) -> Path:
@@ -113,6 +113,14 @@ def _write_sleep_logging_linter(
         args = p.parse_args()
 
         t_start = time.monotonic()
+        if {concurrent_calls} > 1 and args.mode in ("section-check", "reader-check"):
+            # A bounded rendezvous lets a slow process join without imposing a speed ratio.
+            root = Path({str(log_path.parent)!r})
+            (root / ("started-" + args.mode + "-" + str(args.subsection))).touch()
+            while len(list(root.glob("started-*"))) < {concurrent_calls}:
+                if time.monotonic() - t_start > 10:
+                    sys.exit("Expected {concurrent_calls} concurrent checks")
+                time.sleep(0.01)
         time.sleep({delay_sec!r})
         t_end = time.monotonic()
 
@@ -226,13 +234,11 @@ def _write_s02_aci_fixer(script_path: Path, token: str) -> Path:
     return make_executable(script_path, body)
 
 
-def _has_time_overlap(records: list[dict]) -> bool:
-    for i in range(len(records)):
-        for j in range(i + 1, len(records)):
-            a, b = records[i], records[j]
-            if a["start"] < b["end"] and b["start"] < a["end"]:
-                return True
-    return False
+def _peak_calls(records: list[dict]) -> int:
+    return max(
+        sum(other["start"] <= rec["start"] < other["end"] for other in records)
+        for rec in records
+    )
 
 
 class TestPhase1ParallelGating(unittest.TestCase):
@@ -262,18 +268,20 @@ class TestPhase1ParallelGating(unittest.TestCase):
         target = repo / "sec.typ"
         target.write_text(MULTI_SUB_CLEAN_TYP, encoding="utf-8")
         log_path = root / "calls.jsonl"
-        fake_linter = _write_sleep_logging_linter(root / "fake-linter", log_path, delay_sec=0.35)
+        fake_linter = _write_sleep_logging_linter(
+            root / "fake-linter", log_path, delay_sec=0.02, concurrent_calls=2,
+        )
         cfg = make_config(root, math_agent_linter_bin=str(fake_linter), max_gate_workers=4)
 
         rep = gate.run_gate(cfg, target, subsection_id="S01", repo_root_arg=repo)
 
         self.assertTrue(rep["passed"])
         recs = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual({r["mode"] for r in recs}, {"section-check", "reader-check"})
-        self.assertTrue(_has_time_overlap(recs), f"Expected Stage 2 & Stage 3 overlap: {recs}")
-        span = max(r["end"] for r in recs) - min(r["start"] for r in recs)
-        serial_sum = sum(r["end"] - r["start"] for r in recs)
-        self.assertLess(span, serial_sum * 0.75, f"Expected parallel Stage 2+3 span ({span:.3f}s) < 75% of serial ({serial_sum:.3f}s)")
+        self.assertCountEqual(
+            [(r["mode"], r["sub"]) for r in recs],
+            [("section-check", "S01"), ("reader-check", "S01")],
+        )
+        self.assertEqual(_peak_calls(recs), 2, recs)
 
     def test_multi_subsection_run_gate_parallel_and_deterministic_order(self) -> None:
         root = self._new_case_dir("par-multi")
@@ -282,7 +290,9 @@ class TestPhase1ParallelGating(unittest.TestCase):
         target = repo / "sec.typ"
         target.write_text(MULTI_SUB_CLEAN_TYP, encoding="utf-8")
         log_path = root / "calls.jsonl"
-        fake_linter = _write_sleep_logging_linter(root / "fake-linter", log_path, delay_sec=0.25)
+        fake_linter = _write_sleep_logging_linter(
+            root / "fake-linter", log_path, delay_sec=0.02, concurrent_calls=4,
+        )
         cfg = make_config(root, math_agent_linter_bin=str(fake_linter), max_gate_workers=4)
 
         rep = gate.run_gate(cfg, target, section_flag=True, repo_root_arg=repo)
@@ -295,12 +305,11 @@ class TestPhase1ParallelGating(unittest.TestCase):
             if ln.strip()
         ]
         sub_recs = [r for r in recs if r["mode"] in ("section-check", "reader-check")]
-        self.assertEqual(len(sub_recs), 6)
-        self.assertTrue(_has_time_overlap(sub_recs))
-        span = max(r["end"] for r in sub_recs) - min(r["start"] for r in sub_recs)
-        serial_sum = sum(r["end"] - r["start"] for r in sub_recs)
-        # 6 calls * 0.25s = 1.50s serial; with 4 workers -> ~0.50-0.80s span (<65% of serial sum)
-        self.assertLess(span, serial_sum * 0.65, f"Expected multi-subsection parallel span ({span:.3f}s) < 65% of serial ({serial_sum:.3f}s)")
+        self.assertCountEqual(
+            [(r["mode"], r["sub"]) for r in sub_recs],
+            [(mode, sub) for mode in ("section-check", "reader-check") for sub in ("S01", "S02", "S03")],
+        )
+        self.assertEqual(_peak_calls(sub_recs), 4, sub_recs)
 
     def test_state_machine_parallel_initial_scan_skips_rechecking_already_passed_subsections(self) -> None:
         root = self._new_case_dir("par-sm-scan")
@@ -402,7 +411,7 @@ class TestPhase1ParallelGating(unittest.TestCase):
         self.assertTrue(rep["passed"])
         recs = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual(len(recs), 2)
-        self.assertFalse(_has_time_overlap(recs), f"Expected strictly serial execution when max_gate_workers=1: {recs}")
+        self.assertEqual(_peak_calls(recs), 1, recs)
 
 
 if __name__ == "__main__":
