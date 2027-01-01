@@ -51,6 +51,8 @@ Node와 Vitest는 LF와 CRLF 로그를 모두 받는다. 결과별 건수의 합
 
 병렬 unittest 요약 바로 앞에 `unittest-test-skips=N`을 한 줄만 허용한다. `counts.skipped`는 fixture와 subTest를 포함한 전체 이벤트 수이고, `test_skips`는 통째로 생략된 시험 수다. 후자는 0 이상의 십진 정수로 전체 이벤트 수와 실행 수를 넘을 수 없다. 잘못된 값, 중복, 위치 오류가 있는 기록은 직렬 시험의 성공으로 해석하지 않는다. 시험 성공만으로 수학·화면·제품 전체가 검증되지는 않는다.
 
+직렬 unittest에서 준비 단계의 생략 때문에 전체 생략처럼 보이는 경우, 기본 진행 기호나 상세 출력으로 실행 수만큼의 성공과 생략 이벤트를 모두 대조할 수 있으면 `test_skips=0`으로 기록한다. 조용한 모드에서 요약만 남아 구분할 수 없는 경우에는 미검증을 유지한다.
+
 `pm-packet`은 `~/Developer/task-planner/bin/task-planner pm-packet`을 그대로 실행한다. 검증 로직을 복제하지 않는다. fixture 허용은 명시적 `--allow-simulation`만 사용하며 결과의 simulation 및 execution_authorized=false를 보존한다. 실제 Beads 상태 재조회/claim과 실행 결정은 PM의 기존 절차다.
 
 ## 기능별 검수표

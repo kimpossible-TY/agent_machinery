@@ -185,6 +185,40 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(code,0); self.assertEqual(r['result']['counts']['skipped'],1)
         self.assertEqual(self.call(*args,'--exit-code','1')[1]['result']['test_status'],'failed')
 
+    def test_unittest_fixture_skip_and_passing_test(self):
+        class OptionalSuite(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                raise unittest.SkipTest('optional dependency')
+
+            def test_optional(self):
+                self.fail('class should have been skipped')
+
+        class Regular(unittest.TestCase):
+            def test_ok(self):
+                pass
+
+            @unittest.skip('not applicable')
+            def test_skip(self):
+                pass
+
+        for verbosity in (0, 1, 2):
+            for name in ('test_ok', 'test_skip'):
+                with self.subTest(verbosity=verbosity, name=name):
+                    stream = io.StringIO()
+                    suite = unittest.TestSuite([OptionalSuite('test_optional'), Regular(name)])
+                    result = unittest.TextTestRunner(stream=stream, verbosity=verbosity).run(suite)
+                    self.assertTrue(result.wasSuccessful())
+                    p = self.put('serial.log', stream.getvalue())
+                    code, output = self.call('test-log', '--format', 'unittest', '--file', p, '--exit-code', '0')
+                    if name == 'test_ok' and verbosity:
+                        self.assertEqual(code, 0, stream.getvalue())
+                        self.assertEqual(output['result']['test_skips'], 0)
+                        self.assertEqual(output['result']['counts']['skipped'], 1)
+                    else:
+                        self.assertEqual(code, 1)
+                        self.assertEqual(output['result']['test_status'], 'unverified')
+
     def test_unittest_parallel_test_skips_metadata(self):
         body = ('unittest-test-skips=0\n' + '-' * 70 + '\n'
                 'Ran 1 test in 0.1s\n\nOK (skipped=1)\n')

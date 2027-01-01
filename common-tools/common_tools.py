@@ -267,6 +267,19 @@ def _only_trailing_node_warnings(tail):
     return True
 
 
+def _serial_successes_cover_run(progress, total, skipped):
+    """A fixture skip contributes to skipped, but not to unittest.testsRun."""
+    lines = progress.strip('\r\n').splitlines()
+    if len(lines) == 1 and re.fullmatch(r'[.s]+', lines[0]):
+        return lines[0].count('.') == total and lines[0].count('s') == skipped
+    if len(lines) != total + skipped:
+        return False
+    passed = sum(bool(re.fullmatch(r'\S+ \(.+\) \.\.\. ok', line)) for line in lines)
+    fixtures = sum(bool(re.fullmatch(r'(?:setUp|tearDown)(?:Class|Module) \(.+\) \.\.\. skipped .+', line))
+                   for line in lines)
+    return passed == total and fixtures == skipped
+
+
 def unittest_log(args):
     text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace'))
     # Require terminal summary, not a stray OK from an individual test or earlier run.
@@ -305,6 +318,11 @@ def unittest_log(args):
             metadata_ok = metadata_ok and skipped_tests <= min(counts.get('skipped', 0), total_tests)
             if metadata_ok:
                 metadata['test_skips'] = skipped_tests
+        elif (metadata_ok and 0 < total_tests <= skipped_tests
+              and text.startswith('-' * 70, match.start())
+              and _serial_successes_cover_run(text[:match.start()], total_tests, skipped_tests)):
+            # Quiet output alone cannot distinguish a fixture from a skipped test.
+            skipped_tests = metadata['test_skips'] = 0
         if match.group(3) == 'FAILED' or args.exit_code not in (None, 0):
             evidence = 'failed'
         elif (args.exit_code == 0 and metadata_ok and total_tests > 0 and total_tests > skipped_tests
