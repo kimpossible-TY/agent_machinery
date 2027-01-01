@@ -1957,6 +1957,25 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         enforce_merge_findings(self.repo, base, candidate, {"finder1": f1_unverified, "finder2": report}, synth_unverified)
         self.assertIn("BLOCKER: finder1: incomplete or unsuccessful review", synth_unverified["findings"])
 
+    def test_truncated_diff_keeps_distinct_statistics_for_later_changes(self):
+        self.commit("a.txt", "prefix\n" * 1000)
+        candidate = self.commit("z.txt", "end\n")
+        run = dict(repo_root=str(self.repo), base_sha=self.base_sha, current_sha=candidate,
+                   context={"task_snapshot": {"write_paths": []}})
+        def capture():
+            return verifiers._capture_diff_bundle(
+                RunnerConfig(state_dir=self.state), run, {"use_jscpd": False}, self.state,
+                diff_base_sha=self.base_sha, merge=False)
+        with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 256):
+            first = capture()
+            first_bytes = first["diff_stat_path"].read_bytes()
+            (self.repo / "z.txt").write_text("more\n" * 23)
+            second = capture()
+            self.assertEqual(first["patch_sha256"], second["patch_sha256"])
+            self.assertNotEqual(first["diff_stat_path"], second["diff_stat_path"])
+            self.assertEqual(first["diff_stat_path"].read_bytes(), first_bytes)
+            self.assertNotEqual(first_bytes, second["diff_stat_path"].read_bytes())
+
     def test_merge_diff_path_isolated_from_non_merge_diff_bundle(self):
         candidate = self.commit("src/changed.py", "value = 1\n")
         run = {

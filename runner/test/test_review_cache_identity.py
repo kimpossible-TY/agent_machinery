@@ -400,6 +400,23 @@ class ReviewCacheIdentityUnitTest(unittest.TestCase):
             second = review_cache.acceptance_plan_sha256(ctx, root, None)
             self.assertNotEqual(first, second)
 
+    def test_ignored_snapshot_identifies_the_selected_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for name in ("first", "second"):
+                (repo / name).write_text("identical content")
+            link = repo / ".selected-helper"
+            def fingerprint():
+                return state_machine.snapshot_ignored_paths(repo, [link.name])
+            absent = fingerprint()
+            link.symlink_to("first")
+            first = fingerprint()
+            link.unlink()
+            link.symlink_to("second")
+            second = fingerprint()
+            self.assertNotIn(None, (absent, first, second))
+            self.assertEqual(len({absent, first, second}), 3)
+
     def test_ignored_snapshot_binds_nested_symlinks_and_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
