@@ -520,6 +520,8 @@ def evaluate_split(
     config: ScoringConfig | None = None,
 ) -> SplitMetrics:
     """Evaluate a sequence of `SplitExample` items under `config` without fitting."""
+    if not examples:
+        raise ValueError("Cannot evaluate an empty split")
     cfg = config or ScoringConfig()
     split_labels = {ex.split for ex in examples}
     split_name = next(iter(split_labels)) if len(split_labels) == 1 else "mixed"

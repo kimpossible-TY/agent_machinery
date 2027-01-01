@@ -1224,7 +1224,17 @@ def run_split_calibration(
         split_examples = collect_split_examples(
             split_name, modes=modes, live=live, pde_repo_root=pde_repo_root
         )
-        result[split_name] = evaluate_split(split_examples, fitted_config).to_dict()
+        if split_examples:
+            result[split_name] = evaluate_split(split_examples, fitted_config).to_dict()
+        else:
+            # A mode filter can remove the entire holdout. No score was observed.
+            result[split_name] = {
+                "split": split_name, "total_examples": 0, "per_example": [],
+                "positive_count": 0, "negative_count": 0,
+                "gold_passed": 0, "gold_failed": 0, "negative_passed": 0, "negative_failed": 0,
+                "gold_pass_rate": None, "gold_fpr": None, "negative_fail_rate": None,
+                "balanced_accuracy": None, "precision": None, "recall": None, "f1": None,
+            }
     return result
 
 

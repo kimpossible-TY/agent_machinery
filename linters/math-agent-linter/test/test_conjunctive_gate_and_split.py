@@ -532,6 +532,31 @@ def test_fit_conjunctive_thresholds_rejects_dev_val_and_sealed_test_leakage() ->
             fit_conjunctive_thresholds([disguised])
 
 
+def test_empty_sealed_split_reports_no_measurement(monkeypatch) -> None:
+    modes = ("document-check",)
+    assert not get_split_targets("sealed_test", modes=modes)
+    with pytest.raises(ValueError, match="empty"):
+        evaluate_split([])
+
+    doc = _build_large_subsection_doc(mode="document-check", prose_count=3)
+    questions = tuple(build_questions(doc))
+    answers = DecisionClient(client=MockGenAIClient()).evaluate(doc, list(questions))
+    train = SplitExample("train_positive", "train", True, doc, questions, answers)
+
+    def collect(split, **kwargs):
+        assert kwargs["modes"] == modes
+        return [train] if split == "train" else []
+
+    monkeypatch.setattr("benchmark.runner.collect_split_examples", collect)
+    summary = run_split_calibration(modes=modes, eval_splits=("sealed_test",))
+    sealed = summary["sealed_test"]
+    assert sealed["split"] == "sealed_test"
+    assert sealed["total_examples"] == 0 and sealed["per_example"] == []
+    for metric in ("gold_pass_rate", "gold_fpr", "negative_fail_rate",
+                   "balanced_accuracy", "precision", "recall", "f1"):
+        assert sealed[metric] is None
+
+
 def test_fit_respects_local_block_concentration() -> None:
     doc = _build_large_subsection_doc(prose_count=3)
     questions = tuple(build_questions(doc))
