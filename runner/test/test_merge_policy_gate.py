@@ -5395,7 +5395,8 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     task_id="T",
                     repo_root=str(main_repo),
                     base_sha=base_sha,
-                    context={"task_snapshot": {"task_id": "T", "verification": []}, "gate_summary": {"checks": {"repo_status": {"dirty": False}}}},
+                    context={"task_snapshot": {"task_id": "T", "verification": []},
+                             "gate_summary": {"checks": {"repo_status": {"head": head_sha, "dirty": False}}}},
                     authorized=True,
                     now=100,
                 )

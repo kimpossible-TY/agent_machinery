@@ -570,6 +570,7 @@ class RepoProfilesAndPushGateTests(IsolatedRunnerTestCase):
 
                 for name, status in (
                     ("missing", {}),
+                    ("missing-head", {"dirty": False}),
                     ("wrong-head", {"head": "1" * 40, "dirty": False}),
                     ("unknown", {"head": sha, "dirty": None}),
                 ):
