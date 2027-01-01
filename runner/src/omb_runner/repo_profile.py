@@ -547,7 +547,7 @@ def load_review_spec_context_excerpt(
     if not isinstance(rules, list) or not rules:
         return ""
 
-    cleaned_touched = [p.strip() for p in touched_paths if isinstance(p, str) and p.strip()]
+    cleaned_touched = [p for p in touched_paths if isinstance(p, str) and p]
     if not cleaned_touched:
         return ""
 
@@ -752,7 +752,7 @@ def match_invariant_rules(
         return []
 
     allowed_scopes = {"both", scope}
-    cleaned_paths = [p for p in touched_paths if isinstance(p, str) and p.strip()]
+    cleaned_paths = [p for p in touched_paths if isinstance(p, str) and p]
     if not cleaned_paths:
         return []
 
@@ -866,6 +866,8 @@ def run_invariant_rules(
     warn_stream=None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Execute matched invariant rule commands with per-rule timeouts and slow-pass warnings."""
+    from . import integrations
+
     invariant_results: list[dict] = []
     warnings: list[dict] = []
     failures: list[dict] = []
@@ -903,9 +905,18 @@ def run_invariant_rules(
                 output_tail = _read_log_tail(log_path)
                 inv_rec["output_tail"] = output_tail
 
+            passed = not timed_out and code == 0
+            if passed:
+                fmt = integrations.detect_test_log_format(cmd)
+                if fmt:
+                    check = integrations.check_required_log(config, log_path, code, timed_out, fmt=fmt)
+                    inv_rec["test_log"] = check.payload
+                    passed = check.passed
+                    if not passed:
+                        inv_rec["reason"] = f"{fmt}_log_unverified"
             invariant_results.append(inv_rec)
 
-            if timed_out or code != 0:
+            if not passed:
                 issues = warnings if rule.get("enforcement") == "warn" else failures
                 issues.append({**gate_prefix, **inv_rec})
             else:
@@ -947,7 +958,7 @@ def evaluate_companion_path_rules(
         return []
 
     allowed_scopes = {"both", scope}
-    cleaned_paths = sorted({p.strip() for p in touched_paths if isinstance(p, str) and p.strip()})
+    cleaned_paths = sorted({p for p in touched_paths if isinstance(p, str) and p})
     if not cleaned_paths:
         return []
 

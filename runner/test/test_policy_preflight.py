@@ -1158,6 +1158,11 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertFalse(review_evidence_lines(
             dict(evidence, invariant_results=[dict(check, timed_out=True)]), "base", "head",
         ))
+        skipped = dict(check, command="python3 -m unittest", reason="unittest_log_unverified",
+                       test_log={"status": "ok", "result": {"test_status": "unverified"}})
+        self.assertFalse(review_evidence_lines(
+            dict(evidence, invariant_results=[skipped], warnings=[skipped]), "base", "head",
+        ))
 
     def test_egm_unverified_codebase_lens_does_not_restrict_remaining_roles(self):
         spec = {"role": "docs-auditor", "selection": {}, "codebase_required_jobs": ["check"],

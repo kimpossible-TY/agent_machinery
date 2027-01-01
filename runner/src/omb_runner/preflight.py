@@ -3,6 +3,7 @@
 import hashlib
 import json
 
+from . import test_evidence
 from .utf8_safe import utf8_bytes
 
 from .review_scope import (
@@ -75,7 +76,8 @@ def review_evidence_lines(preflight, base_sha, candidate_sha):
     passed = [
         {key: check[key] for key in ("command", "exit_code", "log_path")}
         for check in [*preflight.get("results", []), *preflight.get("invariant_results", [])]
-        if check.get("exit_code") == 0 and not check.get("timed_out")
+        if check.get("exit_code") == 0 and not check.get("timed_out") and not check.get("reason")
+        and ("test_log" not in check or test_evidence.classify(check["test_log"]) is test_evidence.Report.PASSED)
     ]
     if not passed:
         return []

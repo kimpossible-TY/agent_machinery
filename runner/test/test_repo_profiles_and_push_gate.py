@@ -1540,6 +1540,43 @@ print(json.dumps({
                 self.assertEqual(vp_fail["warnings"], [])
                 self.assertNotIn("OMB_WARNING:", fail_err.getvalue())
 
+    def test_invariant_requires_real_unittest_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "example.py").write_text(
+                "import unittest\nclass Example(unittest.TestCase):\n"
+                "    @unittest.skip('not available')\n    def test_skip(self): pass\n"
+                "    def test_ok(self): pass\n", encoding="utf-8")
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runner.sqlite3")
+            for test, enforcement in (("test_skip", "block"), ("test_skip", "warn"), ("test_ok", "block")):
+                with self.subTest(test=test, enforcement=enforcement):
+                    cmd = f"{shlex.quote(sys.executable)} -B -m unittest example.Example.{test}"
+                    records, warnings, failures = repo_profile.run_invariant_rules(
+                        rules=[{"name": "check", "commands": [cmd], "enforcement": enforcement}],
+                        config=config, repo_root=str(root), command_prefix="",
+                        log_path_fn=lambda _: root / f"{test}-{enforcement}.log",
+                        run_command_fn=integrations.run_verification_command, gate_name="repo_invariants")
+                    self.assertEqual(records[0]["exit_code"], 0)
+                    self.assertEqual(len(failures), int(test == "test_skip" and enforcement == "block"))
+                    self.assertEqual(len(warnings), int(test == "test_skip" and enforcement == "warn"))
+                    self.assertEqual(records[0]["test_log"]["result"]["test_status"],
+                                     "passed" if test == "test_ok" else "unverified")
+                    if test == "test_skip":
+                        self.assertEqual((failures or warnings)[0]["reason"], "unittest_log_unverified")
+
+    def test_companion_requires_literal_git_path(self):
+        profile = {"companion_path_rules": [{"name": "schema", "when_paths": ["src/**"],
+                                             "require_any_paths": ["schemas/*.json"]}]}
+        for scope in ("gating", "push"):
+            paths = ["src/handler.py", "schemas/model.json "]
+            result, = repo_profile.evaluate_companion_path_rules(profile, paths, scope=scope)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["satisfied_by"], [])
+            paths.append("schemas/model.json")
+            result, = repo_profile.evaluate_companion_path_rules(profile, paths, scope=scope)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["satisfied_by"], ["schemas/model.json"])
+
     def test_invariant_log_reading_skips_gating_failures_and_bounds_memory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

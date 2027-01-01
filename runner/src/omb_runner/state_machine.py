@@ -6344,15 +6344,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             else:
                 touched_paths_set.update(run_base_touched)
         for entry in status_changes:
-            p = entry.get("path")
-            if isinstance(p, str) and p.strip():
-                touched_paths_set.add(p.strip())
-            orig = entry.get("original_path")
-            if isinstance(orig, str) and orig.strip():
-                touched_paths_set.add(orig.strip())
-        for wp in write_paths:
-            if isinstance(wp, str) and wp.strip():
-                touched_paths_set.add(wp.strip())
+            for path in (entry.get("path"), entry.get("original_path")):
+                if isinstance(path, str) and path:
+                    touched_paths_set.add(path)
 
     invariant_results = []
     companion_results = []
@@ -6375,7 +6369,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 if rule.get("scope", "both") != "push"
             ]
         else:
-            matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
+            # Planned writes can select extra checks, but do not prove companion changes.
+            invariant_paths = sorted_touched if merge else [*sorted_touched, *write_paths]
+            matched_invariants = repo_profile.match_invariant_rules(profile, invariant_paths, scope="gating")
         if verification_untrusted:
             invariant_results = []
         elif (

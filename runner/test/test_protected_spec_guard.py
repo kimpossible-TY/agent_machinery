@@ -408,6 +408,10 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 repo_profile.load_review_spec_context_excerpt(repo, profile, ["crates/foo/src/lib.rs"]),
                 "",
             )
+            self.assertEqual(
+                repo_profile.load_review_spec_context_excerpt(repo, profile, [" tools/flow-reader/index.js"]),
+                "",
+            )
             excerpt = repo_profile.load_review_spec_context_excerpt(
                 repo, profile, ["tools/flow-reader/web/rendering/annotations.js"]
             )
