@@ -632,14 +632,15 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
                 fcntl.flock(held_fd, fcntl.LOCK_EX)
                 cfg = RunnerConfig(state_dir=self.state_dir, db_path=self.db_path, max_concurrent_runs=1)
 
-                t0 = time.monotonic()
-                done_summary = state_machine.drive(conn, cfg, "run-done", now_fn=lambda: 1002)
-                paused_summary = state_machine.drive(conn, cfg, "run-paused", now_fn=lambda: 1002)
-                elapsed = time.monotonic() - t0
+                # An elapsed-time assertion after drive cannot interrupt a blocking flock.
+                with patch.object(state_machine, "_acquire_run_slot_lock",
+                                  side_effect=AssertionError("unexpected run slot request")) as acquire:
+                    done_summary = state_machine.drive(conn, cfg, "run-done", now_fn=lambda: 1002)
+                    paused_summary = state_machine.drive(conn, cfg, "run-paused", now_fn=lambda: 1002)
+                acquire.assert_not_called()
 
                 self.assertEqual(done_summary["state"], "DONE")
                 self.assertEqual(paused_summary["state"], "PAUSED_APPROVAL")
-                self.assertLess(elapsed, 0.5, msg=f"terminal/paused drive() blocked on held slot ({elapsed:.3f}s)")
             finally:
                 fcntl.flock(held_fd, fcntl.LOCK_UN)
                 os.close(held_fd)
