@@ -42,6 +42,16 @@ def bound(path,kind,expected):
     return obj
 
 
+def _publish_score(dest,record,data):
+    """Commit one complete score per prediction, independent of the requested output name."""
+    # Stage the requested copy first. If publishing it fails after the exclusive
+    # commit, the same private result is still available beside the frozen model.
+    if dest==record:
+        publish_bytes(record,data)
+    else:
+        publish_bytes(dest,data,before_publish=lambda:publish_bytes(record,data))
+
+
 def _command(args):
     from . import procedure, scoring
     name=args.study_command
@@ -50,6 +60,7 @@ def _command(args):
     dest=corpus._directory(args.run if fitting else args.output)
     require(not dest.exists() and not dest.is_symlink(),"Existing file, use a fresh local filename")
     version=procedure.protocol()
+    record=None
     if fitting:
         bundle=load(args.input)
         result=procedure.train(bundle)
@@ -70,6 +81,9 @@ def _command(args):
             require(name=="preference-score","Expected preference-score")
             p=bound(args.predictions,procedure.PREDICTION,args.expect_prediction_sha256)
             require(p["run_sha256"]==run and p["observed"]==0,"Predictions from a different model")
+            record=corpus._directory(args.run).with_name(f".preference-score-{p['fingerprint']}.json")
+            require(not record.exists() and not record.is_symlink(),
+                    f"Predictions already scored. See {record.name} in the model directory")
             result=procedure.assess(p,load(args.answers))
             summary={"status":"scored", "answered":result["scored"], "retired":len(result["retired"]),
                      "scores":scoring.compact(result["assessment"])}
@@ -78,7 +92,11 @@ def _command(args):
     require(version==procedure.protocol(), "Study code changed while running")
     sig=digest(result)
     dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    publish_bytes(dest,json_bytes({**result,"fingerprint":sig}))
+    data=json_bytes({**result,"fingerprint":sig})
+    if record is None:
+        publish_bytes(dest,data)
+    else:
+        _publish_score(dest,record,data)
     if fitting:
         summary["run_sha256"]=sig
     return {**summary,"fingerprint":sig,**procedure.POLICY}
