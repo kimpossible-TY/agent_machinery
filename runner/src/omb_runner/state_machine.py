@@ -6462,7 +6462,13 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 spec_profile, sorted(modified_existing_set)
             )
             if modified_protected_specs:
-                spec_fingerprint = _compute_spec_change_fingerprint(run["repo_root"], modified_protected_specs)
+                # A clean checkout can differ from its blobs after EOL conversion.
+                # Bind approval to the same bytes as verify-push. Uncommitted
+                # changes still need their own worktree fingerprint.
+                clean = gate_checks.get("repo_status", {}).get("dirty") is False
+                spec_fingerprint = _compute_spec_change_fingerprint(
+                    run["repo_root"], modified_protected_specs, commit_sha=cur_sha if clean else None,
+                )
                 spec_approved = _has_valid_spec_change_approval(
                     run,
                     spec_paths=modified_protected_specs,

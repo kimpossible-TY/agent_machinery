@@ -143,6 +143,15 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
             )
 
     def test_modifying_existing_protected_spec_pauses_then_approve_reaches_done_and_passes_verify_push(self):
+        self._check_spec_approval()
+
+    def test_clean_crlf_checkout_approves_the_same_lf_blob_seen_by_verify_push(self):
+        self._check_spec_approval(crlf=True)
+
+    def test_spec_edited_while_paused_needs_fresh_approval_at_the_same_sha(self):
+        self._check_spec_approval(crlf=True, edit_while_paused=True)
+
+    def _check_spec_approval(self, *, crlf=False, edit_while_paused=False):
         spec_rel = "openspec/changes/add-responsive-reader/specs/responsive-reader/spec.md"
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
@@ -163,9 +172,16 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                     }),
                     "src/app.py": "def value():\n    return 1\n",
                     spec_rel: "# Spec\n\nOriginal requirement.\n",
+                    **({".gitattributes": "*.md text eol=crlf\n"} if crlf else {}),
                 },
             )
             head_sha = _commit_file(repo, spec_rel, "# Spec\n\nModified requirement.\n", "modify spec")
+            if crlf:
+                (repo / spec_rel).unlink()
+                _git(repo, "checkout", "--", spec_rel)
+                eol = _git(repo, "ls-files", "--eol", "--", spec_rel).stdout.split()
+                self.assertEqual(eol[:2], ["i/lf", "w/crlf"])
+                self.assertFalse(_git(repo, "status", "--porcelain").stdout)
 
             with closing(store.connect(db_path)) as conn:
                 _create_run_at_gating(
@@ -182,6 +198,8 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 self.assertIn(spec_rel, paused["question"])
                 self.assertIn("omb-runner approve --run-id run-spec-mod --run-now", paused["question"])
 
+                if edit_while_paused:
+                    (repo / spec_rel).write_bytes(b"Another requirement.\r\n")
                 approved = state_machine.approve_run(
                     conn,
                     config,
@@ -190,6 +208,13 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                     run_now=True,
                     now_fn=lambda: 1200,
                 )
+                if edit_while_paused:
+                    self.assertEqual(approved["state"], "PAUSED_APPROVAL")
+                    self.assertEqual(approved["pause_reason"], "spec_change_requires_approval")
+                    ctx = store.load_run(conn, "run-spec-mod")["context"]
+                    self.assertNotEqual(ctx["pending_spec_approval"]["fingerprint"],
+                                        ctx["spec_change_approval"]["fingerprint"])
+                    return
                 self.assertEqual(approved["state"], "DONE")
                 run_row = store.load_run(conn, "run-spec-mod")
                 approval_rec = run_row["context"].get("spec_change_approval")
@@ -200,7 +225,7 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 self.assertEqual(approval_rec["note"], "Reviewed philosophy change")
 
                 push_res = state_machine.verify_push(conn, config, repo_root=str(repo), sha=head_sha)
-                self.assertTrue(push_res["passed"])
+                self.assertTrue(push_res["passed"], push_res)
                 self.assertEqual(push_res["status"], "ok")
                 self.assertEqual(push_res["protected_spec_approval"]["paths"], [spec_rel])
                 self.assertEqual(push_res["protected_spec_approval"]["run_id"], "run-spec-mod")
