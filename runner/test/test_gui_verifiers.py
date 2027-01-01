@@ -185,6 +185,22 @@ class GuiRetryTests(IsolatedRunnerTestCase):
 
 
 class GuiBackendsUnitTest(IsolatedRunnerTestCase):
+    def test_bundle_identity_tracks_current_framework_directory_link(self):
+        from omb_runner.gui_backends import compute_artifact_id
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "Demo.app"
+            versions = bundle / "Kit.framework" / "Versions"
+            for name in ("A", "B"):
+                folder = versions / name
+                folder.mkdir(parents=True)
+                (folder / "Kit").write_text(name)
+            current = versions / "Current"
+            current.symlink_to("A", target_is_directory=True)
+            first = compute_artifact_id(bundle)
+            current.unlink()
+            current.symlink_to("B", target_is_directory=True)
+            self.assertNotEqual(first, compute_artifact_id(bundle))
+
     def test_receipt_requires_successful_action_and_post_action_observation(self):
         for backend, key, observe in (("cua", "tool", "get_window_state"),
                                       ("agent-desktop", "command", "snapshot")):
@@ -555,7 +571,9 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
             cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
             plan = root / "acceptance-plan.json"
-            bound = {"cases": [{"id": "open"}, {"id": "select"}]}
+            bound = {"schema_version": 1, "project_id": "demo", "plan_id": "current",
+                     "task_id": run["task_id"], "revision": sha, "artifact_id": "app-current",
+                     "cases": [{"id": "open"}, {"id": "select"}]}
             plan.write_text(json.dumps(bound), encoding="utf-8")
             backend = SimpleNamespace(
                 name="fake",
@@ -568,7 +586,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             def fake_cli(request, config):
                 # An incomplete live submission cannot be supplemented by the stale pass.
                 (reports / "gui-gui-live-acceptance-results.json").write_text(json.dumps({
-                    "revision": sha, "cases": [{"id": "select", "status": "blocked"}],
+                    **bound, "cases": [{"id": "select", "status": "blocked"}],
                 }), encoding="utf-8")
                 return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
                                  stderr_log_path=None, error_detail=None, retry_after_sec=None,
@@ -612,7 +630,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
         features = [{"id": "app", "required_modes": ["native_interaction"]}]
         stale_references = ("stale_relative", "stale_absolute")
         fixtures = ("missing", "malformed", "non_object", "invalid_cases", "invalid_evidence",
-                    "wrong_revision", *stale_references, "fresh", "reset_error")
+                    "wrong_revision", "wrong_plan", "duplicate_id", *stale_references, "fresh", "reset_error")
         for role in ("gui-background", "gui-live"):
             for fixture in fixtures:
                 with self.subTest(role=role, fixture=fixture), tempfile.TemporaryDirectory() as tmp:
@@ -677,6 +695,10 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                             result["cases"] = 1
                         if submission == "wrong_revision":
                             result["revision"] = "b" * 40
+                        if submission == "wrong_plan":
+                            result["plan_id"] += "-other"
+                        if submission == "duplicate_id":
+                            result["cases"].insert(0, dict(result["cases"][0], status="failed"))
                         if submission != "missing":
                             path.write_text({"malformed": "{", "non_object": "[]"}.get(submission, json.dumps(result)))
                         return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
@@ -3550,6 +3572,12 @@ class GuiVerifierFreshnessTest(IsolatedRunnerTestCase):
             )
 
     def test_gui_design_old_screenshot_is_not_new_evidence_with_ready_backend(self):
+        self._reject_design_without_screenshot(())
+
+    def test_gui_design_help_call_does_not_replace_visual_evidence(self):
+        self._reject_design_without_screenshot(({"command": "help", "exit_code": 0},))
+
+    def _reject_design_without_screenshot(self, events):
         from types import SimpleNamespace
         from unittest.mock import patch
         from omb_runner import gui_backends, verifiers
@@ -3599,9 +3627,10 @@ class GuiVerifierFreshnessTest(IsolatedRunnerTestCase):
 
                 def audit_trace(self, handle):
                     return SimpleNamespace(
-                        total_calls=0,
+                        total_calls=len(events),
+                        observation_calls=0,
                         policy_violations=(),
-                        raw_events=(),
+                        raw_events=events,
                     )
 
             readiness = gui_backends.GuiBackendReadiness(

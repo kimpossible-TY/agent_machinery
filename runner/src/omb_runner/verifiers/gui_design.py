@@ -443,14 +443,9 @@ def _run_gui_design(
             hard_unverified = True
             findings.append(f"gui_capture_manifest_failed:{exc}")
             unverified_items.append(f"{role}:capture_manifest")
-    if (
-        not reused_screenshots
-        and not new_screenshots
-        and (trace_audit is None or trace_audit.total_calls == 0)
-        and final_verdict == "pass"
-    ):
+    if not reused_screenshots and not new_screenshots and final_verdict == "pass":
         hard_unverified = True
-        findings.append("gui_design_no_visual_evidence: verifier claimed pass with zero screenshots and zero GUI calls")
+        findings.append("gui_design_no_visual_evidence: verifier claimed pass without a current screenshot")
         unverified_items.append(f"{role}:no_visual_evidence")
 
     if hard_unverified:
