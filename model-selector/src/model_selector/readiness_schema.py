@@ -12,7 +12,7 @@ import stat
 
 from .catalog_schema import (
     InvalidInput, canonical_json_bytes, is_valid_identifier, json_loads_bounded,
-    reject_symlink_loops_in_family, reject_symlink_path, write_json_atomic,
+    json_text, reject_symlink_loops_in_family, reject_symlink_path, write_bytes_atomic,
 )
 
 MAX_READINESS_BYTES = 1_048_576
@@ -399,7 +399,10 @@ def update_readiness(
             prev_updated = data.get("updated_at")
             data["updated_at"] = max(prev_updated, current_now) if type(prev_updated) is int else current_now
             validate_readiness(data)
-            write_json_atomic(path, data)
+            payload = (json_text(data, indent=2) + "\n").encode("utf-8")
+            if len(payload) > MAX_READINESS_BYTES:
+                raise InvalidInput("readiness_too_large")
+            write_bytes_atomic(path, payload)
         else:
             validate_readiness(data)
         row = data["profiles"].get(target_profile, {}) if target_profile else {}

@@ -146,6 +146,20 @@ class SnapshotPathAliasTests(unittest.TestCase):
 
 
 class MathReadinessSnapshotTests(unittest.TestCase):
+    def test_oversized_readiness_event_leaves_prior_snapshot_readable(self):
+        from model_selector import readiness_schema as schema
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readiness.json"
+            schema.update_readiness(path, event="auth_error", profile_id="a", now=100, reason="initial")
+            previous = path.read_bytes()
+            with self.assertRaisesRegex(schema.InvalidInput, "readiness_too_large"):
+                schema.update_readiness(path, event="auth_error", profile_id="b", now=101,
+                                        reason="안" * (schema.MAX_READINESS_BYTES // 3))
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(schema.load_readiness(path)["updated_at"], 100)
+            schema.update_readiness(path, event="auth_error", profile_id="b", now=102, reason="retry")
+            self.assertIn("b", schema.load_readiness(path)["profiles"])
+
     def test_effective_and_recovered_from_one_snapshot(self):
         import tempfile
         from model_selector.readiness import resolve_catalog as _rc  # noqa: F401
