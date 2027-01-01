@@ -32,6 +32,11 @@ class VmReviewContractTests(IsolatedRunnerTestCase):
         git("config", "user.email", "t@example.org")
         git("config", "user.name", "T")
         (repo / "a.txt").write_text("base\n")
+        (repo / ".omb-runner.json").write_text(json.dumps({
+            "verification_policy": {"version": 1, "merge_review_profile": "p",
+                                    "stages": {s: {"test_commands": ["true"]}
+                                               for s in ("slice", "pr", "merge")}},
+        }))
         git("add", ".")
         git("commit", "-qm", "base")
         git("remote", "add", "origin", "https://example.invalid/team/project.git")
