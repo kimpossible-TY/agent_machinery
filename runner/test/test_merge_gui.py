@@ -177,7 +177,9 @@ class MergeGuiTest(IsolatedRunnerTestCase):
 
         # The signed result for the PR head cannot authorize publication for the merge candidate.
         self.sign(self.report)
+        owner_dir = self.state / "ownership"
         with (closing(store.connect(config.db_path)) as conn,
+              patch("omb_runner.pr_ownership.root", return_value=owner_dir),
               delivery_fixtures.fake_docker(remote / "bin"),
               patch.object(deliver, "authenticated_git", side_effect=local_transport),
               patch.object(deliver, "github_api", side_effect=github.fake_github_api)):
@@ -189,6 +191,7 @@ class MergeGuiTest(IsolatedRunnerTestCase):
             self.sign_candidate(candidate)
             published = state_machine.start_deliver_run(conn, config, run_id="gui-published", **opts)
 
+        self.assertTrue((owner_dir / "owners.sqlite3").is_file())
         self.assertEqual(published["state"], "DONE", published)
         self.assertEqual(published["deliver_publication"]["published_shas"], [candidate])
         self.assertEqual([entry["state"] for entry in github.statuses], ["success"])
