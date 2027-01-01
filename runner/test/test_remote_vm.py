@@ -1803,11 +1803,22 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             activity.write_text("")
             old = _time.time() - 7200
             os.utime(activity, (old, old))
-            probe_body = (
-                "python3 -c \"import fcntl, sys; fd=open(" + repr(str(lock_path)) + ", 'r+b'); "
-                "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); sys.exit(99)\" 2>/dev/null "
-                "&& exit 99 || printf ran-locked"
+            probe = (
+                "import fcntl, sys\n"
+                "with open(sys.argv[1], 'r+b') as fd:\n"
+                "    try:\n"
+                "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "    except BlockingIOError:\n"
+                "        print('ran-locked', end='')\n"
+                "    else:\n"
+                "        sys.exit(99)\n"
             )
+            probe_body = shlex.join(["python3", "-I", "-B", "-c", probe, str(lock_path)])
+            lock_path.touch(mode=0o600)
+            unlocked = subprocess.run(["/bin/sh", "-ec", probe_body], capture_output=True, text=True)
+            self.assertEqual(unlocked.returncode, 99, unlocked.stderr)
+            self.assertEqual(unlocked.stdout, "")
+            lock_path.unlink()  # The guard must still create the lock on first use.
             cmd = vm._remote_admission_command(cfg, probe_body)
             self.assertIn("admission.lock", cmd)
             self.assertIn("transfer.activity", cmd)
