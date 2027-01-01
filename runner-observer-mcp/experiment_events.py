@@ -3,6 +3,7 @@
 import secrets
 from copy import deepcopy
 from datetime import UTC, datetime
+from math import ceil, floor
 from threading import RLock
 
 from dots_gateway import renew_subscription, subscription_result
@@ -100,7 +101,13 @@ class ExperimentReplay:
             )
             if not self.permitted() or (old and self.generation != generation):
                 raise PermissionError("pairing changed during verification")
-            self.queue.enroll(generation, timestamp(self.clock()), timestamp(expires), renewal=bool(old))
+            now = self.clock()
+            if expires <= now:
+                raise ValueError("expired during subscription")
+            # Queue times use whole seconds. Keep a partial final second in the
+            # queue, but enforce the exact deadline in permitted() before sending.
+            expires = min(expires, floor(now) + self.queue.limits["max_subscription_seconds"])
+            self.queue.enroll(generation, timestamp(now), timestamp(ceil(expires)), renewal=bool(old))
             self.generation = generation
             self.subscription = dict(sub, verified=verified, expires=expires)
             return subscription_result(sid, expires)
