@@ -16,8 +16,10 @@ from math_runner.study import structure_profile as sp, structure_model as sm
 from math_runner.study.files import digest
 from math_runner.study.numeric import dot
 if __package__:
+    from .test_study_roles import sample as role_sample
     from .test_study_structure_profile import SYNTAX, dump, passage
 else:
+    from test_study_roles import sample as role_sample
     from test_study_structure_profile import SYNTAX, dump, passage
 
 
@@ -351,6 +353,9 @@ class DesignTests(unittest.TestCase):
             traits=dump(root/"traits",{"format":sp.CORPUS,"by_passage":saved["records"]})
             prediction=run("predict",updated,q["a"],q["b"],"--traits",traits)
             self.assertEqual(prediction["observed_pair"]["choice"],"A")
+            self.assertGreater(updated.stat().st_size,8<<20)
+            roles=dump(root/"roles",role_sample())
+            run("role-plan",updated,"--pool",roles,"--output",root/"role-plan")
 
     def test_cli_chain_private_summary_and_unchanged_predict(self):
         def run(*parts):

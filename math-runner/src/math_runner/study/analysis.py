@@ -182,7 +182,7 @@ def analyze(args,config=None):
                                     close_after=args.close_after,fit=mode=="visual-fit")
     if mode in ("role-plan","role-assess","role-fit"):
         from . import role_trials
-        frozen=role_trials.plan(_load(args.profile),_load(args.pool),Path(config.typst_lint_bin).resolve().parent,
+        frozen=role_trials.plan(_design_file(args.profile),_load(args.pool),Path(config.typst_lint_bin).resolve().parent,
                                 _load(getattr(args,"calibration",None)))
         if mode=="role-plan":
             return frozen
