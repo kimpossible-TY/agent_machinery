@@ -1011,6 +1011,9 @@ def reduce_repair_outcome(
     """
     current_tier = STATE_TO_REPAIR_TIER[current_state]
 
+    if rejection_reason == "target_changed_during_repair":
+        return TransitionDecision(next_state="BLOCKED", reason=rejection_reason, reset_recheck_window=True)
+
     if boundary_violated:
         return TransitionDecision(
             next_state="BLOCKED",

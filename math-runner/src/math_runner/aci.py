@@ -822,7 +822,7 @@ def _run_stage1_preflight_on_candidate(
     return True, [], None
 
 
-def _atomic_write_target(target_file: Path, new_text: str) -> None:
+def _atomic_write_target(target_file: Path, new_text: str, *, expected_sha256: str | None = None) -> bool:
     """Atomically replace `target_file` via same-directory temp file + `os.replace` (never leaving `.tmp`)."""
     parent = target_file.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -834,7 +834,12 @@ def _atomic_write_target(target_file: Path, new_text: str) -> None:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
         os.chmod(tmp_sibling, orig_mode)
+        if expected_sha256 is not None and (
+            target_file.is_symlink() or not target_file.is_file() or sha256_file(target_file) != expected_sha256
+        ):
+            return False
         os.replace(tmp_sibling, target_file)
+        return True
     finally:
         if tmp_sibling.exists() or tmp_sibling.is_symlink():
             tmp_sibling.unlink()
@@ -1125,7 +1130,15 @@ def execute_span_repair_aci(
         )
 
     with write_guard():
-        _atomic_write_target(target_path, new_text)
+        if not _atomic_write_target(target_path, new_text, expected_sha256=sha_before):
+            return SpanRepairOutcome(
+                cli_result=res, applied=False, mode=mode, allowed_spans=norm_allowed,
+                spliced_spans=[], line_delta=0, preflight_stage1_passed=True, preflight_defects=[],
+                rejection_reason="target_changed_during_repair", target_sha256_before=sha_before,
+                target_sha256_after=(sha256_file(target_path)
+                                     if not target_path.is_symlink() and target_path.is_file() else "UNAVAILABLE"),
+                effective_effort=eff_effort,
+            )
         sha_after = sha256_file(target_path)
     return SpanRepairOutcome(
         cli_result=res,
