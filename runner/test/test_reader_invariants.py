@@ -78,6 +78,25 @@ class ReaderInvariants(IsolatedRunnerTestCase):
                 self.assertEqual("OMB_WARNING" in message, policy == "warn")
                 self.assertNotIn("Traceback", message)
 
+        ledger = ".omb/open-findings.json"
+        empty = _commit_file(self.repo, ledger, '{"findings":[]}')
+        row = dict(id="keep-1", status="open", path="src/app.py",
+                   command="require-match", pattern="return 1")
+        release = _commit_file(self.repo, ledger, json.dumps({"findings": [row]}))
+        _git(self.repo, "rm", "--", ledger)
+        _git(self.repo, "commit", "-m", "Drop ledger")
+        for policy in ("warn", "pass"):
+            with self.subTest(policy=policy), patch.dict(os.environ, {"OMB_MISSING_LEDGER": policy}):
+                self.check("check-findings.py", ok=True, diff_base=empty)
+                error = self.check("check-findings.py", ok=False, diff_base=release)
+                self.assertIn("keep-1: historical assertion removed", error)
+                self.check("check-findings.py", ok=False, diff_base="missing-branch")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", release)
+        self.assertIn("keep-1", self.check("check-findings.py", ok=False))
+        _git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+        with patch.dict(os.environ, {"OMB_MISSING_LEDGER": "warn"}):
+            self.assertIn("OMB_WARNING", self.check("check-findings.py", ok=True))
+
     def test_checked_tasks_validate_each_reference(self):
         task = self.repo / "openspec/changes/change/tasks.md"
         task.parent.mkdir(parents=True)

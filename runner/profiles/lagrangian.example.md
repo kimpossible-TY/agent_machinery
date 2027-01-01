@@ -8,7 +8,7 @@ The push invariant reads the tracked `.omb/open-findings.json`. A missing file p
 
 Initialize it with `{"findings":[]}` when the reviewer has no open assertions. Each finding has a stable ID, repo-relative tracked text path, Python multiline regular expression and one built-in command, `require-match` or `forbid-match`. See [`../schemas/open-findings.schema.json`](../schemas/open-findings.schema.json).
 
-A resolved entry requires its full fix commit in the pushed history. Its check continues to run. Entries in the merge base cannot disappear or change their assertions. For historical replay, `omb-runner check findings --ledger /absolute/reviewer-export.json` (or `check-findings.py --ledger ...`) reads the supplied snapshot and still checks the checkout's `HEAD` blobs.
+A resolved entry requires its full fix commit in the pushed history. Its check continues to run. Entries in the merge base cannot disappear or change their assertions. Deleting the entire ledger also fails the check if the merge base contains entries. The missing-file policy applies when there were no entries to retain. For historical replay, `omb-runner check findings --ledger /absolute/reviewer-export.json` (or `check-findings.py --ledger ...`) reads the supplied snapshot and still checks the checkout's `HEAD` blobs.
 
 ## Checked OpenSpec tasks
 
