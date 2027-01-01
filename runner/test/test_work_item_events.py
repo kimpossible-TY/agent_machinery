@@ -247,6 +247,27 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         self.assertEqual(first['as_of_seq'], second['as_of_seq'])
         self.assertEqual(first['checks'][1]['evidence'][0]['run_id'], 'legacy')
 
+    def test_attach_points_to_original_verification_not_later_gate(self):
+        with closing(store.connect(self.db)) as conn:
+            store.create_run(conn, run_id="finished", task_id="task", plan_id="old", repo_root=str(self.root),
+                             base_sha=A, context={}, now=1)
+            for i, state in enumerate(("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING"), 2):
+                store.commit_step(conn, "finished", next_state=state, reason="fixture", context={}, now=i)
+            verified = dict(checked_sha=A, verdict="pass", unverified_items=[])
+            ctx = dict(verification_preflight=dict(candidate_sha=A, dirty=False),
+                       verification_results={"gui": verified, "code": verified})
+            records = [store.AttemptRecord("verify:" + role, 1, "ok", 4, 5, exit_code=0)
+                       for role in ("gui", "code")]
+            store.commit_step(conn, "finished", next_state="GATING", reason="verified",
+                              context=ctx, attempt_records=records, now=5)
+            seq = store.list_transition_events(conn, "finished")[-1]["seq"]
+            store.commit_step(conn, "finished", next_state="DONE", reason="complete", context=ctx, now=6,
+                              attempt_record=store.AttemptRecord("gate", 1, "ok", 5, 6, exit_code=0))
+        first = self.cli("attach", "--id", self.item, "--run-id", "finished")
+        items = [c["evidence"][0] for c in first["checks"] if c["evidence"]]
+        self.assertEqual({e["step_name"] for e in items}, {"verify:gui", "verify:code"})
+        self.assertEqual({(e["checked_at"], e["transition_seq"]) for e in items}, {(5, seq)})
+
     def test_card_progress_requires_an_actual_return_or_repeated_attempt(self):
         self.run_for('r', A)
         with closing(store.connect(self.db)) as conn:

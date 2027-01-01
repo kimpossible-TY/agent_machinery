@@ -924,7 +924,8 @@ def commit_step(
                 )
                 if not isinstance(previous, dict):
                     previous = {}
-                work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
+                work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts,
+                                          transition=event.lastrowid)
         if safe_next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))
         if safe_next_state == "DONE" and safe_context.get("evolution_proposal_id"):

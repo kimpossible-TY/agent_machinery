@@ -318,7 +318,7 @@ def eligible_results(ctx, sha, *, replay=False):
     return {role: result for role, result in results.items() if proofs.get(role) == sha}
 
 
-def record_results(conn, run, sha, records, results, previous, now, only_item=None):
+def record_results(conn, run, sha, records, results, previous, now, only_item=None, *, transition=None):
     if not isinstance(results, dict) or not results:
         return
     if not isinstance(previous, dict):
@@ -349,7 +349,8 @@ def record_results(conn, run, sha, records, results, previous, now, only_item=No
                 continue
             if verdict == "pass" and (result.get("unverified_items") or (rec and (rec.status != "ok" or rec.exit_code != 0))):
                 verdict = "unverified"
-            transition = conn.execute("SELECT max(seq) FROM transition_events WHERE run_id=?", (run,)).fetchone()[0]
+            if transition is None:
+                raise ValueError("missing verification transition")
             evidence = dict(run_id=run, step_name=rec.step_name if rec else None,
                             attempt=rec.attempt if rec else None, verdict=verdict,
                             checked_at=rec.finished_at if rec else now, transition_seq=transition)
@@ -364,7 +365,7 @@ def record_results(conn, run, sha, records, results, previous, now, only_item=No
 
 def attach_existing(conn, item, run_id, now):
     """Adopt one explicitly selected run; replay only clean, SHA-bound recorded results."""
-    from . import store
+    from . import harness_history, store
 
     run = store.load_run(conn, run_id)
     current = status(conn, item, now)
@@ -373,28 +374,38 @@ def attach_existing(conn, item, run_id, now):
         raise ValueError("run SHA differs from work item candidate")
     store.link_work_item(conn, item, run_id, now=now)
     ctx = run["context"]
-    # Use the stored attempt timestamp even when adoption happens much later.
-    for role, result in eligible_results(ctx, sha, replay=True).items():
+    results = eligible_results(ctx, sha, replay=True)
+    if not results:
+        return
+    # Recover the original transition, including earlier members of the
+    # same verification batch. A later gate is not evidence for this role.
+    records = {}
+    for row in conn.execute("""SELECT id, step_name, attempt, status, started_at, finished_at, exit_code
+                               FROM step_attempts WHERE run_id=? ORDER BY id""", (run_id,)):
+        fields = dict(row)
+        attempt_id = fields.pop("id")
+        records[attempt_id] = store.AttemptRecord(**fields)
+    _, links = harness_history._timeline(run, store.list_transition_events(conn, run_id), records, set())
+    for role, result in results.items():
         prefix = "verify:" + role
-        rec = conn.execute("""SELECT step_name, attempt, status, started_at, finished_at, exit_code
-                  FROM step_attempts WHERE run_id=? AND (step_name=? OR instr(step_name,?)=1)
-                  AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1""",
-                           (run_id, prefix, prefix + ":")).fetchone()
-        if rec is None:
+        selected = next((i for i, r in reversed(records.items()) if r.finished_at is not None
+                         and (r.step_name == prefix or r.step_name.startswith(prefix + ":"))), None)
+        if selected not in links:
             continue
+        rec = records[selected]
         epoch = next((e for e in reversed(current["events"])
                       if e["type"] in ("work_item.started", "work_item.reopened")), {})
-        if epoch.get("type") == "work_item.reopened" and rec["started_at"] <= epoch["occurred_at"]:
+        if epoch.get("type") == "work_item.reopened" and rec.started_at <= epoch["occurred_at"]:
             continue
         seen = [entry for e in current["events"] if e["type"] == "work_item.checked"
                 for entry in e["check"]["evidence"]]
-        if any(e["run_id"] == run_id and e["step_name"] == rec["step_name"]
-               and e["attempt"] == rec["attempt"] for e in seen):
+        if any(e["run_id"] == run_id and e["step_name"] == rec.step_name
+               and e["attempt"] == rec.attempt for e in seen):
             continue
         current_evidence = [e for c in current["checks"] if c["criterion"] == role for e in c["evidence"]]
-        if not any(e["checked_at"] >= rec["finished_at"] for e in current_evidence):
-            record_results(conn, run_id, sha, [store.AttemptRecord(**dict(rec))], {role: result}, {}, now,
-                           only_item=item)
+        if not any(e["checked_at"] >= rec.finished_at for e in current_evidence):
+            record_results(conn, run_id, sha, [rec], {role: result}, {}, now,
+                           only_item=item, transition=links[selected][0])
 
 
 def add_commands(sub):
