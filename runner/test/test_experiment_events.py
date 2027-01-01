@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from omb_runner.experiments.events import EVENT, example, validate
+from omb_runner.experiments.events import CANDIDATE, EVENT, example, validate
 from omb_runner.experiments.registry import DATA, REASONS, Registry, read_json
 
 
@@ -23,6 +23,16 @@ class EventShape(unittest.TestCase):
             self.assertIs(result["simulation"], True)
             self.assertEqual(result["example"]["data"]["reason"], reason)
             self.assertLess(len(json.dumps(result["example"])), 4096)
+
+    def test_both_event_schemas_limit_the_registered_candidate(self):
+        payload = read_json(DATA / "dots-event.json")["payloadSchema"]
+        envelope = read_json(DATA / "dots-envelope.schema.json")["properties"]["data"]
+        for schema in (payload, envelope):
+            for key, value in zip(("project", "experiment_id", "revision"), CANDIDATE, strict=True):
+                with self.subTest(key=key):
+                    self.assertIn(key, schema["required"])
+                    self.assertEqual(schema["properties"][key].get("enum"), [value])
+                    self.assertEqual(self.body["data"][key], value)
 
     def test_never_expand_the_scope_from_a_report(self):
         for key, value in [
