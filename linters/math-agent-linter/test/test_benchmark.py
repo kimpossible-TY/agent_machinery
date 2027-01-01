@@ -502,6 +502,51 @@ class TestRunnerMetrics:
 
 
 class TestRunnerDryRunE2E:
+    @pytest.mark.parametrize("book", [True, False])
+    def test_render_fixture_and_mutation_under_temporary_project_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, book
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        if book:
+            (root / "main.typ").write_text('#include "chapter/source.typ"', encoding="utf-8")
+        target = root / "chapter" / "source.typ"
+        target.parent.mkdir()
+        target.write_text("unmodified project", encoding="utf-8")
+        (root / "style.typ").write_text("project style", encoding="utf-8")
+        source = tmp_path / "fixture.typ"
+        source.write_text("== Demo\n\n=== Test\n\nOriginal text.\n", encoding="utf-8")
+        manifest = tmp_path / "manifest.json"
+        entry = {"id": "ch3_3_6", "relative_path": "chapter/source.typ", "fixture_path": source.name,
+                 "split": "gold_positive", "expected_pass": True}
+        manifest.write_text(json.dumps({"documents": [entry]}), encoding="utf-8")
+        seen = []
+
+        def render(path, repo_root, *, replace_relpath=None):
+            if book:
+                assert repo_root == root and replace_relpath == entry["relative_path"]
+            else:
+                assert Path(path).relative_to(repo_root) == Path(entry["relative_path"])
+            assert (Path(repo_root) / "style.typ").read_text() == "project style"
+            seen.append((Path(path), Path(path).read_text()))
+            return RenderedArtifact(page_images_base64=["AAAA"])
+
+        def evaluate(doc, questions, *, media_blocks):
+            assert media_blocks
+            return DryRunDecisionEvaluator().evaluate(doc, questions)
+
+        monkeypatch.setenv("GEMINI_API_KEY", "offline-test")
+        renderer = "render_section_excerpt" if book else "render_typst_document"
+        monkeypatch.setattr(runner_mod, renderer, render)
+        monkeypatch.setattr(runner_mod, "_evaluate_live", evaluate)
+        monkeypatch.setattr(runner_mod, "generate_synthetic_suite", lambda text, source_id: [
+            runner_mod.PerturbedCase("case", "edit", source_id, (), "", text + "Added.")
+        ])
+        run_benchmark(live=True, manifest_path=manifest, repo_root=root)
+        assert [value for _, value in seen] == [source.read_text(), source.read_text() + "Added."]
+        assert not any(path.exists() for path, _ in seen)
+        assert target.read_text() == "unmodified project"
+
     @pytest.mark.parametrize("mode", ["section-check", "document-check"])
     def test_synthetic_control_cannot_claim_existing_defect(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode

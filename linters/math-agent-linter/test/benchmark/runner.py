@@ -12,6 +12,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +20,13 @@ from typing import Any, Iterator, Sequence
 
 from math_agent_linter.catalog import build_questions
 from math_agent_linter.engine.decision_client import DecisionClient
-from math_agent_linter.engine.renderer import RenderError, render_typst_document
+from math_agent_linter.engine.renderer import (
+    RenderError,
+    RenderedArtifact,
+    fork_typst_sources,
+    render_section_excerpt,
+    render_typst_document,
+)
 from math_agent_linter.engine.scorer import (
     ScoringConfig,
     _is_question_active,
@@ -766,6 +773,22 @@ def compute_benchmark_metrics(
 # ---------------------------------------------------------------------------
 
 
+def _render_source(
+    path: str, repo_root: str | Path | None, replace_relpath: str | None = None
+) -> RenderedArtifact:
+    if repo_root is not None and (Path(repo_root) / "main.typ").is_file():
+        # Standalone chapter compilation loses labels defined elsewhere in the book.
+        return render_section_excerpt(path, repo_root, replace_relpath=replace_relpath)
+    if repo_root is not None and replace_relpath is not None:
+        with tempfile.TemporaryDirectory(prefix="benchmark-project-") as work:
+            fork, mounted = fork_typst_sources(
+                repo_root, work, target_path=path, replace_relpath=replace_relpath,
+            )
+            assert mounted is not None
+            return render_typst_document(mounted, repo_root=fork)
+    return render_typst_document(path, repo_root=repo_root)
+
+
 def _evaluate_document(
     doc: ParsedDocument,
     *,
@@ -774,6 +797,7 @@ def _evaluate_document(
     pass_threshold: float,
     dry_run_evaluator: DryRunDecisionEvaluator,
     repo_root: str | Path | None = None,
+    replace_relpath: str | None = None,
 ) -> tuple[EvaluationReport, list[QuestionSpec]]:
     media_blocks: list[dict[str, Any]] | None = None
     effective_multimodal = False
@@ -785,9 +809,7 @@ def _evaluate_document(
             )
         if include_multimodal and Path(doc.target_path).is_file():
             try:
-                with render_typst_document(
-                    doc.target_path, repo_root=repo_root
-                ) as artifact:
+                with _render_source(doc.target_path, repo_root, replace_relpath) as artifact:
                     blocks = artifact.to_multimodal_blocks(resolution="high")
                 if blocks:
                     media_blocks = blocks
@@ -825,6 +847,22 @@ def _score_benchmark_source(
     snapshot: bool = False,
 ) -> tuple[EvaluationReport, list[QuestionSpec]]:
     """Apply the same mode, scope, glossary and gates to originals and perturbations."""
+    if live and mode == "document-check" and (snapshot or entry.get("fixture_path")):
+        # Keep relative imports valid and never render the live chapter in place of a variant.
+        with tempfile.TemporaryDirectory(prefix="benchmark-source-") as work:
+            source = Path(work) / "source.typ"
+            source.write_text(text, encoding="utf-8")
+            parsed = parse_typst_file(
+                source, mode=mode, repo_root=resolved_root,
+                logical_target=resolved_root / entry["relative_path"],
+            )
+            return _evaluate_document(
+                parsed.model_copy(update={"target_path": str(source)}),
+                live=True, include_multimodal=True, pass_threshold=threshold,
+                dry_run_evaluator=dry_run_evaluator, repo_root=resolved_root,
+                replace_relpath=entry["relative_path"],
+            )
+
     def parse(view: EvaluationMode, sid: str | None = None) -> ParsedDocument:
         return parse_typst_text(
             text, target_path=str(full_path), mode=view, subsection_id=sid,
@@ -834,7 +872,7 @@ def _score_benchmark_source(
     full_doc = parse("document-check")
     if mode != "section-check":
         return _evaluate_document(
-            full_doc, live=live, include_multimodal=live and not snapshot,
+            full_doc, live=live, include_multimodal=live,
             pass_threshold=threshold, dry_run_evaluator=dry_run_evaluator, repo_root=resolved_root,
         )
 
@@ -1118,7 +1156,8 @@ def collect_split_examples(
         media_blocks: list[dict[str, Any]] | None = None
         if include_mm:
             try:
-                with render_typst_document(doc.target_path, repo_root=repo_for_refs) as art:
+                replace_path = target.relative_path if target.source_kind == "candidate_sources" else None
+                with _render_source(doc.target_path, repo_for_refs, replace_path) as art:
                     blocks = art.to_multimodal_blocks(resolution="high")
                 if blocks:
                     media_blocks = blocks
