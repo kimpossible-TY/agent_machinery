@@ -169,7 +169,7 @@ class VerifierSpeedupTests(IsolatedRunnerTestCase):
         cand = {"id": "p1", "executor": "agy", "model": "m1", "effort": "high", "environment": "local", "quota_group": "g1"}
         spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
 
-        def run_case(run_id: str, f1_findings: list[str]) -> tuple[list[str], dict]:
+        def run_case(run_id: str, f1_findings: list[str], missing=()) -> tuple[list[str], dict]:
             seen_steps: list[str] = []
 
             def fake_cli(_cfg, _run, step_name, _cand, _prompt, _att, _now):
@@ -184,7 +184,7 @@ class VerifierSpeedupTests(IsolatedRunnerTestCase):
                         "verdict": "pass",
                         "findings": findings,
                         "checked_sha": head,
-                        "evidence": [f"checked:{step_name}"],
+                        "evidence": [] if step_name.split(":")[-1] in missing else [f"checked:{step_name}"],
                         "unverified_items": [],
                         "next_action": None,
                     },
@@ -228,6 +228,11 @@ class VerifierSpeedupTests(IsolatedRunnerTestCase):
         steps_nit, res_nit = run_case("nit-pass", ["NIT: minor style"])
         self.assertIn("verify:code-reviewer:synth", steps_nit)
         self.assertNotIn("synthesizer_skipped", res_nit)
+
+        for missing in (("finder1",), ("finder1", "finder2")):
+            steps, result = run_case("missing-" + str(len(missing)), [], missing)
+            self.assertIn("verify:code-reviewer:synth", steps)
+            self.assertFalse(result.get("synthesizer_skipped"))
 
     def test_scope_unittest_discover_commands(self):
         cmd = "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"

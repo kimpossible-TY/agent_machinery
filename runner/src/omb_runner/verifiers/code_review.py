@@ -917,6 +917,8 @@ def _run_code_review_deep(
         and not diff_bundle.get("file_truncated")
         and f1.get("verdict") == "pass"
         and f2.get("verdict") == "pass"
+        and all(any(isinstance(item, str) and item.strip() for item in finder.get("evidence") or [])
+                for finder in (f1, f2))
         and not (f1.get("findings") or [])
         and not (f2.get("findings") or [])
         and not (f1.get("unverified_items") or [])
