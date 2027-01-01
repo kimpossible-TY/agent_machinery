@@ -415,9 +415,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rdr = subparsers.add_parser(
         "reader-check",
         help=(
-            "Lightweight Sequential Reader Pass isolating #paragraph_tab sub-proof "
-            "paragraphs inside #proof[...] blocks (roadmap, purpose-before-operation, "
-            "and repeated-tool contrast)."
+            "Check #paragraph_tab proof paragraphs, selected explanatory passages "
+            "and post-result transitions for roadmaps, purpose, contrast and motivation."
         ),
     )
     rdr.add_argument("file", help="Path to target .typ file.")
@@ -425,12 +424,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--subsection",
         dest="subsection_id",
         default=None,
-        help="Optional subsection ID to scope proof paragraphs (e.g. S01).",
+        help="Optional subsection ID to scope the reader check (e.g. S01).",
     )
     rdr.add_argument(
         "--lines",
         default=None,
-        help="Optional line range START:END (e.g. 170:185) to isolate specific proof paragraphs.",
+        help="Optional line range START:END (e.g. 170:185) to scope the reader check.",
     )
     rdr.add_argument(
         "--all-proof-paragraphs",

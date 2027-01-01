@@ -1,6 +1,6 @@
 # math-agent-linter 설계 및 0단계 명세서 (Phase 0 Specification)
 
-개인화 검증에서 `section-check`, `reader-check`, `document-check`의 입력이 후보 사본이면 `--logical-target`에 프로젝트 내 원고 경로를 지정한다. 참조와 용어집은 그 경로의 프로젝트 문맥에서 찾고, 원고 본문과 해당 원고의 정리 카드는 후보 사본으로 검증한다. 조판이 임시 프로젝트에서 이루어지면 `document-check`의 `--render-root`로 조판 루트를 의미 검사용 `--repo-root`와 분리하고, 후보 사본은 `--logical-target`을 기준으로 프로젝트 상대 위치에 배치한다. 다른 조판 위치가 필요하면 `--replace-in-repo`로 `--render-root`(기본값은 `--repo-root`) 기준 상대 경로를 지정한다. 책 개인화에서는 `--compile-mode book --verify-input --verify-single-include`으로 실제 `main.typ`을 컴파일하고 테마별 입력 목록에 후보가 있는지 확인한다. 이 모드에서는 후보를 한 번 직접 포함하는 리터럴 `#include "…"` 앞뒤의 조판 위치를 확인하고, 지연 배치된 그림을 발췌 경계 전에 배치한다. 두 테마의 발췌는 첫 제목 앞의 본문과 이후 모든 절을 포함한다. 조판 위치를 확인할 수 없으면 검사를 중단한다. `excerpt-heading`은 조판 없이 발췌 가능한 제목을 검사한다. 평가 JSON의 `api_called`는 실제 외부 요청 시도 여부를 기록하고 `cache_stats`는 캐시 적중을 별도로 보고한다. 개인화 최종 검사는 `--no-cache`로 실행한다.
+개인화 검증에서 `section-check`, `reader-check`, `document-check`의 입력이 후보 사본이면 `--logical-target`에 프로젝트 내 원고 경로를 지정한다. 참조와 용어집은 그 경로의 프로젝트 문맥에서 찾고, 원고 본문과 해당 원고의 정리 카드는 후보 사본으로 검증한다. 조판이 임시 프로젝트에서 이루어지면 `document-check`의 `--render-root`로 조판 루트를 의미 검사용 `--repo-root`와 분리하고, 후보 사본은 `--logical-target`을 기준으로 프로젝트 상대 위치에 배치한다. 다른 조판 위치가 필요하면 `--replace-in-repo`로 `--render-root`(기본값은 `--repo-root`) 기준 상대 경로를 지정한다. 책 개인화에서는 `--compile-mode book --theme both --verify-input --verify-single-include`로 실제 `main.typ`을 컴파일하고 테마별 입력 목록에 후보가 있는지 확인한다. 이 모드에서는 후보를 한 번 직접 포함하는 리터럴 `#include "…"` 앞뒤의 조판 위치를 확인하고, 지연 배치된 그림을 발췌 경계 전에 배치한다. 두 테마의 발췌는 첫 제목 앞의 본문과 이후 모든 절을 포함한다. 조판 위치를 확인할 수 없으면 검사를 중단한다. `excerpt-heading`은 조판 없이 발췌 가능한 제목을 검사한다. 평가 JSON의 `api_called`는 실제 외부 요청 시도 여부를 기록하고 `cache_stats`는 캐시 적중을 별도로 보고한다. 개인화 최종 검사는 `--no-cache`로 실행한다.
 
 ## 1. 목적 및 도구 간 역할 경계
 
@@ -43,15 +43,16 @@
 1. **Stage 1 — `section-check` (소절 `===` 작성 직후 실시간 텍스트 게이트)**:
    * **입력**: 방금 작성한 소절 `.typ` 블록 태깅 텍스트 + 앞선 소절들에서 확정된 핵심 용어·기호 목록 요약 + 파일 내/카탈로그 참조 원문 (PDF 컴파일 생략).
    * **목적**: 약 0.2초 내에 요약체 압축(`S_exposition_density`), 공간 지시 산문(`E_spatial_deixis_prose`), 산문 대수(`P_verbal_algebra`), 어휘 흔들림(`P_lexical_drift`), 도표 누락(`S_missing_visual_aid`), 논리 빈칸(`B_logical_granularity`), 전환 결핍·로드맵 누락(`P_missing_state_gap`), 동일 도구 반복 대비 누락(`P_repeated_tool_no_contrast`)을 잡아 해당 소절이 기준점을 넘긴 뒤 다음 소절을 집필하게 함으로써 나쁜 문체의 전염과 후반부 붕괴를 원천 차단한다.
-2. **Sequential Reader Pass — `reader-check` (긴 다중 주장 `#proof[...]` 내부 `#paragraph_tab` 하위 증명 격리 검사)**:
-   * **입력**: `#proof[...]` 내부의 `#paragraph_tab` 하위 증명 문단(`[P_i]`)과 그 안의 디스플레이 수식(`[E_j]`)만 격리 추출(`--subsection`, `--lines START:END`, `--all-proof-paragraphs` 지원)하되, 상위 `#proposition`/`#theorem` 및 증명 문맥은 모델 입력에 보존한다.
-   * **목적**: 긴 다중 주장 증명 전체가 하나의 `[B]` 블록으로 뭉쳐 중간 문단 압축이 희석되는 문제를 차단하고, 정확히 3가지 순차 독자 점검만 초경량으로 채점한다:
+2. **Sequential Reader Pass — `reader-check`**
+   * `#proof[...]`의 `#paragraph_tab` 하위 문단과 디스플레이 수식, 증명 밖의 설명 문단과 결과 직후 전환 후보를 검사한다. 상위 명제와 증명 문맥을 보존한다. `--all-proof-paragraphs`는 증명의 첫 문단까지 포함하며 `--subsection`과 `--lines START:END`로 범위를 정할 수 있다.
+   * 기본 독자 검사는 다음 세 항목을 문단별로 평가한다.
      * (a) **도입부 상태 결핍·전이 로드맵 (`P_missing_state_gap`)**: 첫 문장만 보고 아직 무엇이 남았는지와 어떤 전략/경로(예: $H^s \to L^2 \to H^s$ 왕복 및 후보 극한 구성 + 노름 수렴의 2개 하위 목표)가 이를 연결하는지 예측할 수 있는가?
      * (b) **연산 전 목적 명시 (`E_role` + `E_purpose_stated_before`)**: 1줄짜리 연산자·등거리 전이 항등식(`operator_transfer`)을 포함한 모든 증명 단계 수식·정리 적용 직전에 단순 기계적 연산 선언이 아닌 *목적*이 드러나는가?
      * (c) **반복 도구 역할 대비 (`P_repeated_tool_no_contrast`)**: 같은 정리·연산자·항등식(예: 등거리 항등식의 정방향 $H^s \to L^2$ 대 역방향 $L^2 \to H^s$)을 한 문단에서 서로 다른/반대 역할로 재사용할 때 두 역할의 대비가 명시적인가?
+     * (d) **결과 직후 전환 (`P_transition_motivation`)** 은 별도 조건부 문항이다. 정의나 정리 직후 새 후보나 구성을 도입할 때 왜 필요한지 설명했는지 확인한다. 증명 밖에서도 이 진단으로 판정이 실패할 수 있다.
 3. **Stage 2 — `document-check` (전체 초안 완성 후 멀티모달 전역 게이트) 및 `render-excerpt` (내장 PDF 발췌 파이프라인)**:
-   * **입력**: 전체 `.typ` 블록 태깅 텍스트 + 전역 참조 원문 + `typst compile`(라이트/다크 테마)로 생성한 PDF/페이지 렌더링 이미지 (`resolution="high"`).
-   * **내장 Fork-Compile-Slice 파이프라인 (`render-excerpt` / `document-check --replace-in-repo --output-pdf`)**: 프로젝트 루트(`--repo-root`)의 Typst 빌드 소스·에셋(`.typ`, `.bib`, 폰트, 이미지)만 임시 디렉터리로 경량 포크(fork)하고 대상 `.typ` 파일을 지정 위치에 교체 투입한 뒤 `main.typ`을 컴파일(`light` / `dark` / `both`)한다. `pdftotext`로 해당 절의 정확한 1-indexed 물리 페이지 범위를 탐지하고 `qpdf`로 해당 페이지만 발췌해 최종 PDF 저장 및 멀티모달 평가 입력으로 사용하며, 임시 포크와 전체 도서 PDF는 종료 시 자동 파기한다. 이를 통해 실제 책 번호 체계(`4.1.x`)와 교차 장(cross-chapter) 참조가 완전히 해석된 상태로 평가와 산출물 생성을 동시에 수행한다.
+   * **책 검수**에는 `main.typ`이 있는 조판 루트와 대상 원고를 지정하고 `--compile-mode book --theme both`를 사용한다. `document-check`와 `render-excerpt`의 기본 옵션은 `--compile-mode auto --theme light`다. 중첩된 책에서 `auto`는 합성 진입점과 장간 참조 대체값을 사용할 수 있다. 이 경우 `Definition 0.0`이나 `Equation (0.0)`이 표시될 수 있다.
+   * **발췌 과정**에서 소스와 데이터·에셋을 임시 프로젝트에 준비하고 후보를 지정한 경로에 배치한다. 책 모드는 실제 진입점을 컴파일한다. 테마별로 `pdftotext`로 범위를 확인하고 `qpdf`로 각 발췌 PDF를 만든다. `render-excerpt`는 발췌물을 생성한다. `document-check`는 원고·참조와 함께 발췌 페이지의 PNG를 평가한다. 총 이미지 16장까지는 `high`, 그보다 많으면 `medium` 해상도를 요청한다. 외부 PDF를 직접 입력하거나 `--dry-run`을 사용하면 책의 두 테마가 컴파일됐다고 볼 수 없다.
    * **목적**: 문서 전체에 걸친 어휘 통일성, 소절 간 밀도 하락률(Tail Collapse 정량 지표), 장거리 참조 재연결성, 미연결 구두 역참조(`P_unlinked_mention`), 그리고 **실제 렌더링된 페이지 위의 `mannot`/CeTZ 가독성·겹침·시선 동선(`V_rendered_legibility`)** 을 최종 채점하고, 미달 블록만 국소 외과수술식 패치(Surgical Patch)하도록 유도한다.
 
 ---
@@ -66,71 +67,51 @@
 * `[E01]..[Enn]`: 디스플레이 수식(`$ ... $`) 및 직전·직후 연결 문장 문맥 창
 * `[P01]..[Pnn]`: 일반 산문 문단 (`#paragraph_tab` 또는 빈 줄 경계 기준)
 * `[R01]..[Rnn]`: `@label`, `#(s.ref)("...")`, `#project-ref(...)` 인용 문장과 실제 해석된 타겟 원문(`[Target_R01]`) 쌍
-* `[V01]..[Vnn]`: `mannot-scope` / `local-scope-annotations`, `#flowbox`, `#figure`(CeTZ / Fletcher) 시각 블록 (멀티모달 모드에서는 매칭된 페이지/크롭 이미지 첨부)
+* `[V01]..[Vnn]`은 `mannot-scope`, `local-scope-annotations`, `#flowbox`, `#figure` 등 시각 블록이다. 이미지 입력에 발췌 페이지와 블록별 쪽수 색인을 함께 보낸다. 색인은 페이지 텍스트와 인접 블록을 이용해 추정한다. 두 테마의 쪽수나 배치가 다르면 별도의 색인을 쓴다. 캐시도 테마마다 대응하는 이미지의 해시를 사용하며 쪽수 정보가 빠진 테마는 전체 이미지를 비교한다.
 
 ### 4.2 `gemini-decision-2` API 호출 규격
 * **엔드포인트**: `google-genai >= 3.2.0`, `http_options={"api_version": "v1beta"}`, `client.decisions.create(model="gemini-decision-2", ...)`
-* **문항 키 규칙**: `"{BlockID}__{TemplateID}"` (예: `E08__spatial_deixis_prose`, 정규식 `[A-Za-z0-9_-]{1,64}` 준수, 요청당 최대 1,000문항 이내; 초과 시 소절 묶음으로 자동 분할).
+* 문항 키는 `"{BlockID}__{TemplateID}"` 형식으로 만든다. `E08__E_spatial_deixis_prose`처럼 `[A-Za-z0-9_-]{1,64}`를 만족해야 한다. 요청당 기본 500문항, 상한 1,000문항이며 한 블록의 문항은 제한 내에서 함께 묶는다.
 * **지시문(`instructions`) 작성 절대 원칙**:
   1. 모델은 문항 키를 볼 수 없으므로 `instructions` 본문 안에 반드시 평가 대상 블록 태그(예: `"In equation block [E08] and its surrounding sentences..."`)를 명시한다.
   2. 부정문 질문을 피하고 **긍정문**으로 서술한다 (`noul`의 경우 `criteria: {"true_description": ..., "false_description": ...}` 명시).
   3. 양극단(부족 vs 과잉)이 모두 결함인 규칙은 기댓값 상쇄 착시를 막기 위해 절대 `score`에 넣지 않고 독립된 `noul` 문항들로 분리한다. `score`는 오직 `0 -> 1 -> 2` 단조 증가 품질 척도에만 사용한다.
 
-### 4.3 진단 결과 JSON 스키마 (요약)
+### 4.3 진단 결과 JSON 예시
+
+아래는 `test/test_conjunctive_gate_and_split.py`의 후반부 밀도 시험에서 얻은 필드 일부다. 문서 전체의 판정은 `passed`로 읽는다. `--lines START:END`를 지정하면 `scoped_passed`가 CLI의 종료 코드를 결정한다. 검사에 성공하면 통과는 0, 미달은 1이다. `--dry-run`의 요청 미리보기는 검사 결과에 해당하지 않는다.
+
 ```json
 {
-  "mode": "section-check | document-check | reader-check",
-  "target_path": "chapter 4/4.1.typ",
-  "overall_score": 0.0,
+  "mode": "document-check",
+  "target_path": "synthetic_large.typ",
+  "overall_score": 0.95,
   "passed": false,
   "tier1_math_gate_passed": true,
-  "quantitative_signals": {
-    "subsection_density_ratio_tail_vs_head": 0.38,
-    "tail_collapse_warning": true
-  },
-  "subsection_scores": {
-    "S01": 0.91,
-    "S02": 0.44
-  },
-  "reader_paragraphs": [
-    {
-      "block_id": "P16",
-      "parent_block_id": "B04",
-      "subsection_id": "S01",
-      "line_start": 171,
-      "line_end": 184,
-      "after_paragraph_tab": true,
-      "equation_ids": ["E19", "E20"],
-      "score": 0.25,
-      "passed": false,
-      "defect_count": 4,
-      "checks": {
-        "opening_roadmap": 0.10,
-        "purpose_before_operation": 0.15,
-        "repeated_tool_contrast": 0.12
-      }
-    }
-  ],
-  "defects": [
-    {
-      "block_id": "E04",
-      "line_start": 87,
-      "line_end": 93,
-      "template_id": "E_spatial_deixis_prose",
-      "severity": "major",
-      "defect_probability": 0.95,
-      "confidence": 0.95,
-      "prescription": "Remove post-equation positional prose ('The two terms in the second derivative come from...') and attach in-place mannot annotations directly to the corresponding terms inside the display equation."
-    }
-  ],
-  "low_confidence_review_flags": []
+  "quantitative_signals": {"tail_collapse_warning": true},
+  "subsection_scores": {"S01": 0.95},
+  "gate_verdict": {
+    "architecture": "conjunctive_v1",
+    "tier1_math_gate_passed": true,
+    "core_defects_passed": true,
+    "local_block_concentration_passed": true,
+    "quantitative_density_passed": false,
+    "rendered_legibility_passed": true,
+    "reader_paragraphs_passed": true,
+    "auxiliary_score": 0.95
+  }
 }
 ```
-*(참고: `reader_paragraphs`는 `reader-check` 모드에서 격리된 `#proof[...]` 하위 문단별 진단을 담으며, `section-check`/`document-check`에서는 빈 배열 `[]`이다.)*
+
+`mode`에는 `section-check`, `document-check`, `reader-check` 중 하나가 들어간다. `defects`의 항목에는 소절·블록 ID, 시작·끝 줄, `template_id`, 심각도, 결함 확률, 신뢰도와 처방이 담긴다. 판정 근거는 `gate_verdict`에서 확인하고 불확실한 응답은 `low_confidence_review_flags`에서 검토한다. `reader_paragraphs`는 독자 검사의 각 문단에 대해 위치, 수식 목록, 개별 점검 결과, 점수와 통과 여부를 제공한다.
+
+범위 검사의 `scoped_line_range`, `scoped_score`, `scoped_passed`, `scoped_defects`와 `gate_verdict.scoped`는 전체 결과와 함께 제공된다. 범위가 통과해도 문서 전체에는 결함이 남을 수 있다.
 
 ---
 
-## 5. 확정 핵심 문항 카탈로그 (6개 그룹, 27개 채점 템플릿 / 라우터 포함 29개)
+## 5. 문항 카탈로그 (6개 그룹, 채점 35개와 라우터 2개)
+
+단계 열의 `both`는 `section-check`와 `document-check`를 뜻한다. 각 문항은 블록 종류와 문맥에 따라 선택한다.
 
 방향 표기:
 * `라우터 (choice)`: 문맥 분류용(점수 직접 합산 안 함, 조건부 문항 활성화에 사용). 알파벳 정렬 및 비적합 입력 대비 규칙 준수.
@@ -149,7 +130,7 @@
 | `S_exposition_density` | `score` | `0..2` (`both`) | **요약체 붕괴 핵심 지표**: `0`=동기 없이 명제·압축 증명이 연달아 나열된 교과서 요약체 / `1`=일부 명제 도입이 급작스러움 / `2`=모든 객체·명제의 등장 이유가 앞 문단과 유기적으로 이어짐 |
 | `S_missing_visual_aid` | `noul` | **결함 `1-P`** (`both`) | **도표 부재 탐지**: 복잡한 영역 반사·경계 기하·공간 제한(초평면 trace 등)·다중 매개변수 영역 분할처럼 도표(`#figure` / `#flowbox`)가 있으면 정신적 재구성 수고가 크게 줄어드는 비자명 구조를 도표 없이 수식과 글로만 넘겼는가? *(순수 대수적 소절은 `False`)* |
 
-### Group 2. 정의·명제·증명 블록 `[B_i]` — 수학적 신뢰성(Priority 1), 논리 입자도 & 다조건 검증 구조 (6문항)
+### Group 2. 정의·명제·증명 블록 `[B_i]` — 수학적 신뢰성(Priority 1), 논리 입자도 & 다조건 검증 구조 (9문항)
 
 | 템플릿 ID | 타입 | 방향 / 단계 | 평가 내용 및 적발 시 처방 |
 | :--- | :---: | :---: | :--- |
@@ -159,6 +140,9 @@
 | `B_logical_granularity` | `score` | `0..2` (`both`) | **Zero-Gap 재구성성**: `0`=비자명 항등식·부호·극한·함수공간 포함 근거가 생략되어 독자가 핵심 단계를 스스로 메워야 함 / `1`=비자명 중간 식 일부 생략 / `2`=모든 비자명 추론과 적용 규칙이 명시됨 |
 | `B_trivial_algebra_bloat` | `noul` | 결함 `1-P` (`both`) | 새 아이디어가 없는 초등 산수나 바로 앞에서 이미 보인 동일 규칙의 기계적 반복을 불필요하게 여러 줄 나열했는가? |
 | `B_unstructured_multi_check` | `noul` | **결함 `1-P`** (`both`) | **다조건 검증 압축 방지**: 2개 이상의 독립 공리·하위 조건(예: 내적 4공리)을 검증하면서 명확한 하위 목표 표지와 성질별 수식 확인 없이 한 문단 줄글로 뭉개버렸는가? *(자연스러운 산문 전환어 `First / Next / Finally` + 문단 분리 + 성질별 독립 수식으로 구분하면 통과; 증명 내 불릿 리스트·`Given:` 라벨 및 `title:` 출처 번호 금지는 `typst-linter`가 결정론적으로 전담)* |
+| `B_proof_arc_coherence` | `noul` | 결함 `1-P` (`both`) | 세 문단 이상인 증명에서 각 단계의 목적과 연결이 끊겼는가? |
+| `B_definition_rationale` | `noul` | 결함 `1-P` (`both`) | 정의를 도입하는 이유와 그 정의가 해결할 문제가 빠졌는가? |
+| `B_title_purity` | `noul` | 결함 `1-P` (`document-check`) | 제목이 없거나 출처만 적혀 있거나 수학적 대상과 주장을 잘못 설명하는가? 기계적인 구문 규칙은 `typst-linter`가 담당한다. |
 
 ### Group 3. 수식 블록 `[E_i]` — 변환 목적성 & 시선 왕복 제거 (4문항)
 
@@ -169,7 +153,7 @@
 | `E_spatial_deixis_prose` | `noul` | **결함 `1-P`** (`both`) | **시선 왕복 피로 탐지**: 수식 전후 산문이 `"우변의 첫째 항은..."`, `"가운데 적분은..."`, `"두 항은 각각..."`처럼 수식 내 위치를 말로 가리켜 시선을 왕복하게 만드는가? → *처방: 산문 지시 삭제 후 수식 내부 인플레이스 `mannot` 부착 또는 중간 기호 도입* |
 | `E_equation_echo` | `noul` | 결함 `1-P` (`both`) | 수식 직후 문장이 구조적 변화(소거된 의존성, 드러난 성질)를 설명하는 대신 수식 기호를 그대로 말로 다시 읽기만 하는가? |
 
-### Group 4. 산문 문단 `[P_i]` — 수식 우선, 어휘 고정, 상태 전이·로드맵, 반복 도구 대비, 협업 보이스 & 명시적 참조 연결 (8문항)
+### Group 4. 산문 문단 `[P_i]` — 수식 우선, 어휘 고정, 상태 전이·로드맵, 반복 도구 대비, 협업 보이스 & 명시적 참조 연결 (13문항)
 
 | 템플릿 ID | 타입 | 방향 / 단계 | 평가 내용 및 적발 시 처방 |
 | :--- | :---: | :---: | :--- |
@@ -180,7 +164,12 @@
 | `P_missing_state_gap` | `noul` | **결함 `1-P`** (`both` + `reader-check`) | **상태 전이 결핍 & 증명 전이 로드맵 누락 탐지**: 앞 문단에서 주요 성질이 확립된 직후 새 구성·하위 증명(완비성, 조밀성, 내적 구성 등)을 열면서 단순 선언(`"Next, we verify completeness. Let (u_m) be Cauchy..."`)으로 진입해 남은 구조적 결핍이나 목표를 잇는 전이 전략·하위 목표(예: $H^s \to L^2 \to H^s$ 왕복 및 후보 극한 존재성 + $H^s$ 노름 수렴)를 누락했는가? → *처방: 첫 문장에 이미 확립된 상태·남은 결핍과 함께 전이 경로 및 하위 목표를 자연스럽게 예고* |
 | `P_repeated_tool_no_contrast` | `noul` | **결함 `1-P`** (`both` + `reader-check`) | **반복 도구 역할 대비 누락 탐지**: 한 문단 안에서 같은 정리·연산자·항등식(예: 등거리 항등식, 플랑슈렐 정리, 역연산자)을 서로 다른/반대 역할(예: 정방향 $H^s \to L^2$ 전이 대 역방향 $L^2 \to H^s$ 수렴 회수)로 두 번 이상 호출하면서 단순 기계적 문구(`"Applying the isometry identity gives..."`)만 적고 두 역할·방향의 대비를 생략했는가? → *처방: 동일 도구를 다른 역할로 재사용할 때 새 목적과 이전 사용과의 대비를 명시* |
 | `P_voice_clarity` | `score` | `0..2` (`both`) | `0`=어색한 비문·현학적 표현·답 없는 수사 의문문 / `1`=건조한 수동태 교과서체 / `2`=짧고 명확한 능동문과 자연스러운 탐색 파트너 톤(`we`, `let's`) |
-| `P_justification_balance` | `choice` | 양방향 체크 (`both`) | `balanced`(본문 정당화와 각주 균형 적절) / `missing_justification`(비자명 사실·외부 정리 근거 누락) / `footnote_spam`(자명한 대수나 매 줄 각주 남발) |
+| `P_missing_justification` | `noul` | 결함 `1-P` (`both`) | 산문에 등장하는 비자명한 주장에 필요한 정당화나 출처가 빠졌는가? |
+| `P_footnote_spam` | `noul` | 결함 `1-P` (`both`) | 각주가 있는 문단에서 자명한 내용까지 각주로 반복하는가? |
+| `P_transition_motivation` | `noul` | 결함 `1-P` (`both` + `reader-check`) | 결과 직후 새 대상을 도입하는 이유가 생략됐는가? |
+| `P_register_shorthand` | `noul` | 결함 `1-P` (`both`) | 문장에 부적합한 약기나 메모체를 사용했는가? |
+| `P_missing_paragraph_break` | `noul` | 결함 `1-P` (`both`) | 긴 문단에서 독립된 논증을 구분하지 않았는가? |
+| `P_spurious_paragraph_break` | `noul` | 결함 `1-P` (`both`) | 앞 문단과 합칠 수 있는 짧은 연결을 `#paragraph_tab`으로 분리했는가? |
 
 ### Group 5. 참조 지점 `[R_i]` — 참조 정합성 & 국소 재연결 (2문항)
 
@@ -190,7 +179,8 @@
 | `R_local_reconnection` | `noul` | 요건 `P` (`both`) | 논의 전환 후 이전 대상·결과를 다시 부를 때 태그나 관습적 이름만 던지지 않고, **기호의 역할이나 필요한 핵심 식·성질을 참조 옆에 짧게 재진술**해 문맥 이탈 없이 읽히게 했는가? |
 
 ### Group 6. 시각화 & 주석 `[V_i]` — 비자명성, 1:1 대응, 렌더 가독성 (3문항)
-*(참고: 라우터 2개 포함 시 전체 29개 질문 정의; 라우터 제외 순수 채점 문항 27개. `reader-check` 모드는 격리된 `#proof[...]` 하위 문단에 대해 `P_missing_state_gap`, `E_role` + `E_purpose_stated_before`, `P_repeated_tool_no_contrast` 4개 템플릿만 실행한다. 부분 수정 시 `--lines START:END`로 해당 줄 범위의 `scoped_score` / `scoped_passed` / `scoped_defects`를 독립 판정)*
+
+`V_rendered_legibility`는 문서의 이미지 검사에서 그림이 없는 소절에도 적용된다.
 
 | 템플릿 ID | 타입 | 방향 / 단계 | 평가 내용 및 적발 시 처방 |
 | :--- | :---: | :---: | :--- |
@@ -202,10 +192,9 @@
 
 ## 6. 점수 집계 및 Goodhart 방어 메커니즘
 
-1. **사전식 우선순위 게이트 (Lexicographic Priority Veto)**:
-   * **Priority 1 게이트** (`B_hypotheses_complete`, `B_type_index_error`, `B_unverified_candidate`, `R_supports_claim`) 중 임계치 미달 블록이 하나라도 존재하면 총점 상한을 `0.50` 이하로 고정하고 최우선 수정을 요구한다.
-2. **하위 분위수 결합 (Anti-Tail-Collapse Aggregation)**:
-   * 소절별 점수 집계 시 단순 산술평균 대신 **`0.5 * mean(S) + 0.3 * p20(S) + 0.2 * min(S)`** 구조를 사용하여, 초반 소절이 만점이어도 후반 소절이 요약체로 무너지면 문서 점수가 통과선 아래로 떨어지게 한다.
+1. **통과 조건**은 수학적 신뢰성, 핵심 결함, 한 블록에 집중된 결함, 정량 밀도, 제목·렌더링 가독성, 독자 문단의 여섯 판정을 모두 만족하는 것이다. 해당 모드에서 적용하지 않는 조건은 통과로 처리한다. 문서에서는 보고 대상인 제목 결함이나 `major` 이상인 렌더링 가독성 결함이 있으면 `rendered_legibility_passed`가 거짓이 된다.
+   * `B_hypotheses_complete`, `B_type_index_error`, `B_unverified_candidate`, `R_supports_claim` 중 기본값으로 결함 확률이 0.70 이상이고 신뢰도가 0.78 이상인 경우 수학 판정이 실패한다. 이 경우 `overall_score`의 상한은 0.50이다.
+2. **보조 점수**는 진척도 비교에 사용한다. 소절 점수 집계식은 `0.5 × mean(S) + 0.3 × p20(S) + 0.2 × min(S)`이다. `gate_verdict.auxiliary_score`는 수학 판정에 따른 상한을 적용하기 전 값이다. 후반부 밀도 붕괴가 확인되면 높은 점수에서도 `quantitative_density_passed`와 `passed`가 거짓일 수 있다. 독자 검사에는 문단마다 기본 점수 하한 0.75와 별도 차단 조건이 적용된다.
 3. **코드 기반 정량 지표 결합**:
    * `decisions-api` 권장사항에 따라 줄 수·비율 계산은 파이썬 AST 파서가 직접 수행한다(소절별 명제당 산문·수식 줄 수 비율, 전반부 대비 후반부 밀도 급락률 등).
    * `document-check --lines`는 문서 전체의 후반부 밀도 경고를 유지한다. 지정 범위의 통과 여부에는 후반부 소절의 절반 이상 또는 그 안의 수학 블록과 겹칠 때만 이 경고를 적용한다. 소절 자체의 압축 판정은 지정 범위에서 별도로 확인한다.
