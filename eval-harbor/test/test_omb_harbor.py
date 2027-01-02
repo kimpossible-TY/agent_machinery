@@ -199,12 +199,15 @@ class PlanBridgeTests(unittest.TestCase):
             verify_deep_code=True,
             verify_code_test=True,
             live_selector=True,
+            max_retries=1,
         )
         self.assertLess(cmd.index("--state-dir"), cmd.index("start"))
         self.assertIn("--authorize", cmd)
         self.assertIn("--verify-deep-code", cmd)
         self.assertIn("--verify-code-test", cmd)
         self.assertIn("--live-selector", cmd)
+        idx = cmd.index("--max-retries")
+        self.assertEqual(cmd[idx + 1], "1")
 
 
 def _ensure_task_planner_root(tmp_dir: Path, *, force_fixture: bool = False) -> Path:
@@ -1217,6 +1220,8 @@ class HarborIntegrationTests(unittest.TestCase):
         self.assertEqual(len(fb_calls), 1)
         self.assertNotIn("--live-selector", fb_calls[0][0])
         self.assertEqual(fb_calls[0][1]["OMB_TARGET_PYTHON_BIN"], "/opt/miniconda3/envs/testbed/bin/python")
+        self.assertEqual(fb_calls[0][1]["OMB_CODEX_NO_SANDBOX"], "1")
+        self.assertEqual(fb_calls[0][1]["OMB_MAX_PARALLEL_VERIFIERS"], "3")
 
         self.assertTrue(ctx.metadata["selector_review_fallback"])
         self.assertEqual(ctx.metadata["selector_review_reason"], "selector_needs_review")
@@ -1322,6 +1327,21 @@ class HarborIntegrationTests(unittest.TestCase):
                         agent = AgentFactory.create_agent_from_config(agent_cfg, logs_dir=Path(tmp))
                         custom_names.append(agent.name())
                 self.assertEqual(custom_names, ["omb-runner-fixed", "omb-runner-routed"])
+            for cfg_name in ("smoke_swebenchpro_1task.yaml", "pilot_swebenchpro_2arm.yaml"):
+                raw = yaml.safe_load((EVAL_ROOT / "jobs" / cfg_name).read_text(encoding="utf-8"))
+                cfg = JobConfig.model_validate(raw)
+                self.assertEqual(len(cfg.agents), 2)
+                self.assertEqual(cfg.datasets[0].name, "swebenchpro")
+                self.assertEqual(cfg.datasets[0].version, "1.0")
+                custom_names = []
+                for agent_cfg in cfg.agents:
+                    if agent_cfg.import_path:
+                        agent = AgentFactory.create_agent_from_config(agent_cfg, logs_dir=Path(tmp))
+                        custom_names.append(agent.name())
+                        self.assertEqual(agent_cfg.override_timeout_sec, 4800)
+                self.assertEqual(custom_names, ["omb-runner-routed"])
+                if cfg_name == "pilot_swebenchpro_2arm.yaml":
+                    self.assertEqual(len(cfg.datasets[0].task_names), 15)
 
 
 if __name__ == "__main__":

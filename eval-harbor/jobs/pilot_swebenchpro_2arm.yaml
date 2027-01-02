@@ -1,0 +1,56 @@
+# Harbor v2 JobConfig: 15-Task 2-Arm SWE-bench Pro Pilot (Arm A vs Arm C)
+# Stratified across all 11 swebenchpro repositories (Python, Go, JS/TS).
+#
+# Arm A: Baseline `codex` (GPT-6.3 Astra)
+# Arm C: Full `omb-runner` + `model-selector` routed harness (codex + opencode)
+
+schema_version: 2
+job_name: omb-swebenchpro-2arm-pilot
+jobs_dir: eval-harbor/jobs_out
+n_samples: 1
+n_concurrent_trials: 4
+
+environment:
+  type: docker
+  delete: true
+
+datasets:
+  - name: swebenchpro
+    version: "1.0"
+    task_names:
+      - instance_ansible__ansible-0ea40e09d1b35bcb69ff4d9cecf3d0defa4b36e8-v30a923fb5c164d6cd18280c02422f75e611e8fb2
+      - instance_ansible__ansible-0fd88717c953b92ed8a50495d55e630eb5d59166-vba6da65a0f3baefda7a058ebbd0a8dcafb8512f5
+      - instance_element-hq__element-web-1077729a19c0ce902e713cf6fab42c91fb7907f1-vnan
+      - instance_flipt-io__flipt-02e21636c58e86c51119b63e0fb5ca7b813b07b1
+      - instance_flipt-io__flipt-05d7234fa582df632f70a7cd10194d61bd7043b9
+      - instance_future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c
+      - instance_gravitational__teleport-005dcb16bacc6a5d5890c4cd302ccfd4298e275d-vee9b09fb20c43af7e520f57e9239bbcf46b7113d
+      - instance_internetarchive__openlibrary-00bec1e7c8f3272c469a58e1377df03f955ed478-v13642507b4fc1f8d234172bf8129942da2c2ca26
+      - instance_internetarchive__openlibrary-03095f2680f16fca35a58e665bf2a41f006273-v8717e18970bcdc4e0d2cea3b1527752b21e74866
+      - instance_navidrome__navidrome-0130c6dc13438b48cf0fdfab08a89e357b5517c9
+      - instance_nodebb__nodebb-00c70ce7b0541cfc94afe567921d7668cdc8f4ac-vnan
+      - instance_protonmail__webclients-01b519cd49e6a24d9a05d2eb97f54e420740072e
+      - instance_qutebrowser__qutebrowser-01d1d1494411380d97cac14614a829d3a69cecaf-v2ef375ac784985212b1805e1d0431dc8f1b3c171
+      - instance_qutebrowser__qutebrowser-0833b5f6f140d04200ec91605f88704dd18e2970-v059c6fdc75567943479b23ebca7c07b5e9a7f34c
+      - instance_tutao__tutanota-09c2776c0fce3db5c6e18da92b5a45dce9f013aa-vbc0d9ba8f0071fbe982809910959a6ff8884dbbf
+
+agents:
+  # Arm A: Baseline Codex (GPT-6.3 Astra)
+  - name: codex
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      reasoning_effort: high
+
+  # Arm C: Full agent_machinery harness (omb-runner + model-selector + real catalog.local.json + codex & opencode)
+  - import_path: omb_harbor.agent:OmbRunnerRoutedAgent
+    model_name: openai/gpt-6.3-astra
+    override_timeout_sec: 4800
+    kwargs:
+      arm: routed
+      catalog_mode: local
+      enable_opencode: true
+      reasoning_effort: high
+      verify_deep_code: true
+      verify_code_test: true
+      live_selector: true
+      max_retries: 2

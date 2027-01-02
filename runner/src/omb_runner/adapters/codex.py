@@ -1,4 +1,5 @@
 """Codex CLI adapter (`codex exec` and `codex exec resume`)."""
+import os
 from pathlib import Path
 
 from ..config import RunnerConfig
@@ -35,7 +36,8 @@ class CodexAdapter:
 
         if req.effort and req.effort != "default":
             argv.extend(["-c", f'model_reasoning_effort="{req.effort}"'])
-        if req.read_only:
+        no_sandbox = os.environ.get("OMB_CODEX_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes")
+        if req.read_only and not no_sandbox:
             argv.extend(["-c", 'sandbox_mode="read-only"'])
         argv.append("--json")
         if req.output_schema_path:

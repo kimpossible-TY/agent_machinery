@@ -19,7 +19,7 @@ umask 077
 
 usage() {
   cat <<'EOF'
-Usage: run_on_gcp_vm.sh <smoke|pilot|path/to/job.yaml> [OPTIONS]
+Usage: run_on_gcp_vm.sh <smoke|pilot|smoke-pro|pilot-pro|path/to/job.yaml> [OPTIONS]
 
 Options:
   --project ID          GCP project ID (required)
@@ -100,6 +100,16 @@ case "${JOB_ARG}" in
     REL_JOB_YAML="eval-harbor/jobs/pilot_swebench_3arm.yaml"
     DEFAULT_CONCURRENT=4
     JOB_PREFIX="omb-swebench-pilot"
+    ;;
+  smoke-pro)
+    REL_JOB_YAML="eval-harbor/jobs/smoke_swebenchpro_1task.yaml"
+    DEFAULT_CONCURRENT=2
+    JOB_PREFIX="omb-swebenchpro-smoke"
+    ;;
+  pilot-pro)
+    REL_JOB_YAML="eval-harbor/jobs/pilot_swebenchpro_2arm.yaml"
+    DEFAULT_CONCURRENT=4
+    JOB_PREFIX="omb-swebenchpro-pilot"
     ;;
   *)
     if [ -f "${JOB_ARG}" ]; then

@@ -95,6 +95,12 @@ class OmbRunnerOptions(InstalledAgentOptions):
         default=False,
         description="Enable omb-runner --live-selector (required for arm='routed', needs GEMINI_API_KEY in env).",
     )
+    max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Maximum omb-runner fix-loop retries (--max-retries).",
+    )
     review_fallback: bool = Field(
         default=True,
         description=(
@@ -434,6 +440,8 @@ class OmbRunnerAgent(BaseInstalledAgent):
             "OMB_RUNNER_STATE_DIR": _CONTAINER_STATE_DIR,
             "OMB_IGNORE_HOST_ENV": "1",
             "CODEX_HOME": _CONTAINER_CODEX_HOME,
+            "OMB_CODEX_NO_SANDBOX": "1",
+            "OMB_MAX_PARALLEL_VERIFIERS": "3",
         }
         if opts.enable_opencode:
             env["OMB_OPENCODE_BIN"] = "/usr/local/bin/opencode"
@@ -619,6 +627,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 verify_deep_code=opts.verify_deep_code,
                 verify_code_test=opts.verify_code_test,
                 live_selector=live_selector,
+                max_retries=opts.max_retries,
             )
             shell_cmd = (
                 f"echo $$ > {shlex.quote(_CONTAINER_RUNNER_PID)}; "
@@ -690,6 +699,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
                             verify_deep_code=opts.verify_deep_code,
                             verify_code_test=opts.verify_code_test,
                             live_selector=False,
+                            max_retries=opts.max_retries,
                         )
                         fallback_shell_cmd = (
                             f"echo $$ > {shlex.quote(_CONTAINER_RUNNER_PID)}; "

@@ -1,0 +1,36 @@
+# Harbor v2 JobConfig: 1-Task 2-Arm SWE-bench Pro Smoke Test (Arm A vs Arm C)
+# Verifies Docker container setup, omb-runner routed harness, and Harbor scoring on swebenchpro.
+
+schema_version: 2
+job_name: omb-swebenchpro-2arm-smoke
+jobs_dir: eval-harbor/jobs_out
+n_samples: 1
+n_concurrent_trials: 2
+
+environment:
+  type: docker
+  delete: true
+
+datasets:
+  - name: swebenchpro
+    version: "1.0"
+    n_tasks: 1
+
+agents:
+  - name: codex
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      reasoning_effort: high
+
+  - import_path: omb_harbor.agent:OmbRunnerRoutedAgent
+    model_name: openai/gpt-6.3-astra
+    override_timeout_sec: 4800
+    kwargs:
+      arm: routed
+      catalog_mode: local
+      enable_opencode: true
+      reasoning_effort: high
+      verify_deep_code: true
+      verify_code_test: true
+      live_selector: true
+      max_retries: 2

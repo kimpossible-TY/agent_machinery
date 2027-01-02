@@ -1088,6 +1088,20 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-123"}}))
             self.assertNotIn("-C", calls[1]["args"])
             self.assertIn('sandbox_mode="read-only"', calls[1]["args"])
 
+            # 3. Read-only with OMB_CODEX_NO_SANDBOX=1 (container mode) omits sandbox_mode override
+            with patch.dict(os.environ, {"OMB_CODEX_NO_SANDBOX": "1"}):
+                r3 = run_cli(
+                    CliRequest(
+                        run_id="r1", step_name="verify", repo_root=str(root),
+                        executor="codex", model="gpt-6.1-sol", effort="high",
+                        prompt="verify", resume_session_id="thr-codex-123", read_only=True, attempt=3,
+                    ),
+                    cfg,
+                )
+            self.assertEqual(r3.status, "ok")
+            calls = [json.loads(line) for line in argv_log.read_text().splitlines()]
+            self.assertNotIn('sandbox_mode="read-only"', calls[2]["args"])
+
     def test_agy_modes_conversation_and_429_retry_parsing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
