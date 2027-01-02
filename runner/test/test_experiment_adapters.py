@@ -708,7 +708,7 @@ class Adapters(unittest.TestCase):
         self.assertEqual(result["metrics"]["cases_per_report"], [8])
         self.assertIs(type(result["metrics"]["cases_per_report"][0]), int)
 
-    def test_all_fifty_readable_without_connecting(self):
+    def test_all_registered_entries_readable_without_connecting(self):
         for entry in self.reg.entries.values():
             result = observe(entry, self.reg.policy, None)
             self.assertIsNone(result["unsafe"])

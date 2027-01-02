@@ -237,7 +237,7 @@ def _freeze(conn, config, run, ctx, spec, bundle, identity, now):
         # A standalone `review --stage merge` can have just a candidate and
         # trusted base, without an identified GitHub head or PR.
         "merge": bool(merge.get("head_sha")), "merge_diff": bool(merge),
-        "shadow": config.finder_shadow and not resumed,
+        "finder_shadow": config.finder_shadow and not resumed,
         "cache": str(cache) if cache else None,
     }
     try:

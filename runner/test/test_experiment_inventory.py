@@ -87,13 +87,11 @@ class ExperimentInventory(unittest.TestCase):
         package.mkdir(parents=True)
         finder = package / "review_shadow.py"
         capture = package / "review_capture.py"
-        worker = package / "review_worker.py"
         convergence = package / "review_convergence.py"
         config = package / "config.py"
         cli_runner = package / "cli_runner.py"
         finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\n')
-        capture.write_text('TABLE = "review_rounds"\nREQUEST = {"shadow": True}\n')
-        worker.write_text('def run(request):\n    return request["shadow"]\n')
+        capture.write_text('TABLE = "review_rounds"\nREQUEST = {"finder_shadow": True}\n')
         convergence.write_text(
             'class ShadowRound:\n    pass\n'
             'class ShadowRoundObservation:\n    pass\n'
