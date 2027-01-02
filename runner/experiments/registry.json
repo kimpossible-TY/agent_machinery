@@ -63,6 +63,31 @@
       "rollback": "오프라인 검증을 분리하고 실제 알림 경로는 기존 정책 유지"
     },
     {
+      "id": "review-convergence",
+      "revision": 1,
+      "project": "agent_machinery",
+      "title": "검수 수렴 판정 오프라인 관측",
+      "category": "named",
+      "track": "offline",
+      "origin": "main",
+      "source": "runner/src/omb_runner/review_convergence.py",
+      "entry_points": [
+        "ShadowRound",
+        "ShadowRoundObservation",
+        "ShadowReport",
+        "observe"
+      ],
+      "owner_role_proposed": "Runner 담당자",
+      "decision_role_proposed": "agent_machinery 정책 책임자",
+      "baseline": "기존 검수 단계 결정(legacy_action)",
+      "unit": "단일 저장소·PR의 정규화 검수 회차 이력",
+      "metric": "제안 결정과 기존 결정의 차이, 재발·미해결 근거 추적",
+      "stop_condition": "입출력·모델 호출·예산 변경 또는 게시·수리 권한 부여 발생",
+      "review": "담당 지정 후 정책·입출력·소유권 변경 때 유지 필요성 재검토",
+      "next_action": "순수 수렴 관측기로 유지하고 후속 실행 이력 수집기와 경계를 대조",
+      "rollback": "오프라인 관측 호출만 제거, 기존 검수·수리·예산 경로 유지"
+    },
+    {
       "id": "ops-shadow-selector",
       "revision": 1,
       "project": "agent_machinery",
@@ -454,6 +479,39 @@
         "OMB_REVIEW_CAPTURE",
         "review_rounds",
         "review_capture_failures"
+      ],
+      "owner_role_proposed": "Runner 담당자",
+      "decision_role_proposed": "agent_machinery 정책 책임자",
+      "baseline": "실제 검수 및 시도 원장",
+      "unit": "후보별 검수·모델 시도",
+      "metric": "회차·이력·토큰 측정 누락률",
+      "stop_condition": "기록으로 인한 검수 영향 또는 민감 정보 노출",
+      "review": "담당 지정 후 정책·입출력·소유권 변경 때 유지 필요성 재검토",
+      "next_action": "수집 기본값과 실제 기록을 대조하고 결측 원인 해결",
+      "rollback": "문제 수집기 격리, 원 검수 경로 유지"
+    },
+    {
+      "id": "review-capture",
+      "revision": 2,
+      "project": "agent_machinery",
+      "title": "검수 회차와 비용 수집",
+      "category": "support",
+      "track": "support",
+      "origin": "pr14",
+      "source": "runner/src/omb_runner/review_capture.py",
+      "marker_sources": [
+        "runner/src/omb_runner/config.py",
+        "runner/src/omb_runner/review_capture.py"
+      ],
+      "marker_references": [
+        "runner/src/omb_runner/cli_runner.py",
+        "runner/src/omb_runner/review_worker.py"
+      ],
+      "entry_points": [
+        "OMB_REVIEW_CAPTURE",
+        "review_rounds",
+        "review_capture_failures",
+        "shadow"
       ],
       "owner_role_proposed": "Runner 담당자",
       "decision_role_proposed": "agent_machinery 정책 책임자",
