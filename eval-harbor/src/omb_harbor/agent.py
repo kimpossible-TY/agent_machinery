@@ -56,7 +56,7 @@ class OmbRunnerOptions(InstalledAgentOptions):
         default="fixed",
         description=(
             "'fixed' (Arm B) pins omb-runner to a single codex profile matching model_name; "
-            "'routed' (Arm C) lets model-selector (decision_engine) route across tiered codex profiles."
+            "'routed' (Arm C) lets model-selector (decision_engine) route across configured codex and opencode profiles."
         ),
     )
     reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] = Field(
@@ -73,11 +73,7 @@ class OmbRunnerOptions(InstalledAgentOptions):
     )
     live_selector: bool = Field(
         default=False,
-        description="Enable omb-runner --live-selector (required for arm='routed' unless decision_file is provided).",
-    )
-    decision_file: str | None = Field(
-        default=None,
-        description="Optional host selector decision JSON staged for offline arm='routed' trials.",
+        description="Enable omb-runner --live-selector (required for arm='routed', needs GEMINI_API_KEY in env).",
     )
     enable_opencode: bool = Field(
         default=False,
@@ -174,19 +170,24 @@ class OmbRunnerAgent(BaseInstalledAgent):
             environment,
             command=(
                 "set -euo pipefail; "
+                "export NVM_DIR=\"$HOME/.nvm\"; "
+                "if [ -s \"$NVM_DIR/nvm.sh\" ]; then . \"$NVM_DIR/nvm.sh\"; fi; "
                 "if ! command -v codex >/dev/null 2>&1; then "
                 "  if ! command -v npm >/dev/null 2>&1; then "
                 "    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.2/install.sh | bash && "
-                "    export NVM_DIR=\"$HOME/.nvm\" && . \"$NVM_DIR/nvm.sh\" && "
+                "    . \"$NVM_DIR/nvm.sh\" && "
                 "    nvm install 22 && nvm alias default 22 && "
                 "    ln -sf \"$(which node)\" /usr/local/bin/node && "
                 "    ln -sf \"$(which npm)\" /usr/local/bin/npm; "
                 "  fi; "
                 "  npm install -g @openai/codex@latest; "
-                "  if [ \"$(command -v codex)\" != /usr/local/bin/codex ]; then "
-                "    ln -sf \"$(command -v codex)\" /usr/local/bin/codex; fi; "
                 "fi; "
-                "codex --version"
+                "CODEX_BIN=\"$(command -v codex || true)\"; "
+                "if [ -z \"$CODEX_BIN\" ]; then echo 'ERROR: codex binary not found after install' >&2; exit 1; fi; "
+                "if [ \"$CODEX_BIN\" != /usr/local/bin/codex ]; then "
+                "  ln -sf \"$CODEX_BIN\" /usr/local/bin/codex; "
+                "fi; "
+                "/usr/local/bin/codex --version"
             ),
         )
 
@@ -206,14 +207,14 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     "  (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai@latest; "
                     "  if command -v npm >/dev/null 2>&1; then NPM_BIN=\"$(npm prefix -g)/bin\"; fi; "
                     "  export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:${NPM_BIN:+${NPM_BIN}:}/usr/local/bin:$PATH\"; "
-                    "  OPENCODE_BIN=\"$(command -v opencode || ls -1 /root/.opencode/bin/opencode /usr/local/bin/opencode 2>/dev/null | head -n 1 || true)\"; "
-                    "  if [ -z \"$OPENCODE_BIN\" ]; then echo 'ERROR: opencode binary not found after install' >&2; exit 1; fi; "
-                    "  if [ \"$OPENCODE_BIN\" != \"/usr/local/bin/opencode\" ]; then "
-                    "    ln -sf \"$OPENCODE_BIN\" /usr/local/bin/opencode; "
-                    "  fi; "
                     "fi; "
-                    "opencode --version; "
-                    "OC_HELP=\"$(opencode run --help 2>&1)\"; "
+                    "OPENCODE_BIN=\"$(command -v opencode || ls -1 /root/.opencode/bin/opencode /usr/local/bin/opencode 2>/dev/null | head -n 1 || true)\"; "
+                    "if [ -z \"$OPENCODE_BIN\" ]; then echo 'ERROR: opencode binary not found after install' >&2; exit 1; fi; "
+                    "if [ \"$OPENCODE_BIN\" != \"/usr/local/bin/opencode\" ]; then "
+                    "  ln -sf \"$OPENCODE_BIN\" /usr/local/bin/opencode; "
+                    "fi; "
+                    "/usr/local/bin/opencode --version; "
+                    "OC_HELP=\"$(/usr/local/bin/opencode run --help 2>&1)\"; "
                     "for flag in --standalone --archived --auto; do "
                     "  printf '%s\\n' \"$OC_HELP\" | grep -Fq -- \"$flag\" || { "
                     "    echo \"ERROR: opencode run missing required flag $flag\" >&2; exit 1; "
@@ -265,6 +266,22 @@ class OmbRunnerAgent(BaseInstalledAgent):
             ),
         )
 
+    async def _scrub_credentials(
+        self, environment: BaseEnvironment, *, include_opencode: bool
+    ) -> None:
+        scrub_paths = [f"{_CONTAINER_CODEX_HOME}/auth.json"]
+        if include_opencode:
+            scrub_paths.extend([
+                "/root/.local/share/opencode/auth.json",
+                "/root/.config/opencode/opencode.json",
+                "/root/.config/opencode/opencode.jsonc",
+            ])
+        scrub_cmd = "; ".join(
+            f"find {shlex.quote(p)} -delete 2>/dev/null || true"
+            for p in scrub_paths
+        )
+        await self.exec_as_root(environment, command=scrub_cmd)
+
     @override
     async def configure(self, environment: BaseEnvironment) -> None:
         """Stage runtime OpenCode config/auth into the container (never baked into image)."""
@@ -274,48 +291,61 @@ class OmbRunnerAgent(BaseInstalledAgent):
 
         dedicated = os.environ.get("OMB_HARBOR_AUTH_DIR")
         directory = opts.opencode_config_dir or dedicated
+        cfg_dir: Path | None = None
         if directory:
             cfg_dir = Path(directory).expanduser()
             if not cfg_dir.is_dir() or cfg_dir.is_symlink():
                 raise ValueError("expected dedicated config directory")
-            await self.exec_as_root(
-                environment,
-                command="mkdir -p /root/.config/opencode && chmod 700 /root/.config/opencode",
-            )
-            with tempfile.TemporaryDirectory(prefix="omb-harbor-opencode-") as stage:
-                stage_root = Path(stage)
-                for entry in cfg_dir.iterdir():
-                    # Copy regular config/key files only; skip symlinks and heavy subdirs (agents, skills, .opencode).
-                    if entry.is_symlink() or not entry.is_file():
-                        continue
-                    if entry.name not in {"opencode.json", "opencode.jsonc"}:
-                        continue
-                    dest = stage_root / entry.name
-                    text = entry.read_text(encoding="utf-8")
-                    text = text.replace(str(cfg_dir.resolve()), "/root/.config/opencode")
-                    dest.write_text(text, encoding="utf-8")
-                    dest.chmod(0o600)
-                if any(stage_root.iterdir()):
-                    await environment.upload_dir(stage_root, "/root/.config/opencode")
-                    await self.exec_as_root(
-                        environment,
-                        command="chmod 600 /root/.config/opencode/* 2>/dev/null || true",
-                    )
 
+        auth_file: Path | None = None
         if opts.opencode_auth_file or dedicated:
-            auth_file = (Path(opts.opencode_auth_file) if opts.opencode_auth_file
-                         else Path(dedicated) / "auth.json").expanduser()
+            auth_file = (
+                Path(opts.opencode_auth_file)
+                if opts.opencode_auth_file
+                else Path(dedicated) / "auth.json"
+            ).expanduser()
             if not auth_file.is_file() or auth_file.is_symlink():
                 raise ValueError("expected regular auth.json")
-            await self.exec_as_root(
-                environment,
-                command="mkdir -p /root/.local/share/opencode && chmod 700 /root/.local/share/opencode",
-            )
-            await environment.upload_file(auth_file, "/root/.local/share/opencode/auth.json")
-            await self.exec_as_root(
-                environment,
-                command="chmod 600 /root/.local/share/opencode/auth.json",
-            )
+
+        try:
+            if cfg_dir is not None:
+                await self.exec_as_root(
+                    environment,
+                    command="mkdir -p /root/.config/opencode && chmod 700 /root/.config/opencode",
+                )
+                with tempfile.TemporaryDirectory(prefix="omb-harbor-opencode-") as stage:
+                    stage_root = Path(stage)
+                    for entry in cfg_dir.iterdir():
+                        # Copy regular config/key files only; skip symlinks and heavy subdirs (agents, skills, .opencode).
+                        if entry.is_symlink() or not entry.is_file():
+                            continue
+                        if entry.name not in {"opencode.json", "opencode.jsonc"}:
+                            continue
+                        dest = stage_root / entry.name
+                        text = entry.read_text(encoding="utf-8")
+                        text = text.replace(str(cfg_dir.resolve()), "/root/.config/opencode")
+                        dest.write_text(text, encoding="utf-8")
+                        dest.chmod(0o600)
+                    if any(stage_root.iterdir()):
+                        await environment.upload_dir(stage_root, "/root/.config/opencode")
+                        await self.exec_as_root(
+                            environment,
+                            command="chmod 600 /root/.config/opencode/* 2>/dev/null || true",
+                        )
+
+            if auth_file is not None:
+                await self.exec_as_root(
+                    environment,
+                    command="mkdir -p /root/.local/share/opencode && chmod 700 /root/.local/share/opencode",
+                )
+                await environment.upload_file(auth_file, "/root/.local/share/opencode/auth.json")
+                await self.exec_as_root(
+                    environment,
+                    command="chmod 600 /root/.local/share/opencode/auth.json",
+                )
+        except Exception:
+            await self._scrub_credentials(environment, include_opencode=True)
+            raise
 
     def _runtime_env(self) -> dict[str, str]:
         opts: OmbRunnerOptions = self.options  # type: ignore[assignment]
@@ -353,72 +383,70 @@ class OmbRunnerAgent(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         opts: OmbRunnerOptions = self.options  # type: ignore[assignment]
-        rendered_instruction = self.render_instruction(instruction)
-        fixed_model = strip_provider_prefix(self.model_name, default=opts.tier3_model)
-
-        # Determine container workspace directory (e.g. /testbed in SWE-bench, /app in Terminal-Bench).
-        pwd_res = await self.exec_as_agent(environment, command="pwd")
-        repo_path = pwd_res.stdout.rstrip("\n")
-        if not repo_path.startswith("/") or repo_path == "/" or "\n" in repo_path:
-            raise RuntimeError("invalid benchmark checkout")
-
-        # Check whether workspace is already a git repo (SWE-bench is; some Terminal-Bench tasks are not).
-        git_check = await environment.exec(
-            command=f"test -e {shlex.quote(repo_path)}/.git || test -L {shlex.quote(repo_path)}/.git",
-        )
-        if git_check.return_code not in (0, 1):
-            raise RuntimeError("cannot inspect benchmark checkout")
-        had_git = git_check.return_code == 0
-
-        if opts.arm == "routed" and opts.catalog_mode == "local":
-            host_root = _resolve_machinery_root(opts.machinery_root)
-            allowed_executors = ("codex", "opencode") if opts.enable_opencode else ("codex",)
-            catalog, readiness, requested_profile = build_catalog_from_local(
-                catalog_path=host_root / "model-selector" / "config" / "catalog.local.json",
-                allowed_executors=allowed_executors,
-                readiness_path=host_root / "model-selector" / ".state" / "readiness.local.json",
-            )
-        else:
-            catalog, readiness, requested_profile = build_container_catalog(
-                arm=opts.arm,
-                fixed_model=fixed_model,
-                effort=opts.reasoning_effort,
-                tier1_model=opts.tier1_model,
-                tier2_model=opts.tier2_model,
-                tier3_model=opts.tier3_model,
-            )
-        task_id = f"HARBOR-{opts.arm.upper()}"
-        plan = build_harbor_plan(
-            instruction=rendered_instruction,
-            repo_path=repo_path,
-            task_id=task_id,
-            plan_id=f"harbor-{opts.arm}",
-            requested_profile=requested_profile,
-        )
-
-        runtime_env = self._runtime_env()
-        live_selector = bool(opts.live_selector and opts.arm == "routed")
-        codex_home_files = _build_codex_home_files(runtime_env)
-
         exit_code = 1
         metadata: dict[str, Any] = {}
         log_file = (self.environment_logs_dir / "omb-runner.log").as_posix()
         summary_file = (self.environment_logs_dir / "omb-harbor-summary.json").as_posix()
+        repo_path: str | None = None
         git_initialized = False
         work_created = False
         try:
-            decision_src: Path | None = None
-            if opts.decision_file:
-                decision_src = Path(opts.decision_file).expanduser()
-                if not decision_src.is_file() or decision_src.is_symlink():
-                    raise ValueError("expected regular decision_file")
+            rendered_instruction = self.render_instruction(instruction)
+            fixed_model = strip_provider_prefix(self.model_name, default=opts.tier3_model)
+
+            runtime_env = self._runtime_env()
+            live_selector = bool(opts.live_selector and opts.arm == "routed")
             if opts.arm == "routed":
-                if not live_selector and decision_src is None:
+                if not live_selector:
                     raise ValueError(
-                        "arm='routed' requires live_selector=True (with GEMINI_API_KEY) or an explicit decision_file"
+                        "arm='routed' requires live_selector=True and GEMINI_API_KEY"
                     )
-                if live_selector and not runtime_env.get("GEMINI_API_KEY"):
-                    raise ValueError("arm='routed' with live_selector=True requires GEMINI_API_KEY")
+                if not runtime_env.get("GEMINI_API_KEY"):
+                    raise ValueError(
+                        "arm='routed' with live_selector=True requires GEMINI_API_KEY"
+                    )
+
+            # Determine container workspace directory (e.g. /testbed in SWE-bench, /app in Terminal-Bench).
+            pwd_res = await self.exec_as_agent(environment, command="pwd")
+            repo_path = pwd_res.stdout.rstrip("\n")
+            if not repo_path.startswith("/") or repo_path == "/" or "\n" in repo_path:
+                raise RuntimeError("invalid benchmark checkout")
+
+            # Check whether workspace is already a git repo (SWE-bench is; some Terminal-Bench tasks are not).
+            git_check = await environment.exec(
+                command=f"test -e {shlex.quote(repo_path)}/.git || test -L {shlex.quote(repo_path)}/.git",
+            )
+            if git_check.return_code not in (0, 1):
+                raise RuntimeError("cannot inspect benchmark checkout")
+            had_git = git_check.return_code == 0
+
+            if opts.arm == "routed" and opts.catalog_mode == "local":
+                host_root = _resolve_machinery_root(opts.machinery_root)
+                allowed_executors = ("codex", "opencode") if opts.enable_opencode else ("codex",)
+                catalog, readiness, requested_profile = build_catalog_from_local(
+                    catalog_path=host_root / "model-selector" / "config" / "catalog.local.json",
+                    allowed_executors=allowed_executors,
+                    readiness_path=host_root / "model-selector" / ".state" / "readiness.local.json",
+                )
+            else:
+                catalog, readiness, requested_profile = build_container_catalog(
+                    arm=opts.arm,
+                    fixed_model=fixed_model,
+                    effort=opts.reasoning_effort,
+                    tier1_model=opts.tier1_model,
+                    tier2_model=opts.tier2_model,
+                    tier3_model=opts.tier3_model,
+                )
+            task_id = f"HARBOR-{opts.arm.upper()}"
+            plan = build_harbor_plan(
+                instruction=rendered_instruction,
+                repo_path=repo_path,
+                task_id=task_id,
+                plan_id=f"harbor-{opts.arm}",
+                requested_profile=requested_profile,
+            )
+
+            codex_home_files = _build_codex_home_files(runtime_env)
 
             # Upload plan, catalog, readiness, and isolated CODEX_HOME config/auth into /tmp/omb-harbor.
             await self.exec_as_root(
@@ -439,11 +467,6 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     json.dumps(readiness, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
                 (cfg_root / "readiness.json").chmod(0o600)
-                if decision_src is not None:
-                    (cfg_root / "decision.json").write_text(
-                        decision_src.read_text(encoding="utf-8"), encoding="utf-8"
-                    )
-                    (cfg_root / "decision.json").chmod(0o600)
                 codex_dir = cfg_root / "codex-home"
                 codex_dir.mkdir(mode=0o700)
                 for fname, content in codex_home_files.items():
@@ -483,7 +506,6 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 verify_deep_code=opts.verify_deep_code,
                 verify_code_test=opts.verify_code_test,
                 live_selector=live_selector,
-                decision_file=f"{_CONTAINER_WORK_TMP}/decision.json" if decision_src is not None else None,
             )
             shell_cmd = (
                 f"{' '.join(shlex.quote(p) for p in cmd_parts)} "
@@ -509,20 +531,9 @@ class OmbRunnerAgent(BaseInstalledAgent):
                             pass
             finally:
                 try:
-                    scrub_paths = [f"{_CONTAINER_CODEX_HOME}/auth.json"]
-                    if opts.enable_opencode:
-                        scrub_paths.extend([
-                            "/root/.local/share/opencode/auth.json",
-                            "/root/.config/opencode/opencode.json",
-                            "/root/.config/opencode/opencode.jsonc",
-                        ])
-                    scrub_cmd = "; ".join(
-                        f"find {shlex.quote(p)} -delete 2>/dev/null || true"
-                        for p in scrub_paths
-                    )
-                    await self.exec_as_root(environment, command=scrub_cmd)
+                    await self._scrub_credentials(environment, include_opencode=opts.enable_opencode)
                 finally:
-                    if git_initialized:
+                    if git_initialized and repo_path:
                         await environment.exec(command=f"find {shlex.quote(repo_path)}/.git -depth -delete")
 
         meta: dict[str, Any] = {

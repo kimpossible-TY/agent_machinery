@@ -234,9 +234,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [1/5] Creating ephemeral VM ${VM_NAME} (${MACHINE_TYPE}, ${DISK_SIZE}GB, ${ZONE})"
+echo "==> [0/5] Validating local auth & staging runtime bundle before VM creation"
+BUNDLE_TAR="${TMP_LOCAL}/runtime.tar.gz"
+PACK_ARGS=(--pack-only "${BUNDLE_TAR}" --job "${REL_JOB_YAML##*/}")
+if [ "${WITH_OPENCODE_AUTH}" -eq 1 ]; then
+  PACK_ARGS+=(--with-opencode-auth)
+fi
+bash "${SCRIPT_DIR}/sync_to_gcp_vm.sh" "${PACK_ARGS[@]}"
+
+echo "==> [1/5] Checking VM name availability & creating ephemeral VM ${VM_NAME} (${MACHINE_TYPE}, ${DISK_SIZE}GB, ${ZONE})"
+if gcloud compute instances describe "${VM_NAME}" \
+  --project="${PROJECT}" --zone="${ZONE}" --quiet >/dev/null 2>&1; then
+  echo "ERROR: VM '${VM_NAME}' already exists in ${PROJECT}/${ZONE}; refusing to overwrite or delete an existing instance." >&2
+  exit 2
+fi
 VM_CREATE_ATTEMPTED=1
-gcloud compute instances create "${VM_NAME}" \
+CREATE_ERR="${TMP_LOCAL}/gcloud-create.err"
+if ! gcloud compute instances create "${VM_NAME}" \
   --project="${PROJECT}" \
   --zone="${ZONE}" \
   --machine-type="${MACHINE_TYPE}" \
@@ -246,7 +260,13 @@ gcloud compute instances create "${VM_NAME}" \
   --boot-disk-type=pd-balanced \
   --no-service-account --no-scopes \
   --labels="purpose=omb-harbor-eval,ephemeral=true" \
-  --quiet
+  --quiet 2>"${CREATE_ERR}"; then
+  cat "${CREATE_ERR}" >&2
+  if grep -Eqi "already[[:space:]]+exists|alreadyExists" "${CREATE_ERR}"; then
+    VM_CREATE_ATTEMPTED=0
+  fi
+  exit 1
+fi
 VM_CREATED=1
 
 echo "==> [2/5] Waiting for SSH on ${VM_NAME}"
@@ -264,11 +284,8 @@ if [ "${SSH_READY}" -ne 1 ]; then
   exit 1
 fi
 
-echo "==> [3/5] Syncing agent_machinery & bootstrapping Docker/uv/Harbor on ${VM_NAME}"
-SYNC_ARGS=("${VM_NAME}" "${ZONE}" --project "${PROJECT}" --job "${REL_JOB_YAML##*/}")
-if [ "${WITH_OPENCODE_AUTH}" -eq 1 ]; then
-  SYNC_ARGS+=(--with-opencode-auth)
-fi
+echo "==> [3/5] Uploading prebuilt bundle & bootstrapping Docker/uv/Harbor on ${VM_NAME}"
+SYNC_ARGS=("${VM_NAME}" "${ZONE}" --project "${PROJECT}" --prebuilt-tarball "${BUNDLE_TAR}")
 bash "${SCRIPT_DIR}/sync_to_gcp_vm.sh" "${SYNC_ARGS[@]}"
 
 echo "==> [4/5] Staging ephemeral runtime API env and running Harbor (${JOB_NAME})"
