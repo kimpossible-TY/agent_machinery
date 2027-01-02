@@ -1437,6 +1437,34 @@ print(json.dumps({{"conversation_id": "conv-cache", "structured_output": out}}))
                 ["/usr/bin/python3 -B -m unittest discover -s tests -v"],
             )
 
+            # 4) Ansible-like lib/ + test/units/conftest.py layout
+            ans = root / "ansible_repo"
+            (ans / "lib").mkdir(parents=True)
+            (ans / "test" / "units" / "vars").mkdir(parents=True)
+            (ans / "test" / "units" / "conftest.py").write_text("", encoding="utf-8")
+            with patch.object(code_test, "_python_has_pytest", return_value=True):
+                ans_pt_cmds = code_test._synthesize_python_test_commands(
+                    ans,
+                    ["test/units/vars/test_foo.py"],
+                    target_python="/usr/local/bin/python3",
+                    quote_python=True,
+                )
+            self.assertEqual(
+                ans_pt_cmds,
+                ["PYTHONPATH=lib:test /usr/local/bin/python3 -B -m pytest -q test/units/vars/test_foo.py"],
+            )
+            with patch.object(code_test, "_python_has_pytest", return_value=False):
+                ans_ut_cmds = code_test._synthesize_python_test_commands(
+                    ans,
+                    ["test/units/vars/test_foo.py"],
+                    target_python="/usr/local/bin/python3",
+                    quote_python=True,
+                )
+            self.assertEqual(
+                ans_ut_cmds,
+                ["PYTHONPATH=lib:test /usr/local/bin/python3 -B -m unittest discover -s test/units/vars -v"],
+            )
+
     def test_code_test_isolated_honors_target_python_bin_outside_deliver_mode(self):
         from omb_runner.verifiers import code_test
 

@@ -192,7 +192,7 @@ def _scope_unittest_discover_commands(cmd: str, touched_py_tests: list[str]) -> 
 def _repo_uses_pytest(worktree_dir: Path) -> bool:
     if any(
         (worktree_dir / rel).is_file()
-        for rel in ("pytest.ini", "conftest.py", "tests/conftest.py")
+        for rel in ("pytest.ini", "conftest.py", "tests/conftest.py", "test/conftest.py", "test/units/conftest.py")
     ):
         return True
     for rel, marker in (("pyproject.toml", "[tool.pytest"), ("setup.cfg", "[tool:pytest]")):
@@ -239,6 +239,16 @@ def _django_test_labels(touched_py_tests: list[str]) -> list[str]:
     return sorted(labels)
 
 
+def _pythonpath_prefix(worktree_dir: Path) -> str:
+    if (worktree_dir / "src").is_dir():
+        return "PYTHONPATH=src "
+    if (worktree_dir / "lib").is_dir():
+        if (worktree_dir / "test" / "units").is_dir():
+            return "PYTHONPATH=lib:test "
+        return "PYTHONPATH=lib "
+    return ""
+
+
 def _synthesize_python_test_commands(
     worktree_dir: Path,
     touched_py_tests: list[str],
@@ -253,11 +263,11 @@ def _synthesize_python_test_commands(
             label_args = " ".join(shlex.quote(lbl) for lbl in labels)
             return [f"PYTHONPATH=. {py_cmd} tests/runtests.py --parallel 1 {label_args}"]
     if _repo_uses_pytest(worktree_dir) and _python_has_pytest(target_python):
-        py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
+        py_prefix = _pythonpath_prefix(worktree_dir)
         test_args = " ".join(shlex.quote(p) for p in sorted(set(touched_py_tests)))
         return [f"{py_prefix}{py_cmd} -B -m pytest -q {test_args}"]
     test_dirs = sorted({PurePosixPath(p).parent.as_posix() for p in touched_py_tests if PurePosixPath(p).parts})
-    py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
+    py_prefix = _pythonpath_prefix(worktree_dir)
     return [f"{py_prefix}{py_cmd} -B -m unittest discover -s {shlex.quote(tdir)} -v" for tdir in test_dirs]
 
 def _run_code_test_isolated(
