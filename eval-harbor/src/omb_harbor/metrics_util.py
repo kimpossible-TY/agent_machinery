@@ -22,3 +22,5 @@ def summarize_pass_rates(results: Sequence[bool]) -> dict[str, int | float]:
         "total": total,
         "pass_rate": pass_rate(passed, total),
     }
+
+# smoke-run-2
