@@ -121,6 +121,53 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(self.row()["context"]["trusted_review_id"], run["context"]["trusted_review_id"])
         self.push.assert_not_called()
 
+    def _stop_before_publication_commit(self):
+        commit = store.commit_step
+
+        def interrupt(*args, **kwargs):
+            if kwargs.get("reason") == "deliver_published":
+                raise InterruptedError("both status receipts saved, run still at DELIVER_PUBLISH")
+            return commit(*args, **kwargs)
+
+        with patch.object(store, "commit_step", side_effect=interrupt):
+            self.start(check_only=True, expected=2)
+        run, owner = self.row(), self.scope.inspect()
+        self.assertEqual(run["state"], "DELIVER_PUBLISH")
+        self.assertEqual(owner["state"], "stopped")
+        self.assertEqual([s["sha"] for s in self.gh.statuses], [run["current_sha"], self.head])
+        pair = owner["publication"]
+        self.assertEqual([pair["candidate_status"], pair["head_status"]], [s["id"] for s in self.gh.statuses])
+        return run, owner
+
+    def test_takeover_after_both_statuses_rechecks_the_pair_without_reposting(self):
+        run, owner = self._stop_before_publication_commit()
+        statuses = deepcopy(self.gh.statuses)
+        with patch.object(self.gh, "_compute_merge_sha", return_value="e" * 40):
+            self.replace("resume", expected=2)
+        self.assertEqual(self.scope.inspect()["generation"], owner["generation"])
+        with self.assertRaises(own.OwnershipError):
+            with self.scope.claim(self.run_id, run_key=delivery_owner.run_identity(
+                    RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db), self.run_id),
+                    detached=True, takeover=owner["generation"], partial_review="f" * 64):
+                self.fail("mismatched review accepted")
+        result = self.replace("resume")
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual(self.gh.statuses, statuses)
+        self.assertEqual(self.scope.inspect()["publication"], owner["publication"])
+        self.assertEqual(self.row()["context"]["trusted_review_id"], run["context"]["trusted_review_id"])
+        self.assertEqual(result["retry_count"], 0)
+        self.push.assert_not_called()
+
+    def test_takeover_refuses_superseded_head_status_without_reposting(self):
+        self._stop_before_publication_commit()
+        self.gh.statuses.append({**self.gh.statuses[-1], "id": 901})
+        statuses = deepcopy(self.gh.statuses)
+        refused = self.replace("resume", expected=2)
+        self.assertIn("previously published status changed", refused["error"])
+        self.assertEqual(self.row()["state"], "DELIVER_PUBLISH")
+        self.assertEqual(self.gh.statuses, statuses)
+        self.push.assert_not_called()
+
     def test_approval_before_and_after_commit_can_be_reentered_without_double_debit(self):
         self.start(spec=True)
         commit = store.commit_step
