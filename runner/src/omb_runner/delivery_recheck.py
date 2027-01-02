@@ -399,12 +399,9 @@ def _match_counts(original, fresh):
 def assess(config, run, ctx):
     """Return True to park a contradictory preflight before any repair, model or status."""
     owner = ownership.current()
-    target = trusted_review.subject(ctx)
     subject = _subject(ctx)
     result = ctx["trusted_result"]
-    receipt = trusted_review.receipt(ctx, ctx["trusted_outcome"])
-    metadata = receipt.check(base=target["base"], head=target["head"], candidate=target["candidate"],
-                             state=ctx["trusted_outcome"])
+    metadata = trusted_review.decision(config, run, ctx)
     intent = ctx.get("active_preflight_recheck")
     failed = any(r["exit_code"] for r in result["gate_summary"]["checks"]["verification"])
     from . import incomplete_review as timeout

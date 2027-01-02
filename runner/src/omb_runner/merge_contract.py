@@ -1,7 +1,7 @@
 """Merge-review evidence, independent of the worker and of permission to publish.
 
-A missing or inconsistent record is a request to re-review. Only a completed,
-current review or a reproducible test failure can authorize a repair.
+Publication requires complete, consistent evidence. An ordinary delivery may
+separately check a corroborated defect for repair, never for publication.
 """
 from __future__ import annotations
 
@@ -16,7 +16,11 @@ GUI = frozenset({"gui-external", "gui-background", "gui-live", "gui-design"})
 
 
 class Recheck(ValueError):
-    """No publishable outcome. Do not spend a repair attempt."""
+    """No publishable outcome. This exception grants no repair attempt."""
+
+
+class PartialReview(Recheck):
+    """Only the local coordinator can investigate these outstanding checks."""
 
 
 def _require(condition, reason):
@@ -47,6 +51,21 @@ def current_version(record):
 
 
 def role_error(spec, proof, candidate, base=None):
+    error = _binding_error(spec, proof, candidate, base)
+    if error:
+        return error
+    if proof.get("unverified_items") != []:
+        return "incomplete_merge_evidence"
+    if proof.get("verdict") == "fail" and (
+        not isinstance(proof.get("findings"), list) or not any(map(_text, proof["findings"]))
+    ):
+        return "unconfirmed_merge_failure"
+    if proof.get("verdict") not in ("pass", "fail"):
+        return "incomplete_merge_evidence"
+    return None
+
+
+def _binding_error(spec, proof, candidate, base):
     if not isinstance(proof, dict):
         return "missing_merge_evidence"
     if spec.get("strategy") == "code-review-deep" and (
@@ -56,15 +75,9 @@ def role_error(spec, proof, candidate, base=None):
     if (not candidate or proof.get("checked_sha") != candidate
             or (base and spec.get("strategy") == "code-review-deep" and proof.get("review_base_sha") != base)
             or ("role" in proof and proof["role"] != spec["role"])
-            or proof.get("unverified_items") != [] or proof.get("incomplete_reason")
+            or proof.get("incomplete_reason")
             or not isinstance(proof.get("evidence"), list) or not proof["evidence"]
             or not all(_text(item) for item in proof["evidence"])):
-        return "incomplete_merge_evidence"
-    if proof.get("verdict") == "fail" and (
-        not isinstance(proof.get("findings"), list) or not any(map(_text, proof["findings"]))
-    ):
-        return "unconfirmed_merge_failure"
-    if proof.get("verdict") not in ("pass", "fail"):
         return "incomplete_merge_evidence"
     return None
 
@@ -221,6 +234,32 @@ def classify(code, result, preview, *, base, head, candidate, policy):
     return _outcome(passed, test_failed, rejected, failures, checks)
 
 
+def repair_review(code, result, preview, **target):
+    """Validate the envelope only. Partial evidence cannot issue a publication Receipt."""
+    identity, plan, checks, passed, failures = _envelope(code, result, preview, **target)
+    _require(not passed and result["state"] == "BLOCKED" and not _test_failure(plan, checks),
+             "expected a negative review after passing preflight")
+    role = "code-reviewer"
+    specs = plan["verification_specs"]
+    spec = next((s for s in specs if s["role"] == role), None)
+    results = _map(result.get("verification_results"))
+    proof = _map(results.get(role))
+    _require(spec and spec.get("required", True) and spec["strategy"] == "code-review-deep"
+             and not _binding_error(spec, proof, target["candidate"], target["base"])
+             and proof.get("role") == role and proof.get("verdict") == "fail"
+             and isinstance(proof.get("unverified_items"), list) and proof["unverified_items"]
+             and all(map(_text, proof["unverified_items"]))
+             and isinstance(proof.get("findings"), list) and proof["findings"]
+             and all(map(_text, proof["findings"])), "invalid partial deep review")
+    failure = dict(gate="verifying", **{k: proof[k] for k in (
+        "role", "verdict", "findings", "evidence", "unverified_items")})
+    _require(canonical(failures) == canonical([failure])
+             and canonical(_map(checks.get("verifying")).get(role)) == canonical(proof)
+             and not _verify_checks(identity, [s for s in specs if s != spec], results, checks, False),
+             "inconsistent or additional merge failures")
+    return proof
+
+
 def _verify_checks(identity, specs, results, checks, test_failed):
     candidate = identity["candidate_sha"]
     required = [s for s in specs if s.get("required", True)]
@@ -233,6 +272,10 @@ def _verify_checks(identity, specs, results, checks, test_failed):
             # Preflight failure intentionally prevents all model dispatch.
             continue
         error = role_error(spec, proof, candidate, identity["base_sha"])
+        if (error == "incomplete_merge_evidence" and role == "code-reviewer"
+                and spec["strategy"] == "code-review-deep" and proof.get("verdict") == "fail"
+                and proof.get("unverified_items")):
+            raise PartialReview(error)
         _require(error is None, error)
         _require(canonical(_map(checks.get("verifying")).get(role)) == canonical(proof),
                  "verifier and gate evidence differ")
