@@ -28,6 +28,7 @@ from omb_harbor.plan_bridge import (
     build_container_catalog,
     build_harbor_plan,
     build_omb_runner_command,
+    select_review_fallback_profile,
     strip_provider_prefix,
 )
 
@@ -93,6 +94,14 @@ class OmbRunnerOptions(InstalledAgentOptions):
     live_selector: bool = Field(
         default=False,
         description="Enable omb-runner --live-selector (required for arm='routed', needs GEMINI_API_KEY in env).",
+    )
+    review_fallback: bool = Field(
+        default=True,
+        description=(
+            "In non-interactive arm='routed' runs, fall back to the highest-priority available "
+            "non-fallback_only profile if live_selector pauses on selector_needs_review or "
+            "selector_needs_clarification (exit 11)."
+        ),
     )
     enable_opencode: bool = Field(
         default=False,
@@ -461,6 +470,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
         work_created = False
         exec_started = False
         exec_completed = False
+        review_fallback_info: dict[str, Any] = {}
         try:
             rendered_instruction = self.render_instruction(instruction)
             fixed_model = strip_provider_prefix(self.model_name, default=opts.tier3_model)
@@ -490,6 +500,25 @@ class OmbRunnerAgent(BaseInstalledAgent):
             if git_check.return_code not in (0, 1):
                 raise RuntimeError("cannot inspect benchmark checkout")
             had_git = git_check.return_code == 0
+
+            py_res = await environment.exec(
+                command=(
+                    "for p in /opt/miniconda3/envs/testbed/bin/python /opt/conda/envs/testbed/bin/python "
+                    "\"$(command -v python3 2>/dev/null || true)\" \"$(command -v python 2>/dev/null || true)\"; do "
+                    f"if [ -n \"$p\" ] && [ -x \"$p\" ] && [ \"$p\" != {_CONTAINER_PY_BIN} ]; then printf '%s\\n' \"$p\"; break; fi; "
+                    "done"
+                ),
+            )
+            if py_res.return_code == 0:
+                py_cand = (py_res.stdout or "").strip()
+                if (
+                    py_cand.startswith("/")
+                    and "\n" not in py_cand
+                    and not any(ch.isspace() for ch in py_cand)
+                    and py_cand != _CONTAINER_PY_BIN
+                    and Path(py_cand).name.startswith("python")
+                ):
+                    runtime_env["OMB_TARGET_PYTHON_BIN"] = py_cand
 
             if opts.arm == "routed" and opts.catalog_mode == "local":
                 host_root = _resolve_machinery_root(opts.machinery_root)
@@ -603,6 +632,82 @@ class OmbRunnerAgent(BaseInstalledAgent):
             )
             exit_code = res.return_code
             exec_completed = True
+
+            if opts.arm == "routed" and opts.review_fallback and exit_code == 11:
+                first_summary = await environment.exec(command=shlex.join([
+                    _CONTAINER_PY_BIN, "-I", f"{_CONTAINER_MACHINERY_ROOT}/trial_summary.py",
+                    _CONTAINER_STATE_DIR, summary_file, opts.arm, self.model_name or "", str(exit_code),
+                ]))
+                first_meta: dict[str, Any] = {}
+                if first_summary.return_code == 0 and (first_summary.stdout or "").strip():
+                    try:
+                        parsed_first = json.loads(first_summary.stdout)
+                        if isinstance(parsed_first, dict):
+                            first_meta = parsed_first
+                    except json.JSONDecodeError:
+                        pass
+                review_reason = first_meta.get("last_transition_reason")
+                if (
+                    first_meta.get("omb_state") == "PAUSED_APPROVAL"
+                    and review_reason in ("selector_needs_review", "selector_needs_clarification")
+                ):
+                    fallback_profile = select_review_fallback_profile(catalog, readiness)
+                    if fallback_profile:
+                        review_log = (self.environment_logs_dir / "omb-runner-selector-review.log").as_posix()
+                        await self.exec_as_root(
+                            environment,
+                            command=f"cp {shlex.quote(log_file)} {shlex.quote(review_log)} 2>/dev/null || true",
+                        )
+                        fallback_task_id = f"{task_id}-APPROVED"
+                        fallback_plan = build_harbor_plan(
+                            instruction=rendered_instruction,
+                            repo_path=repo_path,
+                            task_id=fallback_task_id,
+                            plan_id=f"harbor-{opts.arm}-approved",
+                            requested_profile=fallback_profile,
+                        )
+                        fallback_plan_remote = f"{_CONTAINER_WORK_TMP}/plan-fallback.json"
+                        with tempfile.TemporaryDirectory(prefix="omb-harbor-fb-") as fb_dir:
+                            fb_plan_local = Path(fb_dir) / "plan-fallback.json"
+                            fb_plan_local.write_text(
+                                json.dumps(fallback_plan, indent=2, ensure_ascii=False), encoding="utf-8"
+                            )
+                            await environment.upload_file(fb_plan_local, fallback_plan_remote)
+                        await self.exec_as_root(
+                            environment,
+                            command=(
+                                f"chown {shlex.quote(owner)} {shlex.quote(fallback_plan_remote)} && "
+                                f"chmod 600 {shlex.quote(fallback_plan_remote)}"
+                            ),
+                        )
+                        fallback_cmd = build_omb_runner_command(
+                            plan_path=fallback_plan_remote,
+                            task_id=fallback_task_id,
+                            repo_path=repo_path,
+                            state_dir=_CONTAINER_STATE_DIR,
+                            readiness_path=f"{_CONTAINER_WORK_TMP}/readiness.json",
+                            catalog_path=f"{_CONTAINER_WORK_TMP}/catalog.json",
+                            verify_deep_code=opts.verify_deep_code,
+                            verify_code_test=opts.verify_code_test,
+                            live_selector=False,
+                        )
+                        fallback_shell_cmd = (
+                            f"echo $$ > {shlex.quote(_CONTAINER_RUNNER_PID)}; "
+                            f"exec {' '.join(shlex.quote(p) for p in fallback_cmd)} "
+                            f"> {shlex.quote(log_file)} 2>&1"
+                        )
+                        exec_completed = False
+                        res2 = await environment.exec(
+                            command=fallback_shell_cmd,
+                            env=runtime_env,
+                        )
+                        exit_code = res2.return_code
+                        exec_completed = True
+                        review_fallback_info = {
+                            "selector_review_fallback": True,
+                            "selector_review_reason": review_reason,
+                            "selector_review_fallback_profile": fallback_profile,
+                        }
         finally:
             # Ensure no background omb-runner process survives cancellation/timeout in shared containers.
             if exec_started and not exec_completed:
@@ -637,6 +742,16 @@ class OmbRunnerAgent(BaseInstalledAgent):
                             metadata = json.loads(summary.stdout)
                         except json.JSONDecodeError:
                             pass
+                    if review_fallback_info:
+                        metadata.update(review_fallback_info)
+                        await environment.exec(command=shlex.join([
+                            _CONTAINER_PY_BIN, "-I", "-c",
+                            "import json, pathlib, sys; "
+                            "pathlib.Path(sys.argv[1]).write_text("
+                            "json.dumps(json.loads(sys.argv[2]), indent=2), encoding='utf-8')",
+                            summary_file,
+                            json.dumps(metadata),
+                        ]))
             finally:
                 try:
                     await self._scrub_credentials(

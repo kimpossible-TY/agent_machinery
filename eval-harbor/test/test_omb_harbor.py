@@ -31,6 +31,7 @@ from omb_harbor.plan_bridge import (  # noqa: E402
     build_container_catalog,
     build_harbor_plan,
     build_omb_runner_command,
+    select_review_fallback_profile,
     strip_provider_prefix,
 )
 
@@ -157,6 +158,35 @@ class PlanBridgeTests(unittest.TestCase):
             overlay.write_text("{}")
             with self.assertRaises(ValueError):
                 build_catalog_from_local(catalog_path=path, readiness_path=overlay)
+
+    def test_select_review_fallback_profile_prefers_available_non_fallback_tier3(self) -> None:
+        source = EVAL_ROOT.parent / "model-selector/config/catalog.local.json"
+        catalog, _, _ = build_catalog_from_local(catalog_path=source, allowed_executors=("codex", "opencode"))
+        readiness = {
+            "schema_version": 1,
+            "updated_at": 100,
+            "quota_groups": {},
+            "profiles": {
+                "codex-sol-62": {"availability": "available"},
+                "codex-sol-62-deep": {"availability": "available"},
+                "opencode-deepseek-eco": {"availability": "available"},
+                "opencode-openai-sol": {"availability": "available"},
+            },
+        }
+        self.assertEqual(select_review_fallback_profile(catalog, readiness), "codex-sol-62")
+
+        # When only fallback_only and tier-2 are available, pick tier-2 instead of fallback_only
+        readiness["profiles"]["codex-sol-62"]["availability"] = "unavailable"
+        readiness["profiles"]["codex-sol-62-deep"]["availability"] = "unavailable"
+        self.assertEqual(select_review_fallback_profile(catalog, readiness), "opencode-deepseek-eco")
+
+        # When only fallback_only is available, return None
+        readiness["profiles"]["opencode-deepseek-eco"]["availability"] = "unavailable"
+        self.assertIsNone(select_review_fallback_profile(catalog, readiness))
+
+        # Synthetic routed catalog selects codex-tier3
+        syn_cat, syn_rd, _ = build_container_catalog(arm="routed")
+        self.assertEqual(select_review_fallback_profile(syn_cat, syn_rd), "codex-tier3")
 
     def test_build_omb_runner_command_places_state_dir_before_start(self) -> None:
         cmd = build_omb_runner_command(
@@ -1116,6 +1146,113 @@ class HarborIntegrationTests(unittest.TestCase):
             asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
         self.assertTrue(any("chown -R 0:0 /tmp/omb-harbor" in c for c in calls))
         self.assertTrue(any("/tmp/omb-harbor/codex-home/auth.json" in c and "/root/.local/share/opencode/auth.json" in c for c in calls))
+
+    def test_routed_review_fallback_and_target_python_probe(self):
+        from pathlib import PurePosixPath
+        from harbor.models.agent.context import AgentContext
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
+
+        exec_cmds: list[tuple[str, dict | None]] = []
+        uploaded: dict[str, str] = {}
+
+        async def fake_upload_file(src, dst):
+            uploaded[str(dst)] = Path(src).read_text(encoding="utf-8")
+
+        async def fake_exec(command="", env=None):
+            exec_cmds.append((command, env))
+            if "for p in /opt/miniconda3/envs/testbed/bin/python" in command:
+                return SimpleNamespace(return_code=0, stdout="/opt/miniconda3/envs/testbed/bin/python\n")
+            if "trial_summary.py" in command:
+                if " 11" in command:
+                    return SimpleNamespace(
+                        return_code=0,
+                        stdout=json.dumps({
+                            "arm": "routed",
+                            "omb_state": "PAUSED_APPROVAL",
+                            "last_transition_reason": "selector_needs_review",
+                            "pause_reason": "needs_review",
+                            "exit_code": 11,
+                        }),
+                    )
+                return SimpleNamespace(
+                    return_code=0,
+                    stdout=json.dumps({
+                        "arm": "routed",
+                        "omb_state": "DONE",
+                        "last_transition_reason": "gate_passed",
+                        "selected_profile": "codex-tier3",
+                        "exit_code": 0,
+                    }),
+                )
+            if "plan-fallback.json" in command:
+                return SimpleNamespace(return_code=0, stdout="")
+            if "omb-runner" in command and "--live-selector" in command:
+                return SimpleNamespace(return_code=11, stdout="")
+            return SimpleNamespace(return_code=0, stdout="")
+
+        environment = AsyncMock()
+        environment.exec = AsyncMock(side_effect=fake_exec)
+        environment.upload_dir = AsyncMock()
+        environment.upload_file = AsyncMock(side_effect=fake_upload_file)
+        ctx = AgentContext()
+        agent = SimpleNamespace(
+            options=OmbRunnerOptions(arm="routed", catalog_mode="synthetic", enable_opencode=False, live_selector=True),
+            model_name="openai/gpt-6.3-astra",
+            environment_logs_dir=PurePosixPath("/logs/agent"),
+            render_instruction=lambda s: s,
+            exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
+            exec_as_root=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="")),
+            _get_env=lambda key: "gem-test" if key == "GEMINI_API_KEY" else ("sk-test" if key == "OPENAI_API_KEY" else None),
+            _staged_opencode_paths=[],
+        )
+        agent._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent)
+        agent._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent, env, **kw)
+        asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, ctx))
+
+        self.assertIn("/tmp/omb-harbor/plan-fallback.json", uploaded)
+        fb_plan = json.loads(uploaded["/tmp/omb-harbor/plan-fallback.json"])
+        self.assertEqual(fb_plan["tasks"][0]["requested_profile"], "codex-tier3")
+
+        fb_calls = [(c, e) for c, e in exec_cmds if "plan-fallback.json" in c]
+        self.assertEqual(len(fb_calls), 1)
+        self.assertNotIn("--live-selector", fb_calls[0][0])
+        self.assertEqual(fb_calls[0][1]["OMB_TARGET_PYTHON_BIN"], "/opt/miniconda3/envs/testbed/bin/python")
+
+        self.assertTrue(ctx.metadata["selector_review_fallback"])
+        self.assertEqual(ctx.metadata["selector_review_reason"], "selector_needs_review")
+        self.assertEqual(ctx.metadata["selector_review_fallback_profile"], "codex-tier3")
+        self.assertTrue(any("omb-harbor-summary.json" in c and "selector_review_fallback" in c for c, _ in exec_cmds))
+
+        # Ignore /opt/omb-python/bin/python and non-python paths from probe
+        for bad_out in ("/opt/omb-python/bin/python\n", "/testbed\n"):
+            seen_env = {}
+
+            async def bad_probe_exec(command="", env=None, _out=bad_out):
+                if "for p in /opt/miniconda3/envs/testbed/bin/python" in command:
+                    return SimpleNamespace(return_code=0, stdout=_out)
+                if "omb-runner" in command:
+                    seen_env.update(env or {})
+                    return SimpleNamespace(return_code=0, stdout="")
+                if "trial_summary.py" in command:
+                    return SimpleNamespace(return_code=0, stdout=json.dumps({"omb_state": "DONE"}))
+                return SimpleNamespace(return_code=0, stdout="")
+
+            env2 = AsyncMock()
+            env2.exec = AsyncMock(side_effect=bad_probe_exec)
+            agent2 = SimpleNamespace(
+                options=OmbRunnerOptions(arm="fixed", enable_opencode=False),
+                model_name="openai/gpt-6.3-astra",
+                environment_logs_dir=PurePosixPath("/logs/agent"),
+                render_instruction=lambda s: s,
+                exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
+                exec_as_root=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="")),
+                _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+                _staged_opencode_paths=[],
+            )
+            agent2._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent2)
+            agent2._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent2, env, **kw)
+            asyncio.run(OmbRunnerAgent.run(agent2, "fix bug", env2, AgentContext()))
+            self.assertNotIn("OMB_TARGET_PYTHON_BIN", seen_env)
 
     def test_install_symlinks_codex_and_opencode_unconditionally_and_avoids_pythonpath_leak(self):
         from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions

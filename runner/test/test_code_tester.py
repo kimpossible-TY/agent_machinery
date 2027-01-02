@@ -1384,6 +1384,133 @@ print(json.dumps({{"conversation_id": "conv-cache", "structured_output": out}}))
                     self.assertEqual(vr["verdict"], "pass")
                     self.assertIn("product_source_immutability=verified", report_text)
 
+    def test_synthesize_python_test_commands_django_pytest_unittest(self):
+        from omb_runner.verifiers import code_test
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Django repo (tests/runtests.py present)
+            dj = root / "django_repo"
+            (dj / "tests" / "i18n").mkdir(parents=True)
+            (dj / "tests" / "runtests.py").write_text("", encoding="utf-8")
+            (dj / "tests" / "i18n" / "test_foo.py").write_text("", encoding="utf-8")
+            dj_cmds = code_test._synthesize_python_test_commands(
+                dj,
+                ["tests/i18n/test_foo.py", "tests/runtests.py", "tests/i18n/__init__.py"],
+                target_python="/opt/miniconda3/envs/testbed/bin/python",
+                quote_python=True,
+            )
+            self.assertEqual(
+                dj_cmds,
+                ["PYTHONPATH=. /opt/miniconda3/envs/testbed/bin/python tests/runtests.py --parallel 1 i18n i18n.test_foo"],
+            )
+
+            # 2) Pytest repo (pytest.ini + _python_has_pytest True)
+            pt = root / "pytest_repo"
+            (pt / "tests").mkdir(parents=True)
+            (pt / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            (pt / "src").mkdir()
+            with patch.object(code_test, "_python_has_pytest", return_value=True):
+                pt_cmds = code_test._synthesize_python_test_commands(
+                    pt,
+                    ["tests/test_b.py", "tests/test_a.py"],
+                    target_python="/opt/env/bin/python",
+                    quote_python=True,
+                )
+            self.assertEqual(
+                pt_cmds,
+                ["PYTHONPATH=src /opt/env/bin/python -B -m pytest -q tests/test_a.py tests/test_b.py"],
+            )
+
+            # 3) Standard unittest repo fallback
+            ut = root / "unittest_repo"
+            (ut / "tests").mkdir(parents=True)
+            with patch.object(code_test, "_python_has_pytest", return_value=False):
+                ut_cmds = code_test._synthesize_python_test_commands(
+                    ut,
+                    ["tests/test_unit.py"],
+                    target_python="/usr/bin/python3",
+                    quote_python=False,
+                )
+            self.assertEqual(
+                ut_cmds,
+                ["/usr/bin/python3 -B -m unittest discover -s tests -v"],
+            )
+
+    def test_code_test_isolated_honors_target_python_bin_outside_deliver_mode(self):
+        from omb_runner.verifiers import code_test
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            (repo / "tests" / "i18n").mkdir(parents=True)
+            (repo / "tests" / "runtests.py").write_text("", encoding="utf-8")
+            (repo / "src").mkdir(exist_ok=True)
+            (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "init django-like"], cwd=repo, check=True)
+
+            fake_py = root / "target python"
+            fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1, "plan_id": "tp", "project_root": str(repo), "goal": "test",
+                "tasks": [{
+                    "task_id": "t1", "title": "t", "goal": "g", "depends_on": [],
+                    "acceptance": ["ok"], "verification": ["git diff --check HEAD"], "write_paths": ["src/app.py"],
+                    "read_paths": [], "resources": [], "required_tools": ["repository", "shell"],
+                    "environment": "local", "requested_profile": "agy-neon-high", "role": "worker",
+                }],
+            }), encoding="utf-8")
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    Path("tests/i18n").mkdir(parents=True, exist_ok=True)
+    Path("tests/i18n/test_added.py").write_text("def test_ok():\\n    pass\\n", encoding="utf-8")
+    out = {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}
+else:
+    Path("src/app.py").write_text("x = 2\\n", encoding="utf-8")
+    out = {"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}
+print(json.dumps({"conversation_id": "conv-tp", "structured_output": out}))
+""",
+            )
+            seen_cmds = []
+
+            def spy_run(cmd, **kwargs):
+                seen_cmds.append(cmd)
+                return 0, False
+
+            with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy, "OMB_TARGET_PYTHON_BIN": str(fake_py)}), \
+                 patch.object(code_test._pkg().integrations, "run_verification_command", side_effect=spy_run):
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(root / "rstate"),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test", "--test-cmd", "git diff --check HEAD",
+                    "--authorize", "--max-retries", "0", "--run-id", "run-tp-1",
+                ])
+            self.assertEqual(code, 0, msg=res)
+            self.assertTrue(
+                any(shlex.quote(str(fake_py)) in c and "tests/runtests.py --parallel 1 i18n.test_added" in c for c in seen_cmds),
+                msg=seen_cmds,
+            )
+
+            # Verify code_test.py guards OMB_TARGET_PYTHON_BIN off when deliver_mode is True
+            import inspect
+            src_text = inspect.getsource(code_test._run_code_test_isolated)
+            self.assertIn(
+                'env_target_py = "" if deliver_mode else (os.environ.get("OMB_TARGET_PYTHON_BIN") or "").strip()',
+                src_text,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

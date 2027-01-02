@@ -188,6 +188,78 @@ def _scope_unittest_discover_commands(cmd: str, touched_py_tests: list[str]) -> 
         for p in matching
     ]
 
+
+def _repo_uses_pytest(worktree_dir: Path) -> bool:
+    if any(
+        (worktree_dir / rel).is_file()
+        for rel in ("pytest.ini", "conftest.py", "tests/conftest.py")
+    ):
+        return True
+    for rel, marker in (("pyproject.toml", "[tool.pytest"), ("setup.cfg", "[tool:pytest]")):
+        cfg = worktree_dir / rel
+        if cfg.is_file():
+            try:
+                with cfg.open("rb") as stream:
+                    text = stream.read(131072).decode("utf-8", errors="ignore")
+                if marker in text:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _python_has_pytest(python_bin: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [python_bin, "-B", "-c", "import pytest"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _django_test_labels(touched_py_tests: list[str]) -> list[str]:
+    labels: set[str] = set()
+    for p in touched_py_tests:
+        if p == "tests/runtests.py":
+            continue
+        parts = list(PurePosixPath(p).parts)
+        if len(parts) < 2 or parts[0] != "tests":
+            continue
+        rel = parts[1:]
+        if rel[-1].endswith(".py"):
+            rel[-1] = rel[-1][:-3]
+        if rel[-1] == "__init__":
+            rel.pop()
+        if rel:
+            labels.add(".".join(rel))
+    return sorted(labels)
+
+
+def _synthesize_python_test_commands(
+    worktree_dir: Path,
+    touched_py_tests: list[str],
+    *,
+    target_python: str,
+    quote_python: bool = False,
+) -> list[str]:
+    py_cmd = shlex.quote(target_python) if quote_python else target_python
+    if (worktree_dir / "tests" / "runtests.py").is_file():
+        labels = _django_test_labels(touched_py_tests)
+        if labels:
+            label_args = " ".join(shlex.quote(lbl) for lbl in labels)
+            return [f"PYTHONPATH=. {py_cmd} tests/runtests.py --parallel 1 {label_args}"]
+    if _repo_uses_pytest(worktree_dir) and _python_has_pytest(target_python):
+        py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
+        test_args = " ".join(shlex.quote(p) for p in sorted(set(touched_py_tests)))
+        return [f"{py_prefix}{py_cmd} -B -m pytest -q {test_args}"]
+    test_dirs = sorted({PurePosixPath(p).parent.as_posix() for p in touched_py_tests if PurePosixPath(p).parts})
+    py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
+    return [f"{py_prefix}{py_cmd} -B -m unittest discover -s {shlex.quote(tdir)} -v" for tdir in test_dirs]
+
 def _run_code_test_isolated(
     conn,
     config: RunnerConfig,
@@ -555,12 +627,20 @@ def _run_code_test_isolated(
             for cmd in commands_to_run:
                 scoped_cmds.extend(_pkg()._scope_unittest_discover_commands(cmd, touched_py_tests))
             commands_to_run = scoped_cmds
-        if touched_py_tests and not any(("unittest" in c or "pytest" in c) for c in commands_to_run):
-            test_dirs = sorted({PurePosixPath(p).parent.as_posix() for p in touched_py_tests if PurePosixPath(p).parts})
-            py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
-            for tdir in test_dirs:
-                python = "python3" if deliver_mode else config.python_bin
-                commands_to_run.append(f"{py_prefix}{python} -B -m unittest discover -s {shlex.quote(tdir)} -v")
+        if touched_py_tests and not any(("unittest" in c or "pytest" in c or "runtests.py" in c) for c in commands_to_run):
+            env_target_py = "" if deliver_mode else (os.environ.get("OMB_TARGET_PYTHON_BIN") or "").strip()
+            if env_target_py and Path(env_target_py).is_absolute():
+                target_python, quote_py = env_target_py, True
+            else:
+                target_python, quote_py = ("python3" if deliver_mode else config.python_bin), False
+            commands_to_run.extend(
+                _synthesize_python_test_commands(
+                    worktree_dir,
+                    touched_py_tests,
+                    target_python=target_python,
+                    quote_python=quote_py,
+                )
+            )
 
         # Independently re-execute commands inside isolated worktree
         cmd_results: list[dict] = []
