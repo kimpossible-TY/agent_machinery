@@ -559,17 +559,24 @@ class CaptureTest(unittest.TestCase):
             self.assertEqual(review_capture._analyze(request, 0), {"error": "analysis_timeout"})
 
     def test_review_worker_ipc_request_survives_mixed_editable_versions(self):
+        self.verify(self.start("ipc-first"))
+        self.head = self.commit({"removed.py": "n = 2\n"})
         self.verify(self.start("ipc"))
         request = self.worker.call_args.args[0]
         # A coordinator left in memory during a package update still sends the
         # legacy key, and a worker from before an update only reads that key.
         self.assertTrue(request["shadow"])
         self.assertNotIn("finder_shadow", request)
+        self.assertTrue(request["prior"])
         legacy = {k: v for k, v in request.items() if k not in ("shadow", "finder_shadow")}
         legacy["shadow"] = request["shadow"]
-        result = ORIGINAL_WORKER(legacy, 15)
+        result = analyze(legacy, 15)
         self.assertTrue(result.get("matched"))
-        self.assertNotEqual(result.get("error"), "snapshot_analysis_failed")
+        self.assertNotIn("error", result)
+        self.assertIn("graph_sha256", result)
+        self.assertTrue(result["walk"])
+        with self.assertRaises(KeyError):
+            analyze({k: v for k, v in legacy.items() if k != "shadow"}, 15)
 
     def test_unavailable_history_starts_full_baseline_and_wrong_merge_not_linked(self):
         self.verify(self.start("snapshot"))
