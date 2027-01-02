@@ -173,16 +173,17 @@ def _is_dirty_review_only_run(run: dict) -> bool:
 
 def _has_passing_branch_deep_review(done_run: dict, branch_merge_base: str) -> bool:
     ctx = done_run.get("context") or {}
-    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
-    if gate_repo.get("dirty") is True:
+    if (done_run.get("state") != "DONE" or not spec_successors.clean_checkout(done_run)
+            or (ctx.get("gate_summary") or {}).get("passed") is False):
         return False
     specs = ctx.get("verification_specs") or []
     results = ctx.get("verification_results") or {}
     for spec in specs:
-        if spec.get("strategy") != "code-review-deep":
+        if not isinstance(spec, dict) or spec.get("strategy") != "code-review-deep":
             continue
-        vr = results.get(spec["role"])
-        if not isinstance(vr, dict) or vr.get("verdict") != "pass":
+        vr = results.get(spec.get("role"))
+        if (not isinstance(vr, dict) or vr.get("verdict") != "pass"
+                or vr.get("checked_sha") != done_run["current_sha"]):
             continue
         covered_base = vr.get("review_base_sha") or ctx.get("review_base_sha") or done_run.get("base_sha")
         if covered_base == branch_merge_base:

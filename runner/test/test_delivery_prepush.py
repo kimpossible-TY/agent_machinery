@@ -485,6 +485,50 @@ class PrepushTests(unittest.TestCase):
                 self.assertRaisesRegex(pre.Recheck, "branch_review_required_before_push"):
             pre.plan(None, None, {}, {})
 
+    def test_managed_prepush_binds_only_a_matching_clean_branch_review(self):
+        config = RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db)
+        source = fixtures.FakeGitHubFixture(self.tmp)
+        profile = {"require_branch_review_on_push": True}
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        base, head = source.base_sha(), source.head_sha()
+        target = dict(base=base, before=base, after=head)
+        run = dict(repo_root=str(source.seed), run_id="proposal")
+        conn = self.enterContext(closing(store.connect(self.db)))
+
+        def record(rid, *, repo=source.seed, dirty=False, reviewed_base=base,
+                   reviewed_head=head, current=head, verdict="pass", strategy="code-review-deep"):
+            context = dict(
+                review_only=True, review_base_sha=base,
+                verification_specs=[dict(role="code-reviewer", strategy=strategy)],
+                verification_results={"code-reviewer": dict(
+                    role="code-reviewer", checked_sha=reviewed_head,
+                    verdict=verdict, review_base_sha=reviewed_base)},
+                gate_summary=dict(passed=True, checks=dict(repo_status=dict(dirty=dirty, head=current))))
+            store.create_run(conn, run_id=rid, plan_id="plan", task_id="t", repo_root=str(repo),
+                             base_sha=base, context=context, now=100)
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING", "GATING", "DONE"):
+                store.commit_step(conn, rid, next_state=state, reason="fixture",
+                                  current_sha=current, context=context, now=110)
+
+        with patch.object(pre, "_target", return_value=(source.seed, profile, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}):
+            for name, fields in (("other", dict(repo=self.tmp)), ("dirty", dict(dirty=True)),
+                                 ("stale", dict(current=base)), ("partial", dict(reviewed_base=head)),
+                                 ("wrong", dict(reviewed_head=base)), ("shallow", dict(strategy="standard")),
+                                 ("refused", dict(verdict="fail"))):
+                record(name, **fields)
+                with self.subTest(case=name), self.assertRaisesRegex(pre.Recheck, "branch_review_required"):
+                    pre.plan(conn, config, run, {})
+            record("all-reviewed")
+            decision = pre.plan(conn, config, run, {})
+            self.assertEqual(decision["branch_review"]["run_id"], "all-reviewed")
+            self.assertEqual(decision["branch_review"]["base"], base)
+            self.assertEqual(decision["branch_review"]["head"], head)
+            self.assertEqual(pre.plan(conn, config, run, {}), decision)
+            conn.execute("UPDATE runs SET state='BLOCKED' WHERE run_id='all-reviewed'")
+            with self.assertRaisesRegex(pre.Recheck, "branch_review_required"):
+                pre.plan(conn, config, run, {})
+
     def test_managed_prepush_passes_the_trusted_missing_ledger_policy(self):
         config = RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db)
         source = fixtures.FakeGitHubFixture(self.tmp)

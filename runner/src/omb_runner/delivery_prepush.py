@@ -88,8 +88,18 @@ def plan(conn, config, run, ctx, *, expected_candidate=None):
 
 def _obligations(conn, config, run, ctx, expected_candidate):
     tree, profile, policy, target = _target(config, run, ctx, expected_candidate=expected_candidate)
-    _require(not profile.get("require_branch_review_on_push"), "branch_review_required_before_push")
     base, sha = target["base"], target["after"]
+    branch_review = None
+    if profile.get("require_branch_review_on_push") and base != sha:
+        # _target already verified the live PR base and its ancestry. Bind the
+        # same clean, full-range review as verify-push to every plan recheck.
+        _require(conn is not None, "branch_review_required_before_push")
+        canonical = repo_profile.resolve_canonical_repo_root(tree)
+        runs = store.list_runs_for_canonical_repo(conn, str(canonical), str(tree))
+        reviewed = next((r for r in runs if r["current_sha"] == sha
+                         and push_gate._has_passing_branch_deep_review(r, base)), None)
+        _require(reviewed is not None, "branch_review_required_before_push")
+        branch_review = dict(run_id=reviewed["run_id"], base=base, head=sha)
     touched = deliver.clean_git(tree, "diff", "--no-renames", "--name-only", "-z",
                                 "--ignore-submodules=none", base, sha, "--").stdout
     paths = sorted(set(filter(None, touched.split("\0"))))
@@ -118,6 +128,8 @@ def _obligations(conn, config, run, ctx, expected_candidate):
                   rules=_all_rules(repo_profile.match_invariant_rules, profile, paths))
     if profile.get("missing_ledger", "warn") != "warn":
         result["missing_ledger"] = profile["missing_ledger"]
+    if branch_review:
+        result["branch_review"] = branch_review
     return tree, result, inherited
 
 
