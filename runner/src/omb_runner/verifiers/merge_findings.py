@@ -75,6 +75,26 @@ def _parse_location(location: str) -> tuple[str, int] | None:
     return path, int(line_str)
 
 
+def corroborated_findings(reviews, changed_paths):
+    """Only matching severity and first source anchor, never generated status markers."""
+    def anchor(item):
+        if not isinstance(item, str) or item.splitlines() != [item]:
+            return None
+        match = re.fullmatch(
+            r"(BLOCKER|SHOULD_FIX):[ \t]+([^:|]+):([1-9][0-9]{0,7})(?:[-,][0-9,-]+)?[ \t]+(.+)", item)
+        if not match:
+            return None
+        severity, path, line, explanation = match.groups()
+        if path in changed_paths and _parse_location(path + ":" + line) and _explanation(explanation.strip("| ")):
+            return severity, path, line
+        return None
+
+    anchors = {anchor(item) for role in ("finder1", "finder2") if reviews[role]["verdict"] == "fail"
+               for item in reviews[role]["findings"]}
+    anchors.discard(None)
+    return [item for item in reviews["synth"]["findings"] if anchor(item) in anchors]
+
+
 def _unchanged_line(repo, base, head, location):
     parsed = _parse_location(location)
     if not parsed:

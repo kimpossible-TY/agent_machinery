@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import os
+import sqlite3
 from pathlib import Path
 import time
 
@@ -345,14 +346,23 @@ def can_repair(run):
     return snapshot is not None and not snapshot.exhausted
 
 
-def repair_detail(run):
+def repair_detail(run, *, config=None):
     from . import trusted_review
     ctx = run["context"]
     if ctx.get("deliver_no_fix") or ctx.get("verification_only_recheck") or run["retry_count"] >= run["max_retries"]:
         raise ownership.OwnershipError("delivery repair not authorized or exhausted")
     detail = dict(run_id=run["run_id"], retry=run["retry_count"] + 1,
                   base=run["base_sha"], head=ctx["deliver_current_head_sha"])
-    if not (ctx.get("deliver_pending_base_merge_sha") or ctx.get("deliver_unpushed_fix_sha")):
+    if "repair_only" in ctx:
+        try:
+            if (config is None or ctx.get("trusted_outcome") != "repair_only"
+                    or ctx.get("fix_feedback") != trusted_review.repair_feedback(ctx)
+                    or ctx["gate_summary"]["failures"] != ctx["trusted_result"]["gate_summary"]["failures"]):
+                raise ownership.OwnershipError("repair-only feedback changed")
+            detail.update(candidate=run["current_sha"], **trusted_review.decision(config, run, ctx))
+        except (KeyError, TypeError, ValueError, OSError, store.StoreError, sqlite3.Error) as exc:
+            raise ownership.OwnershipError("invalid repair-only evidence") from exc
+    elif not (ctx.get("deliver_pending_base_merge_sha") or ctx.get("deliver_unpushed_fix_sha")):
         receipt = trusted_review.receipt(ctx, "failure")
         detail["candidate"] = run["current_sha"]
         detail.update(receipt.check(base=run["base_sha"], head=detail["head"],
@@ -379,7 +389,7 @@ def repair_detail(run):
 def authorize_repair(run, owner, *, conn=None, config=None):
     from . import delivery_recheck, delivery_supplement, reviewed_repair
     ctx = run["context"]
-    detail = repair_detail(run)
+    detail = repair_detail(run, config=config)
     stable = detail["pr_request_id"]
     policy = detail["policy_sha256"]
     delivery_recheck.check_repair(run, owner, detail)
@@ -400,9 +410,14 @@ def authorize_repair(run, owner, *, conn=None, config=None):
                 or pull["head"]["ref"] != ctx["deliver_head_ref"]
                 or "candidate" in detail and pull.get("merge_commit_sha") != detail["candidate"]):
             raise ownership.OwnershipError("PR changed before repair")
-        if ctx.get("trusted_control_purposes") and "candidate" in detail:
-            if repair_detail(run) != detail:
-                raise ownership.OwnershipError("comparison changed before admission")
+        if detail.get("repair_only"):
+            current = store.load_run(conn, run["run_id"])
+            if (current["state"] != "FIX_LOOP" or current["context"] != ctx or not current["authorized"]
+                    or current["current_sha"] != run["current_sha"] or current["base_sha"] != run["base_sha"]):
+                raise ownership.OwnershipError("repair checkpoint changed before admission")
+        if (ctx.get("trusted_control_purposes") or detail.get("repair_only")) and "candidate" in detail:
+            if repair_detail(run, config=config) != detail:
+                raise ownership.OwnershipError("review changed before admission")
         delivery_recheck.check_repair(run, owner, detail)
 
     def reserve(db, row):

@@ -276,6 +276,12 @@ if is_finder or is_synth:
             verdict="fail", next_action="return 42 in app.py",
             findings=["BLOCKER [schema-contract-mismatch]: app.py:2 value() must return 42"],
         )
+        if cfg.get("partial_review"):
+            payload["findings"] = ["BLOCKER: app.py:2 | value() returns the wrong constant"]
+            if "Finder 1" in prompt and not is_synth:
+                payload["unverified_items"] = ["integration suite requires a writable temp directory"]
+            if is_synth:
+                payload["findings"].append("SHOULD_FIX: app.py:1 | additional uncorroborated issue")
 else:
     # Worker executing in branch-rw
     if cfg.get("touch_control_plane"):

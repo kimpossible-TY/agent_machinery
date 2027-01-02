@@ -1,4 +1,4 @@
-"""Validate a completed, negative review after a one-shot timeout recheck.
+"""Validate negative reviews for strictly separate repair and timeout handoff decisions.
 
 Reconstruct the failure from the original reviewer's database and artifacts.
 Never import reviewer code, resume either source, or mint a new test ticket.
@@ -14,7 +14,7 @@ import sqlite3
 from . import (delivery_recheck as rr, incomplete_review as timeout, pr_publication,
                store, trusted_review)
 from .delivery_recheck import _hash, _need
-from .merge_contract import digest
+from .merge_contract import digest, repair_review
 from .sqlite_readonly import open_reader
 
 
@@ -24,9 +24,21 @@ def _file(path, directory):
     return path.read_bytes()
 
 
+def _completed_stage(attempts, stage, candidate):
+    steps = [a for a in attempts if a["step_name"] == "verify:code-reviewer:" + stage]
+    _need(steps and sum(a["status"] == "ok" for a in steps) == 1, "missing or repeated review stage")
+    step = steps[-1]
+    proof = step["result"]
+    # The step identifies the role. The display label may be localized.
+    _need(step["status"] == "ok" and step["exit_code"] == 0 and isinstance(proof, dict)
+          and isinstance(proof["role"], str) and proof["role"].strip()
+          and proof["checked_sha"] == candidate and proof["verdict"] in ("pass", "fail"),
+          "incomplete reviewer decision")
+    return step
+
+
 def _reviews(directory, attempts, worker, target):
     """All three successful CLI calls must have a complete verdict on this exact candidate."""
-    from .verifiers import report_directory
     ctx = worker["context"]
     final = ctx["verification_results"]["code-reviewer"]
     finders = ctx["verifier_substeps"]["code-reviewer"]["finders"]
@@ -36,15 +48,9 @@ def _reviews(directory, attempts, worker, target):
           and set(finders) == {"finder1", "finder2"}, "expected a completed negative deep review")
     roles = {}
     for stage in ("finder1", "finder2", "synth"):
-        steps = [a for a in attempts if a["step_name"] == "verify:code-reviewer:" + stage]
-        _need(steps and sum(a["status"] == "ok" for a in steps) == 1, "missing or repeated review stage")
-        step = steps[-1]
+        step = _completed_stage(attempts, stage, candidate)
         proof = step["result"]
-        # The persisted step identifies the role. Its free-form display label may be localized.
-        _need(step["status"] == "ok" and step["exit_code"] == 0
-              and isinstance(proof["role"], str) and proof["role"].strip()
-              and proof["checked_sha"] == candidate and proof["verdict"] in ("pass", "fail")
-              and not proof["unverified_items"] and proof["evidence"]
+        _need(not proof["unverified_items"] and proof["evidence"]
               and (proof["verdict"] == "fail") == bool(proof["findings"]), "incomplete reviewer decision")
         path = Path(step["stdout_log_path"])
         _need(path.name.startswith("verify_code-reviewer_" + stage + "-") and path.name.endswith(".stdout.log"),
@@ -59,6 +65,15 @@ def _reviews(directory, attempts, worker, target):
             _need(finders[stage] == proof, "reviewer checkpoint mismatch")
         roles[stage] = dict(verdict=proof["verdict"], findings=len(proof["findings"]), sha256=_hash(raw))
 
+    return dict(roles=roles, findings=len(final["findings"]), findings_sha256=digest(final["findings"]),
+                report_sha256=_report(directory, worker, target))
+
+
+def _report(directory, worker, target):
+    from .verifiers import report_directory
+    ctx = worker["context"]
+    final = ctx["verification_results"]["code-reviewer"]
+    candidate = target["candidate"]
     report = directory / "reports/code-review-deep.md"
     body = _file(report, directory / "reports")
     specs = [s for s in ctx["verification_plan"]["verification_specs"]
@@ -72,16 +87,15 @@ def _reviews(directory, attempts, worker, target):
     else:
         _need(str(report) in final["evidence"] and not (report.parent / "snapshots").exists(),
               "missing role-specific review report")
-    _need(candidate.encode() in body and all(s.encode() in body for s in final["findings"]),
+    _need(candidate.encode() in body and all(s.encode() in body for s in final["findings"])
+          and all(s.encode() in body for s in final["unverified_items"]),
           "missing revision-bound review report")
-    return dict(roles=roles, findings=len(final["findings"]), findings_sha256=digest(final["findings"]),
-                report_sha256=_hash(body))
+    return _hash(body)
 
 
 def _worker(config, run, item, target, logs):
     ctx = run["context"]
     result = ctx["trusted_result"]
-    gate = result["gate_summary"]
     directory = rr._dir(config, run["run_id"], ctx["trusted_review_id"])
     if ctx["deliver_repository"] == pr_publication.PROJECT:
         runtime = directory / "runtime"
@@ -94,6 +108,13 @@ def _worker(config, run, item, target, logs):
     _need(fresh["decision"] == "passed" and rr._match_counts(prior, fresh["suites"])
           and [s["log_sha256"] for s in fresh["suites"]] == logs, "preflight result or coverage changed")
 
+    worker, attempts, events = _worker_records(directory, result, target)
+    return dict(preflight=fresh, worker_sha256=digest([worker, attempts, events]),
+                **_reviews(directory / "runs" / result["run_id"], attempts, worker, target))
+
+
+def _worker_records(directory, result, target):
+    gate = result["gate_summary"]
     path = directory / "review.sqlite3"
     _need(path.is_file() and not path.is_symlink(), "missing review database")
     worker_id = result["run_id"]
@@ -117,12 +138,66 @@ def _worker(config, run, item, target, logs):
           and pre["results"] == gate["checks"]["verification"]
           and pre["invariant_results"] == gate["checks"]["repo_invariants"], "worker mismatch")
     tests = [a for a in attempts if a["step_name"] == "verify:preflight"]
-    _need(len(tests) == 1 and tests[0]["result"] == pre and tests[0]["status"] == "ok"
+    _need(events and len(tests) == 1 and tests[0]["result"] == pre and tests[0]["status"] == "ok"
           and tests[0]["exit_code"] == 0 and attempts[-1]["step_name"] == "gate"
           and attempts[-1]["result"] == gate and attempts[-1]["status"] == "failed"
           and events[-1]["to_state"] == "BLOCKED", "missing completed worker decisions")
-    return dict(preflight=fresh, worker_sha256=digest([worker, attempts, events]),
-                **_reviews(directory / "runs" / worker_id, attempts, worker, target))
+    return worker, attempts, events
+
+
+def repair_evidence(config, run, ctx):
+    """Prove a bounded repair from successful review calls with outstanding checks.
+
+    This is local evidence for the owner. It is never a status receipt, a new
+    credit or permission to reuse a review after a push.
+    """
+    from .verifiers import merge_findings as findings
+    from .preflight import finder_results_current, verification_result_current
+
+    _need(run["authorized"] and ctx.get("delivery_generation") and ctx.get("deliver_mode")
+          and ctx.get("managed_delivery") and not ctx.get("dry_run")
+          and ctx.get("deliver_no_fix") is False and not ctx.get("review_only")
+          and not any(ctx.get(k) for k in ("verification_only_recheck", "active_preflight_recheck",
+              "pending_preflight_recheck", "reviewed_repair", "prepush_supplement",
+              "deliver_pending_base_merge_sha", "deliver_unpushed_fix_sha", "deliver_pending_push_sha")),
+          "not an ordinary authorized delivery repair")
+    target = trusted_review.subject(ctx)
+    result = ctx["trusted_result"]
+    preview = ctx["trusted_preview"]
+    final = repair_review(ctx["trusted_exit_code"], result, preview, **target)
+    directory = rr._dir(config, run["run_id"], ctx["trusted_review_id"])
+    worker, attempts, events = _worker_records(directory, result, target)
+    wc = worker["context"]
+    paths = preview["verification_plan"]["changed_paths"]
+    substeps = wc["verifier_substeps"]["code-reviewer"]
+    _need(verification_result_current(wc, final) and finder_results_current(wc, substeps)
+          and isinstance(paths, list) and paths and all(isinstance(p, str) and p for p in paths)
+          and final["changed_files_count"] == len(paths)
+          and (run["base_sha"], ctx["deliver_current_head_sha"], run["current_sha"]) ==
+              (target["base"], target["head"], target["candidate"]), "review scope changed")
+    stages = {}
+    for role in ("finder1", "finder2", "synth"):
+        proof = _completed_stage(attempts, role, target["candidate"])["result"]
+        _need(not proof.get("incomplete_reason") and not proof.get("synthesizer_skipped")
+              and all(isinstance(proof[k], list) and all(isinstance(s, str) and s.strip() for s in proof[k])
+                      for k in ("findings", "evidence", "unverified_items"))
+              and not findings._missing_evidence_paths(proof["evidence"], set(paths)),
+              "incomplete or stale review stage")
+        stages[role] = proof
+    synth = stages["synth"]
+    _need(synth["verdict"] == "fail" and all(s in final["findings"] for s in synth["findings"])
+          and substeps["finders"] == {k: stages[k] for k in ("finder1", "finder2")}
+          and final["unverified_items"] == findings.collect_unverified_items(
+              (k, stages[k]) for k in ("synth", "finder1", "finder2")),
+          "unverified review provenance")
+    confirmed = findings.corroborated_findings(stages, set(paths))
+    _need(confirmed, "no corroborated candidate defect")
+    report = _report(directory / "runs" / result["run_id"], worker, target)
+    suites = [rr._suite(config, directory, result["run_id"], row)
+              for row in result["gate_summary"]["checks"]["verification"]]
+    return dict(review=ctx["trusted_review_id"], target=target, worker=result["run_id"],
+                review_sha256=digest(["repair_only", target, preview, result, worker, attempts, events, report, suites]),
+                findings=confirmed, unverified_items=final["unverified_items"])
 
 
 def source(conn, config, run, pins):

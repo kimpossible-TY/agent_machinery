@@ -124,6 +124,63 @@ class MergeContractTest(unittest.TestCase):
         with self.assertRaises(contract.Recheck):
             self.check(self.result, False)
 
+    def test_partial_negative_cannot_publish_or_mask_other_missing_evidence(self):
+        role = "code-reviewer"
+        result = self.result
+        result["state"] = "BLOCKED"
+        gate = result["gate_summary"]
+        proof = result["verification_results"][role]
+        proof.update(role=role, verdict="fail", findings=["BLOCKER: file:1 | incorrect result"],
+                     unverified_items=["integration case outstanding"])
+        gate["checks"]["verifying"][role] = deepcopy(proof)
+        failure = dict(gate="verifying", role=role, verdict="fail", findings=proof["findings"],
+                       unverified_items=proof["unverified_items"], evidence=proof["evidence"])
+        gate.update(passed=False, failures=[failure])
+
+        def partial():
+            return contract.repair_review(1, result, self.preview, **self.subject)
+
+        self.assertEqual(partial(), proof)
+        with self.assertRaises(contract.PartialReview):
+            contract.Receipt.issue(1, result, self.preview, **self.subject)
+        for change in (dict(checked_sha=self.c.head), dict(review_base_sha=self.c.head),
+                       dict(incomplete_reason="truncated"), dict(synthesizer_skipped=True),
+                       dict(merge_findings_version=1), dict(evidence=[]), dict(findings=[]),
+                       dict(unverified_items=[""]), dict(verdict="pass"), dict(verdict="unverified")):
+            with self.subTest(change=change), patch.dict(proof, change), \
+                    patch.dict(gate["checks"]["verifying"][role], change), self.assertRaises(contract.Recheck):
+                partial()
+        with patch.dict(failure, unverified_items=[]), self.assertRaises(contract.Recheck):
+            partial()
+        with patch.dict(gate, failures=[failure, {"gate": "other"}]), self.assertRaises(contract.Recheck):
+            partial()
+        row = gate["checks"]["verification"][0]
+        for change in (dict(exit_code=1), dict(timed_out=True), dict(log_path="")):
+            with patch.dict(row, change), self.assertRaises(contract.Recheck):
+                partial()
+        for item in (result, self.preview):
+            item["verification_plan"]["verification_specs"].append(dict(role="tester", strategy="standard"))
+        with self.assertRaises(contract.Recheck):
+            partial()
+
+    def test_partial_review_requires_matching_raw_source_findings(self):
+        from omb_runner.verifiers.merge_findings import corroborated_findings
+        item = "BLOCKER: scripts/run.sh:213,238-250 | removes an unrelated instance"
+        first = dict(verdict="fail", findings=["BLOCKER: scripts/run.sh:213 | deletes an existing VM"])
+        second = dict(verdict="pass", findings=[])
+        synth = dict(verdict="fail", findings=[item, "BLOCKER: finder1: incomplete or unsuccessful review"])
+        stages = dict(finder1=first, finder2=second, synth=synth)
+        paths = {"scripts/run.sh"}
+        self.assertEqual(corroborated_findings(stages, paths), [item])
+        self.assertEqual(corroborated_findings(stages, {"other.sh"}), [])
+        for bad in ("BLOCKER: finder1: incomplete or unsuccessful review", "review_status=incomplete: timeout",
+                    "BLOCKER: scripts/run.sh:2130 | incorrect return code", item.replace("BLOCKER", "NIT"),
+                    item.replace("BLOCKER", "SHOULD_FIX"), item + "\nsecond line", "BLOCKER: scripts/run.sh:213"):
+            with self.subTest(bad=bad), patch.dict(first, findings=[bad]):
+                self.assertEqual(corroborated_findings(stages, paths), [])
+        with patch.dict(first, verdict="pass"):
+            self.assertEqual(corroborated_findings(stages, paths), [])
+
     def test_confirmed_rejection_is_bound_to_the_same_verdict_and_shas(self):
         result = self.result
         gate = result["gate_summary"]

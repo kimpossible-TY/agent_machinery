@@ -5952,8 +5952,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if ctx.get("delivery_generation"):
         try:
             trusted_review.verify_target(run, ctx)
-            trusted_review.receipt(ctx, ctx.get("trusted_outcome"))
-        except (merge_contract.Recheck, deliver.DeliverError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            trusted_review.decision(config, run, ctx)
+        except (ValueError, deliver.DeliverError, OSError, KeyError, TypeError, sqlite3.Error,
+                store.StoreError, subprocess.SubprocessError) as exc:
             ctx["trusted_error"] = str(exc)[:300]
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="merge_recheck_required",
                                      context=ctx, now=now)
@@ -6616,7 +6617,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="PAUSED_APPROVAL",
                                          reason=delivery_recheck.REASON, pause_reason=delivery_recheck.REASON,
                                          context=ctx, attempt_record=attempt_rec, now=finished_at)
-        except (merge_contract.Recheck, KeyError, TypeError, OSError, ValueError, sqlite3.Error) as exc:
+        except (KeyError, TypeError, OSError, ValueError, sqlite3.Error, store.StoreError) as exc:
             ctx["trusted_error"] = str(exc)[:300]
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="preflight_not_repairable",
                                      context=ctx, attempt_record=attempt_rec, now=finished_at)
@@ -6723,7 +6724,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
 
     if delivery_owner.can_repair(run):
-        ctx["fix_feedback"] = {"failures": failures}
+        ctx["fix_feedback"] = trusted_review.repair_feedback(ctx)
         return store.commit_step(
             conn,
             run_id,
@@ -6735,7 +6736,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=finished_at,
         )
 
-    if deliver_mode and ctx.get("deliver_publish_status", True):
+    if deliver_mode and ctx.get("trusted_outcome") != "repair_only" and ctx.get("deliver_publish_status", True):
         try:
             ctx["deliver_publication"] = deliver.publish_gate_result(
                 config, config.state_dir, run, ctx, desired_state="failure",
@@ -6774,6 +6775,9 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     verifiers.gui.restore_fix_loop_plan_source(
         ctx, current_sha=run.get("current_sha"))
     ctx.pop("gui_approval_input_plan_path", None)
+    if ctx.get("trusted_outcome") == "repair_only" and "repair_only" in ctx:
+        # Keep the exact outstanding checks and source revision across verifier resets.
+        ctx.setdefault("repair_only_history", []).append(ctx.pop("repair_only"))
     ctx["active_candidate_idx"] = 0
     ctx.pop("timeout_fallbacks", None)
     _reset_verifier_round(ctx)
@@ -8134,6 +8138,7 @@ def build_summary(conn, run_id: str, *, run: dict | None = None) -> dict:
         **({"merge_review": {key: ctx.get(key) for key in (
             "trusted_runner_sha", "trusted_review_id", "trusted_outcome", "trusted_error", "trusted_exit_code",
             "delivery_generation")}} if ctx.get("deliver_mode") else {}),
+        **({"repair_only_history": ctx["repair_only_history"]} if ctx.get("repair_only_history") else {}),
         **({"spot_report": ctx["spot_report"]} if "spot_report" in ctx else {}),
         **({"selector_diagnostic": ctx["selector_diagnostic"]} if ctx.get("selector_diagnostic") else {}),
         **({"verification_plan_error": ctx["verification_plan_error"]} if "verification_plan_error" in ctx else {}),
