@@ -197,8 +197,10 @@ def _receive(config, run, ctx, directory, now):
             previous=previous, grant=grant,
         )
     else:
+        from . import state_machine as sm
         ctx.pop("trusted_vm_host", None)
-        code, result = _invoke(config, runtime, directory, args)
+        with sm._ensure_local_run_slot(config):
+            code, result = _invoke(config, runtime, directory, args)
     if (previous and result.get("run_id") != previous or not result.get("run_id")
             or Path(result.get("repo_root", "")).resolve() != Path(run["repo_root"]).resolve()
             or result.get("current_sha") != target["candidate"] or result.get("base_sha") != target["base"]

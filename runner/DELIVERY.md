@@ -33,6 +33,7 @@ runner/bin/omb-github-merge-gate "$pr" --trusted-runtime "$clean_main" --owner-s
 - **맥북(항상 호스트 유지)**: SQLite 상태, `pr-ownership`, GitHub 토큰·`git push`·상태 게시·`--auto-merge`, 보호 스펙 및 컨트롤플레인 변경 승인(`PAUSED_APPROVAL`).
 - **Linux VM(무권한 연산 워커)**: GitHub 토큰과 원격 `origin` 푸시 권한 없이 `git bundle`로 커밋만 주고받으며, `pr_ownership`의 감독 채널(`register_remote` / `start_remote` / `finish_remote`) 아래에서 실행됩니다.
 - **옵션**: `--exec-target auto|vm|local` (`--vm`, `--local`), `--vm-host <ssh-alias>`, `--vm-ssh-config <path>`. 기본값 `auto`는 `remote.json`의 `enabled: true`이고 `gui-*`나 macOS 전용 명령·로컬 origin이 아닐 때 VM을 사용합니다.
+- **동시 실행 슬롯 분리**: VM 연산을 사용하는 `deliver` 코디네이터는 맥북의 무거운 로컬 실행 슬롯(`locks/run-slot-*.lock`, 기본 1개)과 분리된 경량 코디네이터 슬롯(`locks/vm-deliver-slot-*.lock`)을 사용합니다. 따라서 다른 로컬 실행이 맥에서 진행 중이어도 VM 위임 `deliver`는 대기하지 않고 즉시 시작되며, `auto` 모드에서 `gui-*`나 macOS 명령 등으로 로컬 실행으로 폴백하는 단계가 생길 때만 해당 단계 동안 로컬 `run-slot`을 획득합니다. 실제 VM 연산 동시성은 Linux VM 쪽 `OMB_VM_CAPACITY`가 제어합니다.
 - **원격 종료 확인**: SSH가 끊긴 뒤 `review:remote`가 남으면 아래 명령으로 종료 영수증만 대조할 수 있습니다.
 
 ```sh

@@ -1,6 +1,7 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
 import copy
@@ -3521,29 +3522,30 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="remote_repair_failed",
                                      context={**ctx, "deliver_error": str(exc)[:400]}, now=int(now_fn()))
     else:
-        res = run_cli(
-            CliRequest(
-                run_id=run_id,
-                workload=capacity.workload(run, coding=True),
-                on_spawn=worker_started if saved else None,
-                step_name="exec",
-                renew_leases=renew_leases if _needs_lease_renewal(ctx) else None,
-                repo_root=run["repo_root"],
-                executor=cand["executor"],
-                model=cand["model"],
-                effort=cand.get("effort"),
-                prompt=prompt,
-                resume_session_id=resume_sid,
-                output_schema_path=str(config.worker_schema_path),
-                timeout_sec=config.default_cli_timeout_sec,
-                read_only=False,
-                log_dir=str(rdir / "logs"),
-                attempt=attempt,
-                quota_group=cand.get("quota_group"),
-                env_overrides=exec_env_overrides,
-            ),
-            config,
-        )
+        with _ensure_local_run_slot(config):
+            res = run_cli(
+                CliRequest(
+                    run_id=run_id,
+                    workload=capacity.workload(run, coding=True),
+                    on_spawn=worker_started if saved else None,
+                    step_name="exec",
+                    renew_leases=renew_leases if _needs_lease_renewal(ctx) else None,
+                    repo_root=run["repo_root"],
+                    executor=cand["executor"],
+                    model=cand["model"],
+                    effort=cand.get("effort"),
+                    prompt=prompt,
+                    resume_session_id=resume_sid,
+                    output_schema_path=str(config.worker_schema_path),
+                    timeout_sec=config.default_cli_timeout_sec,
+                    read_only=False,
+                    log_dir=str(rdir / "logs"),
+                    attempt=attempt,
+                    quota_group=cand.get("quota_group"),
+                    env_overrides=exec_env_overrides,
+                ),
+                config,
+            )
     finished_at = int(now_fn())
 
     if res.session_id and not use_remote_repair:
@@ -6941,7 +6943,8 @@ def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     try:
         previous = (run["base_sha"] if ctx.get("deliver_pending_base_merge_sha")
                     else ctx["deliver_current_head_sha"])
-        result = deliver.finalize_and_push_fix(conn, config, run, ctx)
+        with _ensure_local_run_slot(config):
+            result = deliver.finalize_and_push_fix(conn, config, run, ctx)
     except deliver.PushUncertain as exc:
         ctx["deliver_repair_scope"] = {"base": run["base_sha"], "previous": previous, "head": exc.sha}
         return _pause_uncertain_push(conn, run_id, ctx, "DELIVER_PUSH", exc, now, int(now_fn()))
@@ -7367,8 +7370,13 @@ def _admission_lock(state_dir):
         os.close(fd)
 
 
-def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
-    lock_path = locks_dir / f"run-slot-{idx}.lock"
+_LOCAL_RUN_SLOT_HELD: ContextVar[bool] = ContextVar("omb_local_run_slot_held", default=False)
+_VM_COORDINATOR_SLOT_HELD: ContextVar[bool] = ContextVar("omb_vm_coordinator_slot_held", default=False)
+_VM_COORDINATOR_SLOTS = 8
+
+
+def _open_run_slot_lock(locks_dir: Path, idx: int, *, prefix: str = "run-slot") -> int:
+    lock_path = locks_dir / f"{prefix}-{idx}.lock"
     return open_lock_file(lock_path)
 
 
@@ -7388,14 +7396,40 @@ def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
             lock_state_dir = host
             admission = idle_shutdown_admission(host)
     with admission, _run_slot_lock(_ensure_locks_dir(lock_state_dir), slots, ticket):
+        token = _LOCAL_RUN_SLOT_HELD.set(True)
+        try:
+            yield
+        finally:
+            _LOCAL_RUN_SLOT_HELD.reset(token)
+
+
+@contextmanager
+def _acquire_vm_coordinator_slot_lock(config: RunnerConfig, ticket=None):
+    """Acquire a lightweight host coordinator slot separate from heavy local run-slot locks."""
+    slots = max(config.max_concurrent_runs, _VM_COORDINATOR_SLOTS)
+    with _run_slot_lock(_ensure_locks_dir(config.state_dir), slots, ticket, prefix="vm-deliver-slot"):
+        token = _VM_COORDINATOR_SLOT_HELD.set(True)
+        try:
+            yield
+        finally:
+            _VM_COORDINATOR_SLOT_HELD.reset(token)
+
+
+@contextmanager
+def _ensure_local_run_slot(config: RunnerConfig):
+    """Acquire the heavy local run-slot if a VM-coordinator run falls back to local execution."""
+    if _LOCAL_RUN_SLOT_HELD.get() or not _VM_COORDINATOR_SLOT_HELD.get():
+        yield
+        return
+    with _acquire_run_slot_lock(config):
         yield
 
 
 @contextmanager
-def _run_slot_lock(locks_dir, slots, ticket):
+def _run_slot_lock(locks_dir, slots, ticket, *, prefix: str = "run-slot"):
 
     if slots == 1 and (ticket is None or ticket.deadline is None):
-        lock_fd = _open_run_slot_lock(locks_dir, 0)
+        lock_fd = _open_run_slot_lock(locks_dir, 0, prefix=prefix)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
@@ -7411,7 +7445,7 @@ def _run_slot_lock(locks_dir, slots, ticket):
     max_backoff = 0.25
     while acquired_fd is None:
         for idx in range(slots):
-            fd = _open_run_slot_lock(locks_dir, idx)
+            fd = _open_run_slot_lock(locks_dir, idx, prefix=prefix)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired_fd = fd
@@ -7499,8 +7533,11 @@ def _drive_admitted(conn, config, run, pid, exclusive_owner, now_fn):
         owner.check()
         delivery_owner.budget(run, owner)
     lane = capacity.workload(run, coding=not run["context"].get("review_only"))
+    use_vm_coord = vm_delivery.uses_vm_coordinator_slot(run["context"])
     with capacity.admit(config, run_id, group=lane) as slot, (
-        nullcontext() if slot.expired else _acquire_run_slot_lock(config, slot)
+        nullcontext()
+        if slot.expired
+        else (_acquire_vm_coordinator_slot_lock(config, slot) if use_vm_coord else _acquire_run_slot_lock(config, slot))
     ):
         if slot.expired:
             current = store.load_run(conn, run_id)

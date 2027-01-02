@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import closing
+import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ from omb_runner import (
     merge_tests,
     pr_ownership as own,
     remote_vm,
+    state_machine,
     store,
     trusted_review,
     vm_delivery,
@@ -122,6 +124,51 @@ class DeliverVmLoopUnitTests(unittest.TestCase):
                 {"deliver_exec_target": "vm", "deliver_origin_url": "/tmp/bare.git"},
                 verification_plan=code_plan, remote_cfg=enabled,
             )
+
+    def test_uses_vm_coordinator_slot_policy(self):
+        disabled = remote_vm.RemoteVmConfig(enabled=False, project="proj", zone="z", instance="vm")
+        enabled = remote_vm.RemoteVmConfig(enabled=True, project="proj", zone="z", instance="vm")
+        gh_origin = "https://github.com/kimpossible-TY/demo.git"
+        gui_plan = {"verification_specs": [{"role": "gui-background", "strategy": "gui-background"}]}
+
+        self.assertFalse(vm_delivery.uses_vm_coordinator_slot(None, remote_cfg=enabled))
+        self.assertFalse(vm_delivery.uses_vm_coordinator_slot(
+            {"deliver_mode": False, "deliver_exec_target": "vm", "deliver_origin_url": gh_origin},
+            remote_cfg=enabled,
+        ))
+        self.assertFalse(vm_delivery.uses_vm_coordinator_slot(
+            {"deliver_mode": True, "deliver_exec_target": "local", "deliver_origin_url": gh_origin},
+            remote_cfg=enabled,
+        ))
+        self.assertFalse(vm_delivery.uses_vm_coordinator_slot(
+            {"deliver_mode": True, "deliver_exec_target": "auto", "deliver_origin_url": gh_origin},
+            remote_cfg=disabled,
+        ))
+        # Misconfigured explicit --vm fails safely to False so _drive_admitted reports the normal error.
+        self.assertFalse(vm_delivery.uses_vm_coordinator_slot(
+            {"deliver_mode": True, "deliver_exec_target": "vm", "deliver_origin_url": gh_origin},
+            remote_cfg=disabled,
+        ))
+        self.assertFalse(vm_delivery.uses_vm_coordinator_slot(
+            {"deliver_mode": True, "deliver_exec_target": "auto", "deliver_origin_url": gh_origin,
+             "verification_plan": gui_plan},
+            remote_cfg=enabled,
+        ))
+        self.assertTrue(vm_delivery.uses_vm_coordinator_slot(
+            {"deliver_mode": True, "deliver_exec_target": "auto", "deliver_origin_url": gh_origin},
+            remote_cfg=enabled,
+        ))
+        self.assertTrue(vm_delivery.uses_vm_coordinator_slot(
+            {"deliver_mode": True, "deliver_exec_target": "vm", "deliver_vm_host": "pinned-vm",
+             "deliver_origin_url": gh_origin},
+            remote_cfg=disabled,
+        ))
+        # Never bypass run-slot inside the Linux VM itself.
+        with patch.dict(os.environ, {"OMB_VM_CAPACITY": "1"}):
+            self.assertFalse(vm_delivery.uses_vm_coordinator_slot(
+                {"deliver_mode": True, "deliver_exec_target": "auto", "deliver_origin_url": gh_origin},
+                remote_cfg=enabled,
+            ))
 
 
 class DeliverVmLoopIntegrationTests(unittest.TestCase):
@@ -479,6 +526,97 @@ class DeliverVmLoopIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(suite["tests"], 1)
         self.assertEqual(suite["failures"], 0)
+
+    def test_vm_deliver_does_not_block_on_occupied_local_run_slot(self):
+        """A VM-delegated deliver coordinator must not block behind Mac's run-slot-0.lock."""
+        gh = fixtures.FakeGitHubFixture(self.tmp)
+        cat, readiness = fixtures._write_catalog(self.tmp / "catalog.json")
+        vm_readiness = self.vm_home / "Developer/agent_machinery/model-selector/.state/readiness.local.json"
+        vm_readiness.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        vm_readiness.write_text(readiness.read_text(encoding="utf-8"), encoding="utf-8")
+        vm_readiness.chmod(0o600)
+
+        mode = self.tmp / "mode.json"
+        mode.write_text(json.dumps({"fail_until_fixed": False, "touch_control_plane": False}))
+        env_dump = self.tmp / "worker-env.json"
+        mock_codex = fixtures._write_exec(self.tmp / "model", fixtures._mock_codex_script(mode, env_dump))
+        bin_dir = self.vm_home / ".local/bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "codex").symlink_to(mock_codex)
+        self.enterContext(patch.dict(os.environ, OMB_CODEX_BIN=str(mock_codex), OMB_MAX_CONCURRENT_RUNS="1"))
+        self.enterContext(patch.object(deliver, "github_api", side_effect=gh.fake_github_api))
+        self._patch_vm_ssh(worker_env_path=env_dump)
+
+        # Exclusively hold run-slot-0.lock in the shared state_dir (simulating another local run).
+        locks_dir = self.db.parent / "locks"
+        locks_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        slot0_fd = state_machine._open_run_slot_lock(locks_dir, 0)
+        fcntl.flock(slot0_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(os.close, slot0_fd)
+        self.addCleanup(fcntl.flock, slot0_fd, fcntl.LOCK_UN)
+
+        with patch.object(
+            state_machine, "_acquire_run_slot_lock", wraps=state_machine._acquire_run_slot_lock
+        ) as local_slot_spy:
+            rc, out = self.runner._run_cli([
+                *self.opts, "deliver", "--run-id", "vm-slot-nonblock", "--pr", "14",
+                "--github-repo", gh.repository, "--origin-url", str(gh.bare),
+                "--catalog", str(cat), "--readiness", str(readiness),
+                "--vm", "--vm-host", "pinned-vm", "--max-retries", "0",
+                "--detached", "--authorize",
+            ])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["state"], "DONE")
+        self.assertEqual(local_slot_spy.call_count, 0)
+        self.assertTrue((locks_dir / "vm-deliver-slot-0.lock").is_file())
+
+    def test_auto_deliver_fallback_to_local_acquires_local_run_slot(self):
+        """When an auto VM-coordinator run falls back to local steps mid-run, it acquires run-slot-0.lock."""
+        gh = fixtures.FakeGitHubFixture(self.tmp)
+        cat, readiness = fixtures._write_catalog(self.tmp / "catalog.json")
+        mode = self.tmp / "mode.json"
+        mode.write_text(json.dumps({"fail_until_fixed": True, "touch_control_plane": False}))
+        env_dump = self.tmp / "worker-env.json"
+        mock_codex = fixtures._write_exec(self.tmp / "model", fixtures._mock_codex_script(mode, env_dump))
+        self.enterContext(patch.dict(os.environ, OMB_CODEX_BIN=str(mock_codex), OMB_MAX_CONCURRENT_RUNS="1"))
+        self.enterContext(patch.object(deliver, "github_api", side_effect=gh.fake_github_api))
+
+        # Enable remote.json when _drive_admitted checks uses_vm_coordinator_slot, then simulate
+        # remote VM becoming unavailable/falling back during step execution so VERIFYING, EXECUTING,
+        # and DELIVER_PREPUSH all fall back to local while holding the VM coordinator slot.
+        enabled_cfg = remote_vm.RemoteVmConfig(enabled=True, project="proj", zone="z", instance="vm")
+        disabled_cfg = remote_vm.RemoteVmConfig(enabled=False, project="proj", zone="z", instance="vm")
+        cfg_state = {"enabled": True}
+
+        def dynamic_remote_cfg():
+            return enabled_cfg if cfg_state["enabled"] else disabled_cfg
+
+        real_vm_slot = state_machine._acquire_vm_coordinator_slot_lock
+
+        def vm_slot_then_disable(config, ticket=None):
+            cfg_state["enabled"] = False
+            return real_vm_slot(config, ticket)
+
+        self.enterContext(patch.object(remote_vm, "load_remote_config", side_effect=dynamic_remote_cfg))
+        with patch.object(
+            state_machine, "_acquire_vm_coordinator_slot_lock",
+            side_effect=vm_slot_then_disable,
+        ) as vm_slot_spy, patch.object(
+            state_machine, "_acquire_run_slot_lock",
+            wraps=state_machine._acquire_run_slot_lock,
+        ) as local_slot_spy:
+            rc, out = self.runner._run_cli([
+                *self.opts, "deliver", "--run-id", "auto-fallback-slot", "--pr", "14",
+                "--github-repo", gh.repository, "--origin-url", str(gh.bare),
+                "--catalog", str(cat), "--readiness", str(readiness),
+                "--max-retries", "1", "--detached", "--authorize",
+            ])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["state"], "DONE")
+        self.assertEqual(out["retry_count"], 1)
+        self.assertEqual(vm_slot_spy.call_count, 1)
+        # Mid-run fallback acquired local run-slot for VERIFYING (x2), EXECUTING, and DELIVER_PREPUSH.
+        self.assertEqual(local_slot_spy.call_count, 4)
 
 
 if __name__ == "__main__":
