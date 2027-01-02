@@ -26,7 +26,8 @@ from math_agent_linter.parser.blocks import (
 )
 
 EXCERPT_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
-    {".typ", ".bib", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".svg"}
+    {".typ", ".bib", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".svg",
+     ".csv", ".json", ".toml", ".yaml", ".yml", ".xml", ".txt"}
 )
 
 EXCERPT_SKIP_DIRS: frozenset[str] = frozenset(
@@ -809,6 +810,9 @@ class RenderedArtifact:
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(
         default=None, repr=False
     )
+    dark_page_texts: list[str] = field(default_factory=list)
+    dark_page_range: tuple[int, int] | None = None
+    dark_total_book_pages: int | None = None
 
     def _format_page_label(
         self,
@@ -817,28 +821,40 @@ class RenderedArtifact:
         theme_name: Literal["Light", "Dark"],
     ) -> str:
         label = f"Excerpt Page {page_num} of {total_pages} — {theme_name} Theme"
-        if self.page_range is not None and self.compile_mode_used != "section":
-            book_page = self.page_range[0] + page_num - 1
-            if book_page <= self.page_range[1]:
+        page_range = self.page_range
+        if theme_name == "Dark" and self.dark_page_range is not None:
+            page_range = self.dark_page_range
+        if page_range is not None and self.compile_mode_used != "section":
+            book_page = page_range[0] + page_num - 1
+            if book_page <= page_range[1]:
                 label += f" (Book Page {book_page})"
         return label
 
     def build_page_index(self, blocks: Sequence[Any]) -> str:
         """Build `[Rendered Page Index]` text mapping parsed blocks to this artifact's excerpt pages."""
-        effective_theme = (
-            "both"
-            if (self.page_images_base64 and self.dark_page_images_base64)
-            else self.theme
-        )
         effective_page_range = (
             None if self.compile_mode_used == "section" else self.page_range
         )
-        return build_rendered_page_index(
+        both = bool(self.page_images_base64 and self.dark_page_images_base64)
+        primary = build_rendered_page_index(
             blocks,
             self.page_texts,
             page_range=effective_page_range,
-            theme=effective_theme,
+            theme="light" if both or self.theme == "both" else self.theme,
         )
+        if not both:
+            return primary
+        dark = build_rendered_page_index(
+            blocks, self.dark_page_texts,
+            page_range=None if self.compile_mode_used == "section" else (
+                self.dark_page_range or self.page_range
+            ),
+            theme="dark",
+        )
+        # Share the index only when every displayed span and book offset agrees.
+        if primary and primary == dark.replace("Rendered Theme: Dark", "Rendered Theme: Light", 1):
+            return primary.replace("Rendered Theme: Light", "Rendered Themes: Light + Dark", 1)
+        return "\n\n".join(index for index in (primary, dark) if index)
 
     def to_multimodal_blocks(
         self,
@@ -858,7 +874,7 @@ class RenderedArtifact:
 
         def _build_image_parts() -> list[dict[str, Any]]:
             parts: list[dict[str, Any]] = []
-            if blocks is not None and self.page_texts:
+            if blocks is not None and (self.page_texts or self.dark_page_texts):
                 idx_text = self.build_page_index(blocks)
                 if idx_text:
                     parts.append({"type": "text", "text": idx_text})
@@ -950,7 +966,12 @@ class RenderedArtifact:
         if self.pdf_base64 is not None:
             out_docs: list[dict[str, Any]] = []
             if blocks is not None and self.page_texts:
-                idx_text = self.build_page_index(blocks)
+                # The PDF attachment contains just the primary theme.
+                idx_text = build_rendered_page_index(
+                    blocks, self.page_texts,
+                    page_range=None if self.compile_mode_used == "section" else self.page_range,
+                    theme="light" if self.theme == "both" else self.theme,
+                )
                 if idx_text:
                     out_docs.append({"type": "text", "text": idx_text})
             out_docs.append(
@@ -2893,6 +2914,8 @@ def render_section_excerpt(
                     dark_out = Path(artifact_temp_dir.name) / "excerpt_dark.pdf"  # type: ignore[union-attr]
 
             resolved_range: tuple[int, int] | None = None
+            dark_range: tuple[int, int] | None = None
+            dark_total: int | None = None
             total_book_pages: int | None = None
             compile_mode_used: Literal["section", "book"] = "book"
             compiled_inputs: dict[str, str] | None = {} if verify_deps else None
@@ -2902,6 +2925,7 @@ def render_section_excerpt(
                 *,
                 is_section_mode: bool,
             ) -> tuple[tuple[int, int] | None, int | None]:
+                nonlocal dark_range, dark_total
                 # Typst requires the entry file argument itself to be physically inside
                 # `--root` (not a symlink pointing outside `fork_root`).
                 if compile_entry.is_symlink():
@@ -3026,6 +3050,9 @@ def render_section_excerpt(
                             raise dark_exc
                     assert light_res is not None and dark_res is not None
                     start_p, end_p, total_p, light_deps = light_res
+                    d_start, d_end = dark_res[:2]
+                    dark_range = (1, d_end - d_start + 1) if is_section_mode else (d_start, d_end)
+                    dark_total = None if is_section_mode else dark_res[2]
                     _merge_deps(light_deps)
                     _merge_deps(dark_res[3])
                     compiled_theme_inputs = [None, {"theme": "dark"}]
@@ -3124,10 +3151,8 @@ def render_section_excerpt(
                             str(exc), fork_root, target_files
                         ):
                             raise
-                        # Clean any partial outputs before full-book fallback.
-                        for partial in (light_out, dark_out):
-                            if partial is not None and partial.exists():
-                                partial.unlink()
+                        # Each attempt stages its PDFs under work_root. The
+                        # destinations may still contain the user's last good copy.
                         resolved_range, total_book_pages = _compile_and_slice(
                             fork_entry, is_section_mode=False
                         )
@@ -3145,6 +3170,7 @@ def render_section_excerpt(
         page_b64: list[str] = []
         dark_page_paths: list[Path] = []
         dark_page_b64: list[str] = []
+        dark_page_texts: list[str] = []
 
         def _rasterize_and_encode(pdf_file: Path, out_dir: Path, img_prefix: str) -> tuple[list[Path], list[str]]:
             paths = pdf_to_png_pages(
@@ -3161,7 +3187,7 @@ def render_section_excerpt(
         if include_page_images:
             assert artifact_temp_dir is not None
             has_dark_pngs = theme == "both" and dark_out is not None and dark_out.is_file()
-            workers = 3 if has_dark_pngs else 2
+            workers = 4 if has_dark_pngs else 2
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 f_texts = pool.submit(
                     extract_pdf_page_texts,
@@ -3185,7 +3211,17 @@ def render_section_excerpt(
                     if has_dark_pngs and dark_out is not None
                     else None
                 )
+                f_dark_texts = (
+                    pool.submit(
+                        extract_pdf_page_texts, dark_out,
+                        max_pages=max_pages, pdftotext_bin=pdftotext_bin,
+                    )
+                    if has_dark_pngs and dark_out is not None
+                    else None
+                )
                 page_texts = f_texts.result()
+                if f_dark_texts is not None:
+                    dark_page_texts = f_dark_texts.result()
                 page_paths, page_b64 = f_light_imgs.result()
                 if f_dark_imgs is not None:
                     dark_page_paths, dark_page_b64 = f_dark_imgs.result()
@@ -3211,6 +3247,9 @@ def render_section_excerpt(
             dark_page_image_paths=dark_page_paths,
             dark_page_images_base64=dark_page_b64,
             page_texts=page_texts,
+            dark_page_texts=dark_page_texts,
+            dark_page_range=dark_range,
+            dark_total_book_pages=dark_total,
             page_range=resolved_range,
             total_book_pages=total_book_pages,
             section_heading=target_heading,

@@ -18,7 +18,8 @@ def run_identity(config, run_id):
 
 
 @contextmanager
-def bind(config, run_id, ctx, *, session=None, detached=False, takeover=None, adopting=False):
+def bind(config, run_id, ctx, *, session=None, detached=False, takeover=None, adopting=False,
+         partial_review=None):
     if not ctx.get("deliver_mode"):
         yield None
         return
@@ -40,7 +41,8 @@ def bind(config, run_id, ctx, *, session=None, detached=False, takeover=None, ad
             raise ownership.OwnershipError("an attached run cannot silently become detached")
         detached = ctx.get("delivery_detached", False)
     with scope.claim(run_id, run_key=state_key, session=ownership.session_name(session),
-                     detached=detached, takeover=takeover, resume=ctx.get("delivery_generation")) as owner:
+                     detached=detached, takeover=takeover, resume=ctx.get("delivery_generation"),
+                     partial_review=partial_review) as owner:
         with ownership.watch_spawns(config.state_dir, run_id, owner):
             stamp(ctx, owner)
             yield owner
@@ -58,7 +60,7 @@ def interrupted(conn, run_id, owner, now):
     ended = owner.interrupt()
     run = store.load_run(conn, run_id)
     state = run["state"]
-    if state not in ("VERIFYING", "DELIVER_PREPUSH", "EXECUTING"):
+    if state not in ("VERIFYING", "DELIVER_PREPUSH", "DELIVER_PUBLISH", "EXECUTING"):
         return
     ctx = run["context"]
     if ctx.get("delivery_generation") != owner.generation:
@@ -242,6 +244,7 @@ def continuation(fn):
                 raise ownership.OwnershipError("cannot change delivery ownership on an existing local run")
             with bind(config, run_id, ctx):
                 return fn(conn, config, run_id, **kwargs)
+        partial_review = None
         if fn.__name__ == "approve_run":
             if run["state"] != "PAUSED_APPROVAL":
                 raise ownership.OwnershipError("delivery is not paused for approval")
@@ -268,15 +271,27 @@ def continuation(fn):
             if (not run["authorized"] or store.is_pid_alive(run.get("owner_pid"))
                     or ctx.get("deliver_pending_push_sha") != run["current_sha"]):
                 raise ownership.OwnershipError("cannot recover this prepush checkpoint")
+        elif run["state"] == "DELIVER_PUBLISH" and takeover is not None:
+            from . import trusted_review
+            if (not run["authorized"] or store.is_pid_alive(run.get("owner_pid"))
+                    or not ctx.get("delivery_generation") or not ctx.get("deliver_publish_status", True)
+                    or (ctx.get("gate_summary") or {}).get("passed") is not True):
+                raise ownership.OwnershipError("cannot recover this publication checkpoint")
+            target = trusted_review.verify_target(run, ctx)
+            receipt = trusted_review.receipt(ctx, "success")
+            partial_review = receipt.check(base=target["base"], head=target["head"],
+                                           candidate=target["candidate"], state="success")["review_sha256"]
         elif (not ctx.get("delivery_awaiting_drive") or store.is_pid_alive(run.get("owner_pid"))):
             raise ownership.OwnershipError("use adopt-verification for interrupted delivery")
-        with bind(config, run_id, ctx, session=owner_session, detached=detached, takeover=takeover) as owner:
+        with bind(config, run_id, ctx, session=owner_session, detached=detached, takeover=takeover,
+                  partial_review=partial_review) as owner:
             if store.load_run(conn, run_id) != run:
                 raise ownership.OwnershipError("delivery changed before continuation")
-            if run["state"] == "DELIVER_PREPUSH" and takeover is not None:
-                store.commit_step(conn, run_id, next_state="DELIVER_PREPUSH", context=ctx,
+            if run["state"] in ("DELIVER_PREPUSH", "DELIVER_PUBLISH") and takeover is not None:
+                reason = "publication_owner_replaced" if partial_review else "prepush_owner_replaced"
+                store.commit_step(conn, run_id, next_state=run["state"], context=ctx,
                                   expected_run=run, raise_on_mismatch=True,
-                                  now=int(kwargs.get("now_fn", time.time)()), reason="prepush_owner_replaced")
+                                  now=int(kwargs.get("now_fn", time.time)()), reason=reason)
             result = fn(conn, config, run_id, **kwargs)
             owner.paused = result["state"] not in store.TERMINAL_STATES
             return result

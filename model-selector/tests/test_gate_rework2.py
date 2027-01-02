@@ -34,6 +34,22 @@ def _catalog():
 
 
 class VerifiedMathProfileTests(unittest.TestCase):
+    def test_local_math_catalog_requires_an_explicit_ready_profile(self):
+        path = Path(__file__).resolve().parents[1] / "config" / "catalog.local.json"
+        catalog = json.loads(path.read_text())
+        profile = next(p for p in catalog["profiles"] if p["id"] == "codex-sol-62")
+        profile["availability"] = "available"
+        task = dict(task_id="pinned", goal="Review a proof", routing_intent="math",
+                    requested_profile=profile["id"], required_tools=["repository", "shell"])
+        snapshot = cli.resolve_catalog(catalog, None, now=1000)
+        self.assertNotIn(profile["id"], [p["id"] for p in math_candidates(snapshot, None, set(), set())])
+        self.assertFalse(core.eligible(task, snapshot))
+        readiness = dict(schema_version=1, updated_at=950, quota_groups={}, profiles={
+            profile["id"]: {"availability": "available", "verified_by": "operator", "verified_at": 950}})
+        verified = cli.resolve_catalog(catalog, readiness, now=1000)
+        self.assertIn(profile["id"], [p["id"] for p in math_candidates(verified, None, set(), set())])
+        self.assertEqual([p["id"] for p in core.eligible(task, verified)], [profile["id"]])
+
     def test_core_eligible_math_excludes_unverified_static_profile(self):
         task = {"task_id": "t", "goal": "math proof", "required_tools": ["repository", "shell"],
                 "routing_intent": "math"}
@@ -130,6 +146,20 @@ class SnapshotPathAliasTests(unittest.TestCase):
 
 
 class MathReadinessSnapshotTests(unittest.TestCase):
+    def test_oversized_readiness_event_leaves_prior_snapshot_readable(self):
+        from model_selector import readiness_schema as schema
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readiness.json"
+            schema.update_readiness(path, event="auth_error", profile_id="a", now=100, reason="initial")
+            previous = path.read_bytes()
+            with self.assertRaisesRegex(schema.InvalidInput, "readiness_too_large"):
+                schema.update_readiness(path, event="auth_error", profile_id="b", now=101,
+                                        reason="안" * (schema.MAX_READINESS_BYTES // 3))
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(schema.load_readiness(path)["updated_at"], 100)
+            schema.update_readiness(path, event="auth_error", profile_id="b", now=102, reason="retry")
+            self.assertIn("b", schema.load_readiness(path)["profiles"])
+
     def test_effective_and_recovered_from_one_snapshot(self):
         import tempfile
         from model_selector.readiness import resolve_catalog as _rc  # noqa: F401
@@ -231,6 +261,28 @@ class VerifiedReadinessBypassTests(unittest.TestCase):
             result = cli.recommend(self._task(), self._catalog(), None,
                                    Path(tmp) / "state.sqlite3", now=1000)
         self.assertEqual(result["status"], "unavailable")
+
+    def test_saved_math_intent_survives_disabling_inference(self):
+        task = self._task()
+        task.pop("routing_intent")
+        task["goal"] = "Prove convergence"
+        catalog = dict(self._catalog(), infer_intent=True)
+        readiness = dict(schema_version=1, updated_at=950, quota_groups={}, profiles={
+            "p1": dict(availability="available", verified_by="operator", verified_at=950)})
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.sqlite3"
+            result = cli.recommend(task, catalog, None, db, now=1000, readiness=readiness)
+            self.assertEqual(result["assessment"]["routing_intent"], "math")
+            catalog["infer_intent"] = False
+            resumed = cli.recommend(task, catalog, None, db, now=1001)
+            snapshot = cli.resolve_catalog(catalog, None, now=1001)
+            with self.subTest("dispatch"):
+                self.assertFalse(cli.current_candidates(task, snapshot, [result["selection"]], result["assessment"]))
+            with self.subTest("resume"):
+                self.assertEqual(resumed["status"], "needs_review")
+            recovered = cli.recommend(task, catalog, None, db, now=1002, readiness=readiness)
+            self.assertTrue(recovered["reused"])
+            self.assertNotIn("routing_intent", task)
 
 
 class ProtectedMergeHintTests(unittest.TestCase):

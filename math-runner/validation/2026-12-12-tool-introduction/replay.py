@@ -86,9 +86,15 @@ def main(argv=None):
         cases = list(read_cases(args.study, args.data))
         records = archive.load_json(
             args.data, '2026-12-12-tool-introduction', 'results.json')
+        if (not isinstance(records, list) or len(records) != 2 * len(cases)
+                or len({(case[0], case[1]) for case in cases}) != len(cases)):
+            parser.error('Expected two results for each distinct replay case')
         for topic, variant, expected, _, source, line in cases:
             rows = [r for r in records if (r['topic'], r['variant']) == (topic, variant)]
-            if len(rows) != 2 or any(
+            if (len(rows) != 2 or any(type(r['repeat']) is not int for r in rows)
+                    or {r['repeat'] for r in rows} != {1, 2}):
+                parser.error('Expected repeats 1 and 2 for each replay case')
+            if any(
                 r['input_sha256'] != archive.sha256_text(source)
                 or (r['target_line'], r['expect_warning']) != (line, expected) for r in rows
             ):

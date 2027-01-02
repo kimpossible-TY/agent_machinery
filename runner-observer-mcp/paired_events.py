@@ -1,4 +1,5 @@
 """Event-only transport. Only a local operator may bind a verified delivery to a recipient."""
+from contextlib import contextmanager
 from hashlib import sha256
 import hmac
 import json
@@ -32,6 +33,7 @@ class PairedEvents(Relay):
         self.reader = reader
         self.guard = threading.RLock()
         self.binding = encode([agent, tunnel, reader._source_key(), NAME, FILTER])
+        self._pairing_ready = False
         super().__init__(self.root / 'events.db', vault, 'unset.invalid', send,
                          lambda identity: identity == self.agent and self.live(), clock, principal=agent)
         with self.lock() as db:
@@ -44,14 +46,27 @@ class PairedEvents(Relay):
 
             if "confirmed_seq" not in {row["name"] for row in db.execute("PRAGMA table_info(pairing)")}:
                 db.execute("ALTER TABLE pairing ADD COLUMN confirmed_seq INTEGER")
+        self._pairing_ready = True
+
+    @contextmanager
+    def lock(self):
+        with super().lock() as db:
+            yield db
+            # Relay.ingest also deletes the subscription on expiry or HTTP 410.
+            if self._pairing_ready and db.execute('SELECT 1 FROM subscription').fetchone() is None:
+                self._clear_pairing(db)
+
+    def _clear_pairing(self, db):
+        (self.root/'enabled').unlink(missing_ok=True)
+        db.execute('DELETE FROM pairing')
 
     def active_sub(self, db):
         row = db.execute('SELECT * FROM subscription WHERE expires>?',(self.clock(),)).fetchone()
         if not row:
+            self._clear_pairing(db)
             db.execute('DELETE FROM subscription')
-            db.execute('DELETE FROM pairing')
             return None
-        return decode_json(self.vault.open(row['sid'], row['sealed']))
+        return dict(decode_json(self.vault.open(row['sid'], row['sealed'])), expires=row['expires'])
 
     def pin(self, sub):
         return sha256(self.binding + encode([sub['id'],sub['url'],sub['secret']])).hexdigest()
@@ -71,28 +86,25 @@ class PairedEvents(Relay):
         if not host or not any(host == d or host.endswith('.'+d) for d in ('chatgpt.com','openai.com')):
             raise ValueError
         target(url,host)
-        rotated = False
+        arm = self.root/'enroll'
         with self.lock() as db:
             sub = self.active_sub(db)
-            if sub:
-                if url != sub['url']:
-                    raise ValueError
-                if not remove and not hmac.compare_digest(delivery['secret'],sub['secret']):
-                    rotated = True
-                    db.execute('DELETE FROM pairing')
-                    db.execute('DELETE FROM subscription')
-            elif not remove:
-                arm = self.root/'enroll'
-                if not arm.is_file() or arm.is_symlink() or not 0 <= self.clock()-arm.stat().st_mtime < 600:
-                    raise ValueError
-            if not rotated:
+            if sub and url != sub['url']:
+                raise ValueError
+            if sub and not remove and not hmac.compare_digest(delivery['secret'],sub['secret']):
+                db.execute('DELETE FROM subscription')
+            elif (remove or sub or (arm.is_file() and not arm.is_symlink()
+                                    and 0 <= self.clock()-arm.stat().st_mtime < 600)):
                 self.host = host
                 reply = self._subscribe(db, delivery, ttl, remove)
                 if remove or not sub:
-                    (self.root/'enroll').unlink(missing_ok=True)
-                    db.execute('DELETE FROM pairing')
-                return reply
-        # Commit the invalidation before reporting the rejected key change.
+                    arm.unlink(missing_ok=True)
+                # A renewal may wait on a challenge. It cannot carry consent
+                # across a gap in coverage even if it started before expiry.
+                if remove or not sub or self.clock() < sub['expires']:
+                    return reply
+                db.execute('DELETE FROM subscription')
+        # Commit expiry or key-change invalidation even when rejecting the request.
         raise ValueError
 
     def probe(self):
@@ -122,6 +134,8 @@ class PairedEvents(Relay):
                     or not hmac.compare_digest(row['pin'],self.pin(sub))):
                 raise ValueError
             watermark = self.reader.transition_watermark()
+            # A pending pairing can predate cleanup of an older enable file.
+            (self.root/'enabled').unlink(missing_ok=True)
             db.execute('UPDATE pairing SET since=?,confirmed_seq=?,marker=NULL', (self.clock(), watermark))
 
     def bound(self):

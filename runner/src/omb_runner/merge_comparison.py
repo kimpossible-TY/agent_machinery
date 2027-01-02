@@ -532,19 +532,11 @@ def _valid_test_log(row, expected_format, log_path, fail):
 
 def _invariants(profile, changed, preflight, checks, fail):
     """Both copies must describe every selected invariant, in execution order."""
-    expected = [(rule["name"], cmd, rule.get("enforcement") != "warn")
-                for rule in repo_profile.match_invariant_rules(profile, changed, scope="gating")
-                for cmd in rule.get("commands", [])]
+    rules = repo_profile.match_invariant_rules(profile, changed, scope="gating")
     rows = preflight.get("invariant_results")
-    if (not isinstance(rows, list) or len(rows) != len(expected)
+    if (not integrations.invariant_results_match(rules, rows)
             or integrations.canonical_digest(rows) != integrations.canonical_digest(checks.get("repo_invariants"))):
         fail()
-    for row, (name, command, blocking) in zip(rows, expected):
-        if (not isinstance(row, dict) or row.get("rule") != name or row.get("command") != command
-                or type(row.get("exit_code")) is not int or type(row.get("timed_out")) is not bool
-                or not isinstance(row.get("log_path"), str) or not row["log_path"].strip()
-                or (blocking and (row["exit_code"] != 0 or row["timed_out"]))):
-            fail()
 
 
 def _validate_done_completion(run, ctx, *, repo_root=None):

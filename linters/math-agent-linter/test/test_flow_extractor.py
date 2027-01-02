@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -16,6 +18,7 @@ from math_agent_linter.engine.flow_extractor import (
     ExtractedFlowBeat,
     ExtractedProofStep,
     ExtractedSectionFlow,
+    FlowExtractionError,
     MockFlowBackend,
     chunk_section_candidates,
     collect_section_candidates,
@@ -306,6 +309,115 @@ This is a second subsection with enough prose words to be tracked independently 
     assert res3.stats.reused == 1
     assert res3.stats.extracted == 1
     assert b3.calls == [["ch1.typ::S02"]]
+
+
+def test_renumbered_anchors_agree_with_a_fresh_map(tmp_path):
+    original = """
+== Main
+=== First
+#theorem(title: "Before")[An initial statement.] <before>
+
+=== Target
+#theorem(title: "After")[A subsequent statement.] <after>
+#proof[
+  First step of this proof.
+
+  #paragraph_tab
+  Last step of this proof.
+]
+"""
+    source = _write_typ(tmp_path / "chapter.typ", original)
+    out = tmp_path / "flow.json"
+    initial = extract_chapter_flow(source, repo_root=tmp_path, out_path=out, backend=MockFlowBackend())
+    first = initial.flow_map.files[0].sections[1]
+    assert first.nodes[0].anchor_block_ids == ["B02"]
+    _write_typ(source, original.replace("=== Target",
+               '#lemma(title: "Extra")[Used later.]\n#proof[Another argument.]\n\n=== Target'))
+    incremental = extract_chapter_flow(source, repo_root=tmp_path, out_path=out, backend=MockFlowBackend())
+    fresh = extract_chapter_flow(
+        source, repo_root=tmp_path, out_path=out, backend=MockFlowBackend(), force=True, dry_run=True
+    )
+    target = fresh.flow_map.files[0].sections[1]
+    assert target.content_sha256 == first.content_sha256
+    assert target.nodes[0].anchor_block_ids == ["B03"]
+    assert len(target.nodes[0].children) == 2
+    assert incremental.flow_map.files == fresh.flow_map.files
+
+
+def test_parallel_partial_updates_merge_at_publication(tmp_path):
+    synced = Barrier(2, timeout=10)
+    out = tmp_path / ".lagrangian" / "chapter-flow.json"
+
+    class Concurrent(MockFlowBackend):
+        def extract_batch(self, sections):
+            synced.wait()
+            return super().extract_batch(sections)
+
+    def publish(name):
+        source = _write_typ(tmp_path / name, '=== Chapter\n#theorem(title: "One")[Proposition.]')
+        return extract_chapter_flow(source, repo_root=tmp_path, out_path=out, backend=Concurrent())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish, ["a.typ", "b.typ"]))
+    assert all(result.stats.written for result in results)
+    assert [f["file"] for f in json.loads(out.read_text())["files"]] == ["a.typ", "b.typ"]
+    assert not list(out.parent.glob(".chapter-flow.json.tmp.*"))
+
+
+def test_an_older_extraction_cannot_replace_a_newer_result_for_the_same_source(tmp_path):
+    source = _write_typ(tmp_path / "chapter.typ", '=== Chapter\n#theorem(title: "Old")[Old text.]')
+    out = tmp_path / "flow.json"
+
+    class Paused(MockFlowBackend):
+        def extract_batch(self, sections):
+            _write_typ(source, '=== Chapter\n#theorem(title: "New")[Updated text.]')
+            extract_chapter_flow(source, out_path=out, repo_root=tmp_path, backend=MockFlowBackend())
+            return super().extract_batch(sections)
+
+    with pytest.raises(FlowExtractionError, match="Concurrent flow update"):
+        extract_chapter_flow(source, out_path=out, repo_root=tmp_path, backend=Paused())
+    assert json.loads(out.read_text())["files"][0]["sections"][0]["nodes"][0]["title"] == "New"
+
+
+def test_read_failure_does_not_replace_existing_map_with_a_partial_one(tmp_path, monkeypatch):
+    source = _write_typ(tmp_path / "chapter.typ", '=== Chapter\n#theorem(title: "Test")[Proof.]')
+    out = tmp_path / "flow.json"
+    extract_chapter_flow(source, out_path=out, repo_root=tmp_path, backend=MockFlowBackend())
+    original = out.read_bytes()
+    read = Path.read_text
+
+    def interrupted(path, *args, **kwargs):
+        if path == out:
+            raise OSError("temporary I/O failure")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", interrupted)
+    other = _write_typ(tmp_path / "other.typ", '=== Other\n#lemma(title: "Next")[Proposition.]')
+    with pytest.raises(FlowExtractionError, match="read existing flow map"):
+        extract_chapter_flow(other, out_path=out, repo_root=tmp_path, backend=MockFlowBackend())
+    assert out.read_bytes() == original
+
+
+def test_concurrent_atomic_writes_use_independent_temporary_files(tmp_path, monkeypatch):
+    from math_agent_linter.engine import flow_extractor as flow
+
+    out = tmp_path / "flow.json"
+    src = _write_typ(tmp_path / "chapter.typ", '=== Chapter\n#theorem(title: "One")[Proposition.]')
+    flow_map = extract_chapter_flow(src, out_path=out, dry_run=True).flow_map
+    synced = Barrier(2, timeout=10)
+    replace = flow.os.replace
+
+    def synchronized_replace(tmp, dest):
+        synced.wait()
+        replace(tmp, dest)
+
+    monkeypatch.setattr(flow.os, "replace", synchronized_replace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(flow._write_flow_map_atomically, out, flow_map) for _ in range(2)]
+        for job in jobs:
+            job.result()
+    assert json.loads(out.read_text()) == flow_map.model_dump(mode="json")
+    assert not list(tmp_path.glob(".flow.json.tmp.*"))
 
 
 def test_single_file_partial_update_preserves_other_files(tmp_path: Path) -> None:

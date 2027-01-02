@@ -133,6 +133,43 @@ class MathRoutingTests(unittest.TestCase):
             self.assertEqual(ready.read_text(), original)
             self.assertFalse(output.exists())
 
+    def test_simultaneous_first_assignment_reuses_the_created_database(self):
+        real_open = os.open
+        def race(path, flags, *args, **kwargs):
+            if path == self.state and flags & os.O_EXCL and not self.state.exists():
+                os.close(real_open(path, flags, 0o600))
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=race):
+            result = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.assertEqual(result["status"], "assigned")
+        self.assertTrue(cli.recommend(self.task, self.catalog, self.response, self.state)["reused"])
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM assignments").fetchone()[0], 1)
+
+    def test_tier_four_from_accepted_score_tolerance_is_reviewable(self):
+        self.catalog["profiles"][2]["capability_tier"] = 4
+        self.answers["complexity"].update(score=3, probabilities={"0": 0, "1": 0, "2": 0.02, "3": 0.99})
+        assignment = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.assertEqual(assignment["assessment"]["minimum_tier"], 4)
+        self.assertEqual(assignment["decision_engine"]["status"], "computed")
+        queue = review_queue(self.state, limit=1, fixtures=True)
+        self.assertEqual(queue["counts"]["invalid"], 0)
+        self.assertEqual(queue["items"][0]["minimum_tier"], 4)
+
+    def test_per_profile_recovery_deadlines_are_bound_to_the_assignment(self):
+        self.task["routing_intent"] = "math"
+        self.catalog["profiles"].append(dict(self.catalog["profiles"][2], id="peer", quota_group="peer"))
+        readiness = dict(schema_version=1, updated_at=1000, quota_groups={},
+                         profiles={"standard": {"blocked_until": 1200}, "peer": {"blocked_until": 1500}})
+        assigned = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness, now=1000)
+        with closing(sqlite3.connect(self.state)) as db:
+            digest = db.execute("SELECT digest FROM assignments").fetchone()[0]
+        self.assertEqual(assigned["deferred_fallback_resets"], {"standard": 1200, "peer": 1500})
+        self.assertTrue(valid_assignment(self.task["task_id"], digest, assigned))
+        assigned["deferred_fallback_resets"] = {"standard": 1500, "peer": 1200}
+        self.assertFalse(valid_assignment(self.task["task_id"], digest, assigned))
+
     def test_resolved_output_cannot_replace_assignment_db(self):
         cli.recommend(self.task, self.catalog, self.response, self.state)
         original = self.state.read_bytes()

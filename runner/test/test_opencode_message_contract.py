@@ -328,14 +328,11 @@ class OverflowAttributionTableTests(unittest.TestCase):
 
 
 class RecordValidationParityTests(unittest.TestCase):
-    @staticmethod
-    def _int_limit():
-        getter = getattr(sys, "get_int_max_str_digits", None)
-        limit = getter() if getter is not None else 0
-        return limit if limit else 4300
-
     def _records(self):
-        int_limit = self._int_limit()
+        # Zero (or no runtime API) leaves both record paths unlimited.
+        # In that case 4300 is only a sample length, not a rejection threshold.
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        digits = limit or 4300
         pad = "p" * 600
         def make_with_value(value):
             return (
@@ -347,8 +344,8 @@ class RecordValidationParityTests(unittest.TestCase):
         records = [
             ("int_128", make_with_value("1" * 128), True),
             ("int_129", make_with_value("1" * 129), True),
-            ("int_limit", make_with_value("1" * int_limit), True),
-            ("int_over_limit", make_with_value("1" * (int_limit + 1)), False),
+            ("int_limit", make_with_value("1" * digits), True),
+            ("int_over_limit", make_with_value("1" * (digits + 1)), limit == 0),
             ("depth_limit_ok", nested(_MAX_SKIP_DEPTH - 1), True),
             ("depth_over_limit", nested(_MAX_SKIP_DEPTH), False),
             ("broken_quote", '{"sessionID":"child","type":"text","pad":"' + pad + '\\q"}', False),

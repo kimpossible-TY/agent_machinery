@@ -107,6 +107,23 @@ class Assessment(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.evaluate()
 
+    def test_local_review_control_retains_incidents_without_a_schedule(self):
+        from omb_runner.experiments.lifecycle import reconcile
+
+        now = self.times["as_of"]
+        self.rows[-1]["unsafe_events"] = 1
+        review = self.evaluate(started_at=None)
+        state = reconcile(None, self.entry, self.policy, now, report=self.report)
+        self.assertIsNone(state["started_at"])
+        self.assertEqual(state["reasons"], review["reasons"])
+        self.assertEqual(state["priority"], "safety_violation")
+        self.assertIsNotNone(state["occurrence"])
+        self.assertEqual(reconcile(state, self.entry, self.policy, now), state)
+        self.rows[-1]["unsafe_events"] = 0
+        cleared = reconcile(state, self.entry, self.policy, now, report=self.report)
+        self.assertIsNone(cleared["priority"])
+        self.assertIsNone(cleared["occurrence"])
+
     def test_incidents_outrank_time_and_missing_data(self):
         for key in ("unsafe_events", "extra_model_calls", "side_effects", "prior_checked"):
             row = self.rows[-1]

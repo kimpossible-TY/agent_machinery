@@ -44,6 +44,7 @@ from math_agent_linter.math_wiki import (
     read_project_file,
 )
 from math_agent_linter.parser.references import infer_repo_root
+from math_agent_linter.parser import validate_line_scope
 from math_agent_linter.models import EvaluationReport, ParsedDocument
 from math_agent_linter.parser.blocks import extract_blocks
 from math_agent_linter.review.cli import add_review_parser, run_review
@@ -414,9 +415,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rdr = subparsers.add_parser(
         "reader-check",
         help=(
-            "Lightweight Sequential Reader Pass isolating #paragraph_tab sub-proof "
-            "paragraphs inside #proof[...] blocks (roadmap, purpose-before-operation, "
-            "and repeated-tool contrast)."
+            "Check #paragraph_tab proof paragraphs, selected explanatory passages "
+            "and post-result transitions for roadmaps, purpose, contrast and motivation."
         ),
     )
     rdr.add_argument("file", help="Path to target .typ file.")
@@ -424,12 +424,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--subsection",
         dest="subsection_id",
         default=None,
-        help="Optional subsection ID to scope proof paragraphs (e.g. S01).",
+        help="Optional subsection ID to scope the reader check (e.g. S01).",
     )
     rdr.add_argument(
         "--lines",
         default=None,
-        help="Optional line range START:END (e.g. 170:185) to isolate specific proof paragraphs.",
+        help="Optional line range START:END (e.g. 170:185) to scope the reader check.",
     )
     rdr.add_argument(
         "--all-proof-paragraphs",
@@ -974,6 +974,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         else {}
                     ),
                 }
+                if args.theme == "both" and artifact.dark_page_range is not None:
+                    dark_first, dark_last = artifact.dark_page_range
+                    result_payload.update(
+                        dark_page_start=dark_first,
+                        dark_page_end=dark_last,
+                        dark_page_count=dark_last - dark_first + 1,
+                        dark_total_book_pages=artifact.dark_total_book_pages,
+                    )
         except RenderError as exc:
             if args.as_json and isinstance(exc, CandidateCompileError):
                 print(json.dumps({"compiler_target": str(exc.candidate_path)}))
@@ -983,22 +991,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.as_json:
             print(json.dumps(result_payload, indent=2, ensure_ascii=False))
         else:
-            if result_payload["total_book_pages"] is not None:
-                pages_summary = (
-                    f"  Pages: {result_payload['page_start']}-{result_payload['page_end']} "
-                    f"({result_payload['page_count']} of {result_payload['total_book_pages']} book pages)"
+            def page_summary(label: str, prefix: str = "") -> str:
+                first = result_payload[prefix + "page_start"]
+                last = result_payload[prefix + "page_end"]
+                count = result_payload[prefix + "page_count"]
+                total = result_payload[prefix + "total_book_pages"]
+                detail = (
+                    f"{count} of {total} book pages" if total is not None else
+                    f"{count} section pages, mode={result_payload['compile_mode_used']}"
                 )
-            else:
-                pages_summary = (
-                    f"  Pages: {result_payload['page_start']}-{result_payload['page_end']} "
-                    f"({result_payload['page_count']} section pages, mode={result_payload['compile_mode_used']})"
-                )
+                return f"  {label}: {first}-{last} ({detail})"
+
+            dual = args.theme == "both"
             lines = [
                 f"Rendered section excerpt: {result_payload['section_heading']}",
-                pages_summary,
-                f"  PDF ({args.theme}): {result_payload['output_pdf']}",
+                page_summary("Light pages" if dual else "Pages"),
+                f"  PDF ({'light' if dual else args.theme}): {result_payload['output_pdf']}",
             ]
-            if result_payload["output_dark_pdf"] and args.theme == "both":
+            if dual and "dark_page_start" in result_payload:
+                lines.append(page_summary("Dark pages", "dark_"))
+            if result_payload["output_dark_pdf"] and dual:
                 lines.append(f"  Dark PDF: {result_payload['output_dark_pdf']}")
             print("\n".join(lines))
         return 0
@@ -1019,10 +1031,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 explicit_lexicon=getattr(args, "lexicon", None),
             )
             defects = []
-            if lex_path is not None:
-                lex_obj = load_project_lexicon(lex_path)
+            if lex_path is not None or line_range is not None:
                 src_text = target_path.read_text(encoding="utf-8")
                 blocks = extract_blocks(src_text)
+                if line_range is not None:
+                    validate_line_scope(src_text, blocks, line_range, subsection_id=args.subsection_id)
+            if lex_path is not None:
+                lex_obj = load_project_lexicon(lex_path)
                 defects = check_lexicon_deterministically(
                     src_text,
                     lex_obj,
@@ -1063,7 +1078,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     logical_target = args.logical_target
     if logical_target is not None:
         logical_target = logical_target.parent.resolve() / logical_target.name
-    source_context = {"logical_target": logical_target} if logical_target is not None else {}
+    source_context: dict[str, Any] = {"logical_target": logical_target} if logical_target is not None else {}
+    if line_range is not None:
+        source_context["line_range"] = line_range
 
     if mode == "reader-check":
         try:
@@ -1071,7 +1088,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "mode": "reader-check",
                 "subsection_id": args.subsection_id,
                 "repo_root": repo_root,
-                "line_range": line_range,
                 "all_proof_paragraphs": args.all_proof_paragraphs,
             }
             if lexicon_arg is not None:

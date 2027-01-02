@@ -13,9 +13,6 @@ import subprocess
 from . import deliver, merge_contract
 
 
-_FLAGS = {"--rm", "--init", "-i", "--interactive", "--read-only"}
-_VALUES = {"--pull", "--network", "--cap-drop", "--security-opt", "--tmpfs", "--mount",
-           "--workdir", "-w", "--env", "-e", "--label"}
 _MOUNT = "type=bind,src=$PWD,dst=/candidate,readonly"
 _IMAGE = re.compile(r"[\w./-]+@sha256:[0-9a-f]{64}", re.ASCII)
 _SCRIPT = re.compile(r"[\w./-]+", re.ASCII)
@@ -27,6 +24,8 @@ def _need(ok, message):
 
 
 def _docker(command, image):
+    from .merge_comparison import _DOCKER_BOOL_FLAGS, _DOCKER_VALUE_OPTIONS
+
     # No command lists, substitutions, redirects, shell comments or nested launchers.
     _need(not any(c in command for c in "\n\r\0\\|;&<>#\x60")
           and "$" not in command.replace('"' + _MOUNT + '"', ""), "unsupported shell syntax")
@@ -37,21 +36,27 @@ def _docker(command, image):
     while index < len(words) and words[index].startswith("-"):
         flag = words[index]
         index += 1
-        if flag in _FLAGS:
+        if flag in _DOCKER_BOOL_FLAGS:
             interactive |= flag in ("-i", "--interactive")
             continue
-        _need(flag in _VALUES and index < len(words), "unsupported or incomplete Docker option")
-        value = words[index]
+        if flag.startswith("--") and "=" in flag:
+            flag, value = flag.split("=", 1)
+        else:
+            _need(index < len(words), "missing Docker option value")
+            value = words[index]
+            index += 1
+        _need(flag in _DOCKER_VALUE_OPTIONS, "unsupported Docker option")
         _need(value and not value.startswith("-"), "missing Docker option value")
         if "$" in value:
             _need(flag == "--mount" and value == _MOUNT, "dynamic Docker option")
-        index += 1
     _need(index < len(words) and words[index] == image, "expected pinned image at image position")
     return words[index+1:], interactive
 
 
 def purpose(command, image, script, *, version=None, name=None):
     """Return one unambiguous role for a single operator-pinned command."""
+    from .merge_comparison import _PYTHON_BOOL_FLAGS
+
     _need(isinstance(command, str) and isinstance(image, str) and _IMAGE.fullmatch(image)
           and isinstance(script, str) and _SCRIPT.fullmatch(script) and not script.startswith("-")
           and not set(script.split("/")).intersection({"", ".", ".."}), "invalid control identity")
@@ -70,7 +75,7 @@ def purpose(command, image, script, *, version=None, name=None):
         return "unittest"
     _need(args[0] in ("python", "python3"), "unsupported program")
     index = 1
-    while index < len(args) and args[index] in ("-I", "-B"):
+    while index < len(args) and args[index] in _PYTHON_BOOL_FLAGS:
         index += 1
     _need(index < len(args), "missing Python execution target")
     target = args[index]
@@ -153,8 +158,12 @@ def observe(ctx, preview, *, result=None):
         from .merge_comparison import _regular_blob
         text = _regular_blob(ctx["deliver_objects_dir"], head, ".omb-runner.json")
         stage = json.loads(text)["verification_policy"]["stages"]["merge"]
-        commands = {hashlib.sha256(c.encode()).hexdigest(): c for rule in [stage, *stage.get("rules", [])]
-                    for c in rule.get("test_commands", [])}
+        # The trusted preview selects the applicable controls. Reconstruct
+        # their exact normalized text as verification_policy.build_plan does.
+        groups = [stage.get("documentation_test_commands", []), stage.get("test_commands", [])]
+        groups.extend(rule.get("test_commands", []) for rule in stage.get("rules", []))
+        normalized = (command.strip() for group in groups for command in group)
+        commands = {hashlib.sha256(c.encode()).hexdigest(): c for c in normalized}
         selected = [commands[spec["command_sha256"]] for spec in contract["controls"]]
         purposes = bind(contract, selected)
         packet_sha = hashlib.sha256(raw).hexdigest()

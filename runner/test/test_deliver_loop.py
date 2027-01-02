@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from runner_test_case import _isolated_host_tuning
+
 from omb_runner import deliver, evolution, merge_gui, state_machine, store
 from omb_runner.cli import main as runner_main
 from omb_runner.config import RunnerConfig
@@ -37,7 +39,7 @@ def _write_exec(path: Path, body: str) -> str:
     return str(path)
 
 
-MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
+MODEL_SELECTOR_ROOT = Path(__file__).resolve().parents[2] / "model-selector"
 
 
 def _write_catalog(path: Path, *, codex_profile: str = "codex-sol-62") -> tuple[Path, Path]:
@@ -305,9 +307,10 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-deliver-test"}}))
 
 class DeliverLoopTests(unittest.TestCase):
     def setUp(self):
+        # Several delivery suites also call this fixture's setUp directly.
+        self.enterContext(_isolated_host_tuning())
         # Exercise the real target checks with GitHub URLs. Keep all git transport local.
-        self.enterContext(patch.dict(os.environ, {"OMB_MAX_PARALLEL_VERIFIERS": "1", "OMB_IGNORE_HOST_ENV": "1"}))
-        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
+        self.enterContext(patch.dict(os.environ, {"OMB_MAX_PARALLEL_VERIFIERS": "1"}))
         self.enterContext(fake_docker(Path(self.enterContext(tempfile.TemporaryDirectory()))))
         self.owner_dir = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ownership"
         self.enterContext(patch("omb_runner.pr_ownership.root", return_value=self.owner_dir))

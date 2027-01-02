@@ -1933,6 +1933,7 @@ class Comparison(IsolatedRunnerTestCase):
             ("vitest", {"todo": 1}, False), ("vitest", {"passed": 1, "todo": 1}, False),
             ("node-test", {"pass": 1}, True), ("node-test", {"suites": 1, "fail": 0}, False),
             ("node-test", {"pass": True}, False), ("node-test", {"pass": 1, "cancelled": 1}, False),
+            ("vitest", {"passed": 2}, False), ("node-test", {"pass": 2}, False),
         ):
             stats = dict(format=fmt, exit_code=0, tests=1, counts=counts, test_status="passed", file=str(self.path))
             self.assertIs(test_evidence.passing_totals(stats, fmt), valid)

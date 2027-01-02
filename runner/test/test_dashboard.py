@@ -1,8 +1,10 @@
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from runner_test_case import IsolatedRunnerTestCase
 from contextlib import closing, redirect_stdout
 
@@ -181,6 +183,23 @@ class DashboardTests(IsolatedRunnerTestCase):
             snap_active = dashboard.collect_runs_snapshot(cfg, active_only=True, now=1200)
             self.assertEqual([r["run_id"] for r in snap_active["runs"]], ["run-active-1", "run-paused-1"])
 
+    def test_snapshot_history_respects_the_sql_variable_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdir, db = self._seed_db(Path(directory))
+            cfg = RunnerConfig(state_dir=sdir, db_path=db)
+            connect = dashboard._connect_ro
+
+            def limited(path):
+                conn = connect(path)
+                conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+                return conn
+
+            for filters in ({}, {"active_only": True}, {"state_filter": "DONE", "active_only": True}):
+                expected = dashboard.collect_runs_snapshot(cfg, now=1200, **filters)
+                with self.subTest(filters=filters), patch.object(dashboard, "_connect_ro", limited):
+                    observed = dashboard.collect_runs_snapshot(cfg, now=1200, **filters)
+                    self.assertEqual(observed, expected)
+
     def test_cli_list_active_and_watch_once_list_and_detail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -226,6 +245,50 @@ class DashboardTests(IsolatedRunnerTestCase):
             self.assertIn("[● VERIFY]", out3)
             self.assertIn("code-review-deep.md", out3)
             self.assertIn("running isolated tests", out3)
+
+    def test_watch_once_uses_the_same_state_filter_as_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdir, db_path = self._seed_db(Path(directory))
+            base = ["--db", str(db_path), "--state-dir", str(sdir), "list", "--state", "DONE"]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(runner_cli.main([*base, "--watch", "--once"], now_fn=lambda: 1200), 0)
+            rendered = output.getvalue()
+            self.assertIn("run-done-1", rendered)
+            self.assertNotIn("run-active-1", rendered)
+            self.assertNotIn("run-paused-1", rendered)
+            self.assertNotIn("ALL RUNS", rendered)
+
+    def test_completed_pipeline_marks_only_visited_stages(self):
+        steps = ("INIT", "PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING", "GATING", "DONE")
+        transitions = [dict(from_state=a, to_state=b) for a, b in zip(steps, steps[1:])]
+        line = dashboard._pipeline_strip(dict(state="DONE", transitions=transitions))
+        self.assertIn("[○ EXEC]", line)
+        self.assertIn("[✓ VERIFY]", line)
+        self.assertIn("[✓ DONE]", line)
+
+    def test_watch_detail_survives_concurrent_log_cleanup(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            sdir, db_path = self._seed_db(Path(directory))
+            logs = sdir / "runs" / "run-done-1" / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            older, latest = logs / "first", logs / "last"
+            older.write_text("previous log")
+            latest.write_text("just cleaned")
+            stat = Path.stat
+
+            def cleaned(path, *args, **kwargs):
+                info = stat(path, *args, **kwargs)
+                if path == latest:
+                    latest.unlink()
+                return info
+
+            cfg = RunnerConfig(state_dir=sdir, db_path=db_path)
+            with patch.object(Path, "stat", cleaned):
+                snap = dashboard.collect_runs_snapshot(cfg, run_id="run-done-1", include_log_tail=True, now=1200)
+            self.assertIn("previous log", str(snap["runs"][0]))
+            self.assertFalse(latest.exists())
 
     def test_missing_db_gracefully_renders_empty_dashboard(self):
         with tempfile.TemporaryDirectory() as directory:

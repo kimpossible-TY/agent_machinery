@@ -97,6 +97,26 @@ MAX_USAGE_ROWS = 100_000
 USAGE_SOURCES = ("codex", "opencode", "agy")
 
 
+def reserve_log_paths(directory, prefix):
+    """Keep each invocation's streams and final message together across restarts."""
+    stem = prefix
+    while True:
+        stdout = directory / f"{stem}.stdout.log"
+        stderr = directory / f"{stem}.stderr.log"
+        message = directory / f"{stem}.last-message.json"
+        # A process can stop before its attempt reaches SQLite. Retain every
+        # partial file, including a final message with no matching streams.
+        if not os.path.lexists(message) and not os.path.lexists(stderr):
+            try:
+                stdout.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+            else:
+                stderr.touch(mode=0o600, exist_ok=False)
+                return stdout, stderr, message
+        stem = f"{prefix}.run-{uuid4().hex[:16]}"
+
+
 def observe_usage(meta, executor, stdout_path, *, interrupted=False):
     """Sum only native accounting events, never model-generated text or estimates."""
     if executor not in USAGE_SOURCES:

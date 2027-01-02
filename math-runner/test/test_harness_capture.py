@@ -51,7 +51,7 @@ from pathlib import Path
 sys.stdin.read()
 read_only = 'sandbox_mode="read-only"' in sys.argv
 if not read_only:
-    Path("draft.typ").write_text("repaired")
+    Path("draft.typ").write_text("#paragraph_tab\\nrepaired")
 print(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=10 if read_only else 20))))
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(
     status="completed", changed_files=["draft.typ"], summary="private", remaining_issues=[], question=None)))
@@ -64,6 +64,8 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(
                     repo_root=root, candidate=dict(executor="codex", model="mock"),
                     scope_info={}, allowed_spans=[(1, 1)], repair_targets=[])
             self.assertTrue(repair.applied)
+            self.assertTrue(repair.preflight_stage1_passed)
+            self.assertEqual(target.read_text(), "#paragraph_tab\nrepaired")
             store.create_run(conn, run_id="r", repo_root=tmp, target_file=str(target),
                              base_sha256=repair.target_sha256_before, scope_mode="section", context={})
             for state in ("SCOPE_VALIDATED", "MODEL_SELECTED", "GATING", "SCOPED_FIX_LOOP"):

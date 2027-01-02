@@ -726,6 +726,103 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
         self.assertTrue(state_machine._check_merge_checkout(str(self.repo), head))
 
+    def test_incomplete_preflight_does_not_start_finders_on_resume(self):
+        class StopAfterPreflight(Exception):
+            pass
+
+        verify = state_machine.HANDLERS["VERIFYING"]
+
+        def stop(conn, config, run, now_fn):
+            if run["context"].get("verification_preflight"):
+                raise StopAfterPreflight()
+            return verify(conn, config, run, now_fn)
+
+        self.set_policy(pr_commands=["true"])
+        path = self.state / "repo-profiles" / "repo.json"
+        profile = json.loads(path.read_text())
+        profile["invariant_rules"] = [{
+            "name": "source-rule", "when_paths": ["code.py"], "commands": ["true"],
+            "scope": "gating", "enforcement": "block",
+        }]
+        path.write_text(json.dumps(profile))
+        for field in ("results", "invariant_results"):
+            run_id = f"missing-{field}"
+            with self.subTest(field=field), patch.object(
+                verifiers, "run_cli", side_effect=AssertionError("incomplete preflight"),
+            ) as model:
+                with patch.dict(state_machine.HANDLERS, VERIFYING=stop), self.assertRaises(StopAfterPreflight):
+                    self.review("--run-id", run_id, "--verify-deep-code", "--profile", "test-profile")
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    ctx = store.load_run(conn, run_id)["context"]
+                    rows = ctx["verification_preflight"][field]
+                    self.assertEqual(len(rows), 1)
+                    rows.clear()
+                    conn.execute("UPDATE runs SET context_json=? WHERE run_id=?", (json.dumps(ctx), run_id))
+                with redirect_stdout(io.StringIO()) as out:
+                    rc = cli.main(["--state-dir", str(self.state), "resume", "--run-id", run_id])
+                model.assert_not_called()
+                self.assertEqual((rc, json.loads(out.getvalue())["state"]), (1, "BLOCKED"))
+
+    def test_resuming_gating_requires_all_blocking_invariant_results(self):
+        class StopBeforeGate(Exception):
+            pass
+
+        def stop(*args):
+            raise StopBeforeGate()
+
+        self.set_policy(pr_commands=["true"])
+        path = self.state / "repo-profiles" / "repo.json"
+        profile = json.loads(path.read_text())
+        for case in ("failed", "missing", "duplicate", "order", "rule", "timeout", "warn"):
+            with self.subTest(case=case):
+                run_id = f"invariant-{case}"
+                profile["invariant_rules"] = [{
+                    "name": "source-rule", "when_paths": ["code.py"], "commands": ["true", "exit 23"],
+                    "scope": "gating", "enforcement": "warn" if case == "warn" else "block",
+                }]
+                path.write_text(json.dumps(profile))
+                with patch.dict(state_machine.HANDLERS, GATING=stop), self.assertRaises(StopBeforeGate):
+                    self.review("--run-id", run_id)
+
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    run = store.load_run(conn, run_id)
+                    self.assertEqual(run["state"], "GATING")
+                    ctx = run["context"]
+                    evidence = ctx["verification_preflight"]
+                    rows = evidence["invariant_results"]
+                    self.assertEqual([r["exit_code"] for r in rows], [0, 23])
+                    if case != "warn":
+                        self.assertTrue(evidence["failures"])
+                        evidence["failures"] = []
+                        if case not in ("failed", "missing"):
+                            rows[-1]["exit_code"] = 0
+                        if case == "missing":
+                            rows.pop()
+                        elif case == "duplicate":
+                            rows.append(dict(rows[-1]))
+                        elif case == "order":
+                            rows.reverse()
+                        elif case == "rule":
+                            rows[-1]["rule"] = "other-rule"
+                        elif case == "timeout":
+                            rows[-1]["timed_out"] = True
+                        conn.execute("UPDATE runs SET context_json=? WHERE run_id=?", (json.dumps(ctx), run_id))
+
+                with redirect_stdout(io.StringIO()) as out, patch.object(
+                    state_machine.integrations, "run_verification_command", side_effect=AssertionError("replayed"),
+                ):
+                    rc = cli.main(["--state-dir", str(self.state), "resume", "--run-id", run_id])
+                result = json.loads(out.getvalue())
+                if case == "warn":
+                    self.assertEqual((rc, result["state"]), (0, "DONE"))
+                    self.assertIn(23, [w.get("exit_code") for w in result["gate_summary"]["warnings"]])
+                else:
+                    self.assertEqual((rc, result["state"]), (1, "BLOCKED"))
+                    with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                        saved = store.load_run(conn, run_id)["context"]
+                    self.assertEqual(saved["verification_preflight"], evidence)
+                    self.assertIn("invariant_results:command_mismatch", saved["checkpoint_evidence_errors"][0])
+
     def test_resuming_gating_validates_required_stage_evidence(self):
         class InterruptedBeforeGate(Exception):
             pass
@@ -1158,6 +1255,11 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertFalse(review_evidence_lines(
             dict(evidence, invariant_results=[dict(check, timed_out=True)]), "base", "head",
         ))
+        skipped = dict(check, command="python3 -m unittest", reason="unittest_log_unverified",
+                       test_log={"status": "ok", "result": {"test_status": "unverified"}})
+        self.assertFalse(review_evidence_lines(
+            dict(evidence, invariant_results=[skipped], warnings=[skipped]), "base", "head",
+        ))
 
     def test_egm_unverified_codebase_lens_does_not_restrict_remaining_roles(self):
         spec = {"role": "docs-auditor", "selection": {}, "codebase_required_jobs": ["check"],
@@ -1486,6 +1588,56 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
             code, result = self.review("--verify-spec", str(spec))
         self.assertEqual(code, 1, result)
         self.assertEqual(result["state"], "BLOCKED")
+
+    def test_slice_keeps_review_base_invariants_outside_the_worker_diff(self):
+        self._run_slice_invariant_case(succeeds=False)
+
+    def test_slice_reuses_the_exact_passing_review_range_once(self):
+        self._run_slice_invariant_case(succeeds=True)
+
+    def _run_slice_invariant_case(self, *, succeeds):
+        self.set_policy(slice_policy={"test_commands": ["true"]})
+        profile_path = self.state / "repo-profiles" / "repo.json"
+        profile = json.loads(profile_path.read_text())
+        called = self.root / "invariant-bases"
+        outcome = "true" if succeeds else "false"
+        profile["invariant_rules"] = [{
+            "name": "check-earlier-source", "when_paths": ["code.py"],
+            "commands": [f'echo "$OMB_DIFF_BASE" >> {shlex.quote(str(called))} && {outcome}'],
+            "scope": "gating", "enforcement": "block",
+        }]
+        profile_path.write_text(json.dumps(profile))
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps({
+            "plan_id": "slice-context", "project_root": str(self.repo), "goal": "Write docs",
+            "tasks": [{"task_id": "T1", "title": "Docs", "goal": "Write docs",
+                       "acceptance": ["Docs updated"], "write_paths": ["docs.md"], "read_paths": [],
+                       "required_tools": ["repository", "shell"], "verification": []}],
+        }))
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        task_base, review_base = self.git("rev-parse", "HEAD"), self.git("rev-parse", "main")
+        with closing(store.connect(config.db_path)) as conn:
+            with patch.object(state_machine, "drive"):
+                state_machine.start_run(conn, config, run_id="slice-context", plan_path=str(plan),
+                                        task_id="T1", stage="slice", review_base="main",
+                                        authorized=True, now_fn=lambda: 1000)
+            ctx = store.load_run(conn, "slice-context")["context"]
+            (self.repo / "docs.md").write_text("Document the earlier source change.\n")
+            self.git("add", "docs.md")
+            self.git("commit", "-qm", "Update docs")
+            head = self.git("rev-parse", "HEAD")
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                store.commit_step(conn, "slice-context", next_state=state, reason="fixture",
+                                  current_sha=head, context=ctx, now=1001)
+            with patch.object(state_machine, "run_cli", side_effect=AssertionError("unexpected model")):
+                result = state_machine.drive(conn, config, "slice-context", now_fn=lambda: 1002)
+            evidence = store.load_run(conn, "slice-context")["context"]["verification_preflight"]
+
+        self.assertEqual(result["state"], "DONE" if succeeds else "BLOCKED")
+        self.assertEqual(evidence["base_sha"], task_base)
+        self.assertEqual(evidence["invariant_base_sha"], review_base)
+        self.assertEqual(any(f.get("gate") == "repo_invariants" for f in evidence["failures"]), not succeeds)
+        self.assertEqual(called.read_text().splitlines(), [review_base])
 
     def test_worker_completion_uses_actual_paths_and_runs_overlapping_commands_once(self):
         command = "echo auth-tests"

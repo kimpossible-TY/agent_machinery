@@ -505,12 +505,15 @@ def _find_balanced_paren(text: str, open_pos: int) -> int:
     return n - 1
 
 
-def blank_non_prose_spans(text: str) -> str:
+def blank_non_prose_spans(text: str, *, keep_references: bool = False) -> str:
     """Replace math `$...$`, comments, raw blocks, imports, labels, and ref-calls with spaces.
 
     Preserves exact character indices and all newline boundaries so 1-indexed line
-    numbers remain identical to `text`.
+    numbers remain identical to `text`. An introduction marker can be a real
+    reference, so that pass retains references while still removing comments.
     """
+    from math_agent_linter.parser.blocks import skip_block_comment, skip_raw_text
+
     buf = list(text)
     n = len(text)
     i = 0
@@ -526,17 +529,12 @@ def blank_non_prose_spans(text: str) -> str:
             i = stop
             continue
         if text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            stop = n if end == -1 else end + 2
+            stop = skip_block_comment(text, i)
             _blank_span(buf, i, stop)
             i = stop
             continue
         if ch == "`":
-            ticks = 0
-            while i + ticks < n and text[i + ticks] == "`":
-                ticks += 1
-            end = text.find("`" * ticks, i + ticks)
-            stop = n if end == -1 else end + ticks
+            stop = skip_raw_text(text, i)
             _blank_span(buf, i, stop)
             i = stop
             continue
@@ -558,8 +556,7 @@ def blank_non_prose_spans(text: str) -> str:
                     j = n if nl == -1 else nl
                     continue
                 if text.startswith("/*", j):
-                    end = text.find("*/", j + 2)
-                    j = n if end == -1 else end + 2
+                    j = skip_block_comment(text, j)
                     continue
                 if cj == "$":
                     j += 1
@@ -575,7 +572,7 @@ def blank_non_prose_spans(text: str) -> str:
                 _blank_span(buf, i, stop)
                 i = stop
                 continue
-        if text.startswith("#(s.ref)", i) or text.startswith("#(s.tag)", i):
+        if (not keep_references and text.startswith("#(s.ref)", i)) or text.startswith("#(s.tag)", i):
             after = i + 8
             while after < n and text[after] in " \t":
                 after += 1
@@ -584,7 +581,7 @@ def blank_non_prose_spans(text: str) -> str:
                 _blank_span(buf, i, close_p + 1)
                 i = close_p + 1
                 continue
-        if text.startswith("#project-ref", i):
+        if not keep_references and text.startswith("#project-ref", i):
             after = i + len("#project-ref")
             while after < n and text[after] in " \t":
                 after += 1
@@ -596,6 +593,8 @@ def blank_non_prose_spans(text: str) -> str:
         i += 1
 
     prose = "".join(buf)
+    if keep_references:
+        return prose
     prose = re.sub(r"@[A-Za-z0-9_.:-]+", lambda m: " " * len(m.group(0)), prose)
     prose = re.sub(r"<[A-Za-z0-9_.:-]+>", lambda m: " " * len(m.group(0)), prose)
     return prose
@@ -678,14 +677,14 @@ def _is_term_introduced(
     *,
     line_no: int,
     subsection_id: str,
-    raw_lines: list[str],
+    intro_lines: list[str],
     blocks: Sequence[BlockSpan] | None,
 ) -> bool:
     flags = 0 if rule.case_sensitive else re.IGNORECASE
     term_parts = r"\s+".join(re.escape(p) for p in rule.term.split())
     term_pat = rf"{term_parts}s?"
 
-    prior_text = "\n".join(raw_lines[:line_no])
+    prior_text = "\n".join(intro_lines[:line_no])
     # 1. Explicit Typst *term* emphasis or block title (`title: [...]` / `title: "..."`) prior to or on `line_no`
     if re.search(rf"\*[^*\n]*\b{term_pat}\b[^*\n]*\*", prior_text, flags):
         return True
@@ -701,8 +700,8 @@ def _is_term_introduced(
                     sub_start_line = max(1, b.line_start)
                     break
         win_lo = max(1, min(sub_start_line, line_no - 10))
-        win_hi = min(len(raw_lines), line_no + 8)
-        window_text = "\n".join(raw_lines[win_lo - 1 : win_hi])
+        win_hi = min(len(intro_lines), line_no + 8)
+        window_text = "\n".join(intro_lines[win_lo - 1 : win_hi])
         win_cmp = window_text if rule.case_sensitive else window_text.lower()
         for marker in rule.intro_markers:
             m_cmp = marker if rule.case_sensitive else marker.lower()
@@ -721,7 +720,8 @@ def check_lexicon_deterministically(
 ) -> list[DefectItem]:
     """Run 0-API deterministic lexicon/register checks on Typst prose."""
     prose = blank_non_prose_spans(text)
-    raw_lines = text.splitlines()
+    intro_lines = (blank_non_prose_spans(text, keep_references=True).splitlines()
+                   if lexicon.require_introduction else [])
     starts = _line_offset_table(prose)
     defects: list[DefectItem] = []
     seen_avoid: set[tuple[int, str]] = set()
@@ -794,7 +794,7 @@ def check_lexicon_deterministically(
                 rule,
                 line_no=ln,
                 subsection_id=sub_id,
-                raw_lines=raw_lines,
+                intro_lines=intro_lines,
                 blocks=blocks,
             ):
                 continue

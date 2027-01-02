@@ -236,6 +236,9 @@ class Source(Example):
         self.assertEqual(current["code"], _compat.CURRENT_ACTIVE)
         self.assertNotEqual(current["code"], _compat.ISSUED)
         self.assertEqual(_compat.active_protocol(members)["code"], current["code"])
+        self.assertEqual(_compat.active_protocol(members, previous=True)["code"], _compat.PREVIOUS_ACTIVE)
+        with self.assertRaises(ValueError):
+            _compat.active_protocol(members, legacy=True, previous=True)
         self.assertNotEqual(_compat.active_protocol([("active/plans.py", "unrecognized")])["code"], _compat.ISSUED)
         historical = [(name, _compat._LEGACY_ACTIVE_FILES.get(name, sha)) for name, sha in members]
         self.assertEqual(digest(historical), _compat.CONSOLIDATED)
@@ -251,6 +254,8 @@ class Source(Example):
             self.assertNotEqual(_compat.active_protocol(changed)["code"], _compat.ISSUED)
             with self.assertRaises(ValueError):
                 _compat.active_protocol(changed, legacy=True)
+            with self.assertRaises(ValueError):
+                _compat.active_protocol(changed, previous=True)
         self.assertIn("local_transition", reader_policy.prompt())
         self.assertNotIn("posterior", reader_policy.prompt())
 
@@ -424,6 +429,24 @@ class Choices(Example):
 
 
 class Execution(Example):
+    def test_reader_may_skip_every_paragraph_only_with_coverage_evidence(self):
+        self.plan()
+        self.select()
+        def reported(*args, **kwargs):
+            report = synthetic_gate(*args, **kwargs)
+            check = report["subsection_results"][0]["stages"]["reader_check"]
+            check.update(status="skipped", paragraph_count=1, scored_paragraph_count=0,
+                         skipped_paragraph_count=1, defect_count=0,
+                         reader_paragraphs=[{"skipped": evidence}])
+            return report
+
+        self.mock.side_effect = reported
+        with self.connect() as conn:
+            evidence = False
+            self.assertEqual(self.start(conn, "missing")["state"], "BLOCKED")
+            evidence = True
+            self.assertEqual(self.start(conn, "complete")["state"], "DONE")
+
     def test_no_execution_before_approval_then_exact_install(self):
         self.plan()
         self.select()

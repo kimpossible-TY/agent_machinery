@@ -135,6 +135,39 @@ class GatingEvidenceBoundaryTests(IsolatedRunnerTestCase):
                 ), out["context"]["checkpoint_evidence_errors"])
                 self.assertNotIn("gate_summary", out["context"])
 
+    def test_gating_rejects_non_mapping_profiles_before_gate_work(self):
+        for bad in (7, "profile", [], False, None):
+            with self.subTest(profile=bad), tempfile.TemporaryDirectory() as tmp:
+                ctx = self._base_ctx(verification_repo_profile=bad)
+                self.assertTrue(any("verification_repo_profile" in item for item in checkpoint_evidence_errors(ctx)))
+                out, event = self._call_gating(tmp, ctx)
+                self.assertEqual((out["state"], event["reason"]), ("BLOCKED", MALFORMED_EVIDENCE_PREFIX))
+                self.assertEqual(out["context"]["verification_repo_profile"], bad)
+
+    def test_gating_does_not_certify_incomplete_task_command_evidence(self):
+        ok = {"command": "true", "exit_code": 0, "timed_out": False}
+        unit = dict(ok, command="python3 -m unittest")
+        skipped = {"status": "ok", "result": {"format": "unittest", "exit_code": 0,
+                    "test_status": "passed", "tests": 1, "counts": {"skipped": 1}}}
+        for required, results in (
+            (["false"], []), (["false"], [ok]), (["true", "true"], [ok]),
+            (["true"], [dict(ok, exit_code=False)]), (["true"], [dict(ok, exit_code=1)]),
+            (["true"], [dict(ok, timed_out=True)]), (["true"], [ok, dict(ok, exit_code=2)]),
+            ([unit["command"]], [unit]), ([unit["command"]], [dict(unit, test_log=skipped)]),
+        ):
+            with self.subTest(required=required, results=results), tempfile.TemporaryDirectory() as tmp:
+                saved = {
+                    "base_sha": "b" * 40, "candidate_sha": "c" * 40, "fingerprint": "fp",
+                    "snapshot_version": state_machine.integrations.POLICY_SNAPSHOT_VERSION,
+                    "results": results, "failures": [], "invariant_results": [], "warnings": [],
+                }
+                ctx = self._base_ctx(verification_preflight=saved)
+                ctx["task_snapshot"]["verification"] = required
+                out, event = self._call_gating(tmp, ctx)
+                self.assertEqual((out["state"], event["reason"]), ("BLOCKED", MALFORMED_EVIDENCE_PREFIX))
+                self.assertEqual(out["context"]["verification_preflight"], saved)
+                self.assertNotIn("gate_summary", out["context"])
+
     def test_gating_blocks_wrong_preflight_containers_without_side_effects(self):
         good_preflight = {
             "base_sha": "b" * 40, "candidate_sha": "c" * 40, "fingerprint": "fp",

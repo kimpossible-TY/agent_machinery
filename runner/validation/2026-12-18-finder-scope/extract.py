@@ -14,13 +14,9 @@ from sources import HERE, REPOS, ROOT, chains, diff, git, groups, paths, reviews
 sys.path.insert(0, str(ROOT / "runner/src"))
 from omb_runner import review_graph as graph
 from omb_runner import review_tokens
+from omb_runner.review_locations import ACTIONABLE as URGENT, Resolver
 
 CACHE = HERE / ".cache"
-SEVERITY = re.compile(r"^\W*(BLOCKER|SHOULD_FIX|SHOULD-FIX|NIT)\b", re.IGNORECASE)
-URGENT = {"BLOCKER", "SHOULD_FIX"}
-PATH = re.compile(
-    r"((?:/?[\w.@+-]+/)*[\w.@+-]+\.[A-Za-z0-9]{1,12})(?=$|[^A-Za-z0-9_.-]|\.(?:\s|$))"
-)
 HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
@@ -95,36 +91,24 @@ class Snapshot:
 
 
 def citations(r, tree):
-    index = defaultdict(list)
-    for p in tree | set(r.files):
-        index[PP(p).name].append(p)
+    resolver = Resolver(r.files, tree)
 
     def resolve(text):
+        severity, _, sites = resolver.parse(text)
         seen = {}
-        for m in PATH.finditer(text):
-            raw = m[1].removeprefix("./")
-            choices = index.get(PP(raw).name, ())
-            exact = [c for c in choices if c == raw or raw.endswith("/" + c)]
-            suffix = [c for c in choices if c.endswith("/" + raw)]
-            if exact:
-                p = max(exact, key=len)
-            elif len(suffix) == 1:
-                p = suffix[0]
-            else:
-                continue
-            line = re.match(r"(?:`?[:#]L?)(\d+)", text[m.end() :])
-            seen.setdefault(p, int(line[1]) if line else 0)
-        return seen
+        for path, line, *_ in sites:
+            if path is not None:
+                seen.setdefault(path, line or 0)
+        return severity, seen
 
     def parse(report):
         for text in dict.fromkeys(report["findings"]):
-            m = SEVERITY.match(text)
-            yield (m[1].replace("-", "_").upper() if m else "UNKNOWN", resolve(text))
+            yield resolve(text)
 
     evidence = Counter()
     finder = {}
     for k, f in r.finders.items():
-        evidence.update(resolve(" ".join(map(str, f.get("evidence", [])))).keys())
+        evidence.update({p for item in f.get("evidence", []) for p in resolve(str(item))[1]})
         finder[k] = {next(iter(ps)) for s, ps in parse(f) if s in URGENT and ps}
     return list(parse(r.synth)), evidence, finder
 
@@ -268,8 +252,16 @@ def extract():
             print(g, len(pairs), flush=True)
     for name, obj in [("replay", data), ("repeats", repeats), ("inventory", inventory)]:
         out = CACHE / (name + ".json")
-        out.write_text(json.dumps(obj, sort_keys=True, separators=(",", ":")))
-        print(name, len(obj), sha256(out.read_bytes()).hexdigest())
+        payload = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+        digest = sha256(payload).hexdigest()
+        if name == "replay" and out.is_file():
+            selection = json.loads((HERE / "results/selection.json").read_text())
+            frozen = selection["provenance"]["replay.json"]
+            if digest != frozen and sha256(out.read_bytes()).hexdigest() == frozen:
+                raise RuntimeError("new extraction differs from frozen replay, use a separate checkout")
+        if not out.is_file() or out.read_bytes() != payload:
+            out.write_bytes(payload)
+        print(name, len(obj), digest)
 
 
 if __name__ == "__main__":

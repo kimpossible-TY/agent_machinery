@@ -13,8 +13,11 @@ Shadow는 두 Finder가 전체 범위를 검토하는 동안 다른 순서로 �
 | `OMB_REVIEW_CAPTURE` | `1` | 회차, 파일, 시도, 지적 위치를 로컬에 기록한다. `0`이면 새 관측과 Shadow를 함께 끈다. |
 | `OMB_FINDER_SHADOW` | `0` | `1`이면 Finder를 보내기 전에 순위를 고정하고, 판정 후 예산별 포함률을 비교할 수 있다. |
 
-프로세스 환경이 `~/.config/omb-runner/host.env`보다 우선한다. `1`, `true`, `yes`,
-`on`이 참이다. 설정은 실행기를 시작할 때 읽는다. 재개할 때도 같은 설정과
+두 변수는 실행기를 시작하는 **프로세스 환경**에서 읽는다.
+`~/.config/omb-runner/host.env`는 자원·시간 제한을 조정하는 키만 허용하므로
+이 파일에 `OMB_REVIEW_CAPTURE=0`을 적어도 수집이 계속된다. 새 관측을 중지하려면
+해당 셸에서 `export OMB_REVIEW_CAPTURE=0`을 실행한 뒤 Runner를 시작한다.
+`1`, `true`, `yes`, `on`이 참이다. 재개할 때도 같은 설정과
 Python 환경을 사용한다. 이미 고정한 순위는 재개해도 바뀌지 않는다. 수집을 꺼도
 기존 [Harness 이벤트](HARNESS_DATA.md)와 검수에 필요한 패치·실행 이력은 남는다.
 

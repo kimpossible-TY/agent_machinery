@@ -42,7 +42,7 @@ def project(db, cfg, review):
                (rid, run["repo_root"], base, target, review.started, review.finished))
     binding = review_capture.freeze(db, cfg, run, ctx, SPEC, bundle, identity, review.started)
     assert binding is not None
-    ctx["verification_results"] = {SPEC["role"]: {"verdict": review.synth["verdict"]}}
+    ctx["verification_results"] = {SPEC["role"]: dict(review.synth)}
     attempt = store.AttemptRecord(
         step_name="verify:code-reviewer:synth", attempt=1, status="ok", started_at=review.started,
         finished_at=review.finished, result_json=review.synth, review=binding,
@@ -51,7 +51,6 @@ def project(db, cfg, review):
                       now=review.finished, attempt_record=attempt)
     row = db.execute("SELECT * FROM review_rounds WHERE id=?", (binding.round_id,)).fetchone()
     assert not row["measurement_error"], (rid, row["measurement_error"])
-    assert row["status"] == "complete"
     return row
 
 
@@ -74,6 +73,25 @@ def verify(db, row, ref, primary):
     return len(files)
 
 
+def project_series(db, cfg, series, required, counts):
+    """Project every required round, but compare only histories in the original sample."""
+    unverified = set()
+    for parents, review in series:
+        if review.id not in required:
+            continue
+        counts["total_rounds"] += 1
+        row = project(db, cfg, review)
+        reason = None
+        if row["status"] == "unverified":
+            unverified.add(review.id)
+            reason = "unverified"
+        elif row["status"] != "complete":
+            raise ValueError(f"unexpected capture status {row['status']}")
+        elif any(parent.id in unverified for parent in parents):
+            reason = "unverified_ancestor"
+        yield review, row, reason
+
+
 def compare(db):
     primary = study.validated_selection()["primary"]
     expected = {(r["group"], r["id"]): r for r in study.read()}
@@ -89,26 +107,33 @@ def compare(db):
         for group, reviews in sources.groups(matched):
             series = list(sources.chains(reviews))
             required = {p.id for parents, r in series if (group, r.id) in expected for p in [*parents, r]}
-            for _, review in series:
-                if review.id not in required:
-                    continue
-                counts["total_rounds"] += 1
-                row = project(db, cfg, review)
+            for review, row, reason in project_series(db, cfg, series, required, counts):
                 ref = expected.pop((group, review.id), None)
                 if ref:
+                    if reason:
+                        counts[reason] += 1
+                        counts["excluded_files"] += len(ref["files"])
+                        continue
                     counts["files"] += verify(db, row, ref, primary)
                     results.append(review_report._score(db, row, counts))
     assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    assert not expected and len(results) == 127 and counts["files"] == 6027
+    excluded = counts["unverified"] + counts["unverified_ancestor"]
+    assert not expected and len(results) + excluded == 127
+    assert counts["files"] + counts["excluded_files"] == 6027
     summary = review_report._summary(results)
+    if excluded:
+        return {"complete": False, "counts": counts, "comparison": None, "eligible_subset": summary}
     assert (summary["anchors"], summary["blockers"], summary["multi"]) == (349, 171, 278)
     hits = summary["orders"]["ppr"]["budgets"][50]
     assert (hits["anchors"], hits["blockers"], hits["multi"], hits["patch_tokens"]) == (332, 166, 241, 13032630)
-    return {"counts": counts, "comparison": summary}
+    return {"complete": True, "counts": counts, "comparison": summary}
 
 
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Replay checks require Python assertions")
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
-        print(json.dumps(compare(conn), indent=2))
+        result = compare(conn)
+        print(json.dumps(result, indent=2))
+        if not result["complete"]:
+            sys.exit("Incomplete comparison: unverified rounds in frozen history")

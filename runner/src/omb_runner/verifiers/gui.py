@@ -1235,6 +1235,21 @@ def _verify_gui_evidence_files(cases: list[dict], artifacts_dir: Path) -> list[s
                 errors.append(f"unreadable_gui_evidence_file:{cid}:{ref_s}")
     return errors
 
+def _validate_tier_results(plan: dict, results: dict) -> None:
+    """Check the submitted identity and rows before indexing or reusing them."""
+    for key in ("schema_version", "project_id", "plan_id", "task_id", "revision", "artifact_id"):
+        if (key not in results or type(results[key]) is not type(plan.get(key))
+                or results[key] != plan.get(key)):
+            raise ValueError(f"acceptance_results_identity_mismatch:{key}")
+    expected = {row["id"] for row in plan["cases"]}
+    seen = set()
+    for row in results["cases"]:
+        case_id = row.get("id")
+        if not isinstance(case_id, str) or case_id not in expected or case_id in seen:
+            raise ValueError("invalid or duplicate acceptance case id")
+        seen.add(case_id)
+
+
 def _merge_acceptance_results(
     bound_plan: dict,
     passed_background_cases: dict[str, dict],
@@ -1248,10 +1263,13 @@ def _merge_acceptance_results(
     for cid, row in (passed_background_cases or {}).items():
         if isinstance(row, dict):
             merged_by_id[str(cid)] = dict(row)
-    if isinstance(tier_results, dict):
-        for row in tier_results.get("cases") or []:
-            if isinstance(row, dict) and isinstance(row.get("id"), str):
-                merged_by_id[row["id"]] = dict(row)
+    if tier_results is None:
+        raise ValueError("live acceptance results required")
+    _validate_tier_results(bound_plan, tier_results)
+    if tier_results["revision"] != current_sha or tier_results["artifact_id"] != artifact_id:
+        raise ValueError("live acceptance results do not match the current build")
+    for row in tier_results["cases"]:
+        merged_by_id[row["id"]] = dict(row)
 
     ordered: list[dict] = []
     seen: set[str] = set()
@@ -1265,15 +1283,7 @@ def _merge_acceptance_results(
         if cid not in seen:
             ordered.append(row)
 
-    return {
-        "schema_version": bound_plan.get("schema_version", 1),
-        "project_id": bound_plan.get("project_id"),
-        "plan_id": bound_plan.get("plan_id"),
-        "task_id": bound_plan.get("task_id"),
-        "revision": current_sha,
-        "artifact_id": artifact_id,
-        "cases": ordered,
-    }
+    return {**tier_results, "cases": ordered}
 
 def _build_gui_verifier_prompt(
     *,
@@ -2367,11 +2377,15 @@ def _run_gui_verify(
         ctx["verification_results"] = results
         return [], "done", None
 
-    # Optional build step (skipped if already built on this exact revision)
+    # Different roles can build different targets at the same revision.
     build_cmd = spec.get("build_cmd") or gui_cfg.get("build_cmd")
+    build_digest = hashlib.sha256(build_cmd.encode()).hexdigest() if build_cmd else None
     build_log_path: Path | None = None
-    if build_cmd and ctx.get("gui_built_sha") != run["current_sha"]:
+    if build_cmd and (ctx.get("gui_built_sha") != run["current_sha"]
+                      or ctx.get("gui_built_cmd_sha256") != build_digest):
         from .. import deliver
+        # Even a failed build may have overwritten the preceding artifact.
+        ctx["gui_built_sha"] = ctx["gui_built_cmd_sha256"] = None
         build_log_path = logs_dir / f"gui-{safe_role}-build.log"
         b_code, b_timeout = _pkg().integrations.run_verification_command(
             build_cmd,
@@ -2395,6 +2409,7 @@ def _run_gui_verify(
             ctx["verification_results"] = results
             return [], "done", None
         ctx["gui_built_sha"] = run["current_sha"]
+        ctx["gui_built_cmd_sha256"] = build_digest
 
     # Optional artifact hashing
     artifact_rel = spec.get("artifact_path") or gui_cfg.get("artifact_path")
@@ -2733,6 +2748,7 @@ def _run_gui_verify(
                         findings.append("acceptance_results_revision_mismatch")
                         hard_unverified = True
                     else:
+                        _validate_tier_results(bound_plan, loaded_tier)
                         tier_data = loaded_tier
                 except (OSError, ValueError) as exc:
                     findings.append(f"gui_acceptance_results_invalid_json:{exc}")

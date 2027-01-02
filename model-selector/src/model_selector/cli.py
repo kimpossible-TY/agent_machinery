@@ -234,7 +234,11 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
         if context["impact"] >= 3 and assessment.get("independent_verification_recommended") is not True:
             # An older recommendation cannot silently skip the new review.
             return []
-    profiles = {p["id"]: p for p in eligible(task, catalog)
+    # Stored math assignments still require verified readiness if inference
+    # is later disabled. A saved non-math label must not relax a current gate.
+    eligibility_task = (dict(task, routing_intent="math")
+                        if assessment.get("routing_intent") == "math" else task)
+    profiles = {p["id"]: p for p in eligible(eligibility_task, catalog)
                 if not task.get("requested_profile") or p["id"] == task["requested_profile"]
                 or (p["id"] in fallback_ids and not p.get("fallback_only"))}
     current = []
@@ -356,9 +360,17 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     digest = digest_raw
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.
-    fd = os.open(state, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600) if not state.exists() else None
-    if fd is not None:
-        os.close(fd)
+    if not state.exists():
+        try:
+            fd = os.open(state, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            # A simultaneous first request can reserve this file before us.
+            # Recheck inputs and let SQLite serialize assignment creation.
+            if state.is_symlink() or not state.is_file():
+                raise
+            _validate_state_and_output(state, resolved_output, key_file, conflict_inputs)
+        else:
+            os.close(fd)
     with closing(sqlite3.connect(state, timeout=35)) as db, db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if tables:

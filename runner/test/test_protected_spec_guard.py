@@ -95,6 +95,20 @@ def _create_run_at_gating(
 
 
 class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
+    def _lagrangian_profiles(self):
+        # Exercise the tracked example and operator lookup without reading the
+        # user's ignored state/repo-profiles/lagrangian.json.
+        example = RUNNER_ROOT / "profiles" / "lagrangian.example.json"
+        raw = example.read_bytes()
+        yield repo_profile._validate_profile_dict(json.loads(raw), example)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = RunnerConfig.from_env(state_dir=root / "state", db_path=root / "state/db")
+            local = config.state_dir / "repo-profiles" / "lagrangian.json"
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(raw)
+            yield repo_profile.load_operator_profile(config, root / "lagrangian")
+
     def test_profile_validation_glob_matching_and_lagrangian_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
@@ -130,19 +144,22 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 ],
             )
 
-        profile_paths = [RUNNER_ROOT / "profiles" / "lagrangian.example.json"]
-        local_lagrangian = RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json"
-        if local_lagrangian.is_file():
-            profile_paths.insert(0, local_lagrangian)
-        for profile_path in profile_paths:
-            data = json.loads(profile_path.read_text(encoding="utf-8"))
-            validated = repo_profile._validate_profile_dict(data, profile_path)
+        for validated in self._lagrangian_profiles():
             self.assertEqual(
                 validated.get("protected_spec_paths"),
                 ["openspec/specs/**", "openspec/changes/**/specs/**/*.md"],
             )
 
     def test_modifying_existing_protected_spec_pauses_then_approve_reaches_done_and_passes_verify_push(self):
+        self._check_spec_approval()
+
+    def test_clean_crlf_checkout_approves_the_same_lf_blob_seen_by_verify_push(self):
+        self._check_spec_approval(crlf=True)
+
+    def test_spec_edited_while_paused_needs_fresh_approval_at_the_same_sha(self):
+        self._check_spec_approval(crlf=True, edit_while_paused=True)
+
+    def _check_spec_approval(self, *, crlf=False, edit_while_paused=False):
         spec_rel = "openspec/changes/add-responsive-reader/specs/responsive-reader/spec.md"
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
@@ -163,9 +180,16 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                     }),
                     "src/app.py": "def value():\n    return 1\n",
                     spec_rel: "# Spec\n\nOriginal requirement.\n",
+                    **({".gitattributes": "*.md text eol=crlf\n"} if crlf else {}),
                 },
             )
             head_sha = _commit_file(repo, spec_rel, "# Spec\n\nModified requirement.\n", "modify spec")
+            if crlf:
+                (repo / spec_rel).unlink()
+                _git(repo, "checkout", "--", spec_rel)
+                eol = _git(repo, "ls-files", "--eol", "--", spec_rel).stdout.split()
+                self.assertEqual(eol[:2], ["i/lf", "w/crlf"])
+                self.assertFalse(_git(repo, "status", "--porcelain").stdout)
 
             with closing(store.connect(db_path)) as conn:
                 _create_run_at_gating(
@@ -182,6 +206,8 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 self.assertIn(spec_rel, paused["question"])
                 self.assertIn("omb-runner approve --run-id run-spec-mod --run-now", paused["question"])
 
+                if edit_while_paused:
+                    (repo / spec_rel).write_bytes(b"Another requirement.\r\n")
                 approved = state_machine.approve_run(
                     conn,
                     config,
@@ -190,6 +216,13 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                     run_now=True,
                     now_fn=lambda: 1200,
                 )
+                if edit_while_paused:
+                    self.assertEqual(approved["state"], "PAUSED_APPROVAL")
+                    self.assertEqual(approved["pause_reason"], "spec_change_requires_approval")
+                    ctx = store.load_run(conn, "run-spec-mod")["context"]
+                    self.assertNotEqual(ctx["pending_spec_approval"]["fingerprint"],
+                                        ctx["spec_change_approval"]["fingerprint"])
+                    return
                 self.assertEqual(approved["state"], "DONE")
                 run_row = store.load_run(conn, "run-spec-mod")
                 approval_rec = run_row["context"].get("spec_change_approval")
@@ -200,7 +233,7 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 self.assertEqual(approval_rec["note"], "Reviewed philosophy change")
 
                 push_res = state_machine.verify_push(conn, config, repo_root=str(repo), sha=head_sha)
-                self.assertTrue(push_res["passed"])
+                self.assertTrue(push_res["passed"], push_res)
                 self.assertEqual(push_res["status"], "ok")
                 self.assertEqual(push_res["protected_spec_approval"]["paths"], [spec_rel])
                 self.assertEqual(push_res["protected_spec_approval"]["run_id"], "run-spec-mod")
@@ -261,6 +294,7 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                     base_sha=base_sha,
                     current_sha=sha2,
                     write_paths=[spec_rel],
+                    extra_ctx={"gate_summary": {"checks": {"repo_status": {"head": sha2, "dirty": False}}}},
                 )
                 run_row = store.load_run(conn, "run-unapproved-done")
                 store.commit_step(
@@ -408,6 +442,10 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
                 repo_profile.load_review_spec_context_excerpt(repo, profile, ["crates/foo/src/lib.rs"]),
                 "",
             )
+            self.assertEqual(
+                repo_profile.load_review_spec_context_excerpt(repo, profile, [" tools/flow-reader/index.js"]),
+                "",
+            )
             excerpt = repo_profile.load_review_spec_context_excerpt(
                 repo, profile, ["tools/flow-reader/web/rendering/annotations.js"]
             )
@@ -417,13 +455,7 @@ class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
             self.assertIn("openspec/specs/b/spec.md", excerpt)
             self.assertNotIn("SECRET", excerpt)
 
-        profile_paths = [RUNNER_ROOT / "profiles" / "lagrangian.example.json"]
-        local_lagrangian = RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json"
-        if local_lagrangian.is_file():
-            profile_paths.insert(0, local_lagrangian)
-        for profile_path in profile_paths:
-            data = json.loads(profile_path.read_text(encoding="utf-8"))
-            validated = repo_profile._validate_profile_dict(data, profile_path)
+        for validated in self._lagrangian_profiles():
             rules = validated.get("review_spec_context_rules") or []
             self.assertTrue(any(r.get("name") == "reader_specs" for r in rules))
 

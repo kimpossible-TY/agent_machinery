@@ -31,10 +31,10 @@ from .opencode_stream import (
 from .utf8_safe import sanitize_utf8_value
 from .config import RunnerConfig
 from .state_locks import ensure_locks_dir
-from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS
+from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS, initial_session_id
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
-from .provider_diagnostics import parse_retry_after_sec, provider_failure
+from .provider_diagnostics import codex_diagnostics, parse_retry_after_sec, provider_failure
 
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
@@ -522,18 +522,12 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
         digest = hashlib.sha256(req.step_name.encode("utf-8", errors="surrogatepass")).hexdigest()
         safe_step = f"{safe_step[:110]}-{digest}"
     prefix = f"{safe_step}-attempt-{req.attempt}"
-    stdout_path = log_dir / f"{prefix}.stdout.log"
-    stderr_path = log_dir / f"{prefix}.stderr.log"
-    last_msg_path = log_dir / f"{prefix}.last-message.json"
+    stdout_path, stderr_path, last_msg_path = harness_capture.reserve_log_paths(log_dir, prefix)
 
     default_schema = config.verifier_schema_path if req.result_kind == "verifier" else config.worker_schema_path
     schema_path = req.output_schema_path or str(default_schema)
     req_with_schema = replace(req, output_schema_path=schema_path, log_dir=str(log_dir))
     cmd = adapter.build_command(req_with_schema, config, str(last_msg_path))
-
-    for p in (stdout_path, stderr_path):
-        fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
 
     timed_out = False
     review_deadline_detail = None
@@ -703,7 +697,8 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
         owner.require_drained()
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
-    combined_tail = f"{stderr_tail}\n{stdout_tail}"
+    combined_tail = (codex_diagnostics(stdout_tail, stderr_tail) if req.executor == "codex"
+                     else f"{stderr_tail}\n{stdout_tail}")
     progress = None
     # Every OpenCode verifier is bound to the bounded parent-session
     # snapshot; the legacy 16 MiB tail parse must never re-derive
@@ -740,6 +735,8 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
     else:
         stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
         session_id, structured = adapter.parse_output(req_with_schema, stdout_for_parse, cmd.last_message_path)
+        if req.executor in ("codex", "agy") and not session_id and stdout_path.stat().st_size > MAX_PARSE_STDOUT_BYTES:
+            session_id = initial_session_id(stdout_path)
 
     if review_deadline_detail:
         return CliResult(

@@ -5,6 +5,50 @@ from experiment_fixture import Rehearsal
 
 
 class ExperimentDelivery(Rehearsal):
+    def test_millisecond_subscription_and_renewal_keep_exact_deadline(self):
+        self.subscribe(ttlMs=500)
+        self.assertEqual(self.app.subscription["expires"], self.now + 0.5)
+        self.assertEqual(replay_once(self.app), "idle")
+        self.subscribe(ttlMs=1500)
+        deadline = self.now + 1.5
+        self.update()
+        self.now += 0.25
+        self.assertEqual(replay_once(self.app), "accepted")
+        self.now = deadline
+        self.assertEqual(replay_once(self.app), "inactive")
+        self.assertIsNone(self.app.subscription)
+
+    def test_410_after_incident_closes_still_retires_subscription(self):
+        self.subscribe()
+        self.update()
+
+        def gone(*args):
+            self.update(False)
+            return 410, b""
+
+        with patch.object(self.app, "peer", side_effect=gone):
+            self.assertEqual(replay_once(self.app), "superseded")
+        self.assertIsNone(self.app.subscription)
+        self.update()
+        self.assertEqual(replay_once(self.app), "inactive")
+
+    def test_410_from_old_delivery_does_not_revoke_replacement(self):
+        self.subscribe()
+        self.update()
+        original = self.app.generation
+        peer = self.app.peer
+
+        def replace(*args):
+            self.app.close()
+            self.app.peer = peer
+            self.subscribe()
+            return 410, b""
+
+        self.app.peer = replace
+        self.assertEqual(replay_once(self.app), "superseded")
+        self.assertIsNotNone(self.app.subscription)
+        self.assertNotEqual(self.app.generation, original)
+
     def test_ambiguous_acceptance_is_deduplicated_at_the_receiving_peer(self):
         self.subscribe()
         state = self.update()

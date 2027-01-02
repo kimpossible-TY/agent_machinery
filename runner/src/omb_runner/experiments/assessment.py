@@ -44,6 +44,15 @@ def reasons(observation, *, due, overdue, applied=False):
     return [code for code in REASONS if signals[code]]
 
 
+def unscheduled_reasons(observation):
+    """Confirmed incidents do not depend on enrollment or a decision deadline."""
+    return [
+        code
+        for code in reasons(observation, due=False, overdue=False)
+        if code in ("rollback_needed", "safety_violation")
+    ]
+
+
 def assess(entry, policy, report, *, as_of, started_at=None, decision_due_at=None):
     """Optional times are hypothetical for read-only replay. No owner or authority inferred."""
     result = evidence(entry, policy, report)
@@ -65,12 +74,7 @@ def assess(entry, policy, report, *, as_of, started_at=None, decision_due_at=Non
     else:
         if decision_due_at is not None:
             raise ValueError("deadline requires an observation start")
-        # Safety incidents do not depend on a simulated schedule.
-        signals = [
-            code
-            for code in reasons(result, due=False, overdue=False)
-            if code in ("rollback_needed", "safety_violation")
-        ]
+        signals = unscheduled_reasons(result)
     return {
         "project": entry["project"],
         "id": entry["id"],

@@ -49,6 +49,35 @@ def _child_environment(keys: tuple[str, ...]) -> dict[str, str | None]:
 
 
 class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
+    def test_manual_delivery_fixture_hides_selector_paths_until_cleanup(self):
+        import test_deliver_loop
+
+        explicit = {key: "/outside/" + key for key in _SELECTOR_ENV_KEYS}
+        with mock.patch.dict(os.environ, explicit):
+            fixture = test_deliver_loop.DeliverLoopTests()
+            try:
+                fixture.setUp()
+                self.assertEqual(_child_environment(_SELECTOR_ENV_KEYS), dict.fromkeys(explicit))
+            finally:
+                fixture.doCleanups()
+            self.assertEqual(_child_environment(_SELECTOR_ENV_KEYS), explicit)
+
+    def test_planner_fixture_is_only_used_when_no_planner_is_configured_or_installed(self):
+        key = "OMB_TASK_PLANNER_BIN"
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop(key, None)
+            with mock.patch("omb_runner.config._resolve_task_planner", return_value="/nonexistent/planner"):
+                with _isolated_host_tuning():
+                    self.assertEqual(Path(RunnerConfig.from_env().task_planner_bin), _TEST_DIR / "fixtures/task-planner")
+                self.assertNotIn(key, os.environ)
+                os.environ[key] = "/explicit/path"
+                with _isolated_host_tuning():
+                    self.assertEqual(RunnerConfig.from_env().task_planner_bin, "/explicit/path")
+            os.environ.pop(key)
+            with mock.patch("omb_runner.config._resolve_task_planner", return_value=sys.executable):
+                with _isolated_host_tuning():
+                    self.assertEqual(RunnerConfig.from_env().task_planner_bin, sys.executable)
+
     def test_external_selector_paths_are_hidden_from_config_and_restored_on_error(self):
         external = {
             "OMB_DEFAULT_CATALOG": "/tmp/outside-test/catalog.json",
@@ -207,6 +236,8 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
             "    'after_context_present': 'AGENT_MACHINERY_ROOT' in os.environ,\n"
             "    'unrelated_after_context': os.environ.get('OMB_UNRELATED_TEST_SENTINEL'),\n"
             "})\n"
+            "import test_merge_snapshot_compatibility, test_review_cache_identity, test_work_item_entry_points\n"
+            f"result['after_discovery'] = {{k: os.environ.get(k) for k in {_SELECTOR_ENV_KEYS!r}}}\n"
             "print(json.dumps(result))\n"
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -222,6 +253,7 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
         self.assertEqual(result["root_after_import"], external["AGENT_MACHINERY_ROOT"])
         self.assertTrue(result["after_import_present"])
         self.assertEqual(result["unrelated_after_import"], "keep")
+        self.assertEqual(result["after_discovery"], {k: external[k] for k in _SELECTOR_ENV_KEYS})
         self.assertEqual(Path(result["root_after_import"]), Path(external["AGENT_MACHINERY_ROOT"]))
         self.assertEqual(Path(result["hub_root"]).resolve(), _REPO_ROOT.resolve())
         self.assertEqual(Path(result["model_selector_root"]), _REPO_ROOT / "model-selector")

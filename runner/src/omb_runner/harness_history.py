@@ -59,12 +59,13 @@ def _logs(root, run_id, row, enabled, duplicates):
         return "unsafe", None
     step = row["step_name"]
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", step)
-    hashed = safe[:110] + "-" + hashlib.sha256(step.encode()).hexdigest()
+    hashed = safe[:110] + "-" + hashlib.sha256(step.encode("utf-8", "surrogatepass")).hexdigest()
     name = Path(path).name
-    # Both names have existed in the verifier log layout.
+    # Restarts can reserve a fresh stream for the same logical attempt.
+    original = re.sub(r"\.run-[0-9a-f]{16}(?=\.stdout\.log\Z)", "", name)
     if (Path(path).parts[-4:] != ("runs", run_id, "logs", name)
-            or name not in (f"{safe}-attempt-{row['attempt']}.stdout.log",
-                            f"{hashed}-attempt-{row['attempt']}.stdout.log")):
+            or original not in (f"{safe}-attempt-{row['attempt']}.stdout.log",
+                                f"{hashed}-attempt-{row['attempt']}.stdout.log")):
         return "unsafe", None
     if name in duplicates:
         return "ambiguous", None
@@ -242,6 +243,13 @@ def _final_gate_step(source, steps, records, candidate):
         edge = (step["from_state"], step["state"])
         if edge == ("GATING", "DELIVER_PUBLISH"):
             return step
+        # A stopped publisher may record the interruption and one or more
+        # takeovers. These events run no new gate or publication attempt.
+        if (edge == ("DELIVER_PUBLISH", "DELIVER_PUBLISH")
+                and step["direct_attempt_id"] is None
+                and step["reason_sha256"] in (digest("delivery_interrupted"),
+                                              digest("publication_owner_replaced"))):
+            continue
         if edge not in (("DELIVER_PUBLISH", "PAUSED_APPROVAL"), ("PAUSED_APPROVAL", "DELIVER_PUBLISH")):
             break
     return None

@@ -174,6 +174,17 @@ def stringified_error_envelope(value) -> bool:
     return objects is None or (bool(objects) and is_error_envelope(objects[-1]))
 
 
+def initial_session_id(path) -> str | None:
+    """Recover the opening session record if it fell outside the result tail."""
+    with path.open("rb") as stream:
+        header = stream.read(65536).rpartition(b"\n")[0]
+    for event in iter_jsonl_objects(header.decode("utf-8", "replace")):
+        sid = extract_session_id_from_obj(event)
+        if sid:
+            return sanitize_utf8_value(sid)
+    return None
+
+
 def extract_session_id_from_obj(obj) -> str | None:
     """Raw session-id extraction (single owner for all adapters).
 

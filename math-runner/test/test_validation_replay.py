@@ -7,6 +7,7 @@ symlinks escaping the archive/study roots, abbreviated ``--live``
 flags, missing or disagreeing archived runs, unwritable --output
 parents, and the MATH_REVIEW_CASES fail-open/fail-closed contract.
 """
+import errno
 import gzip
 import hashlib
 import importlib.util
@@ -419,16 +420,16 @@ def write_tool_archive(root):
                 ("old", True, f"{topic} OLD text\n"),
                 ("latest" if topic == "difference" else "edited", False,
                  f"{topic} {'NEW' if topic == 'difference' else 'NEW2'} text\n")):
-            for _ in range(2):
+            for repeat in (1, 2):
                 results.append({
-                    "topic": topic, "variant": variant,
+                    "topic": topic, "variant": variant, "repeat": repeat,
                     "input_sha256": sha(text), "target_line": 1,
                     "expect_warning": expected,
                 })
-    for _ in range(2):
+    for repeat in (1, 2):
         results.append({
             "topic": "T1", "variant": "v1", "input_sha256": sha("replaced\n"),
-            "target_line": 1, "expect_warning": True,
+            "target_line": 1, "expect_warning": True, "repeat": repeat,
         })
     (intro / "results.json").write_text(json.dumps(results), encoding="utf-8")
     return study, data
@@ -548,6 +549,30 @@ class ToolIntroductionReplayTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_archive_requires_exactly_two_distinct_integer_repeats_per_case(self):
+        path = self.data / "2026-12-12-tool-introduction" / "results.json"
+        records = json.loads(path.read_text(encoding="utf-8"))
+        args = ["--study", str(self.study), "--data", str(self.data)]
+        for invalid in (1, 3, None, "2", 2.0, True, "missing", "extra"):
+            with self.subTest(repeat=invalid):
+                results = [r.copy() for r in records]
+                if invalid == "missing":
+                    del results[1]["repeat"]
+                elif invalid == "extra":
+                    results.append(dict(results[1], topic="unmatched"))
+                elif invalid is True:
+                    results[0]["repeat"] = True
+                else:
+                    results[1]["repeat"] = invalid
+                path.write_text(json.dumps(results), encoding="utf-8")
+                with mock.patch.object(sys, "stderr"), mock.patch.object(sys, "stdout"), \
+                        self.assertRaises(SystemExit) as stop:
+                    self.module.main(args)
+                self.assertEqual(stop.exception.code, 2)
+        path.write_text(json.dumps(records[::-1]), encoding="utf-8")
+        with mock.patch.object(sys, "stdout"):
+            self.assertEqual(self.module.main(args), 0)
+
     def test_offline_cli_verifies_results_json(self):
         result = subprocess.run(
             [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
@@ -630,6 +655,35 @@ class ToolIntroductionReplayTest(unittest.TestCase):
             capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("--output parent", result.stderr)
+
+    def test_report_survives_partial_write_and_failed_replacement(self):
+        output = self.root / "existing.json"
+        output.write_bytes(b'{"previous":true}\n')
+        archive = self.module.archive
+        before = set(self.root.iterdir())
+        fdopen = os.fdopen
+
+        def out_of_space(fd, mode):
+            stream = fdopen(fd, mode)
+            write = stream.write
+
+            def interrupted(data):
+                write(data[:4])
+                raise OSError(errno.ENOSPC, "disk full")
+
+            stream.write = interrupted
+            return stream
+
+        for failure in (mock.patch.object(archive.os, "fdopen", out_of_space),
+                        mock.patch.object(archive.os, "replace", side_effect=OSError("busy"))):
+            with self.subTest(failure=failure), failure:
+                with self.assertRaises(archive.ArchiveError):
+                    archive.write_output_text(output, '{"내용":2}\n')
+                self.assertEqual(output.read_bytes(), b'{"previous":true}\n')
+                self.assertEqual(set(self.root.iterdir()), before)
+        archive.write_output_text(output, '{"내용":2}\n')
+        self.assertEqual(output.read_text(encoding="utf-8"), '{"내용":2}\n')
+        self.assertEqual(set(self.root.iterdir()), before)
 
     def test_output_write_never_follows_symlink(self):
         target = self.root / "target.txt"

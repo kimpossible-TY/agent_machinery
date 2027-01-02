@@ -86,12 +86,16 @@ def _record_run(
     final_state: str,
     canonical_repo_root: Path | None = None,
     write_paths: list[str] | None = None,
+    checkout: dict | None = None,
 ) -> dict:
     ctx = {
         "schema_version": 1,
         "task_snapshot": {"write_paths": write_paths or ["src/app.py"], "verification": []},
         "verification_specs": [],
         "verification_results": {},
+        "gate_summary": {"checks": {"repo_status": (
+            {"head": current_sha, "dirty": False} if checkout is None else checkout
+        )}},
     }
     if canonical_repo_root is not None:
         ctx["canonical_repo_root"] = str(canonical_repo_root)
@@ -542,6 +546,42 @@ class RepoProfilesAndPushGateTests(IsolatedRunnerTestCase):
             self.assertEqual(inv_failures[0]["exit_code"], 1)
             self.assertFalse(inv_failures[0]["timed_out"])
 
+    def test_verify_push_requires_clean_gate_evidence_for_an_ordinary_done_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runs.db")
+            with closing(store.connect(config.db_path)) as conn:
+                def record(name, checkout):
+                    _record_run(conn, run_id=name, repo_root=repo, base_sha=sha, current_sha=sha,
+                                final_state="DONE", canonical_repo_root=repo.resolve(), checkout=checkout)
+
+                def verify():
+                    return state_machine.verify_push(conn, config, repo_root=str(repo), sha=sha)
+
+                file = repo / "src" / "app.py"
+                clean = file.read_bytes()
+                file.write_text("def value():\n    return 2\n", encoding="utf-8")
+                record("uncommitted", {"head": sha, "dirty": True})
+                file.write_bytes(clean)
+                self.assertFalse(verify()["passed"])
+                self.assertEqual(verify()["reason"], "done_run_was_dirty")
+
+                for name, status in (
+                    ("missing", {}),
+                    ("missing-head", {"dirty": False}),
+                    ("wrong-head", {"head": "1" * 40, "dirty": False}),
+                    ("unknown", {"head": sha, "dirty": None}),
+                ):
+                    record(name, status)
+                    self.assertFalse(verify()["passed"], name)
+                record("checked", {"head": sha, "dirty": False})
+                record("newer-dirty", {"head": sha, "dirty": True})
+                result = verify()
+                self.assertTrue(result["passed"], result)
+                self.assertEqual(result["matched_done_run_id"], "checked")
+
     def test_verify_push_reports_warn_rules_without_masking_block(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -685,6 +725,36 @@ class RepoProfilesAndPushGateTests(IsolatedRunnerTestCase):
             self.assertEqual(out["reason"], "verified")
             self.assertEqual(len(out["invariant_results"]), 1)
             self.assertEqual(out["invariant_results"][0]["rule"], "push-guard")
+
+    def test_custom_hooks_directory_never_reports_an_inactive_installation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, state = root / "project", root / "state"
+            _init_git_repo(repo)
+            active = repo / ".githooks" / "pre-push"
+            active.parent.mkdir()
+            active.write_text("#!/bin/sh\nexit 0\n")
+            unused = repo / ".git/hooks/pre-push"
+            common = ["--state-dir", str(state), "--db", str(state / "db")]
+            for custom in [".githooks", str(active.parent), os.devnull]:
+                _git(repo, "config", "core.hooksPath", custom)
+                with self.subTest(path=custom, entry="install-hook"):
+                    code, report = self._run_cli([*common, "install-hook", "--repo", str(repo), "--force"])
+                    self.assertEqual(code, 2, report)
+                    self.assertIn("core.hooksPath", str(report))
+                for flags in (["--dry-run"], []):
+                    with self.subTest(path=custom, flags=flags):
+                        code, report = self._run_cli([*common, "init", "--repo", str(repo), "--external", *flags])
+                        self.assertEqual(code, 0, report)
+                        self.assertEqual(report["hook"]["status"], "skipped")
+                        self.assertIn("core.hooksPath", report["hook"]["error"])
+                        self.assertFalse(report["hook"].get("would_install"))
+            self.assertEqual(active.read_text(), "#!/bin/sh\nexit 0\n")
+            self.assertFalse(unused.exists())
+            _git(repo, "config", "core.hooksPath", str(unused.parent))
+            code, report = self._run_cli([*common, "install-hook", "--repo", str(repo)])
+            self.assertEqual(code, 0, report)
+            self.assertTrue(unused.is_file())
 
     def test_install_hook_safety_and_real_git_push_enforcement(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1539,6 +1609,49 @@ print(json.dumps({
                 self.assertFalse(vp_fail["passed"])
                 self.assertEqual(vp_fail["warnings"], [])
                 self.assertNotIn("OMB_WARNING:", fail_err.getvalue())
+
+    def test_invariant_requires_real_unittest_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "example.py").write_text(
+                "import unittest\nclass Example(unittest.TestCase):\n"
+                "    @unittest.skip('not available')\n    def test_skip(self): pass\n"
+                "    def test_ok(self): pass\n", encoding="utf-8")
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runner.sqlite3")
+            for test, enforcement in (("test_skip", "block"), ("test_skip", "warn"), ("test_ok", "block")):
+                with self.subTest(test=test, enforcement=enforcement):
+                    cmd = f"{shlex.quote(sys.executable)} -B -m unittest example.Example.{test}"
+                    rules = [{"name": "check", "commands": [cmd], "enforcement": enforcement}]
+                    records, warnings, failures = repo_profile.run_invariant_rules(
+                        rules=rules, include_log_path=True,
+                        config=config, repo_root=str(root), command_prefix="",
+                        log_path_fn=lambda _: root / f"{test}-{enforcement}.log",
+                        run_command_fn=integrations.run_verification_command, gate_name="repo_invariants")
+                    self.assertEqual(integrations.invariant_results_match(rules, records), not failures)
+                    if test == "test_ok":
+                        missing = dict(records[0])
+                        del missing["test_log"]
+                        self.assertFalse(integrations.invariant_results_match(rules, [missing]))
+                    self.assertEqual(records[0]["exit_code"], 0)
+                    self.assertEqual(len(failures), int(test == "test_skip" and enforcement == "block"))
+                    self.assertEqual(len(warnings), int(test == "test_skip" and enforcement == "warn"))
+                    self.assertEqual(records[0]["test_log"]["result"]["test_status"],
+                                     "passed" if test == "test_ok" else "unverified")
+                    if test == "test_skip":
+                        self.assertEqual((failures or warnings)[0]["reason"], "unittest_log_unverified")
+
+    def test_companion_requires_literal_git_path(self):
+        profile = {"companion_path_rules": [{"name": "schema", "when_paths": ["src/**"],
+                                             "require_any_paths": ["schemas/*.json"]}]}
+        for scope in ("gating", "push"):
+            paths = ["src/handler.py", "schemas/model.json "]
+            result, = repo_profile.evaluate_companion_path_rules(profile, paths, scope=scope)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["satisfied_by"], [])
+            paths.append("schemas/model.json")
+            result, = repo_profile.evaluate_companion_path_rules(profile, paths, scope=scope)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["satisfied_by"], ["schemas/model.json"])
 
     def test_invariant_log_reading_skips_gating_failures_and_bounds_memory(self):
         with tempfile.TemporaryDirectory() as directory:

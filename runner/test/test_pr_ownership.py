@@ -19,7 +19,7 @@ class OwnershipTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "shared"
         self.enterContext(patch.object(own, "root", return_value=self.root))
-        self.enterContext(patch.dict(os.environ, OMB_VM_CAPACITY="0"))
+        self.enterContext(patch.dict(os.environ, OMB_VM_CAPACITY="0", OMB_RUNNER_REMOTE_WORKER="0"))
         self.scope = own.Scope(42, 28)
 
     def claim(self, run="first", **kwargs):
@@ -194,9 +194,10 @@ with scope.claim("broken", run_key="a", detached=True) as driver:
         for n in (True, -1, "42", 0):
             with self.assertRaises(own.OwnershipError):
                 own.Scope(n, 28).inspect()
-        with patch.dict(os.environ, OMB_VM_CAPACITY="1"), self.assertRaises(own.OwnershipError):
-            with self.claim():
-                self.fail()
+        for flag in ("OMB_VM_CAPACITY", "OMB_RUNNER_REMOTE_WORKER"):
+            with self.subTest(flag=flag), patch.dict(os.environ, {flag: "1"}), self.assertRaises(own.OwnershipError):
+                with self.claim():
+                    self.fail()
         with self.assertRaises(own.OwnershipError):
             own.current()
 

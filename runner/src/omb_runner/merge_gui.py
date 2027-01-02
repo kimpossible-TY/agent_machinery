@@ -133,7 +133,7 @@ def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_d
     design = spec["strategy"] == "gui-design"
     path = spec.get("acceptance_plan_path") or gui.get("acceptance_plan_path")
     if ((design and spec.get("runner_gui_profile")) or not path or Path(path).is_absolute() or ".." in Path(path).parts
-            or not re.fullmatch(r"[a-zA-Z0-9_-]+", role)):
+            or role in (".", "..") or not re.fullmatch(r"[a-zA-Z0-9_.-]+", role)):
         return {"reason": "missing_or_invalid_base_gui_contract"}
     source = tmp / "plan.json"
     source.write_bytes(subprocess.run(

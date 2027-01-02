@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from model_selector import cli, core
 from model_selector.core import (
@@ -558,7 +559,7 @@ class UncertaintyPolicyV2Tests(unittest.TestCase):
             cat_path.write_text(json.dumps(self.catalog))
             dec_path.write_text(json.dumps(malformed))
             buf = io.StringIO()
-            with unittest.mock.patch(
+            with patch(
                 "sys.argv",
                 [
                     "model-selector",
@@ -753,7 +754,7 @@ class UncertaintyPolicyV2Tests(unittest.TestCase):
 
                         dec_path.write_text(json.dumps(bad))
                         buf = io.StringIO()
-                        with unittest.mock.patch(
+                        with patch(
                             "sys.argv",
                             [
                                 "model-selector",
@@ -807,7 +808,7 @@ class UncertaintyPolicyV2Tests(unittest.TestCase):
 
                     cat_path.write_text(json.dumps(bad_cat))
                     buf = io.StringIO()
-                    with unittest.mock.patch(
+                    with patch(
                         "sys.argv",
                         [
                             "model-selector",

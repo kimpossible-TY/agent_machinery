@@ -5,7 +5,7 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 
 SEVERITY = re.compile(
-    r"^\W*(?:[0-9]+[.)]\W+)?(BLOCKER|CRITICAL|MUST[_ -]?FIX|SHOULD[_ -]?FIX|NIT)\b",
+    r"^\W*(?:[0-9]+[.)]\W+)?(BLOCKER|CRITICAL|MUST[_ -]?FIX|SHOULD[_ -]?FIX|NIT|FOLLOW_UP)\b",
     re.IGNORECASE,
 )
 ACTIONABLE = frozenset({"BLOCKER", "SHOULD_FIX"})
@@ -19,7 +19,7 @@ def finding_label(text):
     label = match[1].upper()
     if label.startswith("SHOULD"):
         label = "SHOULD_FIX"
-    elif label != "NIT":
+    elif label not in ("NIT", "FOLLOW_UP"):
         label = "BLOCKER"
     return label, match.end()
 

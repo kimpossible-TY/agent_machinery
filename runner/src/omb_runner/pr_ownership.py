@@ -310,7 +310,8 @@ class Scope:
             return _snapshot(db, self.key)
 
     @contextmanager
-    def claim(self, run_id, *, run_key, session=None, detached=False, takeover=None, resume=None):
+    def claim(self, run_id, *, run_key, session=None, detached=False, takeover=None, resume=None,
+              partial_review=None):
         if not run_id or not run_key or not detached and not session:
             raise OwnershipError("supply a controlling session or explicitly select --detached")
         if os.environ.get("OMB_VM_CAPACITY") == "1" or os.environ.get("OMB_RUNNER_REMOTE_WORKER") == "1":
@@ -331,6 +332,18 @@ class Scope:
                 pair = _pair(db, self.key)
                 if pair and pair["head_status"] is None and not pair["reconciled"]:
                     raise OwnershipError("reconcile the partial status pair before takeover")
+                if partial_review is not None:
+                    # A process can exit after the head status is confirmed but
+                    # before the run records DONE. publish_status rechecks both
+                    # IDs against GitHub before reusing the saved receipts.
+                    complete = (pair and all(type(pair[k]) is int and pair[k] > 0
+                                             for k in ("candidate_status", "head_status"))
+                                and pair["candidate_status"] != pair["head_status"])
+                    if not (takeover is not None and old and old["run_id"] == run_id
+                            and old["run_key"] == run_key and (not detached or old["session"] is None)
+                            and pair and (complete or (pair["head_status"] is None and pair["reconciled"]))
+                            and pair["digest"] == partial_review):
+                        raise OwnershipError("no matching reconciled publication for this run")
                 if takeover is not None:
                     if not old or old["generation"] != takeover or old["state"] != "stopped":
                         raise OwnershipError("takeover requires the explicitly stopped generation")

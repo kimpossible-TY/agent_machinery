@@ -260,8 +260,137 @@ Email "test@example.com" in a string must not be matched.
     assert "[Target_R04]" in doc.tagged_text
 
 
-def test_project_ref_requires_angle_label_and_resolves_catalog_slug(tmp_path: Path) -> None:
+@pytest.mark.parametrize("include_offsets", [False, True])
+@pytest.mark.parametrize("math", ["", " $ a\n= b $"])
+def test_same_line_statements_and_proofs_have_distinct_owners(include_offsets, math):
+    text = (f'#lemma[First.{math}] #proof[First proof.{math}] '
+            f'#lemma[Second.{math}] #proof[Second proof.{math}]')
+    blocks = extract_blocks(text, include_offsets=include_offsets)
+    statements = [b for b in blocks if b.kind == "B"]
+    paragraphs = [p for p in blocks if p.kind == "P"]
+    equations = [e for e in blocks if e.kind == "E"]
+    assert (len(statements), len(paragraphs), len(equations)) == (2, 4, 4 if math else 0)
+    for idx, stmt in enumerate(statements):
+        typed, proof = paragraphs[2 * idx:2 * idx + 2]
+        assert stmt.metadata["statement_paragraph_ids"] == [typed.block_id]
+        assert stmt.metadata["proof_paragraph_ids"] == [proof.block_id]
+        assert proof.metadata["proof_paragraph_count"] == 1
+        for para in (typed, proof):
+            assert para.metadata["parent_block_id"] == stmt.block_id
+            assert ("start_offset" in para.metadata) == include_offsets
+        for para, equation in zip((typed, proof), equations[2 * idx:2 * idx + 2]):
+            assert equation.metadata["parent_block_id"] == stmt.block_id
+            assert equation.metadata["parent_paragraph_id"] == para.block_id
+            assert para.metadata["equation_ids"] == [equation.block_id]
+    doc = parse_typst_text(text, target_path="inline.typ", mode="reader-check")
+    assert [p.metadata["parent_block_id"] for p in doc.blocks if p.kind == "P"] == ["B01", "B02"]
+
+
+def test_scoped_tags_shadow_and_restore_without_aliasing_global_labels(tmp_path):
+    source = """#local-tag-scope(s => [
+#lemma[First statement.] #(s.tag)("step")
+#(s.ref)("step")
+// #local-tag-scope(s => [ inert
+#local-tag-scope(s => [
+#lemma[Inner statement.] #(s.tag)("step")
+#(s.ref)("step")
+])
+#(s.ref)("step")
+#local-tag-scope(t => [
+#lemma[Other variable.] #(t.tag)("step")
+#(t.ref)("step") #(s.ref)("step")
+])
+])
+#local-tag-scope(s => [
+#lemma[Second statement.] #(s.tag)("step")
+#(s.ref)("step")
+])
+#lemma[Global statement.] <step>
+@step #(s.ref)("step")
+"""
+    doc = parse_typst_text(source, target_path=str(tmp_path / "reference.typ"), mode="document-check")
+    expected = ["First statement", "Inner statement", "First statement", "Other variable",
+                "First statement", "Second statement", "Global statement", None]
+    assert len(doc.references) == len(expected)
+    for ref, value in zip(doc.references, expected):
+        assert ref.target_key == "step"
+        if value is None:
+            assert ref.target_excerpt is None
+        else:
+            assert value in ref.target_excerpt
+            assert not any(x in ref.target_excerpt for x in expected if x and x != value)
+
+
+def test_long_local_statements_retain_hypotheses_and_conclusions_by_scope(tmp_path):
+    def tagged(name, proof):
+        return (
+            "#local-tag-scope(s => [\n"
+            f"#theorem[\nAssume {name} applies.\n"
+            + "Intermediate calculation.\n" * 96
+            + f"Therefore {name} holds.\n"
+            + '] #(s.tag)("same")\n'
+            + ("#proof[Proof detail excluded.]\n" if proof else "")
+            + 'Apply #(s.ref)("same").\n])\n'
+        )
+
+    source = tagged("first", True) + tagged("second", False) + '@same\n'
+    doc = parse_typst_text(source, target_path=str(tmp_path / "long.typ"), mode="document-check")
+    assert len(doc.references) == 3
+    for ref, name, other in zip(doc.references, ("first", "second"), ("second", "first")):
+        assert f"Assume {name} applies." in ref.target_excerpt
+        assert f"Therefore {name} holds." in ref.target_excerpt
+        assert "Proof detail" not in ref.target_excerpt
+        assert other not in ref.target_excerpt
+    assert doc.references[-1].target_excerpt is None
+
+
+def test_duplicate_local_tag_and_unrelated_variable_stay_unresolved(tmp_path):
+    source = """#local-tag-scope(s => [
+#lemma[First.] #(s.tag)("step")
+#lemma[Another.] #(s.tag)("step")
+#(s.ref)("step") #(unrelated.ref)("step") @step
+])
+"""
+    doc = parse_typst_text(source, target_path=str(tmp_path / "reference.typ"), mode="document-check")
+    assert [r.target_excerpt for r in doc.references] == [None, None, None]
+
+
+@pytest.mark.parametrize("sibling_exists", [True, False])
+def test_external_project_never_uses_current_project_label(tmp_path, sibling_exists):
+    project = tmp_path / "current-book"
+    project.mkdir()
+    if sibling_exists:
+        sibling = tmp_path / "other-book"
+        sibling.mkdir()
+        (sibling / "main.typ").write_text("#lemma[External.] <other>\n")
+    target = project / "main.typ"
+    target.write_text('#lemma[Local only.] <same>\n#project-ref("other-book", <same>) @same\n')
+    doc = parse_typst_file(target, mode="document-check", repo_root=project)
+    foreign, local = doc.references
+    assert foreign.target_key == "other-book:same"
+    assert foreign.target_excerpt is None
+    assert "Local only" in local.target_excerpt
+    from math_agent_linter.engine import DecisionClient, MockGenAIClient, evaluate_document
+    mock = MockGenAIClient(overrides={
+        "R01__R_supports_claim": {"type": "noul", "noul": 0.05, "confidence": 0.95}
+    })
+    report = evaluate_document(doc, decision_client=DecisionClient(client=mock))
+    assert report.tier1_math_gate_passed
+    assert any(f["block_id"] == "R01" and "unresolved" in f["reason"]
+               for f in report.low_confidence_review_flags)
+
+
+def test_project_ref_requires_angle_label_and_resolves_catalog_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`#project-ref` rejects string second args (matching typst-linter) and resolves catalog slugs like `pde`."""
+    from math_agent_linter.parser.references import _load_project_catalog_titles
+
+    catalog = tmp_path / ".local/share/typst/packages/local/project-references/0.1.0/projects.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text('{"projects":{"pde":{"title":"Partial Differential Equations"}}}',
+                       encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     sib_pde = tmp_path / "Partial_Differential_Equations"
     sib_pde.mkdir()
     (sib_pde / "ch1.typ").write_text(
@@ -282,7 +411,11 @@ Valid angle-bracket call #project-ref("pde", <zero_acceleration>) is resolved, w
         encoding="utf-8",
     )
 
-    doc = parse_typst_file(sec_file)
+    _load_project_catalog_titles.cache_clear()
+    try:
+        doc = parse_typst_file(sec_file)
+    finally:
+        _load_project_catalog_titles.cache_clear()
     assert len(doc.references) == 1
     assert doc.references[0].target_key == "pde:zero_acceleration"
     assert "Zero acceleration" in (doc.references[0].target_excerpt or "")
@@ -460,10 +593,8 @@ def test_real_4_1_captures_known_defect_spans_and_tail_collapse() -> None:
     assert v_blocks[0].metadata["visual_kind"] == "local-scope-annotations"
     assert v_blocks[0].metadata["has_annot"] is True
 
-    # Verify all references resolve (local + cross-file + bib)
+    # The fixture contains both local and external references.
     assert len(doc.references) >= 25
-    resolved_count = sum(1 for r in doc.references if r.target_excerpt)
-    assert resolved_count == len(doc.references)
 
     # Tail collapse warning MUST trigger on 4.1.typ
     qs = doc.quantitative_signals
@@ -475,6 +606,14 @@ def test_real_4_1_captures_known_defect_spans_and_tail_collapse() -> None:
     sec = parse_typst_file(FILE_4_1, mode="section-check", subsection_id="S03", repo_root=PDE_ROOT)
     assert all(b.subsection_id == "S03" for b in sec.blocks)
     assert "Sobolev space of real order" in sec.glossary_summary
+
+
+@pytest.mark.skipif(not FILE_3_4.is_file(), reason="Cross-file and bibliography references need the PDE corpus")
+def test_real_4_1_resolves_all_local_external_and_bib_references() -> None:
+    doc = parse_typst_file(FILE_4_1, repo_root=PDE_ROOT)
+    assert len(doc.references) >= 25
+    resolved_count = sum(1 for r in doc.references if r.target_excerpt)
+    assert resolved_count == len(doc.references)
 
 
 @pytest.mark.skipif(not FILE_3_6.exists(), reason="Real PDE corpus not available")

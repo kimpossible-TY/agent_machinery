@@ -29,6 +29,8 @@ BASELINE_SHA256 = '8f528dba6ce7ca510853df314b522c34bf64cb7f71a04ffd8e94ab40ebe28
 class ApprovedIsolationTests(unittest.TestCase):
     def setUp(self):
         if not BASELINE.is_file():
+            if 'REVMUX_BASELINE_SERVER' in os.environ:
+                self.fail(f'Baseline server not found: {BASELINE}')
             self.skipTest(f'External baseline server not found: {BASELINE}')
         self.before = BASELINE.read_bytes()
         self.assertEqual(hashlib.sha256(self.before).hexdigest(), BASELINE_SHA256)

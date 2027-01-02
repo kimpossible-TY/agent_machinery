@@ -40,6 +40,26 @@ def _count_prose_lines_in_range(
     return count
 
 
+def density_subsection_ids(
+    blocks: list[BlockSpan], metrics: dict[str, dict[str, float]]
+) -> list[str]:
+    """Ordered sections used by both the global density split and scoped gate."""
+    sections = sorted((b for b in blocks if b.kind == "S"), key=lambda b: b.line_start)
+    numbered = sum(s.subsection_id != "S00" for s in sections)
+    ids = []
+    for section in sections:
+        sid = section.subsection_id
+        if sid == "S00" and numbered:
+            m = metrics.get(sid, {})
+            has_math = any(m.get(k, 0) for k in ("theorem_block_count", "proof_count", "display_eq_count"))
+            empty = not m.get("prose_lines") and not m.get("visual_count")
+            short = numbered >= 2 and section.line_end - section.line_start + 1 < 25
+            if not has_math and (empty or short):
+                continue
+        ids.append(sid)
+    return ids
+
+
 def compute_quantitative_signals(
     text: str,
     blocks: list[BlockSpan],
@@ -62,8 +82,6 @@ def compute_quantitative_signals(
             by_sub[blk.subsection_id].append(blk)
 
     subsection_metrics: dict[str, dict[str, float]] = {}
-    substantive_ids: list[str] = []
-    numbered_s_count = sum(1 for s in s_blocks if s.subsection_id != "S00")
 
     for s_blk in s_blocks:
         sid = s_blk.subsection_id
@@ -125,27 +143,7 @@ def compute_quantitative_signals(
             "exposition_density": exposition_density,
         }
 
-        total_lines = s_blk.line_end - s_blk.line_start + 1
-        is_empty_intro = (
-            sid == "S00"
-            and numbered_s_count >= 1
-            and prose_lines == 0
-            and theorem_block_count == 0
-            and proof_count == 0
-            and display_eq_count == 0
-            and visual_count == 0
-        )
-        is_tiny_intro = (
-            sid == "S00"
-            and numbered_s_count >= 2
-            and total_lines < 25
-            and theorem_block_count == 0
-            and proof_count == 0
-            and display_eq_count == 0
-        )
-        if not (is_empty_intro or is_tiny_intro):
-            substantive_ids.append(sid)
-
+    substantive_ids = density_subsection_ids(s_blocks, subsection_metrics)
     if not allow_tail_collapse or len(substantive_ids) < 2:
         return QuantitativeSignals(
             subsection_metrics=subsection_metrics,

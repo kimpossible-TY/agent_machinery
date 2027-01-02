@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import stat
 import textwrap
 import unittest
 
@@ -28,13 +27,7 @@ from math_runner.selector import (
 )
 from math_runner.workspace_guard import sha256_file
 
-from helpers import cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 MULTI_SUBSECTION_DOC = """\
@@ -328,6 +321,37 @@ class EffortTieringPolicyTests(unittest.TestCase):
 
 
 class AciEffortPlumbingAndMultiSpanTests(unittest.TestCase):
+    def test_preflight_cannot_replace_a_concurrent_manuscript_edit(self):
+        from unittest.mock import Mock, patch
+        from math_runner import aci, reducer
+
+        target = self.repo_dir / "draft.typ"
+        target.write_text(MULTI_SUBSECTION_DOC)
+        cli = Mock(status="ok", structured_output={"patches": [
+            {"line_start": 12, "line_end": 12, "replacement_text": "  Revised proof."}]})
+
+        def checked(*args, **kwargs):
+            target.write_text("editor revision")
+            return True, [], None
+
+        with patch.object(aci, "run_cli", return_value=cli), \
+                patch.object(aci, "_run_stage1_preflight_on_candidate", side_effect=checked) as check:
+            result = execute_span_repair_aci(
+                self._make_config(), run_id="draft", step_name="scoped_fix:S01", attempt=1,
+                mode="patch_local", target_file=target, repo_root=self.repo_dir,
+                candidate={"executor": "codex", "model": "test"},
+                scope_info={"mode": "section", "subsection_ids": ["S01", "S02"]},
+                allowed_spans=[(11, 13)], repair_targets=[])
+            check.assert_called_once()
+        self.assertEqual(target.read_text(), "editor revision")
+        self.assertFalse(result.applied)
+        self.assertEqual(result.rejection_reason, "target_changed_during_repair")
+        decision = reducer.reduce_repair_outcome(
+            current_state="SCOPED_FIX_LOOP", cli_status="ok", applied=False,
+            rejection_reason=result.rejection_reason)
+        self.assertEqual(decision.next_state, "BLOCKED")
+        self.assertFalse(list(self.repo_dir.glob(".draft.typ.aci-*.tmp")))
+
     def setUp(self) -> None:
         self.case_dir = make_case_dir("effort-aci")
         self.state_dir = self.case_dir / "state"
@@ -393,7 +417,7 @@ class AciEffortPlumbingAndMultiSpanTests(unittest.TestCase):
             self.bin_dir / "effort-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -420,7 +444,7 @@ class AciEffortPlumbingAndMultiSpanTests(unittest.TestCase):
             self.bin_dir / "effort-agy",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -572,7 +596,7 @@ class AciEffortPlumbingAndMultiSpanTests(unittest.TestCase):
             self.bin_dir / "multi-span-codex",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys

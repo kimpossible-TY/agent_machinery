@@ -195,6 +195,8 @@ def _unwrap_mannot_scopes(text: str) -> tuple[str, int]:
             out.append(text[pos:])
             break
         scope_body = text[match.start() : close_paren + 1]
+        # Captions may contain inline math. Remove them before pairing display delimiters.
+        scope_body, _ = _strip_annot_calls(scope_body)
         # Extract display equation blocks `$ ... $` (plus optional tag `#(s.tag)(...)`)
         eq_matches = re.findall(
             r"\$[\s\S]*?\$(?:\s*#\([A-Za-z0-9_]+\.tag\)\(\"[^\"]+\"\))?",
@@ -204,9 +206,8 @@ def _unwrap_mannot_scopes(text: str) -> tuple[str, int]:
         if eq_matches:
             cleaned_eqs: list[str] = []
             for eq in eq_matches:
-                eq_clean, _ = _strip_annot_calls(eq)
                 eq_clean, _ = _strip_call_wrapper(
-                    eq_clean,
+                    eq,
                     ("mark", "bmark", "pmark", "rmark", "markub", "kmark", "normmark"),
                 )
                 # Remove blank lines left inside math block

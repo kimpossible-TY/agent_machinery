@@ -31,7 +31,7 @@ _LOCAL_TAG_RE = re.compile(
     r'^[ \t]*#\(\s*[A-Za-z_][A-Za-z0-9_]*\.tag\s*\)\(\s*"([^"]+)"\s*\)'
 )
 _ANGLE_LABEL_RE = re.compile(r"^[ \t]*<([A-Za-z][A-Za-z0-9_:-]*)>")
-_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_WORD_RE = re.compile(r"[^\W\d_]{2,}")
 _BOILERPLATE_LINE_RE = re.compile(
     r"^\s*(?:#(?:import|include|set|show|let|v|h|parbreak|pagebreak|colbreak)\b|//|/\*|\*/|\]\s*\)?,?\s*$|\)\s*$)"
 )
@@ -1420,11 +1420,13 @@ class _TypstExtractor:
             return sub_ranges[0][0]
 
         blocks: list[BlockSpan] = list(s_blocks)
+        spans: dict[str, _RawBlock] = {}
 
         def assign_ids(raw_list: list[_RawBlock], prefix: str) -> None:
             sorted_raw = sorted(raw_list, key=lambda b: (b.start, b.end))
             for idx, rb in enumerate(sorted_raw, start=1):
                 bid = f"{prefix}{idx:02d}"
+                spans[bid] = rb
                 sid = find_subsection(rb.line_start)
                 blocks.append(
                     BlockSpan(
@@ -1443,6 +1445,21 @@ class _TypstExtractor:
         assign_ids(self.raw_e, "E")
         assign_ids(self.raw_p, "P")
         assign_ids(self.raw_v, "V")
+
+        def contains(parent: BlockSpan, child: BlockSpan) -> bool:
+            outer, inner = spans[parent.block_id], spans[child.block_id]
+            return outer.start <= inner.start and inner.end <= outer.end
+
+        # Several macros can start and end on one line. Use the original
+        # character spans even when the caller does not request offsets.
+        containers = sorted(
+            (b for b in blocks if b.kind == "B"),
+            key=lambda b: spans[b.block_id].end - spans[b.block_id].start,
+        )
+        owner = {
+            child.block_id: next((b.block_id for b in containers if contains(b, child)), None)
+            for child in blocks if child.kind in ("P", "E")
+        }
 
         # Initialize default structural linkage & transition metadata on all [P] blocks.
         for blk in blocks:
@@ -1476,24 +1493,22 @@ class _TypstExtractor:
             if b.kind == "E" and not b.metadata.get("in_proof")
         ]
         for b in stmt_b_blocks:
-            s_start = int(b.metadata.get("statement_line_start", b.line_start))
-            s_end = int(b.metadata.get("statement_line_end", b.line_end))
             owned_stmt_p = sorted(
-                (p for p in stmt_p_blocks if s_start <= p.line_start <= s_end),
-                key=lambda p: (p.line_start, p.line_end),
+                (p for p in stmt_p_blocks if owner[p.block_id] == b.block_id),
+                key=lambda p: spans[p.block_id].start,
             )
             b.metadata["statement_paragraph_ids"] = [p.block_id for p in owned_stmt_p]
             for p in owned_stmt_p:
                 p.metadata["parent_block_id"] = b.block_id
             owned_stmt_e = sorted(
-                (e for e in stmt_e_blocks if s_start <= e.line_start <= s_end),
-                key=lambda e: (e.line_start, e.line_end),
+                (e for e in stmt_e_blocks if owner[e.block_id] == b.block_id),
+                key=lambda e: spans[e.block_id].start,
             )
             for e in owned_stmt_e:
                 e.metadata["parent_block_id"] = b.block_id
                 e.metadata["in_statement"] = True
                 for p in owned_stmt_p:
-                    if p.line_start <= e.line_start <= p.line_end:
+                    if contains(p, e):
                         e.metadata["parent_paragraph_id"] = p.block_id
                         if e.block_id not in p.metadata["equation_ids"]:
                             p.metadata["equation_ids"].append(e.block_id)
@@ -1506,15 +1521,13 @@ class _TypstExtractor:
         e_blocks = [b for b in blocks if b.kind == "E" and b.metadata.get("in_proof")]
 
         for b in b_blocks:
-            p_start = int(b.metadata.get("proof_line_start", b.line_start))
-            p_end = int(b.metadata.get("proof_line_end", b.line_end))
             owned_p = sorted(
-                (p for p in p_blocks if p_start <= p.line_start <= p_end),
-                key=lambda p: (p.line_start, p.line_end),
+                (p for p in p_blocks if owner[p.block_id] == b.block_id),
+                key=lambda p: spans[p.block_id].start,
             )
             owned_e = sorted(
-                (e for e in e_blocks if p_start <= e.line_start <= p_end),
-                key=lambda e: (e.line_start, e.line_end),
+                (e for e in e_blocks if owner[e.block_id] == b.block_id),
+                key=lambda e: spans[e.block_id].start,
             )
             b.metadata["proof_paragraph_ids"] = [p.block_id for p in owned_p]
             total_p = len(owned_p)
@@ -1527,11 +1540,11 @@ class _TypstExtractor:
                 e.metadata["parent_block_id"] = b.block_id
                 matched_p = None
                 for p in owned_p:
-                    if p.line_start <= e.line_start <= p.line_end:
+                    if contains(p, e):
                         matched_p = p
                         break
                 if matched_p is None and owned_p:
-                    preceding = [p for p in owned_p if p.line_end < e.line_start]
+                    preceding = [p for p in owned_p if spans[p.block_id].end <= spans[e.block_id].start]
                     matched_p = preceding[-1] if preceding else owned_p[0]
                 if matched_p is not None:
                     e.metadata["parent_paragraph_id"] = matched_p.block_id
@@ -1598,21 +1611,14 @@ class _TypstExtractor:
                 b
                 for b in sub_b_all
                 if not any(
-                    other is not b
-                    and other.line_start <= b.line_start
-                    and b.line_end <= other.line_end
-                    and (other.line_start < b.line_start or b.line_end < other.line_end)
+                    other is not b and contains(other, b)
                     for other in sub_b_all
                 )
             ]
             top_p = top_p_by_sub.get(sid, [])
             seq = sorted(
                 top_b + top_p,
-                key=lambda blk: (
-                    blk.line_start,
-                    0 if blk.kind == "B" else 1,
-                    blk.line_end,
-                ),
+                key=lambda blk: spans[blk.block_id].start,
             )
             pending_b: BlockSpan | None = None
             for item in seq:

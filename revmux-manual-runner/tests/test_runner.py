@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -325,6 +326,73 @@ class RunnerTests(unittest.TestCase):
         process = self.cli("result", runner.REVIEW_ID)
         self.assertEqual(process.returncode, 2)
         self.assertEqual(process.stdout, "")
+        self.assertEqual(self.cli("run", runner.REVIEW_ID).returncode, 3)
+
+    def test_final_directory_sync_failure_never_publishes_success(self):
+        actual = os.fsync
+        observations = []
+        result = self.claim / "result.json"
+
+        def fail_result_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and result.exists() and result.stat().st_nlink == 1:
+                observations.append(self.cli("status", runner.REVIEW_ID))
+                raise OSError("simulated directory sync failure")
+            actual(fd)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(runner.os, "fsync", side_effect=fail_result_sync), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = runner.main(["run", runner.REVIEW_ID])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(json.loads(stderr.getvalue()), {"error": "local_io_error"})
+        self.assertEqual(len(observations), 1)
+        for status in (observations[0], self.cli("status", runner.REVIEW_ID)):
+            with self.subTest(status=status.stdout):
+                self.assertEqual(status.returncode, 4)
+                self.assertEqual(json.loads(status.stdout)["record_state"], "incomplete")
+        self.assertEqual(self.cli("result", runner.REVIEW_ID).returncode, 2)
+        self.assertEqual(self.cli("run", runner.REVIEW_ID).returncode, 3)
+        self.assertEqual([p.name for p in self.claim.iterdir()], ["claim.json"])
+
+    def test_failure_syncing_marker_removal_withdraws_locked_result(self):
+        actual = os.fsync
+        result = self.claim / "result.json"
+        observations = []
+
+        def fail_marker_sync(fd):
+            if (stat.S_ISDIR(os.fstat(fd).st_mode) and result.exists()
+                    and not (self.claim / ".result-pending").exists()):
+                observations.append(self.cli("status", runner.REVIEW_ID))
+                raise OSError("cannot persist marker removal")
+            actual(fd)
+
+        with mock.patch.object(runner.os, "fsync", side_effect=fail_marker_sync):
+            with self.assertRaisesRegex(OSError, "cannot persist marker removal"):
+                runner.run(runner.REVIEW_ID)
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(json.loads(observations[0].stdout)["record_state"], "incomplete")
+        self.assertFalse(result.exists())
+        self.assertEqual(runner.inspect(runner.REVIEW_ID)["record_state"], "incomplete")
+        self.assertEqual(self.cli("run", runner.REVIEW_ID).returncode, 3)
+
+    def test_failed_sync_does_not_unlink_a_replacement(self):
+        actual = os.fsync
+        result = self.claim / "result.json"
+
+        def replace_before_failure(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and result.exists():
+                replacement = self.claim / "replacement"
+                replacement.write_bytes(b"independent save")
+                os.replace(replacement, result)
+                raise OSError("simulated directory sync failure")
+            actual(fd)
+
+        with mock.patch.object(runner.os, "fsync", side_effect=replace_before_failure):
+            with self.assertRaises(OSError):
+                runner.run(runner.REVIEW_ID)
+        self.assertEqual(result.read_bytes(), b"independent save")
+        self.assertEqual(self.cli("result", runner.REVIEW_ID).returncode, 2)
         self.assertEqual(self.cli("run", runner.REVIEW_ID).returncode, 3)
 
     def test_fsync_failure_before_publication_leaves_no_terminal(self):

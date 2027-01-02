@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -49,14 +50,14 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
                     "pr": {"test_commands": ["true"]},
                     "merge": {
                         "test_commands": [
-                            f"printf x >> {self.host_prefix}/merge-executed"
+                            f"printf x >> {shlex.quote(str(self.host_prefix / 'merge-executed'))}"
                         ],
                     },
                 },
             },
             "gui_test": {
                 "artifact_path": f"{self.host_prefix}/app.bin",
-                "build_cmd": f"make -C {self.host_prefix}",
+                "build_cmd": f"make -C {shlex.quote(str(self.host_prefix))}",
             },
             "invariant_rules": [{
                 "name": "threshold-rule", "when_paths": ["src/**"],
@@ -142,7 +143,7 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
         self.assertEqual(result["state"], "DONE")
         self.assertEqual(
             result["verification_plan"]["test_commands"],
-            [f"printf x >> {self.workspaces}/merge-executed"],
+            [f"printf x >> {shlex.quote(str(self.executed))}"],
         )
         self.assertEqual(self.executed.read_text(encoding="utf-8"), "x")
         with closing(store.connect(self.state / "runner.sqlite3")) as conn:
@@ -177,7 +178,7 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
         variants = {}
         changed_tests = copy.deepcopy(valid)
         changed_tests["verification_policy"]["stages"]["merge"]["test_commands"] = [
-            f"printf tampered >> {self.workspaces}/tampered",
+            f"printf tampered >> {shlex.quote(str(self.workspaces / 'tampered'))}",
         ]
         variants["tests"] = changed_tests
         changed_roles = copy.deepcopy(valid)
@@ -215,7 +216,7 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
     def test_tampered_profile_blocks_even_when_handoff_digest_matches_tamper(self):
         tampered = copy.deepcopy(self.base_profile)
         tampered["verification_policy"]["stages"]["merge"]["test_commands"] = [
-            f"printf tampered >> {self.workspaces}/tampered",
+            f"printf tampered >> {shlex.quote(str(self.workspaces / 'tampered'))}",
         ]
         handoff = self.handoff(tampered)
         handoff["merge_profile_digest"] = vm_context.digest(tampered)

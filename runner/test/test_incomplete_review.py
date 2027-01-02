@@ -95,6 +95,48 @@ class TimeoutTests(unittest.TestCase):
         self.assertFalse(any(e["event"] in ("request", "admitted", "sending", "confirmed")
                              for e in self.scope.inspect(history=True)["history"]))
 
+    def test_interrupted_confirmation_accepts_only_the_already_recorded_count(self):
+        self.interrupt()
+        with patch.object(timeout, "activate", side_effect=OSError("lost checkpoint")):
+            error = self.call("approve", *self.approval, rc=2)
+        self.assertIn("lost checkpoint", error["error"])
+        self.check_repeated_confirmation()
+
+    def test_confirmation_recovers_once_after_real_lease_conflict(self):
+        self.interrupt()
+        resources = self.ctx["task_snapshot"]["resources"]
+        self.assertTrue(resources)
+        with closing(store.connect(self.db)) as db:
+            store.create_run(db, run_id="holder", plan_id="lease", task_id="other",
+                             repo_root=self.paused["repo_root"], base_sha="a" * 40,
+                             authorized=True, context={})
+            self.assertTrue(store.acquire_leases(
+                db, run_id="holder", owner_step="EXECUTING", resource_keys=resources,
+            )[0])
+            error = self.call("approve", *self.approval, rc=2)
+            self.assertIn("resource_lease_conflict_on_approve", error["error"])
+            self.assertEqual(self.row()["state"], "PAUSED_APPROVAL")
+            self.assertGreater(store.release_run_leases(db, "holder"), 0)
+        self.check_repeated_confirmation()
+
+    def check_repeated_confirmation(self):
+        self.assertEqual(self.row()["context"]["pending_preflight_recheck"], self.item)
+        self.assertEqual(self.phase(), "parked")
+
+        def retry(count, rc):
+            owner = self.scope.inspect()
+            self.assertEqual(owner["state"], "stopped")
+            return self.call("approve", *self.approval[:-1], count, "--takeover",
+                             str(owner["generation"]), "--run-now", rc=rc)
+
+        self.succeed.touch()
+        retry("2", 2)
+        self.assertEqual(self.phase(), "parked")
+        self.assertEqual(retry("1", 0)["state"], "DONE")
+        events = self.scope.inspect(history=True)["history"]
+        self.assertEqual(sum(e["event"] == "preflight_timeout_approved" for e in events), 1)
+        self.assert_read_only()
+
     def test_no_credit_and_complete_review_once(self):
         with po._transaction() as db:
             funds.initialize_pr_budget(db, scope=funds.SqliteScope("777", 14), pr_limit=0, authorized=True)

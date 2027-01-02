@@ -12,4 +12,3 @@ We test deterministic AST authoring-structure gating before any semantic API cal
   - First we push $(u_(m))$ to $L^(2)$.
   - Second we pull the limit back to $H^(s)$.
 ]
-

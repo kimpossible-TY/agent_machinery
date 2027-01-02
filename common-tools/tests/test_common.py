@@ -85,6 +85,34 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(self.call(*args)[0],1)
         self.assertEqual((self.root/'file.txt').read_text(),'changed')
 
+    def test_verify_bytes_is_bound_to_requested_commit(self):
+        git, sha = self.repo()
+        self.put('file.txt', 'replacement')
+        git('commit', '-am', 'later edit')
+        git('replace', sha, git('rev-parse', 'HEAD'))
+        args = ('verify-files', '--repo', str(self.root), '--revision', sha, '--path', 'file.txt')
+        self.assertEqual(self.call(*args)[0], 1)
+        self.put('file.txt', 'original\n')
+        self.assertEqual(self.call(*args)[0], 0)
+
+    def test_git_preserves_literal_worktree_and_file_names(self):
+        original = self.root
+        for name, filename in (('with space ', 'file.txt'), ('other', ':draft.txt')):
+            with self.subTest(root=name, path=filename):
+                self.root = original / name
+                self.root.mkdir()
+                git, sha = self.repo()
+                if filename != 'file.txt':
+                    self.put(filename, 'literal path')
+                    git('--literal-pathspecs', 'add', '--', filename)
+                    git('commit', '-m', 'literal path')
+                    sha = git('rev-parse', 'HEAD')
+                self.assertEqual(self.call('repo-status', '--repo', str(self.root))[0], 0)
+                args = ('verify-files', '--repo', str(self.root), '--revision', sha, '--path', filename)
+                self.assertEqual(self.call(*args)[0], 0)
+                self.put(filename, 'changed')
+                self.assertEqual(self.call(*args)[0], 1)
+
     def test_missing_and_traversal_files_rejected(self):
         _,sha = self.repo()
         for path in ['missing','../file.txt','/etc/passwd','./file.txt']:
@@ -103,6 +131,27 @@ class CommonTests(unittest.TestCase):
         exp=self.put('expected.json','{"/task_id":"t","/a~1b/~0/1":true}')
         code,r=self.call('json-check','--file',src,'--expect',exp,'--select','/task_id')
         self.assertEqual(code,0); self.assertEqual(r['result']['selected'],{'/task_id':'t'})
+
+    def test_json_check_exact_decimal_comparison_and_selection(self):
+        from decimal import Decimal
+        value = '0.10000000000000001'
+        src = self.put('actual.json', '{"v":[0.1,{"n":' + value + '}],"small":1e-400,"large":9007199254740992.0}')
+        for expected, rc in (
+            ('{"/v/0":' + value + '}', 1),
+            ('{"/v":[0.1,{"n":0.1}]}', 1),
+            ('{"/small":0.0}', 1),
+            ('{"/large":9007199254740993.0}', 1),
+            ('{"/v":[1e-1,{"n":' + value + '0}],"/small":10e-401}', 0),
+        ):
+            with self.subTest(expected=expected):
+                exp = self.put('expected.json', expected)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = m.main(['json-check', '--file', src, '--expect', exp, '--select', '/v'])
+                self.assertEqual(code, rc)
+                report = json.loads(out.getvalue(), parse_float=Decimal)['result']
+                self.assertEqual(report['selected']['/v'][1]['n'], Decimal(value))
+                self.assertEqual(all(c['matches'] for c in report['checks']), rc == 0)
 
     def test_json_missing_and_type_mismatch(self):
         src=self.put('state.json','{"value":true}')
@@ -136,6 +185,40 @@ class CommonTests(unittest.TestCase):
         code,r=self.call(*args,'--exit-code','0')
         self.assertEqual(code,0); self.assertEqual(r['result']['counts']['skipped'],1)
         self.assertEqual(self.call(*args,'--exit-code','1')[1]['result']['test_status'],'failed')
+
+    def test_unittest_fixture_skip_and_passing_test(self):
+        class OptionalSuite(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                raise unittest.SkipTest('optional dependency')
+
+            def test_optional(self):
+                self.fail('class should have been skipped')
+
+        class Regular(unittest.TestCase):
+            def test_ok(self):
+                pass
+
+            @unittest.skip('not applicable')
+            def test_skip(self):
+                pass
+
+        for verbosity in (0, 1, 2):
+            for name in ('test_ok', 'test_skip'):
+                with self.subTest(verbosity=verbosity, name=name):
+                    stream = io.StringIO()
+                    suite = unittest.TestSuite([OptionalSuite('test_optional'), Regular(name)])
+                    result = unittest.TextTestRunner(stream=stream, verbosity=verbosity).run(suite)
+                    self.assertTrue(result.wasSuccessful())
+                    p = self.put('serial.log', stream.getvalue())
+                    code, output = self.call('test-log', '--format', 'unittest', '--file', p, '--exit-code', '0')
+                    if name == 'test_ok' and verbosity:
+                        self.assertEqual(code, 0, stream.getvalue())
+                        self.assertEqual(output['result']['test_skips'], 0)
+                        self.assertEqual(output['result']['counts']['skipped'], 1)
+                    else:
+                        self.assertEqual(code, 1)
+                        self.assertEqual(output['result']['test_status'], 'unverified')
 
     def test_unittest_parallel_test_skips_metadata(self):
         body = ('unittest-test-skips=0\n' + '-' * 70 + '\n'
@@ -252,6 +335,29 @@ class CommonTests(unittest.TestCase):
             code, r = self.call('test-log', '--file', pb, '--format', 'vitest', '--exit-code', '0')
             self.assertNotEqual(code, 0)
             self.assertEqual(r['result']['test_status'], 'unverified')
+
+    def test_js_log_requires_consistent_counts_and_handles_crlf(self):
+        node = ('# tests 3\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n'
+                '# skipped 1\n# todo 1\n# duration_ms 8.1\n')
+        vitest = (' Test Files  1 passed (1)\n      Tests  1 passed | 1 skipped | 1 todo (3)\n'
+                  '   Start at  21:08:41\n   Duration  500ms\n')
+        for fmt, body, invalid in (
+            ('node-test', node, [node.replace('tests 3', 'tests 9'), node.replace('pass 1', 'pass 2'),
+                                 node.replace('8.1', '..'), node.replace('8.1', '8.')]),
+            ('vitest', vitest, [vitest.replace('(3)', '(4)'), vitest.replace('(1)', '(0)'),
+                                vitest.replace('1 passed (1)', '1 skipped (1)'),
+                                vitest.replace('1 todo', '1 passed'),
+                                vitest.replace('1 todo', '1 unknown'),
+                                vitest.replace('   Start at', '   Errors  incomplete\n   Start at')]),
+        ):
+            crlf = body.replace('\n', '\r\n')
+            for value, want in [(body, 'passed'), (crlf, 'passed'), (crlf + body, 'unverified'),
+                                *[(bad, 'unverified') for bad in invalid]]:
+                with self.subTest(fmt=fmt, value=value):
+                    p = self.put('js.log', value)
+                    rc, report = self.call('test-log', '--file', p, '--format', fmt, '--exit-code', '0')
+                    self.assertEqual(report['result']['test_status'], want)
+                    self.assertEqual(rc, 0 if want == 'passed' else 1)
 
     def test_node_test_log_parsing(self):
         spec_ok = (

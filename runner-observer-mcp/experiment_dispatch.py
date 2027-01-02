@@ -30,10 +30,13 @@ def replay_once(app, *, jitter=0):
                     retry_after = delay
         except OSError:
             status = 0  # A response can be lost after receipt.
-        if not app.queue.finish(
+        finished = app.queue.finish(
             generation, timestamp(app.clock()), packet, status, retry_after=retry_after, jitter=jitter
-        ):
-            return "superseded"
-        if status == 410:
+        )
+        # A 410 concerns the subscription even if its last incident just closed.
+        # A replacement paired while the peer was responding has its own lifetime.
+        if status == 410 and app.generation == generation:
             app.close()
+        if not finished:
+            return "superseded"
         return "accepted" if 200 <= status < 300 else "not_accepted"

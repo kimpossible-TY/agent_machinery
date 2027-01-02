@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from functools import cached_property
 from io import StringIO
 import json
 from math import log
@@ -74,10 +75,13 @@ def cli(*args, code=0):
 
 
 class Inputs(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.train = bundle(range(1, 8))
-        cls.new = bundle((8,9),False)
+    @cached_property
+    def train(self):
+        return bundle(range(1, 8))
+
+    @cached_property
+    def new(self):
+        return bundle((8, 9), False)
 
     def test_optional_dependency_stays_out_of_general_commands(self):
         subprocess.run([sys.executable, "-B", "-c",
@@ -376,6 +380,45 @@ class Scores(unittest.TestCase):
 
 @NEEDS_NUMPY
 class Commands(unittest.TestCase):
+    def test_score_commit_survives_failure_to_publish_requested_copy(self):
+        from math_runner import _publish
+        from math_runner.study.personal import _publish_score
+
+        record=self.home/".score.json"
+        original=_publish.rename_exclusive
+        def fail_copy(src,dest,**kwargs):
+            if dest==self.output:
+                raise OSError("interrupted")
+            return original(src,dest,**kwargs)
+        with patch.object(_publish,"rename_exclusive",side_effect=fail_copy):
+            with self.assertRaisesRegex(OSError,"interrupted"):
+                _publish_score(self.output,record,b"first")
+        with self.assertRaises(FileExistsError):
+            _publish_score(self.output,record,b"another")
+        self.assertEqual(record.read_bytes(),b"first")
+        self.assertFalse(self.output.exists())
+
+    def test_competing_score_outputs_commit_only_one_decision(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from math_runner.study.personal import _publish_score
+
+        record=self.home/".score.json"
+        ready=Barrier(2)
+        def score(i):
+            path=self.home/f"out-{i}.json"
+            ready.wait(timeout=10)
+            try:
+                _publish_score(path,record,json.dumps({"chosen":i}).encode())
+            except FileExistsError:
+                return None
+            return path
+        with ThreadPoolExecutor(2) as pool:
+            winner,=[p for p in pool.map(score,(1,2)) if p]
+        self.assertEqual(list(self.home.glob("out-*.json")),[winner])
+        self.assertEqual(record.read_bytes(),winner.read_bytes())
+        self.assertFalse(record.stat().st_mode & 0o077)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -430,6 +473,22 @@ class Commands(unittest.TestCase):
             self.assertEqual(frozen,self.run.read_bytes())
             for path in (result,self.run,self.output):
                 self.assertEqual(path.stat().st_mode & 0o077,0)
+            # A different destination and another copy of the same predictions
+            # cannot reopen a task already retired by the first score.
+            first=result.read_bytes()
+            record=self.home/f".preference-score-{f['fingerprint']}.json"
+            self.assertEqual(record.read_bytes(),first)
+            duplicate=self.home/"same-predictions.json"
+            duplicate.write_bytes(self.output.read_bytes())
+            later=self.home/"later.json"
+            answers.pop("closed_after")
+            answers["answers"].append({"id":"T9","choice":"A","qualified":False})
+            src.write_text(json.dumps(answers))
+            again=[duplicate if a==self.output else a for a in score[:-1]]
+            cli(*again,later,code=2)
+            self.assertFalse(later.exists())
+            self.assertEqual(result.read_bytes(),first)
+            self.assertEqual(self.run.read_bytes(),frozen)
             rec["predictions"][fc.MODEL]["A"] = 1.
             self.output.write_text(json.dumps(predictions))
             cli(*score[:-1],self.home/"retry.json",code=2)

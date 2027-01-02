@@ -21,6 +21,7 @@ from math_agent_linter.models import (
     QuestionSpec,
     ResolvedReference,
 )
+from math_agent_linter.parser.density import density_subsection_ids
 
 CORE_MAJOR_TEMPLATES: frozenset[str] = frozenset(
     {
@@ -683,6 +684,20 @@ def _in_line_range(
     return True
 
 
+def validate_scoring_range(doc: ParsedDocument, line_range: tuple[int, int] | None) -> None:
+    if line_range is None:
+        return
+    start, end = line_range
+    if start < 1 or end < start:
+        raise ValueError(f"Invalid line_range {line_range!r}: expected 1 <= start <= end")
+    # A valid reader-check selection can legitimately have no proof paragraphs.
+    if doc.mode != "reader-check" and not any(
+        start <= block.line_end and block.line_start <= end
+        for group in (doc.blocks, doc.references) for block in group
+    ):
+        raise ValueError(f"--lines {start}:{end} outside the selected document blocks")
+
+
 def score_document(
     doc: ParsedDocument,
     questions: Sequence[QuestionSpec],
@@ -692,12 +707,7 @@ def score_document(
     line_range: tuple[int, int] | None = None,
 ) -> EvaluationReport:
     """Aggregate Decisions API answers and quantitative signals via Conjunctive Gate + unwarped score."""
-    if line_range is not None:
-        r_start, r_end = line_range
-        if r_start < 1 or r_end < r_start:
-            raise ValueError(
-                f"Invalid line_range {line_range!r}: expected 1 <= start <= end"
-            )
+    validate_scoring_range(doc, line_range)
     cfg = config or ScoringConfig()
     block_lookup = _build_block_lookup(doc)
     ref_lookup: dict[str, ResolvedReference] = {
@@ -921,7 +931,11 @@ def score_document(
             router_w >= cfg.router_defect_min_weight
             or defect_prob * router_w >= threshold
         ):
-            if is_tier1 and answer.confidence < cfg.low_confidence_threshold:
+            # Both checks trigger hard gates downstream. The low-confidence
+            # review flag above keeps the evidence without turning it into a veto.
+            if (is_tier1 or spec.template_id == "B_title_purity") and (
+                answer.confidence < cfg.low_confidence_threshold
+            ):
                 continue
             if is_tier1 and not is_tier1_veto:
                 low_confidence_flags.append(
@@ -1308,10 +1322,19 @@ def score_document(
         )
         scoped_concentration_passed = bool(scoped_conc["passed"])
         scoped_concentrated_blocks = scoped_conc["concentrated_defect_blocks"]
+        scoped_tail_collapse = False
+        if effective_tail_collapse:
+            ids = density_subsection_ids(doc.blocks, doc.quantitative_signals.subsection_metrics)
+            tail = set(ids[len(ids) // 2:])
+            scoped_tail_collapse = any(
+                block.subsection_id in tail and block.kind in ("S", "B")
+                and _in_line_range(block.kind, block.line_start, block.line_end, line_range)
+                for block in doc.blocks
+            )
         scoped_quant_passed = (
             True
             if is_reader_mode
-            else (not scoped_quant_compressed and not effective_tail_collapse)
+            else (not scoped_quant_compressed and not scoped_tail_collapse)
         )
         scoped_legibility_passed = (
             True

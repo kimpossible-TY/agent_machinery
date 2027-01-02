@@ -23,6 +23,7 @@ from math_agent_linter.engine.decision_client import (
 from math_agent_linter.engine.renderer import (
     RenderedArtifact,
     build_rendered_page_index,
+    extract_pdf_page_texts,
     map_blocks_to_excerpt_pages,
     render_section_excerpt,
 )
@@ -98,6 +99,43 @@ def _make_multipage_book_repo(base_dir: Path) -> tuple[Path, Path]:
 # ---------------------------------------------------------------------------
 # (a) theme="both" dark + light PNG rendering and labeled multimodal blocks
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    any(shutil.which(b) is None for b in ("typst", "pdftotext", "qpdf", "pdftoppm")),
+    reason="Typst and PDF tools required",
+)
+def test_dark_pagination_uses_dark_book_offset_and_figure_page(tmp_path, capsys):
+    repo, target = _make_multipage_book_repo(tmp_path)
+    dark_break = '#if sys.inputs.at("theme", default: "light") == "dark" { pagebreak() }\n'
+    first = target.with_name("sec1.typ")
+    first.write_text(first.read_text() + "\n" + dark_break + "Prior text.\n")
+    target.write_text(target.read_text().replace("#figure(", dark_break + "#figure("))
+    doc = parse_typst_file(target, mode="document-check", repo_root=repo)
+    with render_section_excerpt(target, repo, theme="both", compile_mode="book", dpi=72) as art:
+        media = art.to_multimodal_blocks(blocks=doc.blocks)
+        labels = [p["text"] for p in media if p["type"] == "text"]
+        light, dark = labels[0].split("Rendered Theme: Dark")
+        assert "Rendered Theme: Light" in light
+        assert any("[V01]" in s and "Excerpt Page 1 (Book Page 2)" in s for s in light.splitlines())
+        assert any("[V01]" in s and "Excerpt Page 2 (Book Page 4)" in s for s in dark.splitlines())
+        assert "Excerpt Page 2 of 4 — Dark Theme (Book Page 4)" in labels
+        assert "Schematic profile" in art.dark_page_texts[1]
+
+    args = ["render-excerpt", str(target), "--repo-root", str(repo),
+            "--output-pdf", str(tmp_path / "out.pdf"), "--theme", "both", "--compile-mode", "book"]
+    assert cli_main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["page_start"], report["page_end"], report["page_count"]) == (2, 4, 3)
+    assert (report["dark_page_start"], report["dark_page_end"], report["dark_page_count"]) == (3, 6, 4)
+    assert report["dark_total_book_pages"] == report["total_book_pages"] + 2
+    for prefix, key, offset in (("", "output_pdf", 0), ("dark_", "output_dark_pdf", 1)):
+        texts = extract_pdf_page_texts(Path(report[key]))
+        assert len(texts) == report[prefix + "page_count"]
+        assert "Schematic profile" in texts[offset]
+    assert cli_main(args) == 0
+    summary = capsys.readouterr().out
+    assert "Light pages: 2-4" in summary and "Dark pages: 3-6" in summary
 
 
 def test_to_multimodal_blocks_emits_labeled_light_and_dark_themes_and_validates_sdk():

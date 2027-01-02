@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,22 @@ CLI = ROOT / "bin/experiment-manager"
 ARCHIVE = ROOT / "test/fixtures/experiments/finder.json"
 
 
+def status_entrypoint(cli, home):
+    # Journal intentionally ignores HOME. Patch only the test process's
+    # directory lookup while running the actual checkout entry point.
+    script = """
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+entry = Path(sys.argv.pop(1)).resolve()
+directory = Path(sys.argv.pop(1)).resolve() / ".omb-experiments"
+sys.path.insert(0, str(entry.parents[1] / "src"))
+with patch("omb_runner.experiments.journal.local_directory", return_value=directory):
+    runpy.run_path(str(entry), run_name="__main__")
+"""
+    return [sys.executable, "-B", "-c", script, str(cli), str(home)]
+
+
 class ExperimentCLI(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -25,8 +42,11 @@ class ExperimentCLI(unittest.TestCase):
         env = {"HOME": str(self.root), "PATH": os.environ["PATH"]}
         if extra_env:
             env.update(extra_env)
+        command = [str(cli)] if cli == CLI else [sys.executable, "-B", str(cli)]
+        if args[0] == "status":
+            command = status_entrypoint(cli, self.root)
         p = subprocess.run(
-            [str(cli), *map(str, args)],
+            [*command, *map(str, args)],
             cwd=self.root,
             env=env,
             capture_output=True,
@@ -60,17 +80,30 @@ class ExperimentCLI(unittest.TestCase):
         for directory in ("bin", "src", "experiments"):
             shutil.copytree(ROOT / directory, self.root / directory)
         cli = self.root / "bin/experiment-manager"
+        # The merge test container mounts /tmp with noexec.
+        cli.chmod(0o600)
         registry = self.root / "experiments/registry.json"
         definitions = json.loads(registry.read_bytes())
+        control = next(row for row in definitions["entries"] if row["id"] == "review-control")
+        control_report = self.root / "control.json"
+        control_report.write_text(json.dumps(dict(
+            schema_version=1, project=control["project"], id=control["id"],
+            revision=control["revision"], version=control["version"],
+            consecutive_window_complete=True, recovery_drill_passed=False, prs=[],
+        )))
+        reports = {"finder-ranking": ARCHIVE, "review-control": control_report}
+        for key, report in reports.items():
+            with self.subTest(key=key, version="present"):
+                self.invoke("assess", "--id", key, "--report", report, cli=cli)
         for row in definitions["entries"]:
-            if row["id"] in ("finder-ranking", "review-control"):
+            if row["id"] in reports:
                 del row["version"]
         registry.write_text(json.dumps(definitions))
-        for key in ("finder-ranking", "review-control"):
-            with self.subTest(key=key):
+        for key, report in reports.items():
+            with self.subTest(key=key, version="missing"):
                 self.invoke("status", "--id", key, cli=cli)
-                response = self.invoke("assess", "--id", key, "--report", ARCHIVE, cli=cli, expected=2)
-                self.assertIn("version", response["error"])
+                response = self.invoke("assess", "--id", key, "--report", report, cli=cli, expected=2)
+                self.assertEqual(response["error"], "a version is required to assess this report")
 
     def test_untrusted_input_not_echoed(self):
         source = self.root / "secret-path"

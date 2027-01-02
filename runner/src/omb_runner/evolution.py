@@ -569,13 +569,15 @@ def refresh_proposals(
     now: int | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate friction_observations (local + optional VM mirror) into evolution_proposals."""
-    ts = int(time.time()) if now is None else int(now)
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for obs in _observations(conn, mirror_db_path):
-        grouped.setdefault(obs["signature_key"], []).append(obs)
-
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # A concurrent recorder may have promoted a proposal while this
+        # refresh was waiting. Read local observations under the write lock.
+        ts = int(time.time()) if now is None else int(now)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for obs in _observations(conn, mirror_db_path):
+            grouped.setdefault(obs["signature_key"], []).append(obs)
+
         existing = {r["signature_key"]: dict(r) for r in conn.execute("SELECT * FROM evolution_proposals")}
         for sig in existing.keys() - grouped.keys():
             conn.execute("DELETE FROM evolution_proposals WHERE signature_key=? AND status IN ('ready','collecting')",

@@ -82,6 +82,22 @@ class MergeContractTest(unittest.TestCase):
             self.check(ctx)
         self.assertTrue(contract.stale_checkpoint(ctx, completed=True))
 
+    def test_required_design_needs_the_original_independent_gui_evidence(self):
+        ctx = self.result
+        ctx["verification_specs"] = ctx["verification_plan"]["verification_specs"]
+        for obj in self.preview, ctx:
+            obj["verification_plan"]["verification_specs"][0]["strategy"] = "gui-design"
+        gui = dict(checked_sha=self.c.merge, evidence=["design.json"], verdict="pass", unverified_items=[])
+        checks = ctx["gate_summary"]["checks"]
+        checks["merge_gui"] = {"code-reviewer": gui}
+        ctx["merge_candidate"]["gui_sha256"] = contract.digest(checks["merge_gui"])
+        self.assertEqual(self.check(ctx), "success")
+        self.assertFalse(contract.stale_checkpoint(ctx, completed=True))
+        del checks["merge_gui"]
+        with self.assertRaises(contract.Recheck):
+            self.check(ctx)
+        self.assertTrue(contract.stale_checkpoint(ctx, completed=True))
+
     def test_preflight_must_match_commands_logs_and_return_code(self):
         row = self.result["gate_summary"]["checks"]["verification"][0]
         for name, value in (("command", "true"), ("exit_code", False), ("timed_out", True),
@@ -199,6 +215,10 @@ class PublicationTest(unittest.TestCase):
                 with self.assertRaises(own.OwnershipError), self.claim(first):
                     self.fail("partial status pair")
                 self.scope.reconcile_pair(first, partial["first_op"]["id"], observe)
+                for other, digest in (("other-db", partial["digest"]), ("state", "f" * 64)):
+                    with self.assertRaises(own.OwnershipError), self.scope.claim(
+                            "publisher", run_key=other, detached=True, takeover=first, partial_review=digest):
+                        self.fail("partial publication transferred to unrelated database or review")
                 self.lose = False
                 with self.claim(first):
                     self.bind()
@@ -210,6 +230,22 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual([s["sha"] for s in self.statuses], [self.c.merge, self.c.head])
                 # Independent registry for the second crash point.
                 self.enterContext(patch.object(own, "root", return_value=own.root().parent / "fresh"))
+
+    def test_other_repo_rechecks_both_status_ids_before_merge(self):
+        with self.claim():
+            self.bind()
+            self.publish(self.c.merge)
+            self.publish(self.c.head)
+        for index, state in ((0, "failure"), (1, "success")):
+            self.statuses.append(dict(self.statuses[index], id=3, state=state))
+            with self.subTest(index=index), self.claim(), self.assertRaises(own.OwnershipError):
+                pub.merge(self.repo, 28, **self.target, method="merge", validate=lambda: None,
+                          transmit=lambda: self.fail("replaced status"), github=self.github)
+            self.statuses.pop()
+        with self.claim():
+            result = pub.merge(self.repo, 28, **self.target, method="merge", validate=lambda: None,
+                               transmit=lambda: {"merged": True, "sha": "e"*40}, github=self.github)
+            self.assertTrue(result["merged"])
 
     def test_merge_verifies_persisted_receipt_and_latest_ci_attempt(self):
         with self.claim():

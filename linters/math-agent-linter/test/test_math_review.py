@@ -292,6 +292,30 @@ def test_historical_no_decisive_results(tmp_path, cases):
     assert r["metrics"]["choices"] == {"tie": 9}
 
 
+@pytest.mark.parametrize(("opening", "closing"), [
+    ("/* Example only:", "*/"), (chr(96) * 3 + "typ", chr(96) * 3),
+])
+def test_reader_respects_the_context_before_a_line_selection(tmp_path, opening, closing):
+    path = write(tmp_path / "private.typ", f"{opening}\n@later\n{closing}\n"
+                 "Apply @later in a real sentence.\n#definition[Hidden result.] <later>")
+    hidden = read_passages(path, lines="2:2", show_input=True)
+    assert hidden["passages"][0]["forward_references"] == []
+    mixed = read_passages(path, lines="2:4", show_input=True)
+    assert mixed["passages"][0]["forward_references"] == [
+        {"label": "later", "use_line": 4, "definition_line": 5}]
+    assert "Hidden result" not in str(mixed["requests"])
+
+
+def test_korean_prose_read_by_section_matches_a_line_selection(tmp_path):
+    sentence = "앞선 부등식을 사용하여 두 항을 각각 추정한다."
+    path = write(tmp_path / "notes.typ", "== 장\n=== 추정\n\n" + sentence)
+    by_line = read_passages(path, lines="4:4", show_input=True)
+    by_section = read_passages(path, subsection="S01", show_input=True)
+    assert by_section["request_count"] == 2
+    assert by_section["passages"][0]["lines"] == [4, 4]
+    assert data(by_section, 1)["target"] == data(by_line, 1)["target"] == sentence
+
+
 def test_reader_prior_only_and_local_forward_references(tmp_path):
     path = write(tmp_path / "private.typ",
                  "== A\nA concrete problem.\n\nApply @later to the new target.\n\n"
@@ -332,6 +356,25 @@ def test_short_transition(tmp_path, votes, result):
     p = read_passages(path, **args)
     r = read_passages(path, **args, decision_file=fixture(tmp_path, p, votes))
     assert r["passages"][0]["anticipation"] == result and "prerequisites" not in r["passages"][0]
+
+
+def test_empty_selection_still_binds_the_replayed_decision(tmp_path, capsys):
+    path = write(tmp_path / "story.typ", "== A\n\nWe have a concrete obstruction.")
+    preview = read_passages(path)
+    saved = fixture(tmp_path, preview, ["need_stated", "answers_need", "unstated"])
+    argv = ["review", "read", str(path), "--decision-file", str(saved), "--json"]
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "evaluated"
+    write(path, "== A")
+    empty = read_passages(path)
+    assert empty["status"] == "no_candidates" and empty["request_sha256"] != preview["request_sha256"]
+    assert cli.main(argv) == 2
+    assert "does not match" in json.loads(capsys.readouterr().out)["error"]
+    fixture(tmp_path, empty, [])
+    assert read_passages(path, decision_file=saved)["status"] == "no_candidates"
+    write(saved, {"request_sha256": empty["request_sha256"], "answers": {"stale": "a"}})
+    with pytest.raises(ReviewError, match="exactly"):
+        read_passages(path, decision_file=saved)
 
 
 def test_reader_pagination_and_context_bound(tmp_path):
@@ -379,6 +422,29 @@ The square inequality is often useful.
     return root
 
 
+def test_impact_keeps_statement_line_breaks_inside_typst_comments(book):
+    wiki = book / "rules" / "math-wiki.json"
+    records = json.loads(wiki.read_text())
+    old = "#theorem[For real $x$. // Motivation.\nThen $x^2 >= 0$.\n]"
+    new = old.replace("\nThen", " Then")
+    records[0]["statement"] = old
+    write(wiki, records)
+    write(book / "main.typ", new + " <square>\n")
+    report = impact(book, show_input=True)
+    assert report["scope"]["total"] == 2
+    context = data(report)
+    assert context["previous_statement"] == old
+    assert context["current_statement"] == new
+
+
+def test_impact_distinguishes_a_math_relation_from_a_label(book):
+    source = book / "main.typ"
+    source.write_text(source.read_text() + "\n$\n a<square>c\n$ <relation>\n")
+    report = impact(book, show_input=True)
+    assert not report["changes"][0]["problem"]
+    assert report["scope"]["total"] == 2
+
+
 def test_direct_and_transitive_impact(tmp_path, book):
     p = impact(book, show_input=True)
     assert p["scope"]["total"] == 2 and p["request_count"] == 1
@@ -413,6 +479,16 @@ def test_opt_in_aliases_and_reference_syntax(book):
     assert second["scope"]["next_offset"] is None and second["changes"][0]["uses"][0]["line"] == 5
     with pytest.raises(ReviewError):
         impact(book, labels=["unknown"])
+
+
+def test_impact_rejects_replay_after_all_changes_disappear(tmp_path, book):
+    preview = impact(book)
+    saved = fixture(tmp_path, preview, [next(iter(v)) for v in preview["options"].values()])
+    assert impact(book, decision_file=saved)["status"] == "evaluated"
+    wiki = book / "rules" / "math-wiki.json"
+    write(wiki, wiki.read_text().replace(OLD, NEW))
+    with pytest.raises(ReviewError, match="does not match"):
+        impact(book, decision_file=saved)
 
 
 def test_impact_missing_stale_refreshed_baseline(tmp_path, book):
@@ -486,6 +562,28 @@ def test_saved_decision_report_retains_uncertainty(tmp_path, passages):
     assert replay["style"] == r["style"] and replay["call_count"] == 0 and replay["simulation"]
     assert replay["decision_source"] == "fixture"
     assert "Original proof" not in report_path.read_text()
+
+
+@pytest.mark.parametrize("removed", [0, 1])
+def test_each_repeated_condition_and_reference_has_a_location(tmp_path, removed):
+    lines = ["First use $a != 0$ per @bound.", "Next use $a != 0$ per @bound."]
+    before = write(tmp_path / "a.typ", "\n\n".join(lines))
+    after = write(tmp_path / "b.typ", lines[1 - removed])
+    for pair, direction in (((before, after), "removed"), ((after, before), "added")):
+        report = compare(*pair, checks=["regression"])
+        changes = report["text_changes"][direction]
+        assert changes["count"] == 2 and "bound" not in str(report)
+        assert [(item["kind"], item["line"], item["column"]) for item in changes["locations"]] == [
+            (kind, 1 + removed * 2, lines[removed].index(marker) + 1)
+            for kind, marker in [("relation", "$"), ("reference", "@")]]
+
+
+def test_repeated_evidence_counts_all_and_caps_locations(tmp_path):
+    before = write(tmp_path / "a.typ", "Use " + " ".join(["@bound"] * 28))
+    after = write(tmp_path / "b.typ", "Use #ref(<bound>).")
+    changes = compare(before, after, checks=["regression"])["text_changes"]
+    assert changes["removed"]["count"] == 27 and changes["added"]["count"] == 0
+    assert len(changes["removed"]["locations"]) == 25
 
 
 def test_locate_deleted_conditions_and_references(tmp_path):

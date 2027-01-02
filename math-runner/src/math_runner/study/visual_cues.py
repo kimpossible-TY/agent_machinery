@@ -49,10 +49,12 @@ def suggest(raw,events,graph,roles):
             continue
         e=row["evidence"]
         i=bisect_left(words,(e["start"],))
+        if i and words[i-1][1]>e["start"]:
+            i-=1
         parts=[]
-        while i<len(words) and words[i][1]<=e["end"]:
+        while i<len(words) and words[i][0]<e["end"]:
             a,b=words[i]
-            parts.append(raw[a:b].decode())
+            parts.append(raw[max(a,e["start"]):min(b,e["end"])].decode())
             i+=1
         prose=" ".join(parts)
         for pat,rule,key in _NARRATION:

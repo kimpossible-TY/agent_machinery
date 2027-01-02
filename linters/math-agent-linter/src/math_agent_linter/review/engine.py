@@ -188,8 +188,10 @@ class Plan:
                                     "requests": [review_packet_digest(packet) for packet in packets]})
 
         payloads, request_hash = build_packets(model)
-        data = None
-        if decision_file is not None and payloads:
+        # An empty selection still binds real sources. Only a bare, unbound
+        # plan with no questions is a no-op that need not open any fixture.
+        replay = decision_file is not None and bool(payloads or self.binding)
+        if replay:
             # Validate input size and the requested preview before opening a replay file.
             versions = {model: (payloads, request_hash)}
             for version in OFFLINE_MODELS:
@@ -233,16 +235,17 @@ class Plan:
             stats["options"] = {k: list(opts) for k, opts in self.options.items()}
             if show_input:
                 stats["requests"] = payloads
-        if not payloads:
-            return {**stats, "status": "no_candidates"}, {}
-        if source == "preview":
-            return {**stats, "status": "preview"}, {}
-        if source == "fixture":
+        if replay:
             if not isinstance(data, dict) or data.get("request_sha256") != stats["request_sha256"]:
                 raise ReviewError("Fixture does not match this review")
             results = data.get("answers")
             if not isinstance(results, dict) or results.keys() != self.options.keys():
                 raise ReviewError("Fixture must answer exactly the preview questions")
+        if not payloads:
+            return {**stats, "status": "no_candidates"}, {}
+        if source == "preview":
+            return {**stats, "status": "preview"}, {}
+        if replay:
             answers = {}
             for key, answer in results.items():
                 if isinstance(answer, str):

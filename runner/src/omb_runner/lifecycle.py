@@ -159,18 +159,23 @@ def gc_runs(
         targets: list[Path] = []
         if prune_gui_artifacts_only:
             for child in sorted(run_dir.iterdir(), key=lambda p: p.name):
-                if child.name.startswith("gui-artifacts-"):
-                    if child.is_symlink() or _contains_symlink(child):
-                        skipped_runs.append(
-                            {"run_id": run_id, "path": str(child), "reason": "symlink_refused"}
-                        )
+                if child.name == "reports":
+                    # Refuse a link even when it points into another run under runs_root.
+                    if child.is_symlink():
+                        skipped_runs.append({"run_id": run_id, "path": str(child), "reason": "symlink_refused"})
                         continue
-                    if not _is_within_root(child, runs_root_resolved):
-                        skipped_runs.append(
-                            {"run_id": run_id, "path": str(child), "reason": "path_outside_runs_root"}
-                        )
+                    child = child / "gui-artifacts"
+                    if not child.is_symlink() and not child.is_dir():
                         continue
-                    targets.append(child)
+                elif not child.name.startswith("gui-artifacts-"):
+                    continue
+                if _contains_symlink(child):
+                    skipped_runs.append({"run_id": run_id, "path": str(child), "reason": "symlink_refused"})
+                    continue
+                if not _is_within_root(child, runs_root_resolved):
+                    skipped_runs.append({"run_id": run_id, "path": str(child), "reason": "path_outside_runs_root"})
+                    continue
+                targets.append(child)
         elif keep_reports:
             for child in sorted(run_dir.iterdir(), key=lambda p: p.name):
                 if child.name == "reports":
@@ -289,18 +294,20 @@ def recover_stalled_runs(
         if not dry_run:
             ctx = dict(run.get("context") or {})
             ctx["recovery_reason"] = reason
-            outcome = store.commit_step(
-                conn,
-                run["run_id"],
-                expected_run=run,
-                next_state=next_state,
-                reason=reason,
-                context=ctx,
-                now=ts,
-            )
-            # commit_step releases ownership and leases in the same transaction.
-            if outcome["state"] != next_state:
-                skipped.append({"run_id": run["run_id"], "state": outcome["state"],
+            try:
+                store.commit_step(
+                    conn,
+                    run["run_id"],
+                    expected_run=run,
+                    raise_on_mismatch=True,
+                    next_state=next_state,
+                    reason=reason,
+                    context=ctx,
+                    now=ts,
+                )
+            except store.StateConflictError as exc:
+                # A racing operator may have made the same state transition.
+                skipped.append({"run_id": run["run_id"], "state": exc.actual_state,
                                 "reason": "run_changed"})
                 continue
         recovered.append(entry)

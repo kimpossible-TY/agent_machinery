@@ -190,6 +190,9 @@ def run(args, config):
             with publish_file(dest, encoding="utf-8") as stream:
                 json.dump(result, stream, ensure_ascii=False, allow_nan=False, indent=2)
                 stream.write("\n")
+                if args.study_command in ("design-audit","design-update","structure-fit"):
+                    if stream.tell() > analysis.DESIGN_FILE_LIMIT:
+                        raise ValueError("Design file exceeds size limit. Reduce the study size")
         if args.study_command in search.COMMANDS:
             return summary
         if args.study_command=="bind-visual":

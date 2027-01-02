@@ -649,6 +649,37 @@ class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
             self.assertIn("조기 차단", captured_prompt)
             self.assertIn("EOF", captured_prompt)
 
+    def test_gating_companions_need_actual_changed_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runner.sqlite3")
+            repo = root / "repo"
+            _init_git_repo(repo)
+            profile = {"companion_path_rules": [{"name": "schema", "when_paths": ["src/**"],
+                                                 "require_any_paths": ["schemas/*.json"]}]}
+            base = _commit_file(repo, ".omb-runner.json", json.dumps(profile))
+            head = _commit_file(repo, "src/app.py", "changed")
+            with closing(store.connect(config.db_path)) as conn:
+                for rid, declared, changes in (
+                    ("plan-only", ["src/app.py", "schemas/model.json"], []),
+                    ("whitespace", ["src/app.py"], [{"path": "schemas/model.json "}]),
+                ):
+                    with self.subTest(run=rid):
+                        ctx = {"task_snapshot": {"write_paths": declared, "verification": []},
+                               "verification_specs": [], "verification_results": {}}
+                        run = store.create_run(conn, run_id=rid, plan_id="p", task_id=rid, repo_root=str(repo),
+                                               base_sha=base, context=ctx, max_retries=0, now=1000)
+                        for step in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+                            run = store.commit_step(conn, rid, next_state=step, reason="fixture",
+                                                    context=ctx, current_sha=head, now=1000)
+                        status = {"head": head, "dirty": bool(changes), "changes": changes}
+                        with patch.object(state_machine.integrations, "repo_status",
+                                          return_value=(0, {"status": "ok", "result": status}, "")):
+                            gated = state_machine._handle_gating(conn, config, run, lambda: 1001)
+                        summary = gated["context"]["gate_summary"]
+                        self.assertEqual(summary["checks"]["companion_paths"][0]["satisfied_by"], [])
+                        self.assertIn("companion_paths", [row["gate"] for row in summary["failures"]])
+
     def test_companion_path_rules_in_gating_and_push_scopes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -731,6 +762,7 @@ class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
                     repo_root=str(repo),
                     base_sha=c1,
                     context={
+                        "gate_summary": {"checks": {"repo_status": {"head": c2, "dirty": False}}},
                         "canonical_repo_root": str(repo.resolve()),
                         "task_snapshot": {"write_paths": ["src/b.py"], "verification": []},
                         "verification_specs": [],
@@ -756,6 +788,7 @@ class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
                     repo_root=str(repo),
                     base_sha=c2,
                     context={
+                        "gate_summary": {"checks": {"repo_status": {"head": c3, "dirty": False}}},
                         "canonical_repo_root": str(repo.resolve()),
                         "task_snapshot": {"write_paths": ["openspec/changes/opt/proposal.md"], "verification": []},
                         "verification_specs": [],

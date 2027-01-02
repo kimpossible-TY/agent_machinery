@@ -9,6 +9,8 @@ from . import merge_contract, pr_ownership as ownership
 
 CONTEXT = "omb-runner/merge"
 PROJECT = "kimpossible-TY/agent_machinery"
+GITHUB_ACTIONS_APP_ID = 15368
+UBUNTU_CHECK = "unittest (ubuntu-latest)"
 
 
 def _github(endpoint, *args):
@@ -146,11 +148,15 @@ def merge(repository, pr, *, base, head, candidate, method, validate, transmit, 
     detail = dict(repo=repository, pr=pr, base=base, head=head, candidate=candidate, method=method, **record)
 
     def check():
+        status_ids = [pair["candidate_status"], pair["head_status"]]
         if repository == PROJECT:
             proof = require_final_ci(repository, pr, head, base, candidate, github,
-                                     status_ids=[pair["candidate_status"], pair["head_status"]])
+                                     status_ids=status_ids)
             require_strict_main(repository, github)
             owner.record("final_ci", proof)
+        else:
+            for sha, expected in zip((candidate, head), status_ids):
+                _latest_success(repository, pr, sha, github, expected)
         validate()
 
     def do_merge(_):
@@ -193,19 +199,44 @@ def observe_effect(scope, operation, github=None):
     return None
 
 
+def _required_main_check(repository, check):
+    if not isinstance(check, dict):
+        return False
+    if check.get("context") == CONTEXT:
+        return True
+    # This repository pins the Actions job on every PR. Its Runner status
+    # pair and final CI are still checked separately immediately before merge.
+    return (repository == PROJECT and check.get("context") == UBUNTU_CHECK
+            and type(check.get("integration_id")) is int
+            and check["integration_id"] == GITHUB_ACTIONS_APP_ID)
+
+
 def require_strict_main(repository, github):
+    # The merge API pins the head only. The server must reject a stale base
+    # even if main advances after the publisher's final local read.
     rules = github(f"repos/{repository}/rules/branches/main")
     for rule in rules:
         params = rule.get("parameters") or {}
         rule_id = rule.get("ruleset_id")
         if (rule.get("type") == "required_status_checks" and type(rule_id) is int
                 and params.get("strict_required_status_checks_policy") is True
-                and any(c.get("context") == CONTEXT for c in params.get("required_status_checks", []))):
+                and any(_required_main_check(repository, c) for c in params.get("required_status_checks", []))):
             detail = github(f"repos/{repository}/rulesets/{rule_id}")
             if (detail.get("enforcement") == "active" and detail.get("target") == "branch"
                     and detail.get("bypass_actors") == []):
                 return
     raise ownership.OwnershipError("merge requires strict main checks without bypass actors")
+
+
+def _latest_success(repository, number, sha, github, expected_id):
+    statuses = github(f"repos/{repository}/commits/{sha}/statuses?per_page=100")
+    row = next((entry for entry in statuses if entry.get("context") == CONTEXT), None)
+    if not (row and row.get("state") == "success" and row.get("sha", sha) == sha
+            and row.get("target_url") == _pull_url(repository, number)):
+        raise ownership.OwnershipError("missing trusted merge status")
+    if expected_id is not None and row.get("id") != expected_id:
+        raise ownership.OwnershipError("merge status changed after publication")
+    return row
 
 
 def require_final_ci(repository, number, head, base, candidate, github, *, status_ids=None):
@@ -214,13 +245,10 @@ def require_final_ci(repository, number, head, base, candidate, github, *, statu
     login = repository.split("/")[0]
     pair = []
     for sha in (candidate, head):
-        statuses = github(f"{root}/commits/{sha}/statuses?per_page=100")
-        row = next((entry for entry in statuses if entry["context"] == CONTEXT), None)
-        if not (row and row["state"] == "success" and row["creator"]["login"] == login
-                and row["target_url"] == _pull_url(repository, number)):
+        row = _latest_success(repository, number, sha, github,
+                              status_ids[len(pair)] if status_ids is not None else None)
+        if row["creator"]["login"] != login:
             raise ownership.OwnershipError("missing trusted merge status")
-        if status_ids is not None and row.get("id") != status_ids[len(pair)]:
-            raise ownership.OwnershipError("merge status changed after publication")
         pair.append(row["created_at"])
     if pair[0] > pair[1]:
         raise ownership.OwnershipError("status order changed")
@@ -232,7 +260,7 @@ def require_final_ci(repository, number, head, base, candidate, github, *, statu
             and run["actor"]["login"] == login):
         raise ownership.OwnershipError("final CI is not confirmed on this base/head")
     jobs = github(f"{root}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
-    required = {"candidate", "unittest (ubuntu-latest)", "unittest (macos-latest)"}
+    required = {"candidate", UBUNTU_CHECK, "unittest (macos-latest)"}
     rows = [j for j in jobs["jobs"] if j["name"] in required]
     if ({j["name"] for j in rows} != required or len(rows) != len(required)
             or any((j["status"], j["conclusion"], j["head_sha"]) != ("completed", "success", base)

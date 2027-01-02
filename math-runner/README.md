@@ -24,7 +24,7 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
     - Stage 1 `typst-lint` defects always route to `SCOPED_FIX_LOOP` (`mode="patch_local"`) first so mechanical syntax/title errors are fixed fast without consuming semantic retry budget.
     - Structural compression defects (`S_exposition_density`, `B_logical_granularity`, `B_unstructured_multi_check`, `tail_collapse_warning`, quantitative compression) route to `ARCHITECT_REWRITE` (`mode="expand_structure"`, attempt `architect_rewrite:<SID>`), granting the full enclosing `#proposition`/`#theorem`+`#proof` or subsection span to expand mathematical motivation and intermediate sub-proof derivations.
     - Localized mathematical/reader defects route to `SCOPED_FIX_LOOP` (`mode="patch_local"`, attempt `scoped_fix:<SID>`) over merged macro-balanced padded block windows.
-  - **In-Memory Span-Splicing ACI (`src/math_runner/aci.py`)**: invokes worker CLIs in `read_only` mode with structured JSON span patches (`schemas/span_patch_result.schema.json`), enforces `allowed_spans` bounds in memory, and runs a ~50ms Stage 1 `typst-lint` AST/authoring preflight before atomically updating `<file.typ>` (passing `preflight_feedback` on retry without touching `<file.typ>` on disk if preflight fails).
+  - **In-Memory Span-Splicing ACI (`src/math_runner/aci.py`)** requests read-only JSON span patches (`schemas/span_patch_result.schema.json`). Both the initial worker and any legacy direct-edit retry receive a fresh private copy. The runner checks the allowed spans and runs the Stage 1 preflight before publishing. If the manuscript changes during repair, the runner preserves the editor's save and blocks the run.
 
 ---
 
@@ -107,9 +107,9 @@ math-runner run <file.typ> \
 - **Routing**:
   - Direct local CLI mode for interactive sessions: `--cli codex|agy|opencode [--model <id>]`
   - Automatic catalog runs refresh their candidates on resume so recovered providers can rejoin. Explicit CLI and profile choices retain their own routing rules. For older Selector runs missing the original tier and fallback authorization, request a new assignment before dispatch. Readiness files must pass Model Selector validation, including owner-only file permissions.
-  - The local catalog sets `require_verified_math_profiles` so only available routes enter the deterministic math queue. Use `codex-sol-62` or `codex-sol-62-deep` for Sol 6.2.
+  - The local catalog sets `require_verified_math_profiles`. A math route needs an available readiness entry with `verified_by` (`operator` or `live_probe`) and `verified_at`. A static availability flag alone cannot enable it. Use `codex-sol-62` or `codex-sol-62-deep` for Sol 6.2.
   - `model-selector` / readiness mode: `--live-selector`, `--profile <id>`, or the catalog’s `routing_preferences.math` order (Sol 6.2 → Neon → DeepSeek Eco → Ember, with verified paid fallback profiles last), updating `.state/readiness.local.json` on `quota_429` / `auth_error` and falling back across `quota_group`s before pausing at `PAUSED_QUOTA` (exit `10`).
-  - Automatic routing requires a catalog with `available` local profiles declaring `repository` and `shell`. An existing readiness file must pass the shared readiness schema and file checks before dispatch. With no readiness file, a standalone installation can use a verified catalog. Unknown profiles, including fallbacks, are excluded. Missing or empty catalogs cannot create a default assignment. A pin requires capability tiers and limits substitutes to ordinary profiles at least as capable. The explicit `--cli` path is operator-directed and remains separate.
+  - Automatic routing requires a catalog with `available` local profiles declaring `repository` and `shell`. An existing readiness file must pass the shared readiness schema and file checks before dispatch. A standalone installation can rely on static availability only when its catalog does not require verified profiles. Unknown profiles, including fallbacks, are excluded. Missing or empty catalogs cannot create a default assignment. A pin requires capability tiers and limits substitutes to ordinary profiles at least as capable. The explicit `--cli` path is operator-directed and remains separate.
   - Offline `--decision-file` assignment results and simulated assignments cannot become executable Math Runner candidates. Use Model Selector directly to inspect simulations. Live candidates must match the resolved catalog, including model, effort and quota group.
 
 ### 3. Lifecycle Management
@@ -169,6 +169,13 @@ and leaves the due queue.
 cd "$AGENT_MACHINERY_ROOT/math-runner"
 PYTHONPATH=src python3 -B -m unittest discover -s test -v
 ```
+
+The default suite checks both Codex command lines offline. The optional non-Git directory
+probe starts the local CLI and expects it to reject a missing output schema. Run it only
+in an isolated environment with network access disabled. Set
+`MATH_RUNNER_TEST_CODEX_PROBE=1` and run just
+`test_routing_and_codex_fixes.RoutingAndCodexFixesTests.test_opt_in_codex_reaches_missing_schema_in_non_git_directory`
+with `PYTHONPATH=src:test python3 -B -m unittest -v`.
 
 ## Refresh theorem cards from Typst
 

@@ -269,6 +269,19 @@ class Case1McpContractTest(ObserverTestBase):
         self.assertEqual(result["structuredContent"]["schema_version"], 1)
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
 
+    def test_named_runs_survive_snapshot_detail_and_event_projection(self):
+        names = {"_nightly", "review phase 2"}
+        for name in names:
+            self.paused_run(name)
+        reader = self.reader()
+        self.assertEqual({row["run_id"] for row in reader.list_runs("lagrangian")["items"]}, names)
+        self.assertEqual({row["run_id"] for row in reader.list_events("lagrangian")["items"]}, names)
+        for name in names:
+            self.assertEqual(reader.get_run("lagrangian", name)["item"]["run_id"], name)
+        for invalid in (" leading", "trailing ", "two\nlines", "a/b", "x" * 152):
+            with self.assertRaises(ObserverError):
+                reader.get_run("lagrangian", invalid)
+
     def test_deliver_length_run_id_is_listed_and_retrievable(self) -> None:
         run_id = "deliver-" + "a" * 143
         self.add_run(run_id, canonical=self.root, current_sha=SHA_A)
@@ -972,6 +985,10 @@ class Case4StateSemanticsTest(ObserverTestBase):
 
     def test_pause_kinds_and_actions_are_distinguished(self) -> None:
         cases = (
+            ("preflight", "preflight_recheck_required", "PAUSED_APPROVAL", "authorization", True, "confirm_preflight_recheck"),
+            ("prepush", "prepush_checks_incomplete", "PAUSED_APPROVAL", "authorization", True, "retry_prepush_checks"),
+            ("spot", "spot_budget_approval", "PAUSED_APPROVAL", "authorization", True, "approve_spot_budget"),
+            ("quota-spot", "spot_budget_approval", "PAUSED_QUOTA", "authorization", False, None),
             ("quota-run", "quota_exhausted", "PAUSED_QUOTA", "quota", False, None),
             ("resource-run", "resource_conflict", "PAUSED_APPROVAL", "resource", False, None),
             ("input-run", "needs_input", "PAUSED_APPROVAL", "input", False, None),
@@ -1243,6 +1260,35 @@ class Case5ReplayTest(ObserverTestBase):
             attempt_id=attempt_id,
         )
         return self.reader().get_run("lagrangian", "flow-run")
+
+    def test_trusted_worker_spec_pause_requires_matching_parent_and_preview(self):
+        from dispatch import current_hint
+
+        merge = {"candidate_sha": SHA_A}
+        preview = {"merge_candidate": merge, "verification_plan": {"stage": "merge"}}
+        check = {"decision": "requires_approval", "approved": False,
+                 "paths": ["private-spec.md"], "fingerprint": FP_F}
+        reason = "spec_change_requires_approval"
+        result = dict(preview, run_id="worker", state="PAUSED_APPROVAL", pause_reason=reason,
+                      current_sha=SHA_A, base_sha=SHA_A, repo_root=self.root,
+                      gate_summary={"checks": {"protected_spec_paths": check}})
+        ctx = dict(deliver_mode=True, pending_approval_step="VERIFYING", merge_candidate=merge,
+                   trusted_preview=preview, trusted_paused_run="worker", trusted_exit_code=11,
+                   trusted_result=result)
+        self.paused_run("parent", reason=reason, context=ctx)
+        reader = self.reader()
+        view = reader.get_run("lagrangian", "parent")
+        self.assertNotIn("private-spec.md", json.dumps(view))
+        self.assertNotIn(self.root, json.dumps(view))
+        self.assertIsNotNone(current_hint(reader, view["item"]))
+        self.assertEqual(view["item"]["pause"]["pending_spec"]["fingerprint"], FP_F)
+        for change in (dict(run_id="different"), dict(repo_root="other"), dict(current_sha=SHA_B),
+                       dict(base_sha=SHA_B), dict(state="DONE"), dict(verification_plan={}),
+                       dict(gate_summary=[]), dict(gate_summary={"checks": None})):
+            with self.subTest(change=change):
+                self.update_run("parent", context=dict(ctx, trusted_result=dict(result, **change)))
+                stale = reader.get_run("lagrangian", "parent")
+                self.assertIsNone(current_hint(reader, stale["item"]))
 
     def test_flow_protected_spec_requires_matching_current_evidence(self) -> None:
         view = self._flow_view()

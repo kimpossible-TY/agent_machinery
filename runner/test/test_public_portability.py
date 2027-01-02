@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -172,6 +174,54 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
         uninstall_text = (RUNNER_ROOT / "scripts" / "uninstall-launchagent.sh").read_text(encoding="utf-8")
         self.assertIn("OMB_LAUNCHAGENT_LABEL:-com.omb.runner-resume", install_text)
         self.assertIn("OMB_LAUNCHAGENT_LABEL:-com.omb.runner-resume", uninstall_text)
+
+    def test_launchagent_renders_values_and_preserves_existing_plist_on_lint_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "R&D"
+            logs = root / "logs <__LABEL__>"
+            runner = root / "research & development" / "runner"
+            label = "com.example.fixture"
+            target = home / "Library/LaunchAgents" / (label + ".plist")
+            target.parent.mkdir(parents=True)
+            prior = plistlib.dumps({"Label": label, "ProgramArguments": ["old"]})
+            (runner / "scripts").mkdir(parents=True)
+            script = runner / "scripts/install-launchagent.sh"
+            shutil.copyfile(RUNNER_ROOT / "scripts" / script.name, script)
+            shutil.copytree(RUNNER_ROOT / "launchd", runner / "launchd")
+            # The only available launchctl is a recorder in the fixture.
+            commands = root / "bin"
+            commands.mkdir()
+            for name in ("id", "dirname", "mkdir"):
+                (commands / name).symlink_to(shutil.which(name))
+            controller = commands / "launchctl"
+            controller.write_text('#!/bin/sh\necho "$1" >> "$HOME/calls"\n')
+            controller.chmod(0o700)
+            lint = commands / "plutil"
+            lint.write_text('#!/bin/sh\n[ "$FAIL_LINT" = 0 ] || exit 1\n'
+                            '"$OMB_PYTHON_BIN" -B -c "import plistlib, sys; plistlib.load(open(sys.argv[1], \'rb\'))" "$2"\n')
+            lint.chmod(0o700)
+            shell = ["/bin/zsh", "-f"] if Path("/bin/zsh").is_file() else ["/bin/bash"]
+            env = dict(HOME=str(home), PATH=str(commands), OMB_PYTHON_BIN=sys.executable,
+                       OMB_LAUNCHAGENT_LOG_DIR=str(logs), OMB_LAUNCHAGENT_LABEL=label)
+            for fail in (True, False):
+                with self.subTest(fail=fail):
+                    target.write_bytes(prior)
+                    run = subprocess.run([*shell, script], env=dict(env, FAIL_LINT=str(int(fail))),
+                                         capture_output=True, text=True, timeout=15)
+                    if fail:
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertEqual(target.read_bytes(), prior)
+                        self.assertFalse((home / "calls").exists())
+                    else:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        payload = plistlib.loads(target.read_bytes())
+                        self.assertEqual(payload["EnvironmentVariables"]["HOME"], str(home))
+                        self.assertEqual(payload["ProgramArguments"][2], str(runner / "bin/omb-runner"))
+                        self.assertEqual(payload["StandardOutPath"], str(logs / "omb-runner-resume.out.log"))
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual((home / "calls").read_text().splitlines(), ["bootout", "bootstrap"])
+                    self.assertEqual(list(target.parent.iterdir()), [target])
 
     def test_gui_verifiers_importable_without_pythonpath(self) -> None:
         # Directly importing/running test_gui_verifiers.py without

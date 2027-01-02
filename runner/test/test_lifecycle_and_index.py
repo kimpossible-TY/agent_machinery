@@ -42,6 +42,23 @@ CREATE TABLE runs (
 
 
 class LifecycleAndIndexTests(IsolatedRunnerTestCase):
+    def test_legacy_upgrade_rechecks_columns_under_the_write_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "legacy.db"
+            with closing(sqlite3.connect(db)) as raw:
+                raw.executescript(LEGACY_RUNS_SQL)
+            transaction = store.transaction
+
+            def other_writer_first(conn):
+                with closing(sqlite3.connect(db)) as peer:
+                    peer.execute("ALTER TABLE runs ADD COLUMN canonical_repo_root TEXT")
+                return transaction(conn)
+
+            with mock.patch.object(store, "transaction", other_writer_first):
+                with closing(store.connect(db)) as conn:
+                    columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+                    self.assertTrue({"canonical_repo_root", "owner_pid", "heartbeat_at"} <= columns)
+
     def test_maintenance_previews_and_push_checks_do_not_prepare_the_database(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -380,6 +397,9 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                     (runs_root / rid / "logs" / "exec.log").write_text("log-data-1234567890", encoding="utf-8")
                     (runs_root / rid / "gui-artifacts-1").mkdir(parents=True, exist_ok=True)
                     (runs_root / rid / "gui-artifacts-1" / "frame.png").write_bytes(b"x" * 2048)
+                    role_dir = runs_root / rid / "reports/gui-artifacts/gui-background"
+                    role_dir.mkdir(parents=True)
+                    (role_dir / "current.png").write_bytes(b"y" * 1024)
 
                 outside_dir = root / "outside-precious"
                 outside_dir.mkdir()
@@ -396,8 +416,29 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                 self.assertTrue(any(s["run_id"] == "run-symlink" and s["reason"] == "symlink_refused" for s in dry["skipped_runs"]))
 
                 # B. gui-artifacts-only prunes gui-artifacts-* on both old and recent DONE runs, keeps reports/logs and active run
+                current = runs_root / "run-old-done/reports/gui-artifacts"
+                preview = lifecycle.gc_runs(conn, cfg, prune_gui_artifacts_only=True, dry_run=True, now=now)
+                self.assertIn(str(current), preview["pruned_paths"])
+                self.assertEqual(preview["reclaimed_bytes"], 2 * (2048 + 1024))
+                self.assertTrue((current / "gui-background/current.png").exists())
+
+                # A linked reports directory must never redirect cleanup into another run.
+                saved = current.parent.with_name("saved-reports")
+                current.parent.rename(saved)
+                current.parent.symlink_to(runs_root / "run-active/reports")
+                linked = lifecycle.gc_runs(conn, cfg, prune_gui_artifacts_only=True, dry_run=True, now=now)
+                self.assertNotIn(str(current), linked["pruned_paths"])
+                self.assertTrue(any(s["run_id"] == "run-old-done" and s["reason"] == "symlink_refused"
+                                    for s in linked["skipped_runs"]))
+                current.parent.unlink()
+                saved.rename(current.parent)
                 gui_res = lifecycle.gc_runs(conn, cfg, prune_gui_artifacts_only=True, dry_run=False, now=now)
                 self.assertEqual(set(gui_res["pruned_runs"]), {"run-old-done", "run-recent-done"})
+                self.assertEqual(preview["pruned_paths"], gui_res["pruned_paths"])
+                self.assertEqual(preview["reclaimed_bytes"], gui_res["reclaimed_bytes"])
+                self.assertFalse(current.exists())
+                self.assertFalse((runs_root / "run-recent-done/reports/gui-artifacts").exists())
+                self.assertTrue((runs_root / "run-active/reports/gui-artifacts/gui-background/current.png").exists())
                 self.assertFalse((runs_root / "run-old-done" / "gui-artifacts-1").exists())
                 self.assertFalse((runs_root / "run-recent-done" / "gui-artifacts-1").exists())
                 self.assertTrue((runs_root / "run-recent-done" / "logs" / "exec.log").exists())
@@ -416,6 +457,29 @@ class LifecycleAndIndexTests(IsolatedRunnerTestCase):
                 self.assertFalse((runs_root / "run-old-done").exists())
                 self.assertTrue(outside_file.exists())
                 self.assertTrue((runs_root / "run-symlink").is_symlink())
+
+    def test_recover_does_not_count_another_operators_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdir = Path(directory) / "state"
+            cfg = RunnerConfig(state_dir=sdir, db_path=sdir / "runner.sqlite3")
+            with closing(store.connect(cfg.db_path)) as conn, closing(store.connect(cfg.db_path)) as other:
+                store.create_run(conn, run_id="busy", plan_id="p", task_id="t", repo_root=directory,
+                                 base_sha="s", context={}, now=1000)
+                for i, state in enumerate(("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"), 1):
+                    store.commit_step(conn, "busy", next_state=state, reason="fixture", context={}, now=1000+i)
+                find = lifecycle.find_stalled_runs
+                def cancel_after_find(*args, **kwargs):
+                    runs = find(*args, **kwargs)
+                    store.commit_step(other, "busy", next_state="CANCELLED", reason="operator_cancelled",
+                                      context={}, now=1599)
+                    return runs
+
+                with mock.patch.object(lifecycle, "find_stalled_runs", side_effect=cancel_after_find):
+                    result = lifecycle.recover_stalled_runs(conn, cfg, action="cancel", dry_run=False, now=1600)
+                self.assertEqual(store.list_transition_events(conn, "busy")[-1]["reason"], "operator_cancelled")
+                self.assertEqual(result["recovered_count"], 0)
+                self.assertEqual(result["skipped"], [
+                    {"run_id": "busy", "state": "CANCELLED", "reason": "run_changed"}])
 
     def test_recover_stalled_runs_cancel_and_mark_blocked_and_cli(self):
         with tempfile.TemporaryDirectory() as directory:

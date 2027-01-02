@@ -243,8 +243,14 @@ def confirm(conn, config, run, ctx, pending, expected_tests):
     item = dict(pending, expected_tests=_test_count(expected_tests))
 
     def approve(db, row):
-        rr._registered(db, row, pending, "parked")
+        # The owner transaction can commit before the run checkpoint. Replay
+        # only the identical count, on the same parked record and controller.
+        record = rr._record(db, row["scope"], item["subject"])
+        recorded = record is not None and record["intent"] == po._encode(item)
+        rr._registered(db, row, item if recorded else pending, "parked")
         _ledger(db, row, item)
+        if recorded:
+            return
         db.execute("UPDATE preflight_rechecks SET intent=? WHERE scope=? AND subject=?",
                    (po._encode(item), row["scope"], item["subject"]))
         po._log(db, row, "preflight_timeout_approved", dict(subject=item["subject"], tests=expected_tests))

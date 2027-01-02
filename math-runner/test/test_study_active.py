@@ -6,6 +6,8 @@ from copy import deepcopy
 from io import StringIO
 from math import isclose
 from pathlib import Path
+import runpy
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -36,6 +38,38 @@ def sample(plan,level="high",visual="low"):
             "theme":"dark","elapsed_ms":sum(t[1] for t in row),"intervals":row,
             "plan_sha256":plan["fingerprint"],"effort":{"mental":level,"visual":visual},
             "layouts":[dict(width=368,height=n*600,boxes=[[600*i,600*i+500] for i in range(n)],overflow=[])]}
+
+
+class Forecast(unittest.TestCase):
+    def test_forecast_pins_the_session_page_and_only_replays_legacy_candidate_pins(self):
+        from math_runner.personalize import scores
+
+        script = Path(__file__).resolve().parents[1] / "validation/2026-12-24-study-v100/reading.py"
+        with patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules):
+            api = runpy.run_path(str(script))
+        for edition in ("current", "previous", "legacy"):
+            plan, _ = plans.build(api["pool"](), limit=0, legacy=edition == "legacy",
+                                  previous=edition == "previous")
+            card, = plan["documents"][0]["cards"]
+            review = {"name": "review.json", "sha256": digest("review"),
+                      "gates": {card["id"]: {"ok": True}}}
+            ctx = Path("baseline"), plan, review
+            settings = trials._settings(ctx, "reader", "information", 90, 17, False)
+            step = trials.decide(ctx, settings, trials._state())
+            args = ("step.json", step["fingerprint"], "update.json", digest("previous"))
+            with self.subTest(edition=edition), patch.object(trials, "replay", return_value=(ctx, step)), \
+                    patch.object(scores, "transport", return_value=(model.PRIOR, {"support": {"bridge": 1}})):
+                result = api["predict"](*args)
+                self.assertEqual(result["html"], digest(trials.session(plan, step)[1]))
+                self.assertNotEqual(result["html"], card["html_sha256"])
+                body = {k: v for k, v in result.items() if k != "fingerprint"}
+                old = plans.seal(dict(body, html=card["html_sha256"]))
+                self.assertEqual(api["predict"](*args, archived=old), result if edition == "current" else old)
+                self.assertEqual(api["predict"](*args, archived=result), result)
+                self.assertEqual(api["predict"](*args, archived={**old, "fingerprint": digest("bad")}), result)
+                self.assertEqual(api["predict"](*args, archived={**old, "extra": True}), result)
+                altered = plans.seal(dict(body, html=card["html_sha256"], step=digest("changed")))
+                self.assertEqual(api["predict"](*args, archived=altered), result)
 
 
 class Replacement(unittest.TestCase):
@@ -626,6 +660,11 @@ class Session(unittest.TestCase):
             trials.observe(ctx,step,self.session)
 
     def test_legacy_plan_replays_original_scoring_and_rejects_cross_version(self):
+        previous,files=plans.build(spec(),previous=True)
+        self.assertEqual(previous["fingerprint"],"4d501d0a38f13fdc575a589f5eb26f569e8106ec2439d213637c30e4215125a6")
+        self.assertFalse(plans.is_legacy(previous))
+        plans.publish(self.s/"previous-reader",files)
+        self.assertEqual(plans.restore(self.s/"previous-reader",previous["fingerprint"]),previous)
         lrun,lpin,laudit,lplan=self._fixture("legacy",True)
         self.assertEqual(lplan["protocol"]["runner"],"0.17.0")
         self.assertEqual(lplan["protocol"]["code"],_compat.ISSUED)

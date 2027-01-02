@@ -70,7 +70,10 @@ def _discover_egm_context(repo: Path, target_paths: list[Path], explicit_ctx: li
     for tpath in target_paths:
         text = tpath.read_text(encoding="utf-8", errors="replace")
         for match in MD_LINK_RE.findall(text):
-            link = match.strip().split()[0]
+            parts = match.split(maxsplit=1)
+            if not parts:
+                continue
+            link = parts[0]
             if not link or link.startswith("#") or "://" in link or link.startswith("mailto:"):
                 continue
             link_no_frag = link.split("#", 1)[0]
@@ -395,9 +398,17 @@ def _run_egm_docs(
         return invalid_inputs(attempt_records)
 
     unfinished = [lens for lens in lenses if lens not in lenses_done]
+    incomplete = {
+        lens: lenses_done[lens] for lens in lenses if lens in lenses_done
+        and lenses_done[lens].get("verdict") in ("unverified", "blocked")
+    }
+    gaps = [item for lens, output in incomplete.items()
+            for item in (output.get("unverified_items") or [f"egm:{lens}:{output['verdict']}"])]
     status_rows = []
     for lens in lenses:
-        if lens in lenses_done:
+        if lens in incomplete:
+            status = incomplete[lens]["verdict"]
+        elif lens in lenses_done:
             status = "completed"
         elif lens in not_run and lens not in partial_lenses:
             status = "not run"
@@ -406,13 +417,15 @@ def _run_egm_docs(
         status_rows.append(f"| `{lens}` | {status} |")
     status_rows = "\n".join(status_rows)
 
-    if not_run or deadline_failure is not None:
+    if not_run or incomplete or deadline_failure is not None:
         raw_findings = [f"[{l}] {f}" for l in lenses if l in lenses_done for f in lenses_done[l].get("findings", [])]
         raw_findings.extend(
             f"[{l}, provisional] {finding}"
             for l in lenses if l in partial_lenses for finding in partial_lenses[l]["findings"]
         )
         findings_md = "\n".join(f"- {x}" for x in raw_findings) or "- (none)"
+        if gaps:
+            findings_md += "\n\n## Unverified Items\n" + "\n".join(f"- {item}" for item in gaps)
         final_report_path.write_text(
             f"# Goldfish Review Report\n\n**Target:** `{', '.join(spec['target_files'])}` (`{run['current_sha']}`)\n\n"
             f"## Reviewer Status\n\n| Reviewer | Status |\n| --- | --- |\n{status_rows}\n\n"
@@ -423,14 +436,16 @@ def _run_egm_docs(
         results[role] = {
             "role": role,
             "verdict": "fail" if deadline_failure else "unverified",
-            "findings": raw_findings or ["one or more EGM lenses marked not run"],
+            "findings": raw_findings or ["one or more EGM lenses incomplete"],
             "checked_sha": run["current_sha"],
             "evidence": [
                 str(final_report_path), *([str(comp_report_path)] if comp_report_path.is_file() else []),
                 *((deadline_failure or {}).get("evidence") or []),
+                *(ev for output in incomplete.values() for ev in (output.get("evidence") or [])),
             ],
             "unverified_items": [
                 *(f"egm:{l}:not_run" for l in unfinished),
+                *gaps,
                 *((deadline_failure or {}).get("unverified_items") or []),
             ],
             "next_action": deadline_failure["next_action"] if deadline_failure else "re-run failed EGM lenses",

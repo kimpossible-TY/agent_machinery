@@ -1634,6 +1634,44 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 self.assertIsNone(ctx["gui_background_results_path"])
                 self.assertFalse(ctx["gui_background_completed"])
 
+    def test_optional_unavailable_role_keeps_scope_and_leaves_verifying(self):
+        self._check_unavailable_role(stale_timeout=False)
+
+    def test_optional_unavailable_role_ignores_unrelated_pending_result(self):
+        self._check_unavailable_role(stale_timeout=True)
+
+    def _check_unavailable_role(self, *, stale_timeout):
+        candidate = self.commit("docs/readme.md", "# intro\n")
+        role = "docs-auditor"
+
+        def seed(ctx):
+            ctx["verification_specs"] = [dict(role=role, strategy="standard", required=False,
+                                              resources=[], read_only=True)]
+            ctx["verification_results"] = {}
+            if stale_timeout:
+                ctx["pending_verifier_timeouts"] = {
+                    role: dict(role=role, verdict="pass", checked_sha=self.base_sha)}
+
+        original = store.commit_step
+        unavailable = []
+
+        def limited(*args, **kwargs):
+            if kwargs.get("reason") == "optional_verifiers_unavailable":
+                self.assertFalse(unavailable, "same unavailable role was scheduled again")
+                unavailable.append(kwargs["context"]["verification_results"][role])
+            return original(*args, **kwargs)
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            state_machine, "_pick_verifier_candidate", return_value=None
+        ), patch.object(state_machine, "_verifier_resets", return_value=[]), patch.object(
+            store, "commit_step", side_effect=limited
+        ):
+            _, summary = self.merge_review(candidate)
+        self.assertEqual(len(unavailable), 1, summary)
+        self.assertEqual(unavailable[0]["verdict"], "blocked")
+        self.assertIn("verifier_scope", unavailable[0])
+        self.assertNotEqual(summary["state"], "VERIFYING")
+
     def test_resumed_verifier_discards_only_state_owned_by_the_stale_result(self):
         for stale_role in ("gui-live", "gui-design", "gui-background"):
             with self.subTest(stale_role=stale_role):
@@ -1956,6 +1994,25 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         synth_unverified = dict(report, verdict="fail", findings=["BLOCKER: primary bug"])
         enforce_merge_findings(self.repo, base, candidate, {"finder1": f1_unverified, "finder2": report}, synth_unverified)
         self.assertIn("BLOCKER: finder1: incomplete or unsuccessful review", synth_unverified["findings"])
+
+    def test_truncated_diff_keeps_distinct_statistics_for_later_changes(self):
+        self.commit("a.txt", "prefix\n" * 1000)
+        candidate = self.commit("z.txt", "end\n")
+        run = dict(repo_root=str(self.repo), base_sha=self.base_sha, current_sha=candidate,
+                   context={"task_snapshot": {"write_paths": []}})
+        def capture():
+            return verifiers._capture_diff_bundle(
+                RunnerConfig(state_dir=self.state), run, {"use_jscpd": False}, self.state,
+                diff_base_sha=self.base_sha, merge=False)
+        with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 256):
+            first = capture()
+            first_bytes = first["diff_stat_path"].read_bytes()
+            (self.repo / "z.txt").write_text("more\n" * 23)
+            second = capture()
+            self.assertEqual(first["patch_sha256"], second["patch_sha256"])
+            self.assertNotEqual(first["diff_stat_path"], second["diff_stat_path"])
+            self.assertEqual(first["diff_stat_path"].read_bytes(), first_bytes)
+            self.assertNotEqual(first_bytes, second["diff_stat_path"].read_bytes())
 
     def test_merge_diff_path_isolated_from_non_merge_diff_bundle(self):
         candidate = self.commit("src/changed.py", "value = 1\n")
@@ -5338,7 +5395,8 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     task_id="T",
                     repo_root=str(main_repo),
                     base_sha=base_sha,
-                    context={"task_snapshot": {"task_id": "T", "verification": []}, "gate_summary": {"checks": {"repo_status": {"dirty": False}}}},
+                    context={"task_snapshot": {"task_id": "T", "verification": []},
+                             "gate_summary": {"checks": {"repo_status": {"head": head_sha, "dirty": False}}}},
                     authorized=True,
                     now=100,
                 )

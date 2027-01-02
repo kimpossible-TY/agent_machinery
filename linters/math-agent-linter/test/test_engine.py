@@ -826,6 +826,39 @@ def test_new_defect_templates_scoring_and_severity():
     assert "state-gap" in by_tid["P_missing_state_gap"].prescription.lower()
 
 
+@pytest.mark.parametrize(("mode", "extra", "lines"), [
+    ("section-check", ["--subsection", "S01"], "900:900"),
+    ("reader-check", ["--subsection", "S01"], "900:900"),
+    ("document-check", [], "900:900"),
+    ("lexicon-check", [], "900:900"),
+    ("section-check", ["--subsection", "S01"], "5:5"),
+    ("section-check", [], "2:2"),
+])
+def test_cli_rejects_disjoint_ranges_before_dispatch(tmp_path, monkeypatch, capsys, mode, extra, lines):
+    from math_agent_linter import cli
+    source = tmp_path / "case.typ"
+    source.write_text('=== A\n#lemma[First.]\n#proof[Reason.]\n=== B\nOther paragraph.\n')
+    mock = MockGenAIClient(overrides={
+        "B01__B_hypotheses_complete": {"type": "noul", "noul": 0.01, "confidence": 0.99}
+    })
+    monkeypatch.setattr(cli, "DecisionClient", lambda **kw: DecisionClient(client=mock, no_cache=True))
+    monkeypatch.setattr(cli, "render_typst_document",
+                        lambda *a, **kw: RenderedArtifact(page_images_base64=["YQ=="]))
+    assert cli.main([mode, str(source), *extra, "--lines", lines, "--json"]) == 2
+    assert "--lines" in capsys.readouterr().err
+    assert not mock.decisions.calls
+
+
+def test_disjoint_programmatic_checks_do_not_call_the_model_or_report_a_perfect_score():
+    doc = _make_rich_doc("section-check")
+    mock = MockGenAIClient()
+    with pytest.raises(ValueError, match="outside"):
+        evaluate_document(doc, decision_client=DecisionClient(client=mock), line_range=(900, 900))
+    assert not mock.decisions.calls
+    with pytest.raises(ValueError, match="outside"):
+        score_document(doc, [], {}, line_range=(900, 900))
+
+
 def test_scoped_line_range_gates_independently_of_untouched_blocks(tmp_path: Path, monkeypatch, capsys):
     """Scoped `--lines START:END` passes/fails based only on overlapping blocks, ignoring distant defects."""
     doc = ParsedDocument(

@@ -82,6 +82,8 @@ em=runner/bin/experiment-manager
 
 첫 `reconcile`이 프로젝트 항목을 등록한다. 나머지 두 프로젝트는 이름을 명시해 별도로 처리한다. 7일 뒤에도 로컬 담당자가 없으면 `triage_due`로 표시한다. 보고서 없는 갱신은 저장된 관측을 유지하며 기한만 다시 계산한다. 자료 공급 중단이 확인되면 `reconcile --id finder-ranking --missing`으로 표시한다. 원장 장애가 나면 최신 원장을 확인하고 다시 갱신한다. 검수 정책과 수리 예산을 초기화하지 않는다.
 
+프로젝트 단위로 갱신하면 각 실험의 가장 높은 `revision`에만 현재 정책을 적용한다. 이전 개정의 기록은 `status --id <id> --revision <revision> --history`로 조회한다.
+
 ### 로컬 담당과 검토 시작
 
 `record`는 직전에 읽은 `local.sequence`와 `local.observation.fingerprint`를 요구한다. 아래 예시의 `jq`는 두 값을 편리하게 읽기 위해 사용한다. 갱신이 경합하거나 근거가 바뀌면 오래된 기록을 거부한다.

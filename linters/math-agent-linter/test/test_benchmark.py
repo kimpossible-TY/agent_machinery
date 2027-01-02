@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,40 @@ from benchmark.synthetic_perturbations import (
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(scope="module")
+def pde_root() -> Path:
+    manifest = load_manifest(DEFAULT_MANIFEST_PATH)
+    root = resolve_repo_root(manifest)
+    external = [d["relative_path"] for d in manifest["documents"] if not d.get("fixture_path")]
+    if not any((root / p).is_file() for p in external):
+        pytest.skip("External PDE corpus unavailable. Set PDE_REPO_ROOT to run this comparison.")
+    return root
+
+
+@pytest.fixture
+def bundled_manifest(tmp_path: Path) -> Path:
+    manifest = load_manifest()
+    negative = next(d for d in manifest["documents"] if d["id"] == "ch4_4_1")
+    negative["fixture_path"] = str(DEFAULT_MANIFEST_PATH.parent / negative["fixture_path"])
+    positive = {
+        "id": "ch3_sample", "relative_path": "positive_signposted_proof.typ",
+        "fixture_path": str(Path(_TEST_DIR) / "fixtures" / "positive_signposted_proof.typ"),
+        "split": "gold_positive", "expected_pass": True,
+        "subsections": [{"subsection_id": "S01"}],
+    }
+    path = tmp_path / "bundled.json"
+    path.write_text(json.dumps({"documents": [positive, negative]}), encoding="utf-8")
+    return path
+
+
+@pytest.fixture(params=["bundled", "pde"])
+def cli_corpus(request, bundled_manifest: Path) -> list[str]:
+    if request.param == "pde":
+        request.getfixturevalue("pde_root")
+        return []
+    return ["--manifest", str(bundled_manifest), "--repo-root", str(bundled_manifest.parent)]
+
+
 class TestManifestIntegrity:
     def test_manifest_structure_and_splits(self) -> None:
         manifest = load_manifest(DEFAULT_MANIFEST_PATH)
@@ -91,9 +126,9 @@ class TestManifestIntegrity:
         monkeypatch.delenv("PDE_REPO_ROOT", raising=False)
         assert resolve_repo_root(manifest) == Path(manifest["default_repo_root"]).expanduser()
 
-    def test_all_manifest_files_and_subsection_spans_exist(self) -> None:
+    def test_all_manifest_files_and_subsection_spans_exist(self, pde_root: Path) -> None:
         manifest = load_manifest(DEFAULT_MANIFEST_PATH)
-        repo_root = resolve_repo_root(manifest)
+        repo_root = pde_root
         assert repo_root.is_dir(), f"PDE corpus root missing: {repo_root}"
 
         manifest_dir = DEFAULT_MANIFEST_PATH.resolve().parent
@@ -177,14 +212,32 @@ class TestManifestIntegrity:
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def gold_3_6_text() -> str:
-    manifest = load_manifest(DEFAULT_MANIFEST_PATH)
-    repo_root = resolve_repo_root(manifest)
+@pytest.fixture(scope="module", params=["bundled", "pde"])
+def gold_3_6_text(request) -> str:
+    if request.param == "bundled":
+        # Two equal sections give the collapse mutator a clean head and a separate tail.
+        text = (Path(_TEST_DIR) / "fixtures" / "positive_exploratory_section.typ").read_text(
+            encoding="utf-8"
+        )
+        prefix, section = text.rstrip().removesuffix("])").split("=== ", 1)
+        return prefix + ("=== " + section) * 2 + "])\n"
+    repo_root = request.getfixturevalue("pde_root")
     return (repo_root / "chapter 3/3.6.typ").read_text(encoding="utf-8")
 
 
 class TestSyntheticPerturbations:
+    def test_annotation_inline_math_does_not_break_display(self) -> None:
+        text = (
+            '#local-scope-annotations(m => [\n$\n'
+            '  mark(x, tag: #(m.tag)("x")) = y\n'
+            '  #annot((m.tag)("x"))[input in $Omega$]\n'
+            '$ #(s.tag)("identity")\n], parent: s, name: "example")'
+        )
+        variant = inject_spatial_deixis(text)
+        assert "[input in" not in variant
+        assert variant.count("$") == 2
+        assert 'x = y\n$ #(s.tag)("identity")' in variant
+
     def test_inject_spatial_deixis_strips_mannot_and_adds_prose(
         self, gold_3_6_text: str
     ) -> None:
@@ -270,6 +323,38 @@ class TestSyntheticPerturbations:
 
 
 class TestRunnerMetrics:
+    @pytest.mark.parametrize(("template", "probs", "active"), [
+        ("E_purpose_stated_before", {"simple_definition": .48, "operator_transfer": .44,
+                                     "nontrivial_derivation": .08}, True),
+        ("S_baseline_bottleneck", {"major_result": .55, "central_concept": .45}, True),
+        ("S_baseline_bottleneck", {"major_result": .96, "central_concept": .04}, False),
+    ])
+    def test_discrimination_uses_active_router_mass(self, template, probs, active) -> None:
+        group = template[0]
+        block = group + "01"
+        role = group + "_role"
+        router = QuestionSpec(key=f"{block}__{role}", block_id=block, template_id=role,
+                              group=group, direction="router", instructions="", qtype="choice")
+        item = QuestionSpec(key=f"{block}__{template}", block_id=block, template_id=template,
+                            group=group, direction="requirement", instructions="", qtype="noul")
+        answers = {
+            router.key: DecisionAnswer(key=router.key, qtype="choice", probabilities=probs,
+                                       choice=max(probs, key=probs.get)),
+            item.key: DecisionAnswer(key=item.key, qtype="noul", noul=.05),
+        }
+        report = EvaluationReport(
+            mode="document-check", target_path="input.typ", overall_score=.8, passed=True,
+            tier1_math_gate_passed=True, quantitative_signals=QuantitativeSignals(), raw_answers=answers,
+        )
+        doc = DocumentBenchmarkResult("ch3_mock", "input.typ", "gold_positive", True,
+                                      report, [router, item])
+        metrics = compute_benchmark_metrics({}, [doc])
+        rows = metrics["template_discrimination"]
+        assert len(rows) == metrics["ch3_total_evaluated_checks"] == int(active)
+        if active:
+            assert rows[0]["template_id"] == template
+            assert rows[0]["gold_mean_quality"] == pytest.approx(.05)
+
     def test_spans_overlap(self) -> None:
         assert spans_overlap(10, 20, 15, 25) is True
         assert spans_overlap(10, 20, 20, 30) is True
@@ -448,6 +533,20 @@ class TestRunnerMetrics:
         assert disc[0]["discrimination_delta"] == pytest.approx(0.85)
         assert disc[0]["status"] == "strong"
 
+        # Even identical line ranges, template and label IDs refer to distinct files.
+        missed = replace(
+            neg_res, doc_id="other", relative_path="other.typ",
+            report=neg_res.report.model_copy(update={"target_path": "other.typ", "defects": []}),
+        )
+        other = dict(mini_manifest["documents"][1], id="other", relative_path="other.typ")
+        mini_manifest["documents"].append(other)
+        recall = compute_benchmark_metrics(mini_manifest, [neg_res, missed])["labeled_defect_recall"]
+        assert recall["recall"] == 0.5
+        assert recall["matched_defect_ids"] == recall["missed_defect_ids"] == ["neg_1"]
+        assert [(r["doc_id"], r["matched"]) for r in recall["details"]] == [
+            ("ch4_mock", True), ("other", False)
+        ]
+
 
 # ---------------------------------------------------------------------------
 # 4. End-to-End Dry-Run & CLI Integration Tests
@@ -455,6 +554,115 @@ class TestRunnerMetrics:
 
 
 class TestRunnerDryRunE2E:
+    @pytest.mark.parametrize("mode", ["document-check", "section-check"])
+    def test_bundled_corpus_preserves_gate_and_span_recall(
+        self, bundled_manifest: Path, mode
+    ) -> None:
+        result = run_benchmark(
+            mode=mode, manifest_path=bundled_manifest, repo_root=bundled_manifest.parent,
+        )
+        assert [d["actual_pass"] for d in result["documents"]] == [True, False]
+        recall = result["metrics"]["labeled_defect_recall"]
+        assert recall["matched_count"] == recall["total_labeled"] == 17
+
+    def test_threshold_affects_score_diagnostics_only(self, tmp_path: Path) -> None:
+        root = Path(_TEST_DIR) / "fixtures"
+        entry = {"id": "ch3_sample", "relative_path": "positive_signposted_proof.typ",
+                 "split": "gold_positive", "expected_pass": True}
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text(json.dumps({"documents": [entry]}), encoding="utf-8")
+        for cutoff, fp in ((.01, 0.0), (.99, 1.0)):
+            result = run_benchmark(manifest_path=manifest, repo_root=root, pass_threshold=cutoff)
+            doc = result["documents"][0]
+            assert .01 < doc["overall_score"] < .99
+            assert doc["actual_pass"] is True
+            assert result["metrics"]["ch3_false_positive_rate"] == fp
+            assert result["metrics"]["pass_threshold_scope"] == "subsection_scores"
+            assert "conjunctive gate" in format_summary_report(result)
+        assert "subsection scores" in " ".join(runner_mod.build_arg_parser().format_help().split())
+
+    def test_documented_runner_help_uses_script_entrypoint(self) -> None:
+        script = "test/benchmark/runner.py"
+        proc = subprocess.run(
+            [sys.executable, script, "--help"], cwd=Path(_TEST_DIR).parent,
+            capture_output=True, text=True, check=True,
+        )
+        assert f"python {script}" in proc.stdout
+        assert "--dry-run" in proc.stdout
+
+    @pytest.mark.parametrize("book", [True, False])
+    def test_render_fixture_and_mutation_under_temporary_project_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, book
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        if book:
+            (root / "main.typ").write_text('#include "chapter/source.typ"', encoding="utf-8")
+        target = root / "chapter" / "source.typ"
+        target.parent.mkdir()
+        target.write_text("unmodified project", encoding="utf-8")
+        (root / "style.typ").write_text("project style", encoding="utf-8")
+        source = tmp_path / "fixture.typ"
+        source.write_text("== Demo\n\n=== Test\n\nOriginal text.\n", encoding="utf-8")
+        manifest = tmp_path / "manifest.json"
+        entry = {"id": "ch3_3_6", "relative_path": "chapter/source.typ", "fixture_path": source.name,
+                 "split": "gold_positive", "expected_pass": True}
+        manifest.write_text(json.dumps({"documents": [entry]}), encoding="utf-8")
+        seen = []
+
+        def render(path, repo_root, *, replace_relpath=None):
+            if book:
+                assert repo_root == root and replace_relpath == entry["relative_path"]
+            else:
+                assert Path(path).relative_to(repo_root) == Path(entry["relative_path"])
+            assert (Path(repo_root) / "style.typ").read_text() == "project style"
+            seen.append((Path(path), Path(path).read_text()))
+            return RenderedArtifact(page_images_base64=["AAAA"])
+
+        def evaluate(doc, questions, *, media_blocks):
+            assert media_blocks
+            return DryRunDecisionEvaluator().evaluate(doc, questions)
+
+        monkeypatch.setenv("GEMINI_API_KEY", "offline-test")
+        renderer = "render_section_excerpt" if book else "render_typst_document"
+        monkeypatch.setattr(runner_mod, renderer, render)
+        monkeypatch.setattr(runner_mod, "_evaluate_live", evaluate)
+        monkeypatch.setattr(runner_mod, "generate_synthetic_suite", lambda text, source_id: [
+            runner_mod.PerturbedCase("case", "edit", source_id, (), "", text + "Added.")
+        ])
+        run_benchmark(live=True, manifest_path=manifest, repo_root=root)
+        assert [value for _, value in seen] == [source.read_text(), source.read_text() + "Added."]
+        assert not any(path.exists() for path, _ in seen)
+        assert target.read_text() == "unmodified project"
+
+    @pytest.mark.parametrize("mode", ["section-check", "document-check"])
+    def test_synthetic_control_cannot_claim_existing_defect(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
+    ) -> None:
+        source = Path(_TEST_DIR) / "fixtures" / "dirty_title_and_verbal_algebra.typ"
+        target = tmp_path / "test.typ"
+        target.write_bytes(source.read_bytes())
+        manifest = tmp_path / "manifest.json"
+        entry = {"id": "ch3_3_6", "relative_path": target.name, "split": "gold_positive",
+                 "expected_pass": True, "subsections": [{"subsection_id": "S01"}]}
+        manifest.write_text(json.dumps({"documents": [entry]}), encoding="utf-8")
+
+        def controls(text, source_id):
+            return [
+                runner_mod.PerturbedCase(name, name, source_id, ("P_verbal_algebra",), "", value)
+                for name, value in (("same", text), ("trailing_line", text + "\n"))
+            ]
+
+        monkeypatch.setattr(runner_mod, "generate_synthetic_suite", controls)
+        result = run_benchmark(mode=mode, manifest_path=manifest, repo_root=tmp_path)
+        assert len(result["synthetic_perturbations"]) == 2
+        for row in result["synthetic_perturbations"]:
+            assert row["score_drop"] == row["mean_subsection_drop"] == 0
+            assert "P_verbal_algebra" in row["triggered_templates"]
+            assert not row["matched_expected"]
+            assert not row["new_triggered_templates"]
+
+    @pytest.mark.usefixtures("pde_root")
     def test_run_benchmark_document_check_dry_run(self) -> None:
         result = run_benchmark(mode="document-check", live=False, include_synthetic=True)
         assert result["mode"] == "document-check"
@@ -485,6 +693,7 @@ class TestRunnerDryRunE2E:
         assert "Per-Template Discrimination Table" in summary_text
         assert "4.1.typ labeled defect recall" in summary_text
 
+    @pytest.mark.usefixtures("pde_root")
     def test_run_benchmark_section_check_dry_run(self) -> None:
         result = run_benchmark(mode="section-check", live=False, include_synthetic=False)
         assert result["mode"] == "section-check"
@@ -492,7 +701,7 @@ class TestRunnerDryRunE2E:
         assert result["metrics"]["labeled_defect_recall"]["recall"] == 1.0
 
     def test_cli_dry_run_writes_json_output(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], cli_corpus: list[str]
     ) -> None:
         out_path = tmp_path / "benchmark_report.json"
         rc = main(
@@ -503,6 +712,7 @@ class TestRunnerDryRunE2E:
                 "--no-synthetic",
                 "--output",
                 str(out_path),
+                *cli_corpus,
             ]
         )
         assert rc == 0
@@ -511,20 +721,22 @@ class TestRunnerDryRunE2E:
         assert out_path.is_file()
         payload = json.loads(out_path.read_text(encoding="utf-8"))
         assert payload["execution"] == "dry-run"
+        assert payload["metrics"]["labeled_defect_recall"]["total_labeled"] == 17
         assert payload["metrics"]["labeled_defect_recall"]["recall"] == 1.0
 
     def test_live_mode_requires_gemini_api_key(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, bundled_manifest: Path
     ) -> None:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
-            run_benchmark(mode="document-check", live=True, include_synthetic=False)
+            run_benchmark(mode="document-check", live=True, include_synthetic=False,
+                          manifest_path=bundled_manifest, repo_root=bundled_manifest.parent)
 
-    def test_direct_script_invocation_dry_run(self) -> None:
+    def test_direct_script_invocation_dry_run(self, cli_corpus: list[str]) -> None:
         repo_dir = Path(__file__).resolve().parent.parent
         script_path = repo_dir / "test" / "benchmark" / "runner.py"
         proc = subprocess.run(
-            [sys.executable, str(script_path), "--dry-run", "--no-synthetic"],
+            [sys.executable, str(script_path), "--dry-run", "--no-synthetic", *cli_corpus],
             cwd=str(repo_dir),
             capture_output=True,
             text=True,

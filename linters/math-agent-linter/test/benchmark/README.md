@@ -15,13 +15,13 @@ This directory contains the ground-truth corpus manifest, deterministic syntheti
 Dry-run mode exercises the real Typst parser, question catalog, batching, scorer, and metric calculations using a deterministic heuristic stub instead of calling the Gemini Decisions API:
 
 ```bash
-uv run python -m test.benchmark.runner --mode document-check --dry-run
+uv run python test/benchmark/runner.py --mode document-check --dry-run
 ```
 
 Save the structured JSON report for inspection or diffing:
 
 ```bash
-uv run python -m test.benchmark.runner \
+uv run python test/benchmark/runner.py \
   --mode document-check \
   --dry-run \
   --output /tmp/benchmark-dry-run.json
@@ -30,14 +30,14 @@ uv run python -m test.benchmark.runner \
 Run in `section-check` mode (evaluating each `===` subsection with prior glossary context, without multimodal rendering):
 
 ```bash
-uv run python -m test.benchmark.runner --mode section-check --dry-run
+uv run python test/benchmark/runner.py --mode section-check --dry-run
 ```
 
 Override the PDE repository path via environment variable or CLI flag:
 
 ```bash
 PDE_REPO_ROOT=/path/to/Partial_Differential_Equations \
-  uv run python -m test.benchmark.runner --dry-run
+  uv run python test/benchmark/runner.py --dry-run
 ```
 
 ## Running Live Phase 2 Calibration (`gemini-decision-2`)
@@ -48,13 +48,13 @@ Live mode calls the real Gemini Decisions API (`gemini-decision-2`, `v1beta`) an
 export GEMINI_API_KEY="your-api-key"
 
 # Stage 1 text-only subsection gate calibration:
-uv run python -m test.benchmark.runner \
+uv run python test/benchmark/runner.py \
   --mode section-check \
   --live \
   --output calibration-section-check.json
 
 # Stage 2 full-document calibration:
-uv run python -m test.benchmark.runner \
+uv run python test/benchmark/runner.py \
   --mode document-check \
   --live \
   --output calibration-document-check.json
@@ -62,7 +62,7 @@ uv run python -m test.benchmark.runner \
 
 ### Target Phase 2 Calibration Criteria (`SPEC.md` Section 7)
 
-1. **Positive Separation Margin**: `min(Gold subsection scores) > pass_threshold > max(4.1.typ defective subsection scores)` (`separation_margin > 0`).
+1. **Separation**. A positive `separation_margin` means the lowest gold score exceeds the highest defective score. For `separation_passed` the threshold must also fall strictly between them. `--pass-threshold` controls these subsection score diagnostics and the Chapter 3 subsection false-positive rate. The document field `actual_pass` comes from the conjunctive gate.
 2. **Low Chapter 3 False-Positive Rate**: Minimize false alarms across `3.3.typ`–`3.6.typ`.
 3. **High Recall on `4.1.typ` Labeled Defects**: Match predicted `DefectItem` spans against all 17 verified spans by overlapping `line_start..line_end` and matching `template_id`.
 4. **Per-Template Discrimination Table**: Inspect `gold_mean_quality - negative_mean_quality` per template to identify weak (`delta < 0.05`) or noisy (`gold_defect_rate > 0.25`) templates and refine their `instructions` / `criteria` in `src/math_agent_linter/catalog.py`.
@@ -70,6 +70,8 @@ uv run python -m test.benchmark.runner \
 
 ## Running Benchmark Unit Tests
 
+The bundled fixtures exercise both scoring modes, the command line, all four perturbations and all 17 labels offline. Set `PDE_REPO_ROOT` to run the additional comparisons against the original chapters. The three-way split test also uses the separate Typst linter candidate sources. Pytest reports unavailable corpora as skips. A partial corpus still fails on missing inputs.
+
 ```bash
-uv run pytest test/test_benchmark.py -v
+uv run pytest test/test_benchmark.py test/test_conjunctive_gate_and_split.py -v -rs
 ```

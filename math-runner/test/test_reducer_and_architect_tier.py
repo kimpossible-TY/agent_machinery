@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path
-import stat
 import textwrap
 from unittest import mock
 import unittest
@@ -18,13 +17,7 @@ from math_runner import reducer, store
 from math_runner.cli import main as cli_main
 from math_runner.workspace_guard import sha256_file
 
-from helpers import cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 SAMPLE_TYPST_DOC = """\
@@ -69,6 +62,47 @@ SAMPLE_TYPST_DOC = """\
 
 
 class PureReducerAndInvariantsTests(unittest.TestCase):
+    def test_inserted_or_deleted_heading_cannot_transfer_completion_by_number(self):
+        from math_runner.reducer import compute_kept_completed_subsections as retained
+
+        old = "== Book\n=== A\nOne\n=== B\nTwo\n=== C\nThree\n"
+        new = old.replace("=== B", "=== New\nDraft\n=== B")
+        self.assertEqual(retained(old, new, ["S01", "S03"]), ["S01"])
+        self.assertEqual(retained(new, old, ["S03"]), [])
+        self.assertEqual(retained(old, old.replace("One", "One\nMore"), ["S03"]), ["S03"])
+        repeated = old.replace("=== C", "=== B")
+        self.assertEqual(retained(repeated, repeated.replace("=== B", "=== X\n=== B", 1), ["S03"]), [])
+
+    def test_identical_subsections_do_not_inherit_their_neighbours_completion(self):
+        retained = reducer.compute_kept_completed_subsections
+        old = "== Book\n=== A\nOne\n=== B\nTwo\n=== B\nTwo\n"
+        new = old.replace("=== B", "=== New\nDraft\n=== B", 1)
+        self.assertEqual(retained(old, new, ["S01", "S03"], (2, 9)), ["S01"])
+        self.assertEqual(retained(new, old, ["S03"], (2, 7)), [])
+        self.assertEqual(retained(old, old.replace("One", "Revised"), ["S03"], (2, 7)), ["S03"])
+
+    def test_shared_macro_boundary_reaches_a_balanced_window(self):
+        for first, second, line in (("block", "align(left)", 8), ("align(left)", "block", 3)):
+            text = f"== Topic\n#{first}[\n  first\n  block\n] #{second}[\n  other\n  second\n  line\n]\n"
+            atoms = reducer._extract_balanced_atoms(text)
+
+            class BoundedPasses(list):
+                count = 0
+
+                def __iter__(self):
+                    self.count += 1
+                    if self.count > 2 * len(text.splitlines()) + 2:
+                        raise AssertionError("non-converging window")
+                    return super().__iter__()
+
+            with self.subTest(line=line), mock.patch.object(
+                    reducer, "_extract_balanced_atoms", return_value=BoundedPasses(atoms)):
+                spans = reducer.compute_allowed_aci_spans(
+                    text, repair_tier="patch_local", subsection_id="S01", scope_lines=(2, 9),
+                    repair_targets=[dict(template_id="P_missing_state_gap", line_start=line,
+                                         line_end=line, subsection_id="S01")])
+                self.assertEqual(spans, [(2, 9)])
+
     def setUp(self) -> None:
         self.case_dir = make_case_dir("reducer")
         self.db_path = self.case_dir / "state" / "math_runner.sqlite3"
@@ -890,7 +924,7 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
             self.bin_dir / "two-tier-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 from pathlib import Path
@@ -1010,7 +1044,7 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
             self.bin_dir / "aci-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -1184,7 +1218,7 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
             self.bin_dir / "density-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse, json
                 from pathlib import Path
                 import sys
@@ -1239,13 +1273,13 @@ class TwoTierArchitectAndScopedFixIntegrationTests(unittest.TestCase):
 
         codex_429 = _write_executable(
             self.bin_dir / "codex-429",
-            "#!/opt/homebrew/bin/python3 -B\nimport sys\nsys.stderr.write('429 rate limit retry-after: 60s\\n')\nsys.exit(1)\n",
+            "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('429 rate limit retry-after: 60s\\n')\nsys.exit(1)\n",
         )
         codex_ok = _write_executable(
             self.bin_dir / "codex-ok",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -1329,7 +1363,7 @@ def _write_compile_error_linter(path: Path, mode: str) -> Path:
         path,
         textwrap.dedent(
             f"""\
-            #!/opt/homebrew/bin/python3 -B
+            #!/usr/bin/env python3
             import json
             import sys
 
@@ -1537,7 +1571,7 @@ class Stage4TypstCompileErrorRepairTests(unittest.TestCase):
             self.bin_dir / "widehat-linter",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 from pathlib import Path
@@ -1603,7 +1637,7 @@ class Stage4TypstCompileErrorRepairTests(unittest.TestCase):
             self.bin_dir / "compile-fix-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys

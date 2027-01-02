@@ -16,6 +16,36 @@ import test_deliver_loop as fixtures
 from merge_evidence_fixture import packet
 
 
+class RepairScopeTests(unittest.TestCase):
+    def test_repair_of_an_original_control_file_needs_a_new_approval(self):
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        fixtures._git(tree, "init", "-q")
+        fixtures._git(tree, "config", "user.name", "Fixture")
+        fixtures._git(tree, "config", "user.email", "fixture@example.invalid")
+        controls = ["runner/src/omb_runner/deliver.py", ".github/workflows/check.yml"]
+        for path in controls:
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+
+        def revision(label, files):
+            for path in files:
+                (tree / path).write_text(label)
+            fixtures._git(tree, "add", ".")
+            fixtures._git(tree, "commit", "-qm", label)
+            return fixtures._git(tree, "rev-parse", "HEAD")
+
+        base = revision("base", controls)
+        before = revision("pull", controls)
+        after = revision("repair", controls[:1])
+        target = dict(base=base, before=before, after=after)
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        with patch.object(pre, "_target", return_value=(tree, {}, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}):
+            _, result, _ = pre._obligations(None, None, {}, {"initial_pr_changed_paths": controls}, None)
+        self.assertEqual(result["paths"], sorted(controls))
+        self.assertEqual(result["required"]["control_plane"]["paths"], controls[:1])
+        self.assertEqual(result["required"]["control_plane"]["sha"], after)
+
+
 class PrepushTests(unittest.TestCase):
     def setUp(self):
         self.runner = fixtures.DeliverLoopTests()
@@ -62,6 +92,81 @@ class PrepushTests(unittest.TestCase):
         view = self.scope.inspect()
         self.assertEqual(view["state"], "stopped")
         return self.call(command, "--takeover", str(view["generation"]), "--detached", *opts, expected=expected)
+
+    def test_resume_reconciled_candidate_only_publishes_missing_head(self):
+        post = pub.publish_status
+
+        def stop_after_candidate(*args, **kwargs):
+            post(*args, **kwargs)
+            raise own.OwnershipError("interrupted after first status")
+
+        with patch.object(pub, "publish_status", side_effect=stop_after_candidate):
+            self.start(check_only=True, expected=2)
+        run = self.row()
+        view = self.scope.inspect()
+        self.assertEqual(run["state"], "DELIVER_PUBLISH")
+        self.assertEqual([s["sha"] for s in self.gh.statuses], [run["current_sha"]])
+        self.replace("resume", expected=2)
+        self.gh.statuses[0]["creator"] = {"login": "owner"}
+        self.scope.reconcile_pair(view["generation"], view["publication"]["first_op"]["id"],
+                                  lambda op: pub.observe_effect(self.scope, op, self.gh.fake_github_api))
+        with patch.object(self.gh, "_compute_merge_sha", return_value="e"*40):
+            self.replace("resume", expected=2)
+        self.assertEqual(self.scope.inspect()["generation"], view["generation"])
+        self.assertEqual(len(self.gh.statuses), 1)
+        result = self.replace("resume")
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual([s["sha"] for s in self.gh.statuses], [run["current_sha"], self.head])
+        self.assertEqual(self.row()["retry_count"], run["retry_count"])
+        self.assertEqual(self.row()["context"]["trusted_review_id"], run["context"]["trusted_review_id"])
+        self.push.assert_not_called()
+
+    def _stop_before_publication_commit(self):
+        commit = store.commit_step
+
+        def interrupt(*args, **kwargs):
+            if kwargs.get("reason") == "deliver_published":
+                raise InterruptedError("both status receipts saved, run still at DELIVER_PUBLISH")
+            return commit(*args, **kwargs)
+
+        with patch.object(store, "commit_step", side_effect=interrupt):
+            self.start(check_only=True, expected=2)
+        run, owner = self.row(), self.scope.inspect()
+        self.assertEqual(run["state"], "DELIVER_PUBLISH")
+        self.assertEqual(owner["state"], "stopped")
+        self.assertEqual([s["sha"] for s in self.gh.statuses], [run["current_sha"], self.head])
+        pair = owner["publication"]
+        self.assertEqual([pair["candidate_status"], pair["head_status"]], [s["id"] for s in self.gh.statuses])
+        return run, owner
+
+    def test_takeover_after_both_statuses_rechecks_the_pair_without_reposting(self):
+        run, owner = self._stop_before_publication_commit()
+        statuses = deepcopy(self.gh.statuses)
+        with patch.object(self.gh, "_compute_merge_sha", return_value="e" * 40):
+            self.replace("resume", expected=2)
+        self.assertEqual(self.scope.inspect()["generation"], owner["generation"])
+        with self.assertRaises(own.OwnershipError):
+            with self.scope.claim(self.run_id, run_key=delivery_owner.run_identity(
+                    RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db), self.run_id),
+                    detached=True, takeover=owner["generation"], partial_review="f" * 64):
+                self.fail("mismatched review accepted")
+        result = self.replace("resume")
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual(self.gh.statuses, statuses)
+        self.assertEqual(self.scope.inspect()["publication"], owner["publication"])
+        self.assertEqual(self.row()["context"]["trusted_review_id"], run["context"]["trusted_review_id"])
+        self.assertEqual(result["retry_count"], 0)
+        self.push.assert_not_called()
+
+    def test_takeover_refuses_superseded_head_status_without_reposting(self):
+        self._stop_before_publication_commit()
+        self.gh.statuses.append({**self.gh.statuses[-1], "id": 901})
+        statuses = deepcopy(self.gh.statuses)
+        refused = self.replace("resume", expected=2)
+        self.assertIn("previously published status changed", refused["error"])
+        self.assertEqual(self.row()["state"], "DELIVER_PUBLISH")
+        self.assertEqual(self.gh.statuses, statuses)
+        self.push.assert_not_called()
 
     def test_approval_before_and_after_commit_can_be_reentered_without_double_debit(self):
         self.start(spec=True)
@@ -370,6 +475,77 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(self.scope.inspect()["state"], "stopped")
         self.assertFalse(self.push.called or self.gh.statuses)
 
+    def test_managed_prepush_honors_required_branch_review(self):
+        source = fixtures.FakeGitHubFixture(self.tmp)
+        profile = {"require_branch_review_on_push": True}
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        target = dict(base=source.base_sha(), before=source.base_sha(), after=source.head_sha())
+        with patch.object(pre, "_target", return_value=(source.seed, profile, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}), \
+                self.assertRaisesRegex(pre.Recheck, "branch_review_required_before_push"):
+            pre.plan(None, None, {}, {})
+
+    def test_managed_prepush_binds_only_a_matching_clean_branch_review(self):
+        config = RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db)
+        source = fixtures.FakeGitHubFixture(self.tmp)
+        profile = {"require_branch_review_on_push": True}
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        base, head = source.base_sha(), source.head_sha()
+        target = dict(base=base, before=base, after=head)
+        run = dict(repo_root=str(source.seed), run_id="proposal")
+        conn = self.enterContext(closing(store.connect(self.db)))
+
+        def record(rid, *, repo=source.seed, dirty=False, reviewed_base=base,
+                   reviewed_head=head, current=head, verdict="pass", strategy="code-review-deep"):
+            context = dict(
+                review_only=True, review_base_sha=base,
+                verification_specs=[dict(role="code-reviewer", strategy=strategy)],
+                verification_results={"code-reviewer": dict(
+                    role="code-reviewer", checked_sha=reviewed_head,
+                    verdict=verdict, review_base_sha=reviewed_base)},
+                gate_summary=dict(passed=True, checks=dict(repo_status=dict(dirty=dirty, head=current))))
+            store.create_run(conn, run_id=rid, plan_id="plan", task_id="t", repo_root=str(repo),
+                             base_sha=base, context=context, now=100)
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING", "GATING", "DONE"):
+                store.commit_step(conn, rid, next_state=state, reason="fixture",
+                                  current_sha=current, context=context, now=110)
+
+        with patch.object(pre, "_target", return_value=(source.seed, profile, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}):
+            for name, fields in (("other", dict(repo=self.tmp)), ("dirty", dict(dirty=True)),
+                                 ("stale", dict(current=base)), ("partial", dict(reviewed_base=head)),
+                                 ("wrong", dict(reviewed_head=base)), ("shallow", dict(strategy="standard")),
+                                 ("refused", dict(verdict="fail"))):
+                record(name, **fields)
+                with self.subTest(case=name), self.assertRaisesRegex(pre.Recheck, "branch_review_required"):
+                    pre.plan(conn, config, run, {})
+            record("all-reviewed")
+            decision = pre.plan(conn, config, run, {})
+            self.assertEqual(decision["branch_review"]["run_id"], "all-reviewed")
+            self.assertEqual(decision["branch_review"]["base"], base)
+            self.assertEqual(decision["branch_review"]["head"], head)
+            self.assertEqual(pre.plan(conn, config, run, {}), decision)
+            conn.execute("UPDATE runs SET state='BLOCKED' WHERE run_id='all-reviewed'")
+            with self.assertRaisesRegex(pre.Recheck, "branch_review_required"):
+                pre.plan(conn, config, run, {})
+
+    def test_managed_prepush_passes_the_trusted_missing_ledger_policy(self):
+        config = RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db)
+        source = fixtures.FakeGitHubFixture(self.tmp)
+        profile = dict(missing_ledger="block", invariant_rules=[
+            dict(name="ledger", when_paths=["app.py"], commands=['test "$OMB_MISSING_LEDGER" = block'],
+                 scope="push", enforcement="block")])
+        policy = json.loads((Path(__file__).resolve().parents[2] / ".omb-runner.json").read_text())["verification_policy"]
+        target = dict(base=source.base_sha(), before=source.base_sha(), after=source.head_sha())
+        run = dict(repo_root=str(source.seed), run_id="ledger")
+        with patch.object(pre, "_target", return_value=(source.seed, profile, policy, target)), \
+                patch.object(pre.spec_successors, "guard_profile", return_value={}):
+            decision = pre.plan(None, config, run, {})
+        with self.scope.claim("ledger", run_key="test", detached=True):
+            out = pre.check(config, run, decision, 1)
+            self.assertEqual(len(out["invariants"]), 1)
+            self.assertTrue(out["passed"], out["failures"])
+
     def test_invariants_companions_and_log_bytes_are_all_required(self):
         config = RunnerConfig.from_env(state_dir=self.db.parent, db_path=self.db)
         commands = ["echo passed"]
@@ -448,6 +624,8 @@ class VerifiedMergeTests(unittest.TestCase):
         self.owner = pub.PROJECT.split("/")[0]
         self.statuses, self.put = [], []
         self.jobs = ["candidate", "unittest (ubuntu-latest)", "unittest (macos-latest)"]
+        self.required_checks = [dict(context=pub.CONTEXT)]
+        self.ci_base = self.c.base
         self.after = True
         self.bypass = []
         self.live = self.c.head
@@ -465,7 +643,7 @@ class VerifiedMergeTests(unittest.TestCase):
         repo = "repos/" + pub.PROJECT
         ref = dict(full_name=pub.PROJECT, id=123)
         login = dict(login=self.owner)
-        ok = dict(status="completed", conclusion="success", head_sha=self.c.base)
+        ok = dict(status="completed", conclusion="success", head_sha=self.ci_base)
         if endpoint == repo:
             return ref
         if endpoint == "user":
@@ -492,7 +670,7 @@ class VerifiedMergeTests(unittest.TestCase):
             return dict(jobs=[dict(name=name, **ok) for name in self.jobs])
         if endpoint == repo + "/rules/branches/main":
             return [dict(type="required_status_checks", ruleset_id=5, parameters=dict(
-                strict_required_status_checks_policy=True, required_status_checks=[dict(context=pub.CONTEXT)]))]
+                strict_required_status_checks_policy=True, required_status_checks=self.required_checks))]
         if endpoint == repo + "/rulesets/5":
             return dict(enforcement="active", target="branch", bypass_actors=self.bypass)
         if endpoint == repo + "/pulls/28/merge":
@@ -505,6 +683,20 @@ class VerifiedMergeTests(unittest.TestCase):
         self.assertEqual(len(self.put), 1)
         self.assertIn("sha=" + self.c.head, self.put[0])
         self.assertIn("PUT", self.put[0])
+
+    def test_repository_actions_rule_keeps_both_statuses_candidate_and_current_ci(self):
+        self.required_checks = [dict(context="unittest (ubuntu-latest)", integration_id=15368)]
+        for key, value in [("ci_base", "9"*40), ("jobs", self.jobs[1:]), ("jobs", self.jobs[:2]),
+                           ("statuses", self.statuses[:1]), ("statuses", self.statuses[1:]),
+                           ("bypass", [1])]:
+            with self.subTest(key=key), patch.object(self, key, value):
+                with self.assertRaises(own.OwnershipError):
+                    delivery_owner.merge_verified(self.args)
+                self.assertFalse(self.put)
+                self.args.takeover = self.scope.inspect()["generation"]
+        self.assertTrue(delivery_owner.merge_verified(self.args)["merged"])
+        self.assertEqual(len(self.put), 1)
+        self.assertIn("sha=" + self.c.head, self.put[0])
 
     def test_moved_head_predecessor_status_replacement_or_one_os_is_insufficient(self):
         for name, value in (("live", "f"*40), ("after", False), ("jobs", self.jobs[:2]), ("bypass", [1]),

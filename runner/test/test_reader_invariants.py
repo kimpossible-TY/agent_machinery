@@ -379,6 +379,20 @@ jobs:
         linux.write_text(linux.read_text().replace("workflow_dispatch:", "pull_request_target:"))
         self.assertIn("PR guard", self.check("check-workflows.py", ok=False))
 
+    def test_reader_common_changes_alone_select_the_reader_contract(self):
+        from omb_runner.repo_profile import match_invariant_rules
+
+        path = "tools/reader-common/cache.py"
+        _commit_file(self.repo, path, "blob = gzip.compress(data)")
+        self.assertIn("mtime=0", self.check("check-reader-contracts.py", ok=False))
+        profile = json.loads((RUNNER_ROOT / "profiles/lagrangian.example.json").read_text())
+        for scope in ("push", "gating"):
+            with self.subTest(scope=scope):
+                rules = match_invariant_rules(profile, [path], scope=scope)
+                self.assertIn("reader_contracts", {rule["name"] for rule in rules})
+                other = match_invariant_rules(profile, ["tools/other/cache.py"], scope=scope)
+                self.assertNotIn("reader_contracts", {rule["name"] for rule in other})
+
     def test_reader_contracts_detect_three_independent_regressions(self):
         root = self.repo / "tools/flow-reader"
         root.mkdir(parents=True)

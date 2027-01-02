@@ -68,10 +68,10 @@ def _version():
             "code_sha256":preserved_code(digest([(p.name,digest(read(p))) for p in sorted(sources)]))}
 
 
-def _variants(path):
-    if not path:
+def _variants(data):
+    if data is None:
         return []
-    spec=decode(read(path))
+    spec=decode(data)
     if not isinstance(spec,dict) or set(spec)!={"variants"} or not isinstance(spec["variants"],list):
         raise ValueError("Use a list of source-bound variants")
     return spec["variants"]
@@ -121,12 +121,15 @@ def build(root,syntax,dest,*,seed=DEFAULT_SEED,lineage=None,renderings=None):
 def _extract(root,syntax,d,seed,lineage,renderings):
     spec=manifest(root,syntax)
     config=_version()
+    family=read(lineage) if lineage else None
+    rendered=read(renderings) if renderings else None
     spec.update(format="math-input-manifest-v1",version=config,seed=seed,
-                lineage_sha256=digest(read(lineage)) if lineage else None,
-                renderings_sha256=digest(read(renderings)) if renderings else None,
+                lineage_sha256=digest(family) if family is not None else None,
+                renderings_sha256=digest(rendered) if rendered is not None else None,
                 selection="literal_top_level_numeric_siblings_only",
                 omitted_by_design=["imports","nested_includes","styles","figures","builds","backups"])
-    bindings=catalog(renderings,spec["files"])
+    variants=_variants(family)
+    bindings=catalog(rendered,spec["files"])
     hashes={}
     totals=Counter()
     counts={k:Counter() for k,*_ in INDEXES}
@@ -153,7 +156,7 @@ def _extract(root,syntax,d,seed,lineage,renderings):
         _write(d,f"graphs/{fid}.json",g.document(),hashes)
         _write(d,f"views/{fid}.json",view,hashes)
         entry["counts"]=dict(g.counts)
-    split,inputs,keys=assign(spec["files"],units,seed,_variants(lineage))
+    split,inputs,keys=assign(spec["files"],units,seed,variants)
     resolved=resolve_references(refs)
     roles=split["files"]
     for r in resolved:

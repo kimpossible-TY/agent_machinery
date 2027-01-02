@@ -171,9 +171,10 @@ def _verify(root,syntax,d,lineage,renderings,replay):
     fresh=manifest(root,syntax)
     require(saved["indexes"]==fresh["indexes"] and saved["excluded"]==fresh["excluded"]
             and saved["parser"]==fresh["parser"],"The contents, scope or parser changed")
-    for name,path in (("lineage",lineage),("renderings",renderings)):
-        require(saved[name+"_sha256"]==(digest(read(path)) if path else None),"Restore the bound "+name+" file")
-    bindings=catalog(renderings,saved["files"])
+    rendered=read(renderings) if renderings else None
+    for name,data in (("lineage",read(lineage) if lineage else None),("renderings",rendered)):
+        require(saved[name+"_sha256"]==(digest(data) if data is not None else None),"Restore the bound "+name+" file")
+    bindings=catalog(rendered,saved["files"])
     counts=Counter()
     totals=Counter()
     displays,answers,refs,expected_tasks={},{},{},{}

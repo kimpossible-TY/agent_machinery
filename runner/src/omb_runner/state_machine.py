@@ -1107,6 +1107,7 @@ def _build_initial_context(
         "gui_deferred_cases": [],
         "gui_background_handoffs": {},
         "gui_built_sha": None,
+        "gui_built_cmd_sha256": None,
     }
 
 
@@ -4423,18 +4424,26 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         ctx["verification_specs"] = plan["verification_specs"]
         ctx["verification_roles"] = [spec["role"] for spec in plan["verification_specs"]]
         commands = list(dict.fromkeys([*commands, *plan["test_commands"]]))
+    # Slice commands use the task base. Repository invariants also cover the
+    # requested review range and must see the same diff base at both gates.
+    invariant_base = ctx.get("review_base_sha") or run["base_sha"]
     invariant_paths = paths
     if invariant_paths is not None:
         _write_paths = _task_snapshot.get("write_paths", [])
         invariant_paths = list(
             set(invariant_paths) | (set(_write_paths) if isinstance(_write_paths, list) else set())
         )
-        if base_sha != run["base_sha"]:
-            slice_paths = (
-                _policy_paths(run["repo_root"], run["base_sha"], merge["candidate_sha"], merge=True)
-                if merge else _policy_paths(run["repo_root"], run["base_sha"])
+        for other_base in dict.fromkeys((run["base_sha"], invariant_base)):
+            if base_sha == other_base:
+                continue
+            other_paths = (
+                _policy_paths(run["repo_root"], other_base, merge["candidate_sha"], merge=True)
+                if merge else _policy_paths(run["repo_root"], other_base)
             )
-            invariant_paths = invariant_paths + slice_paths if slice_paths is not None else None
+            if other_paths is None:
+                invariant_paths = None
+                break
+            invariant_paths.extend(other_paths)
     invariant_rules = (
         [rule for rule in (profile or {}).get("invariant_rules", []) if rule.get("scope", "both") != "push"]
         if invariant_paths is None else
@@ -4505,7 +4514,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     except spot.Unavailable as exc:
         return _spot_interrupted(conn, run, ctx, exc, now_fn)
     invariant_results, warnings, invariant_failures = _run_invariant_commands(
-        config, run, profile, invariant_rules, base_sha, f"policy-invariant-{number}",
+        config, run, profile, invariant_rules, invariant_base, f"policy-invariant-{number}",
         env_overrides=preflight_env,
     )
     failures.extend(invariant_failures)
@@ -4528,10 +4537,10 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         "snapshot_version": integrations.POLICY_SNAPSHOT_VERSION,
         "results": results, "failures": failures,
         "invariant_results": invariant_results, "warnings": warnings,
+        "invariant_base_sha": invariant_base,
+        "invariant_rules": invariant_rules,
+        "missing_ledger": (profile or {}).get("missing_ledger", "warn"),
     }
-    if policy is None:
-        evidence["invariant_rules"] = invariant_rules
-        evidence["missing_ledger"] = (profile or {}).get("missing_ledger", "warn")
     ctx["verification_preflight"] = evidence
     if ctx.get("review_verified_acceptance_plan_sha256") is None:
         ctx["review_verified_acceptance_plan_sha256"] = plan_fp
@@ -4576,6 +4585,7 @@ def _invalidate_gui_verification_state(ctx):
         "gui_passed_cases": {},
         "gui_deferred_cases": [],
         "gui_built_sha": None,
+        "gui_built_cmd_sha256": None,
         "gui_bound_acceptance_plan_path": None,
         "gui_bound_plan_sha": None,
         "gui_bound_acceptance_plans": {},
@@ -5192,6 +5202,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=now,
         )
 
+    # A resumed batch must not spend review credits on incomplete check results.
+    if preflight is not None and not _checks_ready_for_verifiers(ctx, preflight):
+        preserve_exhausted_deep_reviews(config, run, ctx, pending, reason="invalid_verification_preflight")
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_preflight",
+                                 context=ctx, now=now)
+
     # A queued or resumed batch must not spend review credits on a superseded candidate.
     if ctx.get("deliver_mode") and merge:
         try:
@@ -5299,18 +5315,26 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 ctx["verifier_substeps"] = substeps_map
 
     task_keys = []
-    if not ctx.get("review_only") and _needs_lease_renewal(ctx):
-        task = ctx["task_snapshot"]
-        task_keys = _task_lease_keys(run, task)
+    if not ctx.get("review_only"):
+        # Local tasks also own leases. Verifier cleanup may only release
+        # resources borrowed for verification, even without VM renewal.
+        task_keys = _task_lease_keys(run, ctx["task_snapshot"])
         config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
 
     # Settle a timeout only after checking the refreshed fallback pool.
     timeouts = ctx.get("pending_verifier_timeouts", {})
     for spec in pending:
         role = spec["role"]
+        if role in timeouts:
+            saved = timeouts[role]
+            if (not isinstance(saved, dict) or saved.get("verdict") != "blocked"
+                    or saved.get("checked_sha") != run["current_sha"] or saved.get("role") != role):
+                # Only a timeout of the same role on this candidate can
+                # become a scoped result when no fallback remains.
+                timeouts.pop(role)
         if (role in timeouts and _pick_verifier_candidate(ctx, spec) is None
                 and not _verifier_resets(ctx, [spec], now)):
-            ctx.setdefault("verification_results", {})[role] = timeouts.pop(role)
+            ctx.setdefault("verification_results", {})[role] = stamp_verifier_result(ctx, timeouts.pop(role))
             bind_work_item_evidence()
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="verifier_timeout_exhausted", context=ctx, now=now)
@@ -5322,11 +5346,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     def record_unavailable(optional):
         for spec in optional:
             role = spec["role"]
-            ctx.setdefault("verification_results", {})[role] = timeouts.pop(role, {
+            result = timeouts.pop(role, {
                 "role": role, "verdict": "blocked", "findings": ["no eligible verifier"],
                 "checked_sha": run["current_sha"], "evidence": [],
                 "unverified_items": [role], "next_action": "check verifier availability",
             })
+            ctx.setdefault("verification_results", {})[role] = stamp_verifier_result(ctx, result)
 
     if optional:
         record_unavailable(optional)
@@ -5827,7 +5852,33 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
-def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int):
+def _checks_ready_for_verifiers(ctx, preflight):
+    commands = verification_commands(ctx["task_snapshot"])
+    if "verification_policy" in ctx:
+        plan = ctx.get("verification_plan")
+        stage = plan.get("test_commands") if isinstance(plan, dict) else None
+        if not isinstance(stage, list) or not all(isinstance(cmd, str) for cmd in stage):
+            return False
+        commands = list(dict.fromkeys([*commands, *stage]))
+    if preflight.get("failures") or not _preflight_commands_passed(ctx, commands, preflight.get("results", [])):
+        return False
+    # Older policy snapshots did not record the rules. GATING resolves them
+    # from the profile and reruns any checks without reusable scope evidence.
+    return "invariant_rules" not in preflight or integrations.invariant_results_match(
+        preflight["invariant_rules"], preflight.get("invariant_results"),
+    )
+
+
+def _preflight_commands_passed(ctx, commands, results):
+    """Match the sequence actually scheduled, including repeated task commands."""
+    if not isinstance(results, list) or len(results) != len(commands):
+        return False
+    strict = bool(ctx.get("strict_unittest_log"))
+    return all(integrations.recorded_command_passed(cmd, row, strict_unittest_log=strict)
+               for cmd, row in zip(commands, results))
+
+
+def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int, errors: list[str]):
     """Reject malformed stored review evidence before GATING consumes it.
 
     Omitted optional fields remain valid legacy/unset data; any explicitly
@@ -5835,9 +5886,6 @@ def _block_malformed_gating_evidence(conn, run: dict, ctx: dict, now: int):
     structured BLOCKED transition that preserves the original evidence and
     performs no gate work, commands, or model calls.
     """
-    errors = checkpoint_evidence_errors(ctx)
-    if not errors:
-        return None
     ctx["checkpoint_evidence_errors"] = errors
     ctx["pending_approval_step"] = None
     ctx["pending_spec_approval"] = None
@@ -5853,9 +5901,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
     if blocked is not None:
         return blocked
-    blocked = _block_malformed_gating_evidence(conn, run, ctx, now)
-    if blocked is not None:
-        return blocked
+    evidence_errors = checkpoint_evidence_errors(ctx)
+    if evidence_errors:
+        return _block_malformed_gating_evidence(conn, run, ctx, now, evidence_errors)
     if ctx.get("delivery_generation"):
         try:
             trusted_review.verify_target(run, ctx)
@@ -5874,9 +5922,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                  context=ctx, now=now)
     legacy_mismatch = _legacy_fingerprint_changed(preflight, run["repo_root"], run["current_sha"])
     plan = ctx.get("verification_plan")
-    recorded_profile = ctx.get("verification_repo_profile") or {}
-    policy_required = plan is not None or "verification_policy" in ctx or "verification_policy" in recorded_profile
-    if policy_required:
+    recorded_profile = ctx.get("verification_repo_profile", {})
+    if plan is not None or "verification_policy" in ctx or "verification_policy" in recorded_profile:
         if not isinstance(ctx.get("verification_policy"), dict) or not isinstance(plan, dict):
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
                                      context=ctx, now=now)
@@ -5892,18 +5939,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                      context=ctx, now=now)
         recorded = preflight if isinstance(preflight, dict) else {}
         results = recorded.get("results")
-        successful = {r["command"] for r in results if isinstance(r, dict)
-                      and isinstance(r.get("command"), str) and type(r.get("exit_code")) is int
-                      and r["exit_code"] == 0
-                      and r.get("timed_out") is False} if isinstance(results, list) else set()
         shaped = all(isinstance(recorded.get(key), list)
                      for key in ("results", "failures", "invariant_results", "warnings"))
         if recorded.get("failures") and not shaped:
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_preflight",
                                      context=ctx, now=now)
-        required_commands = [*expected_plan["test_commands"], *task.get("verification", [])]
+        required_commands = list(dict.fromkeys([*verification_commands(task), *expected_plan["test_commands"]]))
         complete = (shaped and plan == expected_plan
-                    and all(cmd in successful for cmd in required_commands)
+                    and _preflight_commands_passed(ctx, required_commands, results)
                     and expected_plan["verification_specs"] == ctx.get("verification_specs")
                     and recorded.get("base_sha") == base_sha)
         if not recorded or (not recorded.get("failures") and (legacy_mismatch or not complete)):
@@ -5917,6 +5960,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             _invalidate_gui_verification_state(ctx)
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="policy_preflight_refresh_required", context=ctx, now=now)
+    elif (preflight and not legacy_mismatch and not preflight["failures"]
+          and not _preflight_commands_passed(ctx, verification_commands(task), preflight["results"])):
+        return _block_malformed_gating_evidence(
+            conn, run, ctx, now, [f"{MALFORMED_EVIDENCE_PREFIX}:verification_preflight:results:command_mismatch"],
+        )
 
     failures = []
     gate_checks = {}
@@ -6336,15 +6384,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             else:
                 touched_paths_set.update(run_base_touched)
         for entry in status_changes:
-            p = entry.get("path")
-            if isinstance(p, str) and p.strip():
-                touched_paths_set.add(p.strip())
-            orig = entry.get("original_path")
-            if isinstance(orig, str) and orig.strip():
-                touched_paths_set.add(orig.strip())
-        for wp in write_paths:
-            if isinstance(wp, str) and wp.strip():
-                touched_paths_set.add(wp.strip())
+            for path in (entry.get("path"), entry.get("original_path")):
+                if isinstance(path, str) and path:
+                    touched_paths_set.add(path)
 
     invariant_results = []
     companion_results = []
@@ -6367,23 +6409,25 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 if rule.get("scope", "both") != "push"
             ]
         else:
-            matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
+            # Planned writes can select extra checks, but do not prove companion changes.
+            invariant_paths = sorted_touched if merge else [*sorted_touched, *write_paths]
+            matched_invariants = repo_profile.match_invariant_rules(profile, invariant_paths, scope="gating")
         if verification_untrusted:
             invariant_results = []
         elif (
             preflight_valid
             and isinstance(preflight.get("invariant_results"), list)
             and isinstance(preflight.get("warnings"), list)
-            and (
-                "verification_policy" in ctx or (
-                    preflight.get("base_sha") == touched_base_sha
-                    and preflight.get("invariant_rules") == matched_invariants
-                    and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
-                    and preflight.get("review_repo_profile_sha256") == review_cache.profile_sha256(profile)
-                )
-            )
+            and preflight.get("invariant_base_sha", preflight.get("base_sha")) == touched_base_sha
+            and preflight.get("invariant_rules") == matched_invariants
+            and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
+            and preflight.get("review_repo_profile_sha256") == review_cache.profile_sha256(profile)
         ):
             invariant_results = preflight["invariant_results"]
+            if (not preflight["failures"]
+                    and not integrations.invariant_results_match(matched_invariants, invariant_results)):
+                error = f"{MALFORMED_EVIDENCE_PREFIX}:verification_preflight:invariant_results:command_mismatch"
+                return _block_malformed_gating_evidence(conn, run, ctx, now, [error])
             warnings.extend(preflight["warnings"])
         else:
             invariant_results, invariant_warnings, invariant_failures = _run_invariant_commands(
@@ -6440,7 +6484,13 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 spec_profile, sorted(modified_existing_set)
             )
             if modified_protected_specs:
-                spec_fingerprint = _compute_spec_change_fingerprint(run["repo_root"], modified_protected_specs)
+                # A clean checkout can differ from its blobs after EOL conversion.
+                # Bind approval to the same bytes as verify-push. Uncommitted
+                # changes still need their own worktree fingerprint.
+                clean = gate_checks.get("repo_status", {}).get("dirty") is False
+                spec_fingerprint = _compute_spec_change_fingerprint(
+                    run["repo_root"], modified_protected_specs, commit_sha=cur_sha if clean else None,
+                )
                 spec_approved = _has_valid_spec_change_approval(
                     run,
                     spec_paths=modified_protected_specs,
@@ -7966,16 +8016,21 @@ def cancel_run(conn, run_id: str, *, reason: str, now_fn=time.time, config=None)
         raise RunnerError(f"cannot_cancel_terminal_state:{run['state']}")
     if run["state"] not in store.PAUSED_STATES:
         raise RunnerError(f"cancel_requires_paused_state:{run['state']}")
-    store.commit_step(
-        conn,
-        run_id,
-        next_state="CANCELLED",
-        reason=reason,
-        context=dict(run["context"]),
-        pause_reason=None,
-        resume_after=None,
-        now=now,
-    )
+    try:
+        store.commit_step(
+            conn,
+            run_id,
+            expected_run=run,
+            raise_on_mismatch=True,
+            next_state="CANCELLED",
+            reason=reason,
+            context=dict(run["context"]),
+            pause_reason=None,
+            resume_after=None,
+            now=now,
+        )
+    except store.StateConflictError as exc:
+        raise RunnerError(f"cancel_state_changed:{exc.actual_state}") from exc
     if config is not None and (run.get("context") or {}).get("deliver_mode"):
         try:
             deliver.cleanup_deliver_worktrees(

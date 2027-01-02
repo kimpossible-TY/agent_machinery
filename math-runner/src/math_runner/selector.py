@@ -757,9 +757,9 @@ def resolve_routing_candidates(
                 # dropping them, mirroring the selector's own deferral.
                 sel_resets = [r for r in (sel_out.get("quota_resets") or []) if type(r) is int]
                 if deferred:
-                    raw_cat = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
-                    # Deferred peers must match a raw catalog route
-                    # exactly (same route fields the selector compares),
+                    raw_cat = json.loads(Path(selector_catalog).read_text(encoding="utf-8"))
+                    # Match the same catalog supplied to the selector, including
+                    # the defaults it received for standalone legacy profiles,
                     # so a stale/forged deferred entry cannot smuggle
                     # an unapproved profile into dispatch.
                     raw_by_id = {p["id"]: project(p) for p in raw_cat.get("profiles", [])

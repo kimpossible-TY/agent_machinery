@@ -168,22 +168,22 @@ def _is_dirty_review_only_run(run: dict) -> bool:
     ctx = run.get("context") or {}
     if not ctx.get("review_only"):
         return False
-    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
-    return gate_repo.get("dirty") is True
+    return spec_successors.recorded_checkout(run).get("dirty") is True
 
 
 def _has_passing_branch_deep_review(done_run: dict, branch_merge_base: str) -> bool:
     ctx = done_run.get("context") or {}
-    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
-    if gate_repo.get("dirty") is True:
+    if (done_run.get("state") != "DONE" or not spec_successors.clean_checkout(done_run)
+            or (ctx.get("gate_summary") or {}).get("passed") is False):
         return False
     specs = ctx.get("verification_specs") or []
     results = ctx.get("verification_results") or {}
     for spec in specs:
-        if spec.get("strategy") != "code-review-deep":
+        if not isinstance(spec, dict) or spec.get("strategy") != "code-review-deep":
             continue
-        vr = results.get(spec["role"])
-        if not isinstance(vr, dict) or vr.get("verdict") != "pass":
+        vr = results.get(spec.get("role"))
+        if (not isinstance(vr, dict) or vr.get("verdict") != "pass"
+                or vr.get("checked_sha") != done_run["current_sha"]):
             continue
         covered_base = vr.get("review_base_sha") or ctx.get("review_base_sha") or done_run.get("base_sha")
         if covered_base == branch_merge_base:
@@ -245,10 +245,17 @@ def verify_push(
 
     runs = _store.list_runs_for_canonical_repo(conn, str(canonical_root), str(repo_path))
     all_done_runs = [r for r in runs if r["state"] == "DONE" and r["current_sha"] == resolved_sha]
-    done_runs = [r for r in all_done_runs if not _is_dirty_ro(r)]
+    # A worker may finish with local edits. Its checks describe those bytes,
+    # even if the operator has since restored a clean working tree.
+    done_runs = [r for r in all_done_runs if spec_successors.clean_checkout(r)]
     if not done_runs:
         if all_done_runs:
-            reason = "review_only_run_was_dirty"
+            if all(_is_dirty_ro(r) for r in all_done_runs):
+                reason = "review_only_run_was_dirty"
+            elif all(spec_successors.recorded_checkout(r).get("dirty") is True for r in all_done_runs):
+                reason = "done_run_was_dirty"
+            else:
+                reason = "done_run_checkout_unverified"
         else:
             other_runs = [r for r in runs if r["current_sha"] == resolved_sha]
             reason = f"non_done_run_sha:{other_runs[0]['state']}" if other_runs else "missing_done_run_for_sha"
@@ -494,6 +501,7 @@ def install_pre_push_hook(
     *,
     repo_root: str,
     force: bool = False,
+    dry_run: bool = False,
 ) -> dict:
     _repo_profile = _collab("repo_profile", repo_profile)
     _shutil = _collab("shutil", shutil)
@@ -512,11 +520,23 @@ def install_pre_push_hook(
     hooks_dir = git_common_dir / "hooks"
     if hooks_dir.is_symlink():
         raise _err_cls(f"refusing_symlink_hooks_dir:{hooks_dir}")
-    hooks_dir.mkdir(parents=True, exist_ok=True)
-
     hook_path = hooks_dir / "pre-push"
     if hook_path.is_symlink():
         raise _err_cls(f"refusing_symlink_pre_push_hook:{hook_path}")
+
+    # Custom hook directories may be shared or tracked. Never install into
+    # them, and never claim the default path is active without asking Git.
+    try:
+        effective = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(repo_path), "rev-parse",
+             "--path-format=absolute", "--git-path", "hooks"],
+            env=_repo_profile.clean_git_env(), stderr=subprocess.PIPE, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _err_cls("could_not_resolve_pre_push_hook") from exc
+    active = Path(os.fsdecode(effective).removesuffix("\n"))
+    if active != hooks_dir:
+        raise _err_cls(f"unsupported_core.hooksPath:{active}")
 
     marker = "# omb-runner-managed-pre-push"
     existed = hook_path.exists()
@@ -526,6 +546,10 @@ def install_pre_push_hook(
         existing_text = hook_path.read_text(encoding="utf-8", errors="replace")
         if not force and marker not in existing_text:
             raise _err_cls(f"existing_pre_push_hook_refused_without_force:{hook_path}")
+
+    if dry_run:
+        return {"status": "dry_run", "would_install": True}
+    hooks_dir.mkdir(parents=True, exist_ok=True)
 
     local_bin = (config.runner_root / "bin" / "omb-runner").resolve()
     runner_bin = str(local_bin) if local_bin.is_file() else (_shutil.which("omb-runner") or str(local_bin))

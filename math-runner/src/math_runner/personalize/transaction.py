@@ -5,15 +5,13 @@ provisionally, then either verifies those bytes or restores the original.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import os
 from pathlib import Path
 import re
 import stat
-import sqlite3
 import tempfile
-from threading import Event, Thread
 import time
 
 from .. import gate, store
@@ -427,8 +425,17 @@ def _check_gate(report, info, pdfs, snapshot):
                 and stages["section_check"]["tier1_math_gate_passed"] is True,
                 "Missing section verification")
         reader = stages["reader_check"]
+        # The gate distinguishes no proof paragraphs from a full set of
+        # paragraphs explicitly marked as ineligible for scoring.
+        paragraphs = reader.get("reader_paragraphs") or []
+        skipped_all = (reader["status"] == "skipped" and isinstance(paragraphs, list)
+                       and len(paragraphs) > 0 and reader.get("scored_paragraph_count") == 0
+                       and len(paragraphs) == reader.get("paragraph_count") == reader.get("skipped_paragraph_count")
+                       and reader.get("defect_count") == 0
+                       and all(p.get("skipped") is True for p in paragraphs))
         require(reader["status"] == "passed" or
-                (reader["status"] == "skipped_no_proof_paragraphs" and reader["paragraph_count"] == 0),
+                (reader["status"] == "skipped_no_proof_paragraphs" and reader["paragraph_count"] == 0)
+                or skipped_all,
                 "Reader verification incomplete")
     stamps, actual = {}, {}
     for theme, path in pdfs.items():
@@ -458,71 +465,6 @@ def _check_gate(report, info, pdfs, snapshot):
         )
         bundle.verify_book_dependencies(binding, True, gate_deps)
     return stamps
-
-
-class LeaseLost(ValueError):
-    pass
-
-
-class TargetLease:
-    owner_step = "PERSONALIZED"
-
-    def __init__(self, conn, config, run, now_fn):
-        self.conn = conn
-        self.config = config
-        self.run_id = run["run_id"]
-        self.now = now_fn
-        # The reviewed path is already canonical. Resolve it only during
-        # binding so a later editor save cannot move us to a different key.
-        self.key, = store.build_target_lease_keys(run["target_file"], canonical=True)
-        self.lost = Event()
-
-    def acquire(self):
-        ok, _ = store.acquire_leases(self.conn, run_id=self.run_id, owner_step=self.owner_step,
-                                     resource_keys=[self.key], now=int(self.now()),
-                                     ttl_sec=self.config.default_lease_ttl_sec)
-        if not ok:
-            raise LeaseLost("Target lease lost")
-
-    def renew(self, conn):
-        if self.lost.is_set() or not store.renew_lease(
-                conn, resource_key=self.key, run_id=self.run_id, owner_step=self.owner_step,
-                now=int(self.now()), ttl_sec=self.config.default_lease_ttl_sec):
-            self.lost.set()
-            raise LeaseLost("Target lease lost")
-
-    @contextmanager
-    def fenced(self):
-        # Serialize filesystem mutations with acquisition by other runs.
-        with store.transaction(self.conn):
-            self.renew(self.conn)
-            yield
-
-    @contextmanager
-    def heartbeat(self):
-        stop = Event()
-
-        def maintain():
-            interval = self.config.default_lease_ttl_sec / 4
-            while not stop.wait(interval):
-                try:
-                    with closing(store.connect(self.config.db_path)) as conn:
-                        with store.transaction(conn):
-                            self.renew(conn)
-                except LeaseLost:
-                    return
-                except (OSError, sqlite3.Error):
-                    # Retry transient DB access failures. Both publication
-                    # and rollback still verify ownership under the DB lock.
-                    continue
-
-        worker = Thread(target=maintain, name="personalized-target-lease")
-        worker.start()
-        try:
-            yield
-        finally:
-            stop.set()
-            worker.join()
 
 
 def _final(config, run, info, paths, lease):
@@ -575,7 +517,7 @@ def _fail(conn, config, run, directory, exc, now, *, lease, recovering=False, pa
                     paths = _open_paths(stack, _journal(directory, info), info, create=False)
                 rollback = _restore(info, paths)
                 paths.check_route()
-        except LeaseLost:
+        except store.LeaseLost:
             rollback, lease_lost = "conflict", True
         except (OSError, ValueError):
             rollback = "conflict"
@@ -616,7 +558,7 @@ def step(conn, config, run, now_fn):
     with _lock(config, run_id) as directory, ExitStack() as stack:
         require(store.load_run(conn, run_id)["state"] == state, "Run moved to another step")
         started = int(now_fn())
-        lease = TargetLease(conn, config, run, now_fn)
+        lease = store.TargetLease(conn, config, run, now_fn, owner_step="PERSONALIZED")
         paths = None
         try:
             lease.acquire()
@@ -676,6 +618,6 @@ def recover(conn, config, run_id, expected):
     with _lock(config, run_id) as directory:
         require(store.load_run(conn, run_id)["state"] == "GATING", "Already finished")
         _journal(directory, info)
-        lease = TargetLease(conn, config, run, time.time)
+        lease = store.TargetLease(conn, config, run, time.time, owner_step="PERSONALIZED")
         lease.acquire()
         return _fail(conn, config, run, directory, None, int(time.time()), lease=lease, recovering=True)

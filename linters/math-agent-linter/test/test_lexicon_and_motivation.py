@@ -96,6 +96,33 @@ def test_parse_simple_yaml_and_blank_non_prose_spans(tmp_path: Path) -> None:
     assert "frequency variable" in defects[1].prescription
 
 
+@pytest.mark.parametrize("hidden", [
+    "// *Fourier mode* will be introduced later.",
+    "// An exponential mode was not defined.",
+    '/* outer /* inner */ #(s.ref)("basis") */',
+    '/* #definition(title: "Fourier mode")[Example.] */',
+    chr(96) + "orthonormal basis" + chr(96),
+    "$ \"exponential mode\" $",
+])
+def test_invisible_introduction_markers_do_not_license_a_term(tmp_path, hidden):
+    path = tmp_path / "lexicon.yaml"
+    path.write_text(SAMPLE_LEXICON_YAML)
+    lex = load_project_lexicon(path)
+    sentence = "Each Fourier mode decays rapidly."
+    for text, line in ((hidden + "\n" + sentence, 2), (sentence + "\n" + hidden, 1)):
+        defects = check_lexicon_deterministically(text, lex)
+        assert [(d.template_id, d.line_start) for d in defects] == [("L_unintroduced_term", line)]
+
+
+def test_nested_comment_is_invisible_to_lexicon_checks(tmp_path):
+    path = tmp_path / "lexicon.yaml"
+    path.write_text(SAMPLE_LEXICON_YAML)
+    lex = load_project_lexicon(path)
+    text = "/* note /* inner */ on the Fourier side */\nWe proceed by standard yoga."
+    defects = check_lexicon_deterministically(text, lex)
+    assert [d.line_start for d in defects] == [2]
+
+
 def test_require_introduction_grounded_vs_ungrounded(tmp_path: Path) -> None:
     lex_path = tmp_path / "lexicon.yaml"
     lex_path.write_text(SAMPLE_LEXICON_YAML, encoding="utf-8")

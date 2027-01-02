@@ -12,7 +12,7 @@ import re
 
 
 MERGE_FINDINGS_VERSION = 2
-GUI = frozenset({"gui-external", "gui-background", "gui-live"})
+GUI = frozenset({"gui-external", "gui-background", "gui-live", "gui-design"})
 
 
 class Recheck(ValueError):

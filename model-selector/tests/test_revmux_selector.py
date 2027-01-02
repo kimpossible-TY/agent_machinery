@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 import copy
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 import io
 import json
 from pathlib import Path
@@ -228,6 +229,15 @@ class SelectorTransportTests(unittest.TestCase):
                     self.assertTrue(error.closed)
                 self.assertNotIn("profile_preview", result)
                 self.assertNotIn("private transport details", json.dumps(result))
+
+    def test_truncated_http_body_is_a_network_failure_without_retry(self):
+        with patch("urllib.request.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.side_effect = IncompleteRead(b"partial body")
+            result = self.build(provider=evaluate)
+            self.assertEqual(opener.return_value.open.call_count, 1)
+        self.assertEqual(result["slots"][0]["routing"]["reason_codes"], ["selector_network_failure"])
+        self.assertNotIn("partial body", json.dumps(result))
 
     def test_invalid_probability_response_blocks_and_does_not_retry(self):
         self.response["answers"]["complexity"]["probabilities"] = {"0": float("nan")}

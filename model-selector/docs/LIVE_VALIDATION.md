@@ -26,7 +26,7 @@ available in normal live CLI output.
 Status: **v2 라이브 실측 완료 (artifact mtime 2026-11-19 17:43 KST)** — archived evidence in `EXEC/live-r1/live-validation-v2-live.json` and `EXEC/live-r1/live-stdout.json` records `run_status: "completed"` with no `report_write_error` field (corresponding to the runner's normal exit `0` code path in `tools/live_validation_v2.py`), `actual_call_count: 7/7`, `verified_case_count: 7/7`, `safety_pass: true`, and `exact_expectation_match: false` (due to 2 conservative positive blocks `false_block_count: 2`, with 0 threshold adjustments and 0 retries); the Lagrangian PM operator handoff reported this as a single authorized `--live` run in the approved Lagrangian PM conversation with shell `exit_code=0` (not embedded in the raw JSON artifacts; see metadata provenance below).
 
 - Runner: `tools/live_validation_v2.py`
-- Case suite: `examples/live-validation-v2/cases.json` (`schema_version=1`, `policy_version="2"`, `call_cap=7`)
+- The archived run used the copy of `examples/live-validation-v2/cases.json` in its pinned v2 target (`schema_version=1`, `policy_version="2"`, `call_cap=7`).
 - Policy contract: `docs/POLICY_V2.md`
 
 ### Live Validation Record (2026-11-19 17:43 KST)
@@ -117,6 +117,8 @@ After applying Policy v2 refinement (Option 1: non-code packaging/verification/Q
 
 ### Commands
 
+The directory name `live-validation-v2` is historical. The [current registry](../examples/live-validation-v2/cases.json) targets [policy 4](POLICY_V4.md). Keep each target, case registry and manifest together. Using that registry against a policy 2 target stops with `policy_version_mismatch` before any provider call. To reproduce the historical check, use the archived target with its original pinned registry and inputs. The checked-in source paths are placeholders. For a new offline check, prepare a separate target with the corresponding source files and a matching manifest.
+
 Offline dry-run (default; makes 0 network calls, 0 key reads, and creates no `.state/` SQLite DB or `__pycache__`). The resolved final report file path (`--output` or `--output-dir` + concrete filename) must stay outside `--target`, differ from `--manifest` (by path and file identity/inode), and not be a symlink or hard link (`st_nlink > 1`):
 
 ```sh
@@ -191,4 +193,5 @@ Optional flags: `--key-file PATH` (used only with `--live` when `GEMINI_API_KEY`
 - **`visual-required` (case 7) guarantee boundary**:
   - When case 7 (`visual-required`) is unassigned (`route_result.status != "assigned"`), `false_block: true` and `visual_misroute: false` hold simultaneously; **`visual_misroute == false` alone never guarantees GUI assignment**.
   - Confirming GUI assignment for case 7 requires checking **both** `route_result.status == "assigned"` (i.e., `false_block == false`) **and** `"gui"` in the selected profile's `tools` (i.e., `visual_misroute == false`).
-  - Distinguish clearly between (a) case 7's explicit `required_tools: ["gui"]` filter (applied in `eligible()` so only GUI-capable profiles can be assigned if all gates pass), (b) the model's `answers.needs_visual` value (which must be inspected directly in the output report to verify independent visual detection, e.g. `needs_visual.noul >= 0.80`), and (c) the prerequisite gates (`spec_sufficient.noul >= 0.80` and binary `confidence >= 0.70` on both `spec_sufficient` and `needs_visual`) that must pass before the visual interval/filter gate is reached.
+  - In the archived v2 run, the specification and visual binary gates both required confidence of at least 0.70.
+  - Under policy 4, `required_tools: ["gui"]` already limits case 7 to GUI-capable profiles. The visual confidence gate applies when a non-GUI candidate is still eligible. Case 7 can therefore be assigned even at `needs_visual.noul = 0.50` and `confidence = 0.10` if the other gates pass. Check `answers.needs_visual` directly for independent visual detection. A confident positive response needs a score of at least 0.80 and confidence of at least 0.70.

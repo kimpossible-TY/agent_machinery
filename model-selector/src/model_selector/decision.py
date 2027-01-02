@@ -1,4 +1,5 @@
 """Opt-in Decisions transport. Profile recommendations send only task summaries."""
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -60,5 +61,5 @@ def send_request(payload, key, timeout):
             e.close()
         finally:
             raise ValueError(f"decision_http_{code}") from None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
         raise ValueError("decision_network_failure") from None

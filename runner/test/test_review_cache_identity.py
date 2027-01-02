@@ -11,17 +11,6 @@ from unittest.mock import patch
 
 from runner_test_case import IsolatedRunnerTestCase
 
-# Fixture runs create isolated state; host selector path overrides must not leak
-# into tests that pass an explicit catalog without a --readiness override.
-for _host_selector_var in (
-    "OMB_DEFAULT_CATALOG",
-    "OMB_DEFAULT_READINESS",
-    "OMB_DEFAULT_SELECTOR_STATE",
-    "OMB_MODEL_SELECTOR_ROOT",
-):
-    os.environ.pop(_host_selector_var, None)
-del _host_selector_var
-
 from omb_runner import cli, integrations, repo_profile, review_cache, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig
@@ -399,6 +388,23 @@ class ReviewCacheIdentityUnitTest(unittest.TestCase):
             target.write_text('{"version": 2}', encoding="utf-8")
             second = review_cache.acceptance_plan_sha256(ctx, root, None)
             self.assertNotEqual(first, second)
+
+    def test_ignored_snapshot_identifies_the_selected_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for name in ("first", "second"):
+                (repo / name).write_text("identical content")
+            link = repo / ".selected-helper"
+            def fingerprint():
+                return state_machine.snapshot_ignored_paths(repo, [link.name])
+            absent = fingerprint()
+            link.symlink_to("first")
+            first = fingerprint()
+            link.unlink()
+            link.symlink_to("second")
+            second = fingerprint()
+            self.assertNotIn(None, (absent, first, second))
+            self.assertEqual(len({absent, first, second}), 3)
 
     def test_ignored_snapshot_binds_nested_symlinks_and_modes(self):
         with tempfile.TemporaryDirectory() as tmp:

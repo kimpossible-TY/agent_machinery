@@ -636,9 +636,11 @@ def _capture_diff_bundle(
     paths_digest = hashlib.sha256(paths_bytes).hexdigest()
     paths_file = (log_dir / _merge_artifact_filename("merge-review-changed-files", effective_base, run["current_sha"], "json")
                   if merge else log_dir / f"changed-files-{scope}-{paths_digest}.json")
+    stat_bytes = (diff_stat + "\n").encode("utf-8")
+    stat_digest = hashlib.sha256(stat_bytes).hexdigest()
     stat_path = (log_dir / _merge_artifact_filename("merge-review-diff-stat", effective_base, run["current_sha"], "txt")
-                 if merge else log_dir / f"code-review-diff-stat-{scope}-{patch_digest}.txt")
-    _snapshot_file(stat_path, (diff_stat + "\n").encode("utf-8"), verify_only=verify_only)
+                 if merge else log_dir / f"code-review-diff-stat-{scope}-{stat_digest}.txt")
+    _snapshot_file(stat_path, stat_bytes, verify_only=verify_only)
     _snapshot_file(paths_file, paths_bytes, verify_only=verify_only)
 
     if inline_truncated:
@@ -1044,6 +1046,7 @@ def _digest_ignored_dir(digest, dir_path: Path, rel_prefix: bytes, *, active: se
         entry_rel = rel_prefix + b"/" + name.encode("utf-8", "surrogateescape")
         entry_path = Path(entry.path)
         if entry.is_symlink():
+            digest.update(b"link\0" + entry_rel + b"\0" + os.fsencode(os.readlink(entry_path)) + b"\0")
             try:
                 target_stat = entry.stat(follow_symlinks=True)
             except OSError:
@@ -1110,7 +1113,12 @@ def snapshot_ignored_paths(repo_root: Path, ignored_paths: list[str]) -> str | N
                 continue
             src = repo_root / rel_posix
             rel_bytes = rel_posix.as_posix().encode("utf-8", "surrogateescape")
-            if not src.exists() or src.is_symlink():
+            if src.is_symlink():
+                # The isolated tester recreates the link itself. Its target
+                # name matters even for links to identical or missing files.
+                digest.update(b"link\0" + rel_bytes + b"\0" + os.fsencode(os.readlink(src)) + b"\0")
+                continue
+            if not src.exists():
                 digest.update(b"absent\0" + rel_bytes + b"\0")
                 continue
             try:

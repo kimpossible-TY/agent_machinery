@@ -147,7 +147,7 @@ class VmDispatchContractTests(IsolatedRunnerTestCase):
                 side_effect=AssertionError("VM must not start"),
             ) as start:
                 with self.assertRaisesRegex(ValueError, "origin"):
-                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+                    vm.run_remote_omb(self.cfg, ["review", "--base", _base, "--repo", str(repo)])
             start.assert_not_called()
             with (patch.object(vm, "load_remote_config", return_value=self.cfg),
                   patch.object(
@@ -166,10 +166,10 @@ class VmDispatchContractTests(IsolatedRunnerTestCase):
                 side_effect=AssertionError("VM must not start"),
             ) as start:
                 with self.assertRaisesRegex(ValueError, "untracked input"):
-                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+                    vm.run_remote_omb(self.cfg, ["review", "--base", _base, "--repo", str(repo)])
             start.assert_not_called()
             target, _ = decide_dispatch(
-                ["review", "--repo", str(repo)],
+                ["review", "--base", _base, "--repo", str(repo)],
                 remote_cfg=self.cfg, local_db=root / "local.sqlite3",
                 mirror_db=root / "mirror.sqlite3", env={},
                 repo_has_remote_fn=lambda _: True,

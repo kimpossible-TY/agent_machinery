@@ -109,7 +109,9 @@ def _statement_at(text: str, anchors: list[int]) -> tuple[int, str] | None:
 
 
 def _statement_matches(card: TheoremCard, statement: tuple[int, str] | None) -> bool:
-    return statement is not None and statement[1].split() == card.statement.split()
+    # Keep the exact macro text. A newline can end a comment or create a
+    # paragraph, and whitespace inside strings and raw content is significant.
+    return statement is not None and statement[1] == card.statement
 
 
 def load_cards(root: Path, *, candidate: bytes | None = None,

@@ -25,6 +25,7 @@ from benchmark.splits import (
     LEGACY_EXCLUDED,
     SplitExample,
     SplitLeakageError,
+    _fast_core_outcome,
     assert_zero_held_out_leakage,
     evaluate_split,
     fit_conjunctive_thresholds,
@@ -327,6 +328,47 @@ def test_minor_polish_and_low_confidence_core_flags_do_not_falsely_block_gate() 
 # ---------------------------------------------------------------------------
 
 
+def test_low_confidence_title_is_flagged_without_a_rendering_veto() -> None:
+    doc = _build_large_subsection_doc(mode="document-check", prose_count=4)
+    mock = MockGenAIClient(
+        overrides={"B01__B_title_purity": {"type": "noul", "noul": 0.55, "confidence": 0.01}}
+    )
+    report = evaluate_document(
+        doc, decision_client=DecisionClient(client=mock), include_multimodal=True, line_range=(5, 35)
+    )
+    assert any(d["template_id"] == "B_title_purity" for d in report.low_confidence_review_flags)
+    assert report.passed and report.scoped_passed
+    assert report.gate_verdict["rendered_legibility_passed"]
+    assert report.gate_verdict["scoped"]["rendered_legibility_passed"]
+    assert not any(d.template_id == "B_title_purity" for d in report.defects)
+    # Mechanical punctuation and numbering rules belong to the Typst pass.
+    spec = next(q for q in build_questions(doc, include_multimodal=True) if q.template_id == "B_title_purity")
+    assert "semicolon" not in (spec.instructions + str(spec.criteria)).lower()
+
+
+def test_document_cli_keeps_tail_warning_out_of_the_clean_head_range(monkeypatch, capsys):
+    import json
+    from math_agent_linter import cli
+    from math_agent_linter.engine import RenderedArtifact
+
+    monkeypatch.setattr(cli, "DecisionClient", lambda **kw: DecisionClient(client=MockGenAIClient(), **kw))
+    monkeypatch.setattr(cli, "render_typst_document",
+                        lambda *a, **kw: RenderedArtifact(page_images_base64=["YQ=="]))
+    args = ["document-check", str(FIXTURES_DIR / "compressed_tail.typ"), "--no-cache", "--json"]
+    assert cli.main([*args, "--lines", "4:35"]) == 0
+    head = json.loads(capsys.readouterr().out)
+    assert head["quantitative_signals"]["tail_collapse_warning"] is True
+    assert head["passed"] is False and head["scoped_passed"] is True
+    assert head["scoped_defects"] == []
+    assert head["gate_verdict"]["scoped"]["quantitative_density_passed"]
+    assert cli.main([*args, "--lines", "37:60"]) == 1
+    tail = json.loads(capsys.readouterr().out)
+    assert tail["scoped_passed"] is False
+    assert not tail["gate_verdict"]["scoped"]["quantitative_density_passed"]
+    assert cli.main(args) == 1
+    assert not json.loads(capsys.readouterr().out)["passed"]
+
+
 def test_conjunctive_predicates_tail_collapse_legibility_and_reader_floor() -> None:
     doc_tail = _build_large_subsection_doc(
         mode="document-check", prose_count=4, tail_collapse_warning=True
@@ -490,6 +532,56 @@ def test_fit_conjunctive_thresholds_rejects_dev_val_and_sealed_test_leakage() ->
             fit_conjunctive_thresholds([disguised])
 
 
+def test_empty_sealed_split_reports_no_measurement(monkeypatch) -> None:
+    modes = ("document-check",)
+    assert not get_split_targets("sealed_test", modes=modes)
+    with pytest.raises(ValueError, match="empty"):
+        evaluate_split([])
+
+    doc = _build_large_subsection_doc(mode="document-check", prose_count=3)
+    questions = tuple(build_questions(doc))
+    answers = DecisionClient(client=MockGenAIClient()).evaluate(doc, list(questions))
+    train = SplitExample("train_positive", "train", True, doc, questions, answers)
+
+    def collect(split, **kwargs):
+        assert kwargs["modes"] == modes
+        return [train] if split == "train" else []
+
+    monkeypatch.setattr("benchmark.runner.collect_split_examples", collect)
+    summary = run_split_calibration(modes=modes, eval_splits=("sealed_test",))
+    sealed = summary["sealed_test"]
+    assert sealed["split"] == "sealed_test"
+    assert sealed["total_examples"] == 0 and sealed["per_example"] == []
+    for metric in ("gold_pass_rate", "gold_fpr", "negative_fail_rate",
+                   "balanced_accuracy", "precision", "recall", "f1"):
+        assert sealed[metric] is None
+
+
+def test_fit_respects_local_block_concentration() -> None:
+    doc = _build_large_subsection_doc(prose_count=3)
+    questions = tuple(build_questions(doc))
+    config = ScoringConfig()
+
+    def example(key, p, second=None, span=None):
+        data = {"P01__P_fuzzy_metaphor_verb": {"type": "noul", "noul": p, "confidence": 0.9}}
+        if second is not None:
+            data["P01__P_lexical_drift"] = {"type": "noul", "noul": second, "confidence": 0.9}
+        answers = DecisionClient(client=MockGenAIClient(overrides=data)).evaluate(doc, list(questions))
+        return SplitExample(key, "train", key == "good", doc, questions, answers, span)
+
+    for span, passed in ((None, False), ((48, 53), False), ((56, 61), True)):
+        item = example("good", 0.70, 0.70, span)
+        report = score_document(doc, questions, item.answers, config=config, line_range=span)
+        assert (report.passed if span is None else report.scoped_passed) is passed
+        assert _fast_core_outcome(report, item, config) is passed
+        failures = evaluate_split([item]).per_example[0]["failing_predicates"]
+        assert failures == ([] if passed else ["local_block_concentration_passed"])
+
+    train = [example("good", 0.84, 0.65), example("bad1", 0.80), example("bad2", 0.90)]
+    fitted = fit_conjunctive_thresholds(train)
+    assert evaluate_split(train, fitted).balanced_accuracy >= evaluate_split(train).balanced_accuracy
+
+
 def test_fit_conjunctive_thresholds_class_balanced_and_three_way_dry_run() -> None:
     # 1. Synthetic threshold adaptation test: Tier A noisy positive at 0.79 vs negative at 0.86
     doc_pos = _build_large_subsection_doc(mode="section-check", prose_count=3)
@@ -533,23 +625,28 @@ def test_fit_conjunctive_thresholds_class_balanced_and_three_way_dry_run() -> No
     assert m_synth.negative_fail_rate == 1.0
     assert m_synth.balanced_accuracy == 1.0
 
-    # 2. Full 3-way dry-run calibration check across train, dev_val, sealed_test
-    if DEFAULT_PDE_CORPUS_ROOT.is_dir() and DEFAULT_CANDIDATE_SOURCES_ROOT.is_dir():
-        cal = run_split_calibration(
-            modes=("section-check", "reader-check"),
-            live=False,
-        )
-        assert cal["train"]["gold_fpr"] == 0.0
-        assert cal["train"]["negative_fail_rate"] == 1.0
-        assert cal["dev_val"]["gold_fpr"] == 0.0
-        assert cal["dev_val"]["negative_fail_rate"] == 1.0
-        assert cal["sealed_test"]["negative_fail_rate"] == 1.0
-        # 1.15 S00 is legitimately quantitatively compressed (6 theorems, 2 short proofs)
-        assert cal["sealed_test"]["gold_pass_rate"] >= 0.90
 
-        sec_dev_targets = get_split_targets("dev_val", modes=("section-check",))
-        assert len(sec_dev_targets) == 17
-        sec_sealed_targets = get_split_targets("sealed_test", modes=("section-check",))
-        assert len(sec_sealed_targets) == 19  # 15 unseen gold subsections + 4 perturbations
-        sealed_exs = collect_split_examples("sealed_test", modes=("section-check",), live=False)
-        assert len(sealed_exs) == 19
+def test_real_corpus_three_way_dry_run() -> None:
+    targets = [target for group in BENCHMARK_SPLITS.values() for target in group]
+    for kind, root in (("pde_repo", DEFAULT_PDE_CORPUS_ROOT),
+                       ("candidate_sources", DEFAULT_CANDIDATE_SOURCES_ROOT)):
+        if not any((root / t.relative_path).is_file() for t in targets if t.source_kind == kind):
+            pytest.skip(f"Three-way calibration needs external {kind} documents in {root}")
+    cal = run_split_calibration(
+        modes=("section-check", "reader-check"),
+        live=False,
+    )
+    assert cal["train"]["gold_fpr"] == 0.0
+    assert cal["train"]["negative_fail_rate"] == 1.0
+    assert cal["dev_val"]["gold_fpr"] == 0.0
+    assert cal["dev_val"]["negative_fail_rate"] == 1.0
+    assert cal["sealed_test"]["negative_fail_rate"] == 1.0
+    # 1.15 S00 is legitimately quantitatively compressed (6 theorems, 2 short proofs)
+    assert cal["sealed_test"]["gold_pass_rate"] >= 0.90
+
+    sec_dev_targets = get_split_targets("dev_val", modes=("section-check",))
+    assert len(sec_dev_targets) == 17
+    sec_sealed_targets = get_split_targets("sealed_test", modes=("section-check",))
+    assert len(sec_sealed_targets) == 19  # 15 unseen gold subsections + 4 perturbations
+    sealed_exs = collect_split_examples("sealed_test", modes=("section-check",), live=False)
+    assert len(sealed_exs) == 19

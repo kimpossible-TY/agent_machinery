@@ -9,10 +9,13 @@ including suites that only invoke ``cli.main()`` or spawn ``omb-runner``.
 from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stdout
+from functools import wraps
+from inspect import signature
 import io
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -48,6 +51,17 @@ def _pin_checkout_configuration() -> None:
 
 
 _pin_checkout_configuration()
+
+
+def vm_workspace():
+    """Use a VM-compatible root for simulated remote paths and interpreter lines."""
+    from omb_runner.machinery_root import normalize_remote_directory
+
+    parent = Path(tempfile.gettempdir()).resolve()
+    if normalize_remote_directory(str(parent / "fixture")) is None:
+        parent = Path("/tmp").resolve()
+    return tempfile.TemporaryDirectory(dir=parent)
+
 
 _ISOLATION_ENV_KEYS: frozenset[str] | None = None
 
@@ -101,8 +115,39 @@ def _isolation_env_keys() -> frozenset[str]:
 
 
 @contextmanager
+def _checkout_config_defaults():
+    """Isolate a config class that a caller imported before this test helper."""
+    from omb_runner import config
+
+    if config.HUB_ROOT == _REPO_ROOT:
+        yield
+        return
+
+    # The dataclass captured its constructor defaults at import. Keep existing
+    # class references and all explicit arguments, including positional ones.
+    local = config.RunnerConfig.from_env()
+    original = config.RunnerConfig.__init__
+    params = signature(original)
+
+    @wraps(original)
+    def init(self, *args, **kwargs):
+        bound = params.bind(self, *args, **kwargs)
+        for key in ("task_planner_bin", "model_selector_root", "default_catalog",
+                    "default_readiness", "default_selector_state", "omb_common_bin"):
+            bound.arguments.setdefault(key, getattr(local, key))
+        original(*bound.args, **bound.kwargs)
+
+    with mock.patch.object(config, "HUB_ROOT", _REPO_ROOT), mock.patch.object(config.RunnerConfig, "__init__", init):
+        yield
+
+
+@contextmanager
 def _isolated_host_tuning():
+    from omb_runner.config import _resolve_task_planner
+
     isolation_keys = _isolation_env_keys()
+    use_planner_fixture = ("OMB_TASK_PLANNER_BIN" not in os.environ
+                           and not Path(_resolve_task_planner(_REPO_ROOT)).is_file())
     saved = {key: os.environ[key] for key in list(os.environ) if key in isolation_keys}
     for key in saved:
         os.environ.pop(key, None)
@@ -114,7 +159,10 @@ def _isolated_host_tuning():
     os.environ["OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB"] = "1"
     os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
     try:
+        if use_planner_fixture:
+            os.environ["OMB_TASK_PLANNER_BIN"] = str(_REPO_ROOT / "runner/test/fixtures/task-planner")
         with (
+            _checkout_config_defaults(),
             mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1),
             mock.patch(
                 "omb_runner.state_machine._VM_AUTOSTOP_BIN",
@@ -127,6 +175,8 @@ def _isolated_host_tuning():
         ):
             yield
     finally:
+        if use_planner_fixture:
+            os.environ.pop("OMB_TASK_PLANNER_BIN", None)
         for key in isolation_keys:
             os.environ.pop(key, None)
         os.environ.update(saved)

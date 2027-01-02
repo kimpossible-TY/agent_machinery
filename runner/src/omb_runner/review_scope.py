@@ -140,6 +140,9 @@ def checkpoint_evidence_errors(ctx) -> list[str]:
     def add(detail: str) -> None:
         errors.append(f"{MALFORMED_EVIDENCE_PREFIX}:{detail}")
 
+    if "verification_repo_profile" in ctx and not isinstance(ctx["verification_repo_profile"], dict):
+        add("verification_repo_profile:not_a_mapping")
+
     if "merge_candidate" in ctx:
         merge = ctx["merge_candidate"]
         if not isinstance(merge, dict):

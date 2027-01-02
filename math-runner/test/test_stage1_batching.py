@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import stat
 import textwrap
 from unittest import mock
 import unittest
@@ -16,13 +15,7 @@ from math_runner.config import MathRunnerConfig
 from math_runner.typst_scope import resolve_scope
 from math_runner.workspace_guard import sha256_file
 
-from helpers import cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 BATCH_MULTI_SUB_SAMPLE = """\
@@ -239,7 +232,7 @@ class Stage1BatchingAndEffortTieringTests(unittest.TestCase):
             self.bin_dir / "pass-linter",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 from pathlib import Path
@@ -303,7 +296,7 @@ class Stage1BatchingAndEffortTieringTests(unittest.TestCase):
             self.bin_dir / "batch-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -408,7 +401,7 @@ class Stage1BatchingAndEffortTieringTests(unittest.TestCase):
             self.bin_dir / "budget-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse, json
                 from pathlib import Path
                 import sys
@@ -472,7 +465,7 @@ class Stage1BatchingAndEffortTieringTests(unittest.TestCase):
             self.bin_dir / "budget-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -524,13 +517,13 @@ class Stage1BatchingAndEffortTieringTests(unittest.TestCase):
         poison_marker = self.case_dir / "poison_hit.txt"
         poison_linter = _write_executable(
             self.bin_dir / "poison-linter",
-            f"#!/opt/homebrew/bin/python3 -B\nfrom pathlib import Path\nimport sys\nPath({str(poison_marker)!r}).write_text('HIT')\nsys.exit(99)\n",
+            f"#!/usr/bin/env python3\nfrom pathlib import Path\nimport sys\nPath({str(poison_marker)!r}).write_text('HIT')\nsys.exit(99)\n",
         )
         noop_codex = _write_executable(
             self.bin_dir / "noop-batch-codex",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -589,7 +582,7 @@ class Stage1BatchingAndEffortTieringTests(unittest.TestCase):
             self.bin_dir / "tier-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse, json
                 from pathlib import Path
                 import sys
@@ -662,7 +655,7 @@ class Stage1BatchingAndEffortTieringTests(unittest.TestCase):
                 self.bin_dir / f"{run_id}-codex",
                 textwrap.dedent(
                     f"""\
-                    #!/opt/homebrew/bin/python3 -B
+                    #!/usr/bin/env python3
                     import json
                     from pathlib import Path
                     import sys

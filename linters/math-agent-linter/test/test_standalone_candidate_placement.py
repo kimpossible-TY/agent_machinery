@@ -285,6 +285,8 @@ def test_external_draft_mounts_at_logical_location(
     assert compiled["target"].relative_to(compiled["repo_root"]).as_posix() == (
         "chapters/section.typ"
     )
+    assert compiled["source"] == before_draft[draft.name].decode("utf-8")
+    assert len(compiled["dependencies"]) == 1
     dependency = compiled["dependencies"][0]
     assert dependency["path"].relative_to(compiled["repo_root"]).as_posix() == (
         "chapters/lib.typ"

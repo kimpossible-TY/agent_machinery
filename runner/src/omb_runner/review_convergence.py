@@ -231,16 +231,23 @@ def _replay_candidates(candidates):
 
 
 def _budget_regressed(previous: Budget, current: Budget) -> str | None:
-    if current.reservations < previous.reservations:
+    if not previous.reservations <= current.reservations:
         return "reservation_lost"
-    old_amendments = dict(previous.amendments)
-    new_amendments = dict(current.amendments)
-    if any(new_amendments.get(k) != v for k, v in old_amendments.items()):
+    old_count = len(previous.amendments)
+    if current.amendments[:old_count] != previous.amendments:
         return "amendment_conflict"
-    if current.pr_remaining > previous.pr_remaining:
-        added = [v for k, v in new_amendments.items() if old_amendments.get(k) != v]
-        if not added or added[-1] != current.pr_remaining:
+    added = len(current.reservations) - len(previous.reservations)
+    if len(current.amendments) > old_count:
+        # New reservations may precede or follow the last authorized change.
+        # Only those after it consume the newly assigned balance.
+        last_limit = current.amendments[-1][1]
+        if not 0 <= last_limit - current.pr_remaining <= added:
+            return "amendment_conflict"
+    else:
+        if current.pr_remaining > previous.pr_remaining:
             return "budget_increased_without_amendment"
+        if previous.pr_remaining - current.pr_remaining < added:
+            return "unaccounted_reservation"
     return None
 
 
@@ -268,6 +275,7 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
     repair_heads: dict[str, str] = {}
     prefix: list[Round] = []
     previous: ShadowRound | None = None
+    run_balances: dict[str, int] = {}
     tainted = False
     # Mirror ``progress``'s candidate resolution: first reports establish
     # candidate order, each (base, head) key keeps its first position when
@@ -311,6 +319,9 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
             regressed = _budget_regressed(previous.budget, row.budget)
             if regressed:
                 flag(regressed)
+        if row.run_id in run_balances and row.budget.run_remaining > run_balances[row.run_id]:
+            flag("run_budget_increased")
+        run_balances[row.run_id] = row.budget.run_remaining
         if row.round_id in seen_round_ids and seen_round_ids[row.round_id] != row:
             flag("round_conflict")
         # Classify this delivery exactly as ``progress`` resolves reports

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -35,6 +36,9 @@ _AT_REF_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_:-]*)")
 _NATIVE_REF_RE = re.compile(r"#ref\(\s*<([A-Za-z][A-Za-z0-9_:-]*)>\s*(?=[,)])")
 _LOCAL_TAG_DEF_RE = re.compile(
     r'#?\(\s*([A-Za-z_][A-Za-z0-9_]*)\.tag\s*\)\(\s*"([^"]+)"\s*\)'
+)
+_LOCAL_SCOPE_RE = re.compile(
+    r"#local-tag-scope\(\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)?\s*=>"
 )
 _ANGLE_LABEL_DEF_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_:-]*)>")
 _BIB_ENTRY_RE = re.compile(
@@ -266,6 +270,8 @@ def _extract_snippet_around_offset(
 
 def _scan_label_definitions(
     text: str,
+    *,
+    scopes: list[tuple[str, int, int]] | None = None,
 ) -> list[tuple[str, int, int, str]]:
     """Scan Typst text for `#(s.tag)(\"...\")` and `<label>` definitions.
 
@@ -276,6 +282,7 @@ def _scan_label_definitions(
     """
     n = len(text)
     defs: list[tuple[str, int, int, str]] = []
+    math_end = -1
     i = 0
 
     while i < n:
@@ -307,7 +314,17 @@ def _scan_label_definitions(
             i += 2 if (i + 1 < n and text[i + 1] != "\n") else 1
             continue
 
+        if ch == "$" and i > math_end:
+            # The middle of $a<b>c$ is a comparison. Keep scanning for
+            # explicit tag calls and accept real labels after the equation.
+            close = find_matching_math(text, i)
+            if close > i and text[close] == "$":
+                math_end = close
+
         if ch == "#":
+            if scopes is not None and (scope := _LOCAL_SCOPE_RE.match(text, i)):
+                close = find_matching_delim(text, i + len("#local-tag-scope"), "(", ")", mode="code")
+                scopes.append((scope.group(1), scope.end(), close))
             ref = _NATIVE_REF_RE.match(text, i) or _PROJECT_REF_RE.match(text, i)
             if ref:
                 i = ref.end()
@@ -322,7 +339,7 @@ def _scan_label_definitions(
                 i = m_tag.end()
                 continue
 
-        if ch == "<":
+        if ch == "<" and i > math_end:
             m_lbl = _ANGLE_LABEL_DEF_RE.match(text, i)
             if m_lbl:
                 before_ctx = text[max(0, m_lbl.start() - 60) : m_lbl.start()]
@@ -336,12 +353,37 @@ def _scan_label_definitions(
     return defs
 
 
+@dataclass
+class _FileTargets:
+    labels: dict[str, str] = field(default_factory=dict)
+    scopes: list[tuple[str, int, int]] = field(default_factory=list)
+    tags: dict[tuple[str, int, str], str | None] = field(default_factory=dict)
+
+    def tag_key(self, variable: str, offset: int, tag: str) -> tuple[str, int, str]:
+        # A nested lambda shadows only its own variable. Bare snippets can
+        # still refer to tags on the same variable outside a wrapper.
+        for name, start, end in reversed(self.scopes):
+            if name == variable and start <= offset < end:
+                return variable, start, tag
+        return variable, -1, tag
+
+
 def _index_single_typst_file(
     text: str, blocks: list[BlockSpan] | None = None
-) -> dict[str, str]:
-    """Index all local `#(s.tag)("...")` and `<label>` definitions in one file."""
-    targets: dict[str, str] = {}
+) -> _FileTargets:
+    """Keep lexical tags separate from file-wide angle labels."""
+    index = _FileTargets()
+    definitions = _scan_label_definitions(text, scopes=index.scopes)
+    targets = index.labels
     li = LineIndex(text)
+    # A name can occur in different lambdas and also as a global label.
+    # Join a parsed block to the exact definition ending its statement.
+    tag_names = {name for kind, _, _, name in definitions if kind == "local_tag"}
+    endings: dict[tuple[str, int], list[int]] = {}
+    excerpts: dict[int, str] = {}
+    for _, _, end, name in definitions:
+        if name in tag_names:
+            endings.setdefault((name, li.offset_to_line(end - 1)), []).append(end)
 
     # First index tagged blocks directly (gives highest-quality full statement/equation excerpts)
     if blocks:
@@ -350,7 +392,18 @@ def _index_single_typst_file(
         ordered = sorted(blocks, key=lambda b: priority.get(b.kind, 9))
         for blk in ordered:
             tag = blk.metadata.get("tag")
-            if tag and tag not in targets:
+            if tag in tag_names:
+                statement = blk.text
+                if blk.kind == "B" and blk.metadata.get("has_proof"):
+                    call = parse_macro_call(statement, 0, len(statement))
+                    if call is None or call.tag != tag or call.tag_end is None:
+                        continue
+                    statement = statement[:call.tag_end]
+                line = int(blk.metadata.get("statement_line_end", blk.line_end))
+                for end in endings.get((tag, line), ()):
+                    if end not in excerpts and text.endswith(statement, 0, end):
+                        excerpts[end] = _truncate_excerpt(statement, anchor="head_and_tail")
+            elif tag and tag not in targets:
                 if blk.kind == "B" and "statement_line_end" in blk.metadata:
                     stmt_ls = int(blk.metadata.get("statement_line_start", blk.line_start))
                     stmt_le = int(blk.metadata.get("statement_line_end", blk.line_end))
@@ -365,14 +418,26 @@ def _index_single_typst_file(
                     targets[tag] = _truncate_excerpt(blk.text, anchor="head_and_tail")
 
     # Index remaining `#(var.tag)("...")` and `<label>` definitions (ignoring comments/raw/strings)
-    for _, start_off, end_off, name in _scan_label_definitions(text):
+    for kind, start_off, end_off, name in definitions:
+        if kind == "local_tag":
+            match = _LOCAL_TAG_DEF_RE.match(text, start_off)
+            assert match is not None
+            key = index.tag_key(match.group(1), start_off, name)
+            # A duplicate in the same binding is ambiguous.
+            if key in index.tags:
+                index.tags[key] = None
+            else:
+                index.tags[key] = excerpts.get(end_off) or _extract_snippet_around_offset(
+                    text, li, start_off, label_end=end_off
+                )
+            continue
         if name in targets:
             continue
-        targets[name] = _extract_snippet_around_offset(
+        targets[name] = excerpts.get(end_off) or _extract_snippet_around_offset(
             text, li, start_off, label_end=end_off
         )
 
-    return targets
+    return index
 
 
 def _index_bib_file(bib_text: str) -> dict[str, str]:
@@ -777,19 +842,23 @@ def extract_and_resolve_references(
 
         excerpt: str | None = None
         if project_slug is not None:
-            # Resolve in sibling project directory first, then repo_root
+            # A missing project or label cannot borrow a same-named local theorem.
             if resolved_root is not None:
                 if project_slug not in sibling_cache:
                     sib_dir = _resolve_sibling_project_dir(resolved_root, project_slug)
-                    sibling_cache[project_slug] = (
-                        index_repo_targets(sib_dir, exclude_file=exclude_file) if sib_dir is not None else {}
-                    )
+                    if sib_dir is not None and sib_dir.resolve() == resolved_root:
+                        sibling_cache[project_slug] = {**repo_targets, **local_targets.labels}
+                    else:
+                        sibling_cache[project_slug] = (
+                            index_repo_targets(sib_dir, exclude_file=exclude_file) if sib_dir is not None else {}
+                        )
                 excerpt = sibling_cache[project_slug].get(target_key)
-            if excerpt is None:
-                excerpt = repo_targets.get(target_key) or local_targets.get(target_key)
             full_target_key = f"{project_slug}:{target_key}"
+        elif local := _LOCAL_REF_RE.fullmatch(ref_syntax):
+            excerpt = local_targets.tags.get(local_targets.tag_key(local.group(1), start, target_key))
+            full_target_key = target_key
         else:
-            excerpt = local_targets.get(target_key) or repo_targets.get(target_key)
+            excerpt = local_targets.labels.get(target_key) or repo_targets.get(target_key)
             full_target_key = target_key
 
         results.append(

@@ -36,6 +36,18 @@ REVIEW_VERIFICATION_SPEC.loader.exec_module(test_review_verification)
 
 
 class ParallelTests(unittest.TestCase):
+    def test_observer_discovery_respects_name_filter_and_reports_import_errors(self):
+        import test_observer_policy
+
+        loader = unittest.TestLoader()
+        loader.testNamePatterns = ["*test_initialize_and_exact_tool_list"]
+        selected = loader.loadTestsFromModule(test_observer_policy)
+        self.assertEqual(selected.countTestCases(), 1)
+        self.assertEqual(loader.errors, [])
+        with mock.patch.dict(sys.modules, {"test_paired_events": None}):
+            loader.loadTestsFromModule(test_observer_policy)
+        self.assertTrue(any("test_paired_events" in err for err in loader.errors))
+
     def test_duplicate_import_and_fixture_spans(self):
         inventory = [[[m], m + ".same", False] for m in "abac"]
         groups = driver.partition(inventory)

@@ -30,12 +30,15 @@
       },
       "experiment_id": {
         "type": "string",
-        "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        "enum": [
+          "finder-ranking"
+        ]
       },
       "revision": {
         "type": "integer",
-        "minimum": 1,
-        "maximum": 2147483647
+        "enum": [
+          1
+        ]
       },
       "occurrence": {
         "type": "string",

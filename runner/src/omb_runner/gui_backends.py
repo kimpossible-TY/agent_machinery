@@ -324,6 +324,9 @@ def compute_artifact_id(path: Path) -> str:
         entries: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in {".git", "__pycache__"})
+            # Framework aliases such as Versions/Current select the build
+            # even when both version directories are already present.
+            entries.extend(Path(dirpath) / d for d in dirnames if (Path(dirpath) / d).is_symlink())
             for fname in sorted(filenames):
                 if fname == ".DS_Store":
                     continue

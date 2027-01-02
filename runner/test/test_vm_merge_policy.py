@@ -154,6 +154,34 @@ class VMMergeTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 VM["publish_once"](*args, merge=True)
 
+    def test_only_this_repository_accepts_the_exact_actions_rule(self):
+        pub = GATE.pr_publication
+        required = dict(context="unittest (ubuntu-latest)", integration_id=15368)
+        for repository, check, strict, allow in [
+            (GATE.REPOSITORY, required, True, True),
+            ("other/project", required, True, False),
+            (GATE.REPOSITORY, required, False, False),
+            (GATE.REPOSITORY, dict(context=required["context"]), True, False),
+            (GATE.REPOSITORY, dict(required, integration_id=23), True, False),
+            (GATE.REPOSITORY, dict(required, context="unittest (macos-latest)"), True, False),
+        ]:
+            rule = dict(STRICT[0], parameters=dict(strict_required_status_checks_policy=strict,
+                                                   required_status_checks=[check]))
+            gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=repository)
+            for entry in ("local", "vm"):
+                gate.github.side_effect = [[rule], ENFORCED]
+                with self.subTest(repo=repository, check=check, strict=strict, entry=entry):
+                    def validate():
+                        if entry == "local":
+                            pub.require_strict_main(repository, gate.github)
+                        else:
+                            VM["require_strict_main"](gate)
+                    if allow:
+                        validate()
+                    else:
+                        with self.assertRaises((GATE.pr_ownership.OwnershipError, ValueError)):
+                            validate()
+
     def test_server_must_enforce_current_main_without_bypass(self):
         gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY)
         for rules, detail in [
@@ -231,10 +259,64 @@ class CodingDispatch(unittest.TestCase):
 
     def test_stale_coding_receipt_rejected(self):
         self.args.authorize = True
-        self.gate.git.side_effect = ["a"*40, VM["ORIGIN"], "", "a"*40, ""]
-        self.send.return_value = {"result": {"base_sha": "b"*40, "state": "DONE"}, "exit_code": 0}
-        with self.assertRaises(ValueError):
-            self.schedule()
+        valid = dict(base_sha="a"*40, state="DONE", task_id="t", run_id=VM["coding_id"](self.plan, "t"))
+
+        def dispatch(**changes):
+            self.gate.git.side_effect = ["a"*40, VM["ORIGIN"], "", "a"*40, ""]
+            self.send.return_value = {"result": dict(valid, **changes), "exit_code": 0}
+            return self.schedule()
+
+        self.assertEqual(dispatch(), 0)
+        for key, value in (("base_sha", "b"*40), ("task_id", "other-task"), ("run_id", "other-run")):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "unexpected coding receipt"):
+                dispatch(**{key: value})
+
+    def prepare_local_runtime(self):
+        job = self.root / VM["coding_id"](self.plan, "t")
+        runtime = job / "trusted"
+        runtime.mkdir(parents=True)
+        GATE.git(runtime, "init", "-q", "-b", "main")
+        GATE.git(runtime, "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+                 "commit", "-qm", "base", "--allow-empty")
+        self.req["base"] = GATE.git(runtime, "rev-parse", "HEAD")
+        self.gate.git.side_effect = GATE.git
+        status = dict(run_id=job.name, task_id="t", base_sha=self.req["base"], state="PAUSED_APPROVAL",
+                      repo_root=str(job / "checkout"))
+        self.gate.run_runner.side_effect = lambda _, root, argv: (11 if argv[0] == "start" else 0, status)
+        return job
+
+    def test_interruption_before_coding_can_retry_setup_only(self):
+        job = self.prepare_local_runtime()
+
+        def fail_setting_origin(repo, *args):
+            if args[:2] == ("remote", "set-url"):
+                raise TimeoutError("interrupted after clone")
+            return GATE.git(repo, *args)
+
+        self.gate.git.side_effect = fail_setting_origin
+        with self.assertRaises(TimeoutError):
+            VM["start_remote"](self.root, self.req)
+        self.assertFalse((job / "issued").exists())
+        self.gate.run_runner.assert_not_called()
+        self.gate.git.side_effect = GATE.git
+        for _ in range(2):
+            self.assertEqual(VM["start_remote"](self.root, self.req)["exit_code"], 11)
+        self.assertEqual(GATE.git(job / "checkout", "remote", "get-url", "origin"), VM["ORIGIN"])
+        self.assertEqual([call.args[2][0] for call in self.gate.run_runner.call_args_list], ["start", "status"])
+
+    def test_unissued_checkout_preserves_work_and_only_reuses_the_approved_base(self):
+        job = self.prepare_local_runtime()
+        checkout = job / "checkout"
+        GATE.git(job, "clone", "--quiet", "--no-local", str(job / "trusted"), str(checkout))
+        note = checkout / "unsaved.txt"
+        note.write_text("pending work")
+        with self.assertRaisesRegex(ValueError, "checkout changed"):
+            VM["start_remote"](self.root, self.req)
+        self.assertEqual(note.read_text(), "pending work")
+        self.gate.run_runner.assert_not_called()
+        note.unlink()
+        self.assertEqual(VM["start_remote"](self.root, self.req)["exit_code"], 11)
+        self.gate.run_runner.assert_called_once()
 
     def test_disconnected_writer_reuses_status_not_start(self):
         with patch.dict(self.req, authorize=False), self.assertRaises(ValueError):
@@ -242,6 +324,10 @@ class CodingDispatch(unittest.TestCase):
         def runtime(job, base):
             job.mkdir(exist_ok=True)
             return job / "trusted"
+        def git(repo, *args):
+            if args[0] == "clone":
+                Path(args[-1]).mkdir()
+        self.gate.git.side_effect = git
         results = {}
         def run(trusted, root, argv):
             if argv[0] == "start":

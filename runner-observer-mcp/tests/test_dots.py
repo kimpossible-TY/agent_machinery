@@ -4,7 +4,7 @@ import hmac
 import io
 import json
 import socket
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_observer import ObserverTestBase, SHA_A, SHA_B, NOW
 from dispatch import dispatch
@@ -13,6 +13,34 @@ from dots_webhook import PublicHTTPS
 
 
 class DotsTests(ObserverTestBase):
+    def test_unreachable_first_address_uses_next_validated_address(self):
+        answers = [(socket.AF_INET6, 1, 6, "", ("2606:4700:4700::1111", 443, 0, 0)),
+                   (socket.AF_INET, 1, 6, "", ("1.1.1.1", 443))]
+        v6, v4 = Mock(), Mock()
+        v6.connect.side_effect = OSError("no route")
+        client = PublicHTTPS("dots.example", timeout=4)
+        with patch("socket.getaddrinfo", return_value=answers), \
+                patch("socket.socket", side_effect=[v6, v4]), \
+                patch.object(client._context, "wrap_socket") as wrap:
+            client.connect()
+            v6.close.assert_called_once()
+            v4.connect.assert_called_once_with(answers[1][-1])
+            wrap.assert_called_once_with(v4, server_hostname=client.host)
+            self.assertIs(client.sock, wrap.return_value)
+
+    def test_connection_timeout_is_shared_by_all_resolved_addresses(self):
+        answers = [(socket.AF_INET, 1, 6, "", (ip, 443)) for ip in ("1.1.1.1", "1.0.0.1")]
+        first = Mock()
+        first.connect.side_effect = TimeoutError
+        client = PublicHTTPS("dots.example", timeout=4)
+        with patch("socket.getaddrinfo", return_value=answers), \
+                patch("socket.socket", return_value=first) as connect, \
+                patch("dots_webhook.time.monotonic", side_effect=[0, 0, 0, 5]):
+            with self.assertRaises(TimeoutError):
+                client.connect()
+            connect.assert_called_once()
+            first.close.assert_called_once()
+
     def test_invalid_rpc_params_preserve_request_id(self):
         reply = self.request("events/list", 123)
         self.assertEqual(reply["id"], 5)

@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import stat
 import textwrap
 from unittest import mock
 import unittest
@@ -14,13 +13,7 @@ from math_runner.config import MathRunnerConfig
 from math_runner.gate import run_gate
 from math_runner.reducer import classify_repair_tier
 
-from helpers import cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 class LexiconAndMotivationRoutingTests(unittest.TestCase):
@@ -92,7 +85,7 @@ class LexiconAndMotivationRoutingTests(unittest.TestCase):
             self.bin_dir / "wrap-math-linter",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json, subprocess, sys
                 from pathlib import Path
                 log = Path({str(self.case_dir / "calls.log")!r})

@@ -170,6 +170,7 @@ function sameTab(){
     const key='opened:'+plan.fingerprint;
     const prior=sessionStorage.getItem(key);
     sessionStorage.setItem(key,'yes');
+    if(!prior&&performance.getEntriesByType('navigation')[0]?.type!=='navigate')return 'unknown';
     return prior?'seen':'new_tab';
   }catch{return 'unknown'}
 }

@@ -148,6 +148,55 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         goal = self.cli('status', '--id', self.item)
         self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'new'})
 
+    def supersede(self, old, new='replacement'):
+        return self.cli('relate', '--id', self.item, '--run-id', new,
+                        '--kind', 'supersedes', '--related-run-id', old)
+
+    def test_replacing_one_review_preserves_other_evidence_and_original_transition(self):
+        for name in ('first', 'second', 'replacement'):
+            self.run_for(name, A)
+        self.result('first', 'code', A)
+        original = self.cli('status', '--id', self.item)['checks'][0]
+        self.result('second', 'code', A)
+        updated = self.supersede('second')
+        self.assertEqual(updated['checks'][0], original)
+        self.assertEqual(updated['events'][-1]['check'], original)
+        self.assertEqual(self.supersede('second')['as_of_seq'], updated['as_of_seq'])
+        self.result('replacement', 'gui', A)
+        goal = self.cli('status', '--id', self.item)
+        self.assertEqual(goal['state'], 'reached')
+        self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'first', 'replacement'})
+        self.assertEqual(sum(e['type'] == 'work_item.goal_reached' for e in goal['events']), 1)
+
+    def test_supersession_keeps_latest_remaining_verdict_even_if_unverified(self):
+        for name in ('first', 'uncertain', 'latest', 'replacement'):
+            self.run_for(name, A)
+        self.result('first', 'code', A)
+        self.result('uncertain', 'code', A, unverified_items=['manual step'])
+        self.result('latest', 'code', A)
+        remaining = self.supersede('latest')
+        self.assertEqual(remaining['checks'][0]['status'], 'unverified')
+        self.result('replacement', 'gui', A)
+        self.assertEqual(self.cli('status', '--id', self.item)['state'], 'in_progress')
+        goal = self.supersede('uncertain')
+        self.assertEqual(goal['state'], 'reached')
+        self.assertEqual({e['run_id'] for e in goal['last_reached']['evidence']}, {'first', 'replacement'})
+
+    def test_supersession_never_revives_a_past_epoch_or_another_superseded_run(self):
+        self.run_for('past', A)
+        self.result('past', 'code', A)
+        previous = self.cli('status', '--id', self.item)
+        self.cli('reopen', '--id', self.item, '--candidate-sha', A, '--requested-by', 'pm',
+                 '--expected-seq', str(previous['as_of_seq']), '--reason', 'fresh evidence required')
+        for name in ('first', 'second', 'replacement'):
+            self.run_for(name, A)
+        self.result('first', 'code', A)
+        self.result('second', 'code', A)
+        self.supersede('first')
+        self.assertEqual(self.supersede('second')['checks'][0]['status'], 'no_evidence')
+        self.result('replacement', 'gui', A)
+        self.assertIsNone(self.cli('status', '--id', self.item)['last_reached'])
+
     def test_temp_admission_lock_gates_writes_but_not_reads(self):
         lock = self.state / "locks" / "admission.lock"
         self.assertTrue(lock.is_file())
@@ -247,6 +296,27 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
         self.assertEqual(first['as_of_seq'], second['as_of_seq'])
         self.assertEqual(first['checks'][1]['evidence'][0]['run_id'], 'legacy')
 
+    def test_attach_points_to_original_verification_not_later_gate(self):
+        with closing(store.connect(self.db)) as conn:
+            store.create_run(conn, run_id="finished", task_id="task", plan_id="old", repo_root=str(self.root),
+                             base_sha=A, context={}, now=1)
+            for i, state in enumerate(("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING"), 2):
+                store.commit_step(conn, "finished", next_state=state, reason="fixture", context={}, now=i)
+            verified = dict(checked_sha=A, verdict="pass", unverified_items=[])
+            ctx = dict(verification_preflight=dict(candidate_sha=A, dirty=False),
+                       verification_results={"gui": verified, "code": verified})
+            records = [store.AttemptRecord("verify:" + role, 1, "ok", 4, 5, exit_code=0)
+                       for role in ("gui", "code")]
+            store.commit_step(conn, "finished", next_state="GATING", reason="verified",
+                              context=ctx, attempt_records=records, now=5)
+            seq = store.list_transition_events(conn, "finished")[-1]["seq"]
+            store.commit_step(conn, "finished", next_state="DONE", reason="complete", context=ctx, now=6,
+                              attempt_record=store.AttemptRecord("gate", 1, "ok", 5, 6, exit_code=0))
+        first = self.cli("attach", "--id", self.item, "--run-id", "finished")
+        items = [c["evidence"][0] for c in first["checks"] if c["evidence"]]
+        self.assertEqual({e["step_name"] for e in items}, {"verify:gui", "verify:code"})
+        self.assertEqual({(e["checked_at"], e["transition_seq"]) for e in items}, {(5, seq)})
+
     def test_card_progress_requires_an_actual_return_or_repeated_attempt(self):
         self.run_for('r', A)
         with closing(store.connect(self.db)) as conn:
@@ -296,14 +366,17 @@ class ReaderStudioTest(IsolatedRunnerTestCase):
                 run["context"].update(task_snapshot={}, work_item_verified_checkout=A,
                                       verification_preflight={"candidate_sha": A, "dirty": False,
                                                               "snapshot_version": state_machine.integrations.POLICY_SNAPSHOT_VERSION,
+                                                              "results": [], "failures": [], "warnings": [],
+                                                              "invariant_rules": [], "invariant_results": [],
                                                               "fingerprint": empty},
-                                      verification_policy={},
+                                      verification_policy={}, verification_plan={"test_commands": []},
                                       verification_specs=[dict(role="gui", strategy="gui-background",
                                                                read_only=False, resources=[])])
                 with (patch.object(state_machine, "_policy_snapshot", side_effect=[empty, empty, "hidden" if name == "hidden" else empty]),
                       patch.object(state_machine.integrations, "repo_status", side_effect=[clean, after]),
-                      patch.object(state_machine.verifiers, "run_specialized_verifier", verify)):
+                      patch.object(state_machine.verifiers, "run_specialized_verifier", side_effect=verify) as verifier):
                     state_machine._handle_verifying(conn, RunnerConfig(), run, lambda: 12)
+                verifier.assert_called_once()
                 goal = self.cli("status", "--id", self.item)
                 self.assertEqual(goal["state"], "reached" if name == "clean" else "in_progress")
                 replay = self.cli("attach", "--id", self.item, "--run-id", name)

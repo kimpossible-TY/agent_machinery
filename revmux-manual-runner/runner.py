@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -33,6 +34,7 @@ _IDENTITY = {
 }
 _RESULT_KEYS = set(_IDENTITY) | {"state", "verification_verdict", "finder_reported"}
 _CLAIM = {**_IDENTITY, "source_sha256": SOURCE_SHA256}
+_RESULT_PENDING = ".result-pending"
 
 
 class RunnerError(Exception):
@@ -111,11 +113,29 @@ def _directory(name, parent_fd=None, create=False):
         os.close(fd)
 
 
+def _entry_exists(directory_fd, name):
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _read(directory_fd, name):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
     try:
         info = os.fstat(fd)
         _trusted(info)
+        if name == "result.json":
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                # The publisher has linked the name but is still syncing it.
+                raise FileNotFoundError(name) from exc
+            _trusted(os.fstat(fd))
+            # A dead publisher drops its lock even if it never synced the name.
+            if _entry_exists(directory_fd, _RESULT_PENDING):
+                raise FileNotFoundError(name)
         if info.st_size > _BYTE_LIMIT:
             raise RunnerError("file_too_large")
         chunks = []
@@ -147,17 +167,39 @@ def _publish(directory_fd, name, value):
     temp_name = ".pending-" + secrets.token_hex(16)
     fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                  0o600, dir_fd=directory_fd)
-    try:
-        with os.fdopen(fd, "wb") as stream:
+    with os.fdopen(fd, "wb") as stream:
+        try:
             stream.write(_canonical(value))
             stream.flush()
-            os.fsync(stream.fileno())
-        # Same-directory hard link is an atomic create-if-absent, unlike replace().
-        os.link(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
-                follow_symlinks=False)
-    finally:
-        os.unlink(temp_name, dir_fd=directory_fd)
-    os.fsync(directory_fd)
+            os.fsync(fd)
+            if name == "result.json":
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Do not mask an existing result on a duplicate publish.
+                if _entry_exists(directory_fd, name):
+                    raise FileExistsError(name)
+                # Persist the marker before the result name can become visible.
+                os.mkdir(_RESULT_PENDING, 0o700, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            # Same-directory hard link is an atomic create-if-absent, unlike replace().
+            os.link(temp_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
+                    follow_symlinks=False)
+        finally:
+            os.unlink(temp_name, dir_fd=directory_fd)
+        try:
+            os.fsync(directory_fd)
+            if name == "result.json":
+                os.rmdir(_RESULT_PENDING, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+        except OSError:
+            # Withdraw only our own failed publication before releasing the lock.
+            # Never remove a replacement or the permanent one-shot claim.
+            if name == "result.json" and os.path.samestat(
+                    os.fstat(fd), os.stat(name, dir_fd=directory_fd, follow_symlinks=False)):
+                os.unlink(name, dir_fd=directory_fd)
+                if _entry_exists(directory_fd, _RESULT_PENDING):
+                    os.rmdir(_RESULT_PENDING, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            raise
 
 
 @dataclass(frozen=True)

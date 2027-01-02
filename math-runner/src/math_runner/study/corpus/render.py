@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..files import decode, digest, read
+from ..files import decode, digest
 from ..measure import measure, pdf_document
 from ..visual_search import inspect
 from ..writing import sha
@@ -12,10 +12,10 @@ from .syntax import local_file
 THEMES=("light","dark")
 
 
-def catalog(path,files):
-    if not path:
+def catalog(data,files):
+    if data is None:
         return {}
-    spec=decode(read(path))
+    spec=decode(data)
     if (not isinstance(spec,dict) or set(spec)!={"format","items"} or
             spec["format"]!="math-corpus-renderings-v1" or not isinstance(spec["items"],list)):
         raise ValueError("Expected a corpus render manifest")

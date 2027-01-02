@@ -24,7 +24,7 @@ from unittest.mock import patch
 from omb_runner import cli, integrations, private_lock, spot, state_machine, store
 from omb_runner.config import RunnerConfig
 from omb_runner.spot import gce, guest, policy, snapshot
-from runner_test_case import IsolatedRunnerTestCase
+from runner_test_case import IsolatedRunnerTestCase, vm_workspace
 
 C, A, B = policy.ZONES
 CHECK = "test -x ./check && ./check"
@@ -626,21 +626,25 @@ class SpotTests(IsolatedRunnerTestCase):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_idle_timer_and_standard_guest_exclude_each_other_through_poweroff(self):
+        # Keep the host checkout independent of the simulated VM user's home.
+        guest_home = Path(self.enterContext(vm_workspace()))
+        (guest_home / "Developer/agent_machinery/runner/state").mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, HOME=str(guest_home)))
         path = Path(__file__).resolve().parents[1] / "scripts/vm-idle-autostop.py"
         spec = importlib.util.spec_from_file_location("idle_autostop", path)
         idle = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(idle)
         self.assertEqual(idle.SHUTDOWN_PENDING, private_lock.SHUTDOWN_PENDING)
-        marker = self.home / "poweroff.pending"
+        marker = guest_home / "poweroff.pending"
         self.enterContext(patch.object(idle, "SHUTDOWN_PENDING", marker))
         self.enterContext(patch.object(idle, "_uptime_sec", return_value=3600))
-        boot = self.home / "boot-id"
+        boot = guest_home / "boot-id"
         boot.write_bytes(b"test-boot")
         self.enterContext(patch.object(idle, "BOOT_ID_PATH", boot))
-        self.enterContext(patch.object(idle, "_VM_MACHINERY_ROOT_FILE", self.home / "no-vm-root"))
+        self.enterContext(patch.object(idle, "_VM_MACHINERY_ROOT_FILE", guest_home / "no-vm-root"))
         getpwnam = self.enterContext(
             patch.object(idle.pwd, "getpwnam", return_value=SimpleNamespace(
-                pw_dir=str(self.home), pw_uid=os.getuid(), pw_gid=os.getgid(), pw_name="runner"))
+                pw_dir=str(guest_home), pw_uid=os.getuid(), pw_gid=os.getgid(), pw_name="runner"))
         )
         self.enterContext(patch.object(idle, "_recent_pty_activity", return_value=False))
         poweroffs = []
@@ -3603,6 +3607,21 @@ class SpotDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertIn("refusing symlink database", result.stderr)
             self.assertEqual(result.stdout, "")
+
+    def test_followup_run_id_abbreviations_match_cli(self):
+        for args in (["status", "--run-i", "known-spot"],
+                     ["resume", "--r=known-spot"],
+                     ["approve", "--run-i=known-spot", "--run-now"],
+                     ["cancel", "--ru", "known-spot", "--reason", "operator request"],
+                     ["revoke-spec-successors", "--ru=known-spot", "--reason", "operator request"],
+                     ["watch", "--run-id", "ordinary-run", "--r=known-spot", "--once"],
+                     ["recover", "--run-", "known-spot", "--dry-run"]):
+            with self.subTest(args=args):
+                self.assert_delegated(self.dispatch(*args), "spot", args)
+        for args in (["approve", "--run", "known-spot"], ["cancel", "--r", "known-spot"],
+                     ["status", "--run-i=known-spot", "--run-id", "ordinary-run"]):
+            with self.subTest(args=args):
+                self.assert_delegated(self.dispatch(*args), "legacy", args)
 
     def test_dispatch_known_run_followups_read_existing_db_without_writing(self):
         before = self.db.read_bytes()

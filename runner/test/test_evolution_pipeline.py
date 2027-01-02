@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import evolution, integrations, state_machine, store
 from omb_runner.cli import main as runner_main
@@ -20,7 +21,7 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-class EvolutionPipelineTests(unittest.TestCase):
+class EvolutionPipelineTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv: list[str], *, now_val: int = 2000) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -119,6 +120,32 @@ class EvolutionPipelineTests(unittest.TestCase):
                 path.write_text(json.dumps(plan))
                 code, result, err = integrations.validate_plan(RunnerConfig.from_env(), str(path))
                 self.assertEqual(code, 0, (surface, result, err))
+
+    def test_refresh_cannot_overwrite_a_newer_proposal_from_another_connection(self):
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "state"
+            db = sdir / "runner.sqlite3"
+            cfg = RunnerConfig(state_dir=sdir, db_path=db)
+            with closing(store.connect(db)) as reader, closing(store.connect(db)) as writer:
+                for n in (1, 2, 3):
+                    self._seed_done_run(
+                        writer, sdir, run_id=f"r-{n}", plan_id=f"plan-{n}", pr_number=n,
+                        commands=["python3 -c 'import json; print(json.load(open(\"a.json\")))'"])
+                    if n < 3:
+                        evolution.record_run_observations(writer, cfg, f"r-{n}", now=2000)
+                # Interleave a real commit immediately before SQLite takes
+                # the refreshing connection's write lock.
+                writes = []
+                def before_lock(sql):
+                    if sql.startswith("BEGIN IMMEDIATE") and not writes:
+                        evolution.record_run_observations(writer, cfg, "r-3", now=2001)
+                        writes.append(evolution._list_proposals(writer)[0]["status"])
+
+                reader.set_trace_callback(before_lock)
+                result = evolution.refresh_proposals(reader, now=2001)
+                reader.set_trace_callback(None)
+                self.assertEqual(writes, ["ready"])
+                self.assertEqual((result[0]["status"], result[0]["distinct_run_count"]), ("ready", 3))
 
     def test_anti_bloat_thresholds_and_mirror_merge(self):
         with tempfile.TemporaryDirectory() as td:

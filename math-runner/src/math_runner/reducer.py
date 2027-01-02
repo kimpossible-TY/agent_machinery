@@ -14,6 +14,7 @@ SQLite, or subprocess I/O.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import difflib
 from typing import Any, Literal
@@ -552,6 +553,16 @@ def _balance_patch_window(
         "local-tag-scope",
         "block",
     })
+    # Trim incidental padding once, before expanding required syntax. Two
+    # blocks can share a line ("] #align(left)["): balancing the second then
+    # needs the first block's closing line. Never trim it back off mid-loop.
+    for atom in atoms:
+        if atom.kind == "macro_body" and atom.name in CONTAINER_NAMES:
+            if atom.line_start < lo <= atom.line_end < t_start:
+                lo = atom.line_end + 1
+            if t_end < atom.line_start <= hi < atom.line_end:
+                hi = atom.line_start - 1
+
     changed = True
     while changed:
         changed = False
@@ -566,18 +577,6 @@ def _balance_patch_window(
                     atom.name in CONTAINER_NAMES or (atom.line_end - atom.line_start) > 12
                 ):
                     continue
-            # If padding `[lo, hi]` merely grazed the opening or closing line of a neighboring
-            # container that `[t_start, t_end]` itself does NOT touch, step padding off that boundary!
-            if atom.kind == "macro_body" and atom.name in CONTAINER_NAMES:
-                if not (atom.line_start <= t_end and t_start <= atom.line_end):
-                    if lo <= atom.line_end < t_start:
-                        lo = atom.line_end + 1
-                        changed = True
-                        continue
-                    if t_end < atom.line_start <= hi:
-                        hi = atom.line_start - 1
-                        changed = True
-                        continue
             new_lo = max(bound_lo, min(lo, atom.line_start))
             new_hi = min(bound_hi, max(hi, atom.line_end))
             if new_lo != lo or new_hi != hi:
@@ -1013,6 +1012,9 @@ def reduce_repair_outcome(
     """
     current_tier = STATE_TO_REPAIR_TIER[current_state]
 
+    if rejection_reason == "target_changed_during_repair":
+        return TransitionDecision(next_state="BLOCKED", reason=rejection_reason, reset_recheck_window=True)
+
     if boundary_violated:
         return TransitionDecision(
             next_state="BLOCKED",
@@ -1218,12 +1220,30 @@ def compute_kept_completed_subsections(
     chg_spans = changed_new_line_spans(old_text, new_text)
     if not chg_spans:
         return list(completed_subsections)
+    old_subs, _ = extract_structure(old_text)
     new_subs, _ = extract_structure(new_text)
+    old_subs_map = {s.subsection_id: s for s in old_subs}
     new_subs_map = {s.subsection_id: s for s in new_subs}
+    old_lines, new_lines = old_text.splitlines(), new_text.splitlines()
+    old_headings = [(s.heading_level, s.title) for s in old_subs]
+    new_headings = [(s.heading_level, s.title) for s in new_subs]
+    structure_changed = old_headings != new_headings
+    if structure_changed:
+        old_count, new_count = Counter(old_headings), Counter(new_headings)
     kept: list[str] = []
     for c_sid in completed_subsections:
         sp = new_subs_map.get(c_sid)
-        if sp is None:
+        previous = old_subs_map.get(c_sid)
+        if sp is None or previous is None:
+            continue
+        # IDs are ordinal. After renumbering, even identical text cannot
+        # disambiguate repeated headings. Recheck those occurrences.
+        if structure_changed:
+            key = (sp.heading_level, sp.title)
+            if old_count[key] != 1 or new_count[key] != 1:
+                continue
+        if ((structure_changed or remapped_lines is None)
+                and old_lines[previous.line_start-1:previous.line_end] != new_lines[sp.line_start-1:sp.line_end]):
             continue
         c_lo, c_hi = sp.line_start, sp.line_end
         if remapped_lines is not None:

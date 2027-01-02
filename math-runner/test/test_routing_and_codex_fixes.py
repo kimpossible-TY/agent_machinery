@@ -1002,6 +1002,33 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                                 runtime_cooldowns=runtime, profile_id="codex-sol", **request)
             self.assertEqual(result["resume_after"], 1200, result)
 
+    def test_legacy_pin_keeps_normalized_deferred_peer(self):
+        from math_runner.selector import checked_math_candidates
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        profiles = [dict(id="primary", model="first", executor="codex", capability_tier=2),
+                    dict(id="peer", model="second", executor="agy", capability_tier=2)]
+        path.write_text(json.dumps({"profiles": profiles}))
+        request = dict(catalog_path=str(path), profile_id="primary")
+        timers = {"agy-default": 1200}
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            runtime_cooldowns=timers, **request)
+        self.assertEqual(result["status"], "assigned", result)
+        self.assertEqual([p["id"] for p in result["candidates"]], ["primary"])
+        self.assertEqual([p["id"] for p in result["deferred_candidates"]], ["peer"])
+        self.assertEqual(result["deferred_fallback_resets"], {"peer": 1200})
+        candidates = result["candidates"] + result["deferred_candidates"]
+        def dispatch(now):
+            active, _ = checked_math_candidates(cfg, self.run_dir, request, candidates, now,
+                                                assignment=result["dispatch_assignment"], runtime=timers)
+            return [p["id"] for p in active]
+        self.assertEqual(dispatch(1199), ["primary"])
+        self.assertEqual(dispatch(1200), ["primary", "peer"])
+        profiles[1]["model"] = "replacement"
+        path.write_text(json.dumps({"profiles": profiles}))
+        self.assertEqual(dispatch(1201), ["primary"])
+
     def test_offline_pin_respects_explicit_selector_state(self):
         path = self.case_dir / "catalog.json"
         path.write_text(json.dumps(_sample_catalog()))
@@ -1435,6 +1462,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(fresh_cmd.argv[fresh_cmd.argv.index("-C") + 1], str(self.repo_dir))
         self.assertIn("--json", fresh_cmd.argv)
         self.assertIn('sandbox_mode="read-only"', fresh_cmd.argv)
+        self.assertEqual(fresh_cmd.argv[fresh_cmd.argv.index("--output-schema") + 1], schema_path)
         self.assertEqual(fresh_cmd.argv[-3:], ["-o", last_msg, "-"])
         self.assertEqual(fresh_cmd.cwd, str(self.repo_dir))
 
@@ -1463,32 +1491,27 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertIn("resume", resume_cmd.argv[1:4])
         self.assertEqual(resume_cmd.argv[-3:], ["-o", last_msg, "-"])
 
-        # Verify against real local codex CLI in a non-git directory using a missing --output-schema
-        # path so zero API calls are made while proving git-repo trust check no longer aborts early.
-        if Path(cfg.codex_bin).is_file():
-            missing_schema = str(self.case_dir / "missing_schema.json")
-            probe_req = CliRequest(
-                run_id="r-probe",
-                step_name="probe",
-                repo_root=str(self.repo_dir),
-                executor="codex",
-                model="gpt-6.1-sol",
-                effort="high",
-                prompt="noop",
-                output_schema_path=missing_schema,
-            )
-            probe_cmd = adapter.build_command(probe_req, cfg, last_msg)
-            proc = subprocess.run(
-                probe_cmd.argv,
-                cwd=probe_cmd.cwd,
-                input="noop",
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            combined = f"{proc.stdout}\n{proc.stderr}"
-            self.assertNotIn("Not inside a trusted directory", combined)
+    @unittest.skipUnless(os.environ.get("MATH_RUNNER_TEST_CODEX_PROBE") == "1",
+                         "requires explicit opt-in to run the local Codex CLI")
+    def test_opt_in_codex_reaches_missing_schema_in_non_git_directory(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        missing_schema = self.case_dir / "missing_schema.json"
+        self.assertFalse(missing_schema.exists())
+        req = CliRequest(
+            run_id="r-probe", step_name="probe", repo_root=str(self.repo_dir),
+            executor="codex", model="gpt-6.1-sol", effort="high", prompt="noop",
+            output_schema_path=str(missing_schema), read_only=True,
+        )
+        cmd = CodexAdapter().build_command(req, cfg, str(self.case_dir / "last_msg.json"))
+        self.assertEqual(cmd.argv[cmd.argv.index("--output-schema") + 1], str(missing_schema))
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(self.case_dir)}
+        proc = subprocess.run(cmd.argv, cwd=cmd.cwd, env=env, input="noop", capture_output=True,
+                              text=True, timeout=15, check=False)
+        message = f"{proc.stdout}\n{proc.stderr}".lower()
+        self.assertIn(proc.returncode, (1, 2))
+        self.assertNotIn("not inside a trusted directory", message)
+        self.assertRegex(message, r"missing_schema\.json|(?:read|open|load) (?:the )?output[- ]schema")
+        self.assertRegex(message, r"no such file|file not found|os error 2|cannot find the file")
 
 
 class MergeGateRegressionTests(unittest.TestCase):

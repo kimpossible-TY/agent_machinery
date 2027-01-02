@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import stat
 import textwrap
 import unittest
+from unittest.mock import patch
 
 from math_runner.aci import (
     SPAN_PATCH_SCHEMA_PATH,
@@ -18,6 +18,7 @@ from math_runner.aci import (
 from math_runner.adapters.agy import AgyAdapter
 from math_runner.adapters.base import (
     CliRequest,
+    CliResult,
     looks_like_span_patch_result,
     normalize_worker_result,
 )
@@ -27,13 +28,7 @@ from math_runner.config import MathRunnerConfig
 from math_runner.gate import AUTHORING_RULE_PRESCRIPTIONS, run_stage1_typst_lint
 from math_runner.workspace_guard import sha256_file
 
-from helpers import cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 SAMPLE_TYPST_DOC = """\
@@ -163,6 +158,18 @@ class SpanSplicingAciTests(unittest.TestCase):
         self.assertEqual(new_no_nl, "a\nb\nX\ng")
         self.assertEqual(spans_no_nl, [(3, 3)])
         self.assertEqual(delta_no_nl, -3)
+
+    def test_splice_preserves_unedited_bytes_and_local_line_endings(self):
+        for old,new in [
+            ("first\r\n둘째\r\nlast\r\n","first\r\nnew\r\nmore\r\nlast\r\n"),
+            ("first\r\n둘째\nlast","first\r\nnew\nmore\nlast"),
+            ("first\r\n둘째","first\r\nnew\r\nmore"),
+        ]:
+            with self.subTest(old=old):
+                result=apply_patches_in_memory(old,[
+                    {"line_start":2,"line_end":2,"replacement_text":"new\nmore\n"}
+                ],allowed_spans=[(2,2)])
+                self.assertEqual(result,(new,[(2,3)],1,None))
 
     def test_apply_patches_rejects_out_of_span_overlapping_and_invalid_ranges(self) -> None:
         orig = "\n".join(f"line-{i}" for i in range(1, 11)) + "\n"
@@ -329,7 +336,7 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "mock-typst-lint-ptab",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json, sys
                 print(json.dumps({
                     "passed": False,
@@ -485,6 +492,12 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.assertIsNone(oc.parse_output(o_req, mixed, None)[1])
             self.assertFalse(worker_output(path)[1])
 
+    def test_nested_comments_do_not_expose_math_identifiers(self):
+        self.assertFalse(find_latex_macros_in_math("$ a /* outer /* inner */ widehat */ = b $"))
+        self.assertFalse(find_latex_macros_in_math("/* outer /* inner */ $ widehat $ */"))
+        actual=find_latex_macros_in_math("$ a /* before /* nested */ $ */ + widehat(x) $")
+        self.assertEqual(len(actual),1)
+
     def test_latex_macro_in_math_guard_flags_only_math_spans_in_scope(self) -> None:
         text = (
             "== Intro\n"  # L1
@@ -541,7 +554,7 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "aci-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -720,6 +733,170 @@ class SpanSplicingAciTests(unittest.TestCase):
         leftover_preflight = [p.name for p in log_dir.iterdir() if p.name.startswith(".aci-preflight-")]
         self.assertEqual(leftover_preflight, [])
 
+    def _exercise_worker(self, worker):
+        with patch("math_runner.aci.run_cli",side_effect=worker):
+            return execute_span_repair_aci(
+                self._make_config(),run_id="test",step_name="scoped_fix",attempt=1,
+                mode="patch_local",target_file=self.repo_dir/"case.typ",repo_root=self.repo_dir,
+                candidate={"id":"test","executor":"codex","model":"test","effort":"high"},
+                scope_info={"mode":"subsection","subsection_ids":["S01"]},
+                allowed_spans=[(2,2)],repair_targets=[],
+            )
+
+    def test_editor_save_during_structured_patch_survives(self):
+        path=self.repo_dir/"case.typ"
+        path.write_bytes(b"first\nsecond\nlast\n")
+        def editor(*_args,**_kwargs):
+            path.write_bytes(b"first\nsecond\neditor\n")
+            return CliResult("ok",0,None,{"patches":[
+                {"line_start":2,"line_end":2,"replacement_text":"worker"}]},"","",None,None)
+        out=self._exercise_worker(editor)
+        self.assertFalse(out.applied)
+        self.assertEqual(out.rejection_reason,"target_changed_during_repair")
+        self.assertEqual(path.read_bytes(),b"first\nsecond\neditor\n")
+
+    def test_unclaimed_editor_save_is_not_a_legacy_patch(self):
+        path = self.repo_dir / "case.typ"
+        path.write_bytes(b"first\nsecond\nlast\n")
+
+        def editor(*_args, **_kwargs):
+            path.write_bytes(b"first\nsecond\neditor\n")
+            return CliResult("ok", 0, None, {"changed_files": []}, "", "", None, None)
+
+        out = self._exercise_worker(editor)
+        self.assertFalse(out.applied)
+        self.assertEqual(out.rejection_reason, "target_changed_during_repair")
+        self.assertEqual(path.read_bytes(), b"first\nsecond\neditor\n")
+
+    def test_legacy_claim_does_not_authorize_overwriting_an_editor_save(self):
+        path = self.repo_dir / "case.typ"
+        original = b"first\nsecond\nlast\n"
+        edited = b"editor\nsecond\nlast\n"
+        for save_on in ("initial", "retry"):
+            with self.subTest(save_on=save_on):
+                path.write_bytes(original)
+                calls = []
+
+                def worker(req, *_args, **_kwargs):
+                    calls.append(req.read_only)
+                    if not req.read_only:
+                        (Path(req.repo_root) / path.name).write_bytes(b"first\nworker\nlast\n")
+                    if req.read_only == (save_on == "initial"):
+                        path.write_bytes(edited)
+                    return CliResult("ok", 0, None, {"changed_files": [path.name]}, "", "", None, None)
+
+                out = self._exercise_worker(worker)
+                self.assertEqual(path.read_bytes(), edited)
+                self.assertEqual(calls, [True] if save_on == "initial" else [True, False])
+                self.assertFalse(out.applied)
+                self.assertEqual(out.rejection_reason, "target_changed_during_repair")
+                self.assertEqual(out.target_sha256_after, sha256_file(path))
+
+    def test_unreported_or_failed_retry_never_publishes_edits(self):
+        path = self.repo_dir / "case.typ"
+        original = b"first\nsecond\nlast\n"
+        for status, changed in (("ok", []), ("ok", ["different.typ"]),
+                                ("ok", [path.name, "extra.typ"]), ("timed_out", [path.name])):
+            with self.subTest(status=status, changed=changed):
+                path.write_bytes(original)
+                workspaces = []
+
+                def worker(req, *_args, **_kwargs):
+                    if req.read_only:
+                        return CliResult("ok", 0, None, {"changed_files": [path.name]}, "", "", None, None)
+                    workspaces.append(Path(req.repo_root))
+                    (workspaces[-1] / path.name).write_bytes(b"unapproved\nsecond\nlast\n")
+                    return CliResult(status, 0, None, {"changed_files": changed}, "", "", None, None)
+
+                out = self._exercise_worker(worker)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(out.applied)
+                self.assertEqual(out.target_sha256_after, out.target_sha256_before)
+                self.assertEqual(out.cli_result.status, status)
+                self.assertEqual(len(workspaces), 1)
+                self.assertFalse(workspaces[0].exists())
+
+    def test_legacy_candidate_is_private_until_checked_and_published(self):
+        for path in (self.repo_dir / "part" / "case.typ", self.case_dir / "draft.typ"):
+            with self.subTest(path=path):
+                original = b"first\nsecond\nlast\n"
+                desired = b"first\ncorrected\nlast\n"
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(original)
+                rel = path.relative_to(self.repo_dir) if path.is_relative_to(self.repo_dir) else Path(path.name)
+                roots = []
+
+                def worker(req, *_args, **_kwargs):
+                    root = Path(req.repo_root)
+                    roots.append(root)
+                    draft = root / rel
+                    self.assertIn(f"Target File: {draft}\n", req.prompt)
+                    self.assertNotIn(str(path), req.prompt)
+                    self.assertEqual(draft.read_bytes(), original)
+                    if not req.read_only:
+                        self.assertNotIn("READ-ONLY sandbox", req.prompt)
+                        self.assertEqual(req.output_schema_path, str(self._make_config().worker_schema_path))
+                        draft.write_bytes(desired)
+                    return CliResult("ok", 0, None, {"changed_files": [str(rel)]}, "", "", None, None)
+
+                def preflight(*_args, **kwargs):
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(kwargs["candidate_text"].encode(), desired)
+                    self.assertTrue(all(not root.exists() for root in roots))
+                    return True, [], None
+
+                with patch("math_runner.aci.run_cli", side_effect=worker), patch(
+                        "math_runner.aci._run_stage1_preflight_on_candidate", side_effect=preflight) as check:
+                    result = execute_span_repair_aci(
+                        self._make_config(), run_id="legacy", step_name="scoped_fix", attempt=1,
+                        mode="patch_local", target_file=path, repo_root=self.repo_dir,
+                        candidate={"executor": "codex", "model": "test"}, scope_info={},
+                        allowed_spans=[(2, 2)], repair_targets=[])
+                self.assertEqual(len(set(roots)), 2)
+                self.assertTrue(result.applied)
+                self.assertTrue(result.used_legacy_direct_edit)
+                check.assert_called_once()
+                self.assertEqual(path.read_bytes(), desired)
+
+    def test_legacy_retry_cannot_replace_copy_with_a_link(self):
+        path = self.repo_dir / "case.typ"
+        original = b"first\nsecond\nlast\n"
+        path.write_bytes(original)
+
+        def worker(req, *_args, **_kwargs):
+            if not req.read_only:
+                draft = Path(req.repo_root) / path.name
+                draft.unlink()
+                draft.symlink_to(path)
+            return CliResult("ok", 0, None, {"changed_files": [path.name]}, "", "", None, None)
+
+        out = self._exercise_worker(worker)
+        self.assertFalse(out.applied)
+        self.assertEqual(out.rejection_reason, "unverified_legacy_edit")
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_direct_and_compatibility_edits_obey_scope_and_preflight(self):
+        path=self.repo_dir/"case.typ"
+        initial=b"first\nsecond\nlast\n"
+        for retry in (False,True):
+            for after in (b"first\nsecond\nchanged\n",b"first\n$ widehat(x) $\nlast\n",
+                          b"first\nsecond\n",b"first\r\nnew\r\nlast\r\n"):
+                with self.subTest(retry=retry,after=after):
+                    path.write_bytes(initial)
+                    calls=[]
+                    def legacy(request,*_args,**_kwargs):
+                        calls.append(request.read_only)
+                        if not retry or not request.read_only:
+                            (Path(request.repo_root) / path.name).write_bytes(after)
+                        return CliResult("ok",0,None,{"changed_files":[path.name]},"","",None,None)
+                    out=self._exercise_worker(legacy)
+                    self.assertEqual(calls,[True,False] if retry else [True])
+                    self.assertFalse(out.applied)
+                    self.assertTrue(out.used_legacy_direct_edit)
+                    self.assertFalse(out.preflight_stage1_passed)
+                    self.assertTrue(out.preflight_defects)
+                    self.assertEqual(path.read_bytes(),initial)
+
     def test_legacy_direct_edit_mock_compatibility_and_quota_propagation(self) -> None:
         target = self.repo_dir / "legacy.typ"
         target.write_text(SAMPLE_TYPST_DOC, encoding="utf-8")
@@ -729,12 +906,12 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "legacy-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
                 _ = sys.stdin.read()
-                tpath = Path({str(target)!r})
+                tpath = Path({target.name!r})
                 tpath.write_text(tpath.read_text(encoding="utf-8").replace("Compressed proof line to expand.", "Direct legacy edit line."), encoding="utf-8")
                 out_path = Path(sys.argv[sys.argv.index("-o") + 1])
                 out_path.write_text(json.dumps({{
@@ -772,7 +949,7 @@ class SpanSplicingAciTests(unittest.TestCase):
             self.bin_dir / "quota-codex",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 _ = sys.stdin.read()
                 sys.stderr.write("429 Too Many Requests: retry-after: 90s\\n")

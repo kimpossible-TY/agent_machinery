@@ -123,25 +123,37 @@ def _infer_current_step(run: dict, ctx: dict, verifiers: list[dict], attempts: l
 
 def _list_reports(config: RunnerConfig, run_id: str) -> list[str]:
     rdir = config.state_dir / "runs" / run_id / "reports"
-    if not rdir.is_dir():
+    try:
+        return sorted(p.name for p in rdir.iterdir() if p.is_file())
+    except OSError:
         return []
-    return sorted(p.name for p in rdir.iterdir() if p.is_file())
 
 
 def _read_latest_log_tail(config: RunnerConfig, run_id: str, max_lines: int = 8) -> tuple[str | None, list[str]]:
     ldir = config.state_dir / "runs" / run_id / "logs"
-    if not ldir.is_dir():
-        return None, []
-    candidates = [p for p in ldir.iterdir() if p.is_file() and p.stat().st_size > 0]
-    if not candidates:
-        return None, []
-    newest = max(candidates, key=lambda p: p.stat().st_mtime)
     try:
-        raw = newest.read_bytes()[-4096:].decode("utf-8", errors="replace")
+        entries = list(ldir.iterdir())
     except OSError:
-        return newest.name, []
-    lines = [line.rstrip() for line in raw.splitlines() if line.strip()]
-    return newest.name, lines[-max_lines:]
+        return None, []
+    candidates = []
+    for path in entries:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            candidates.append((info.st_mtime_ns, path))
+    # gc-runs can prune a log at any point, including after the stat.
+    for _, path in sorted(candidates, reverse=True):
+        try:
+            with path.open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4096))
+                raw = stream.read(4096).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = [line.rstrip() for line in raw.splitlines() if line.strip()]
+        return path.name, lines[-max_lines:]
+    return None, []
 
 
 def _build_run_item(config: RunnerConfig, row: sqlite3.Row, attempts: list[dict], transitions: list[dict], now: int, *, include_log_tail: bool = False) -> dict:
@@ -223,18 +235,33 @@ def collect_runs_snapshot(
         else:
             rows = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC").fetchall()
 
+        # Totals describe the selected state before hiding completed runs.
+        states = [r["state"] for r in rows]
+        counts = {
+            "active": sum(s not in store.TERMINAL_STATES and s not in store.PAUSED_STATES for s in states),
+            "paused": sum(s in store.PAUSED_STATES for s in states),
+            "done": states.count("DONE"),
+            "blocked": states.count("BLOCKED") + states.count("FAILED"),
+            "total": len(rows),
+        }
+        if active_only:
+            rows = [r for r in rows if r["state"] not in store.TERMINAL_STATES]
         run_ids = [r["run_id"] for r in rows]
         attempts_by_run: dict[str, list[dict]] = {rid: [] for rid in run_ids}
         transitions_by_run: dict[str, list[dict]] = {rid: [] for rid in run_ids}
 
-        if run_ids:
-            placeholders = ",".join("?" for _ in run_ids)
+        # One variable per run. Keep each run's history together and use the
+        # same read transaction for every batch.
+        batch_size = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        for start in range(0, len(run_ids), batch_size):
+            batch = run_ids[start:start + batch_size]
+            placeholders = ",".join("?" for _ in batch)
             for arow in conn.execute(
                 f"SELECT id, run_id, step_name, attempt, executor, profile_id, model, quota_group, "
                 f"exit_code, status, started_at, finished_at FROM step_attempts "
                 f"WHERE run_id IN ({placeholders}) ORDER BY id ASC",
-                run_ids,
-            ).fetchall():
+                batch,
+            ):
                 d = dict(arow)
                 d["duration_sec"] = (
                     max(0, int(d["finished_at"]) - int(d["started_at"]))
@@ -246,8 +273,8 @@ def collect_runs_snapshot(
             for trow in conn.execute(
                 f"SELECT seq, run_id, at, from_state, to_state, reason FROM transition_events "
                 f"WHERE run_id IN ({placeholders}) ORDER BY seq ASC",
-                run_ids,
-            ).fetchall():
+                batch,
+            ):
                 td = dict(trow)
                 transitions_by_run[td["run_id"]].append(td)
 
@@ -262,17 +289,6 @@ def collect_runs_snapshot(
         )
         for row in rows
     ]
-
-    counts = {
-        "active": sum(1 for i in items if i["is_active"] and not i["is_paused"]),
-        "paused": sum(1 for i in items if i["is_paused"]),
-        "done": sum(1 for i in items if i["state"] == "DONE"),
-        "blocked": sum(1 for i in items if i["state"] in ("BLOCKED", "FAILED")),
-        "total": len(items),
-    }
-
-    if active_only:
-        items = [i for i in items if i["is_active"]]
 
     # Sort: actively running first, then paused, then newest updated_at desc
     def _sort_key(item: dict):
@@ -310,7 +326,7 @@ def _pipeline_strip(item: dict) -> str:
         idx = _STAGE_RANK[stage_key]
         if state == stage_key:
             mark = "✓" if state == "DONE" else "●"
-        elif state == "DONE" or (cur_rank > idx and stage_key in visited):
+        elif cur_rank > idx and stage_key in visited:
             mark = "✓"
         elif stage_key in visited and state in ("BLOCKED", "FAILED", "CANCELLED", "PAUSED_QUOTA", "PAUSED_APPROVAL"):
             mark = "✓"
@@ -353,10 +369,16 @@ def _quality_line():
         return None
 
 
-def render_list_lines(snapshot: dict, *, active_only: bool = False) -> list[str]:
+def _filter_label(active_only, state_filter):
+    if state_filter:
+        return ("ACTIVE " if active_only else "") + f"STATE={state_filter!r}"
+    return "ACTIVE ONLY" if active_only else "ALL RUNS"
+
+
+def render_list_lines(snapshot: dict, *, active_only: bool = False, state_filter: str | None = None) -> list[str]:
     now = snapshot["observed_at"]
     c = snapshot["counts"]
-    mode = "ACTIVE ONLY" if active_only else "ALL RUNS"
+    mode = _filter_label(active_only, state_filter)
     lines = [
         f"omb-runner dashboard  |  {mode}  |  active={c['active']} paused={c['paused']} done={c['done']} blocked={c['blocked']}  |  {format_timestamp(now, now=now)}",
         "-" * 104,
@@ -457,7 +479,8 @@ def _safe_addnstr(win, y: int, x: int, text: str, max_len: int, attr: int = 0) -
         pass
 
 
-def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only: bool, interval: float) -> int:
+def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only: bool, interval: float,
+                state_filter: str | None = None) -> int:
     import curses
 
     def _loop(stdscr) -> int:
@@ -487,13 +510,13 @@ def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only
         detail_scroll = 0
         filter_active = active_only
         last_refresh = 0.0
-        snapshot = collect_runs_snapshot(config, active_only=filter_active)
+        snapshot = collect_runs_snapshot(config, active_only=filter_active, state_filter=state_filter)
         detail_item = None
 
         while True:
             now_mono = time.monotonic()
             if now_mono - last_refresh >= interval:
-                snapshot = collect_runs_snapshot(config, active_only=filter_active)
+                snapshot = collect_runs_snapshot(config, active_only=filter_active, state_filter=state_filter)
                 if mode == "detail" and selected_run_id:
                     ds = collect_runs_snapshot(config, run_id=selected_run_id, include_log_tail=True)
                     detail_item = ds["runs"][0] if ds["runs"] else None
@@ -510,7 +533,7 @@ def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only
 
             if mode == "list":
                 c = snapshot["counts"]
-                filt_lbl = "ACTIVE" if filter_active else "ALL"
+                filt_lbl = _filter_label(filter_active, state_filter)
                 header = (
                     f" omb-runner watch  |  {filt_lbl}  |  "
                     f"active:{c['active']} paused:{c['paused']} done:{c['done']} blocked:{c['blocked']}  |  "
@@ -614,6 +637,7 @@ def run_watch(
     *,
     run_id: str | None = None,
     active_only: bool = False,
+    state_filter: str | None = None,
     interval: float = 1.5,
     once: bool = False,
     now_fn=time.time,
@@ -627,8 +651,9 @@ def run_watch(
                 return 2
             print("\n".join(render_detail_lines(snap["runs"][0], now=cur)))
             return 0
-        snap = collect_runs_snapshot(config, active_only=active_only, now=cur)
-        print("\n".join(render_list_lines(snap, active_only=active_only)))
+        snap = collect_runs_snapshot(config, active_only=active_only, state_filter=state_filter, now=cur)
+        print("\n".join(render_list_lines(snap, active_only=active_only, state_filter=state_filter)))
         return 0
 
-    return _run_curses(config, initial_run_id=run_id, active_only=active_only, interval=max(0.5, float(interval)))
+    return _run_curses(config, initial_run_id=run_id, active_only=active_only,
+                       state_filter=state_filter, interval=max(0.5, float(interval)))

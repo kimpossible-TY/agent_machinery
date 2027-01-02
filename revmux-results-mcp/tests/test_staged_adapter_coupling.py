@@ -29,6 +29,8 @@ WORKSPACE = Path(
 PRODUCER = WORKSPACE / "revmux-manual-runner-staged"
 MANIFEST_PATH = WORKSPACE / "SOURCE_MANIFEST.json"
 if not MANIFEST_PATH.is_file() or not PRODUCER.is_dir():
+    if "REVMUX_STAGED_COUPLING_DIR" in os.environ or WORKSPACE.exists():
+        raise AssertionError(f"Missing staged producer or manifest in {WORKSPACE}")
     raise unittest.SkipTest(f"External staged coupling workspace not found: {WORKSPACE}")
 manifest = json.loads(MANIFEST_PATH.read_text())
 for relative in ("staged_adapter.py", "runner.py", "tests/staged_test_support.py"):

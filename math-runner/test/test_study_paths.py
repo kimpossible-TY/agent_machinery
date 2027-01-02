@@ -9,6 +9,8 @@ import json
 import math
 from pathlib import Path
 import random
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -55,6 +57,44 @@ def cohort(size,length=9):
 
 
 class Note(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"),"Node required to exercise the reader controls")
+    def test_untracked_reload_is_not_a_new_exposure(self):
+        plan,html=paths.materialize(make())
+        page=html.decode()
+        logic=page[page.index("function articleOnly("):page.index("function add(")]
+        buttons=page[page.index("$('start').onclick="):page.index("$('stop').onclick=")]
+        script="""
+const ui={}, $=id=>ui[id]??={};
+const plan={fingerprint:"example"},document={hidden:false},labels={},rehearsal=true;
+let mode="intro",record=null,timer=null,pending=null,encodedLayouts=[],first,clock,blurred;
+let nav="navigate", storage=new Map();
+const performance={getEntriesByType:()=>[{type:nav}]};
+const sessionStorage={getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)};
+const clearBackup=()=>{},show=()=>{},now=()=>0,snapshot=()=>{},tick=()=>{},setInterval=()=>0;
+const matchMedia=()=>({matches:false});
+""" + logic + buttons + """
+$('free').onclick();
+if(record || storage.size) throw Error("Untracked reading stored a record");
+function read(type) {
+  mode="intro";nav=type;record=null;
+  $('start').onclick();
+  return record.prior;
+}
+const reload=read("reload");
+storage.clear();
+const back=read("back_forward");
+storage.clear();
+console.log(JSON.stringify([reload,back,read("navigate"),read("navigate")]));
+"""
+        result=subprocess.run(["node","-"],input=script,text=True,capture_output=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+        priors=json.loads(result.stdout)
+        self.assertEqual(priors,["unknown","unknown","new_tab","seen"])
+        for prior in priors:
+            report=events.assess(plan,{**sample(plan),"prior":prior})
+            self.assertEqual("earlier_or_uncertain_exposure" in report["exclusions_from_model"],
+                             prior!="new_tab")
+
     def test_one_continuous_article_no_tasks(self):
         plan,html = paths.materialize()
         again,second = paths.materialize()
@@ -489,7 +529,11 @@ class DisplayRevisions(unittest.TestCase):
         pilot,original = paths.materialize(pilot=True)
         self.assertEqual(pilot["fingerprint"],"6a135c23da5c54779e999854fa85cb45c5031322b549e502de6658a28268be2b")
         self.assertEqual(digest(original),"6648dc8f50c75068e669beb6bd5b972996ebf43c5d020b38604d89643e3fd75f")
+        previous,archived=paths.materialize(previous=True)
+        self.assertEqual(previous["fingerprint"],"405b7336fedf6a7886e64a9581ff8653950f566c9f546ec4fa3b61dd41297ae3")
+        self.assertEqual(digest(archived),"b7434f7865b8fa635bc1bd08cac1fc3362225b39b220367f3e8390ffa9972152")
         current,page = paths.materialize()
+        self.assertNotEqual(current["fingerprint"],previous["fingerprint"])
         self.assertEqual(current["protocol"]["layout"],"balanced_math_v2")
         self.assertNotEqual(current["fingerprint"],pilot["fingerprint"])
         self.assertNotEqual(page,original)

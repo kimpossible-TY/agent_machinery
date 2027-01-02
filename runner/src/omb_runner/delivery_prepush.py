@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import shlex
 import subprocess
 
 from . import (deliver, delivery_owner, integrations, merge_contract, pr_ownership,
@@ -88,6 +89,17 @@ def plan(conn, config, run, ctx, *, expected_candidate=None):
 def _obligations(conn, config, run, ctx, expected_candidate):
     tree, profile, policy, target = _target(config, run, ctx, expected_candidate=expected_candidate)
     base, sha = target["base"], target["after"]
+    branch_review = None
+    if profile.get("require_branch_review_on_push") and base != sha:
+        # _target already verified the live PR base and its ancestry. Bind the
+        # same clean, full-range review as verify-push to every plan recheck.
+        _require(conn is not None, "branch_review_required_before_push")
+        canonical = repo_profile.resolve_canonical_repo_root(tree)
+        runs = store.list_runs_for_canonical_repo(conn, str(canonical), str(tree))
+        reviewed = next((r for r in runs if r["current_sha"] == sha
+                         and push_gate._has_passing_branch_deep_review(r, base)), None)
+        _require(reviewed is not None, "branch_review_required_before_push")
+        branch_review = dict(run_id=reviewed["run_id"], base=base, head=sha)
     touched = deliver.clean_git(tree, "diff", "--no-renames", "--name-only", "-z",
                                 "--ignore-submodules=none", base, sha, "--").stdout
     paths = sorted(set(filter(None, touched.split("\0"))))
@@ -95,7 +107,10 @@ def _obligations(conn, config, run, ctx, expected_candidate):
                                                    review_base=base) for stage in ("slice", "pr")}
     commands = list(dict.fromkeys(cmd for stage in checks.values() for cmd in stage.get("test_commands", [])))
     required = {}
-    cp = deliver.check_control_plane_changes(tree, base, sha, ctx.get("initial_pr_changed_paths", []), None)
+    # Tests cover the whole PR. Approval covers the repair, including edits
+    # to control files that the original PR already touched.
+    repair_base = base if ctx.get("deliver_pending_base_merge_sha") else target["before"]
+    cp = deliver.check_control_plane_changes(tree, repair_base, sha, [], None)
     if cp["paths"]:
         required["control_plane"] = dict(paths=cp["paths"], fingerprint=cp["fingerprint"], sha=sha)
     guard = spec_successors.guard_profile(config, tree, run, profile)
@@ -111,6 +126,10 @@ def _obligations(conn, config, run, ctx, expected_candidate):
     result = dict(target=target, paths=paths, stages=checks, commands=commands, required=required,
                   companions=_all_rules(repo_profile.evaluate_companion_path_rules, profile, paths),
                   rules=_all_rules(repo_profile.match_invariant_rules, profile, paths))
+    if profile.get("missing_ledger", "warn") != "warn":
+        result["missing_ledger"] = profile["missing_ledger"]
+    if branch_review:
+        result["branch_review"] = branch_review
     return tree, result, inherited
 
 
@@ -234,9 +253,10 @@ def _check_isolated(config, run, decision, target, logs, env, attempt, root):
         if not companion["passed"] and companion.get("enforcement") != "warn":
             failures.append(dict(gate="companion_paths", reason="missing_required_companion_path",
                                  rule=companion["rule"], message=companion["message"]))
+    ledger_policy = shlex.quote(decision.get("missing_ledger", "warn"))
     invariants, warnings, errors = repo_profile.run_invariant_rules(
         rules=decision["rules"], config=config, repo_root=root,
-        command_prefix=f"export OMB_DIFF_BASE={target['base']}; ",
+        command_prefix=f"export OMB_DIFF_BASE={target['base']} OMB_MISSING_LEDGER={ledger_policy}; ",
         log_path_fn=lambda i: logs / f"deliver-prepush-inv-{attempt}-{i}.log",
         run_command_fn=_run_command, env_overrides=env, include_log_path=True, gate_name="repo_invariants")
     for record in invariants:

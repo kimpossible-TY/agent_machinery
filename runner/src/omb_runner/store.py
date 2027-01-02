@@ -3,7 +3,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sqlite3
 import time
 
@@ -73,13 +73,13 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "DELIVER_PUSH":    {"DELIVER_PREPUSH", "DELIVER_SYNC", "GATING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "VERIFYING":       {"VERIFYING", "GATING", "DELIVER_SYNC", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "GATING":          {"VERIFYING", "DONE", "DELIVER_PUBLISH", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "DELIVER_PUBLISH": {"DONE", "DELIVER_SYNC", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_PUBLISH": {"DELIVER_PUBLISH", "DONE", "DELIVER_SYNC", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
     "PAUSED_QUOTA":    {"INIT", "BLOCKED", "PLAN_VALIDATED", "DELIVER_SYNC", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
     "PAUSED_APPROVAL": {"DELIVER_PREPUSH", "BLOCKED", "PLAN_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "DELIVER_PUSH", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUBLISH", "CANCELLED"},
 }
 
-SCHEMA_SQL = """
+_RUNS_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
   run_id                TEXT PRIMARY KEY,
   plan_id               TEXT NOT NULL,
@@ -103,7 +103,9 @@ CREATE TABLE IF NOT EXISTS runs (
   created_at            INTEGER NOT NULL,
   updated_at            INTEGER NOT NULL
 );
+"""
 
+SCHEMA_SQL = _RUNS_SQL + """
 CREATE TABLE IF NOT EXISTS work_items (
   work_item_id         TEXT NOT NULL PRIMARY KEY CHECK(length(trim(work_item_id)) > 0),
   project_id           TEXT NOT NULL,
@@ -289,8 +291,12 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         return
 
     with transaction(conn):
-        for col_name, col_type in missing_cols:
-            conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_type}")
+        if missing_cols:
+            # Another opener may have completed the migration while we waited.
+            current = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+            for col_name, col_type in missing_cols:
+                if col_name not in current:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_type}")
         conn.execute(
             """
             UPDATE runs
@@ -318,6 +324,31 @@ def connect_snapshot(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _has_schema(conn: sqlite3.Connection) -> bool:
+    """Reject other databases before journal changes and before taking ownership."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+        return False
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+    if not {"run_id", "state", "context_json", "task_id", "current_sha"} <= columns:
+        raise StoreError("not an OMB Runner database")
+    return True
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    # Two first writers can both hold read locks. SQLite may return BUSY
+    # immediately for a journal upgrade even with a busy timeout installed.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+            _has_schema(conn)
+
+
 def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if db_path.is_symlink():
         raise StoreError("refusing symlink database path")
@@ -328,8 +359,13 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     else:
         db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not db_path.exists():
-            fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
+            try:
+                fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if db_path.is_symlink() or not db_path.is_file():
+                    raise StoreError("database path must be a regular file")
+            else:
+                os.close(fd)
         conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
@@ -337,16 +373,17 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         if read_only:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
-        # Both runners have a runs table. Check its original, pre-migration
-        # columns before changing journal mode or installing any schema.
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
-            if not {"run_id", "state", "context_json", "task_id", "current_sha"} <= columns:
-                raise StoreError("not an OMB Runner database")
+        initialized = _has_schema(conn)
         if read_only:
             return conn
-        conn.execute("PRAGMA journal_mode=WAL")
+        _enable_wal(conn)
         conn.execute("PRAGMA foreign_keys=ON")
+        if not initialized:
+            # Both runners have a runs table. The first writer determines its
+            # type, even when two different runners initially saw an empty DB.
+            with transaction(conn):
+                if not _has_schema(conn):
+                    conn.execute(_RUNS_SQL)
         conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
         _migrate_schema(conn)
         review_capture.install(conn)
@@ -924,7 +961,8 @@ def commit_step(
                 )
                 if not isinstance(previous, dict):
                     previous = {}
-                work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
+                work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts,
+                                          transition=event.lastrowid)
         if safe_next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))
         if safe_next_state == "DONE" and safe_context.get("evolution_proposal_id"):
@@ -1061,16 +1099,30 @@ def _acquire_leases_in_tx(
     expires_at = now + ttl_sec
     safe_run_id = sanitize_utf8_text(run_id)
     safe_owner_step = sanitize_utf8_text(owner_step)
-    ordered_keys = sorted({sanitize_utf8_text(k) for k in resource_keys})
-    placeholders = ",".join("?" for _ in ordered_keys)
+    requested = {sanitize_utf8_text(k) for k in resource_keys}
     conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (now,))
-    conflicts = conn.execute(
-        f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
-        (*ordered_keys, safe_run_id),
-    ).fetchall()
+    # Write scopes include descendants even when the directory doesn't exist yet.
+    # Compare complete path components, keeping non-file resources exact.
+    def write_path(key: str) -> PurePosixPath:
+        return PurePosixPath(os.path.normpath(key.removeprefix("write:")))
+
+    writes = {write_path(key) for key in requested if key.startswith("write:")}
+    parents = {parent for path in writes for parent in path.parents}
+    conflicts = []
+    for row in conn.execute(
+        "SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases "
+        "WHERE run_id != ? ORDER BY resource_key", (safe_run_id,),
+    ):
+        key = row["resource_key"]
+        if key in requested:
+            conflicts.append(dict(row))
+        elif writes and key.startswith("write:"):
+            held = write_path(key)
+            if held in writes or held in parents or not writes.isdisjoint(held.parents):
+                conflicts.append(dict(row))
     if conflicts:
-        return False, [dict(c) for c in conflicts]
-    for key in ordered_keys:
+        return False, conflicts
+    for key in sorted(requested):
         conn.execute(
             """
             INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)

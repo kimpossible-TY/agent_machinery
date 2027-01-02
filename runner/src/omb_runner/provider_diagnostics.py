@@ -6,6 +6,7 @@ result into its own CLI result/state contract.
 """
 from datetime import datetime
 from fractions import Fraction
+import json
 import math
 import re
 import time
@@ -87,6 +88,22 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
             qty *= 60
         return math.ceil(qty)
     return None
+
+
+def codex_diagnostics(stdout_tail: str, stderr_tail: str) -> str:
+    """Classify the current turn without attributing a plugin's login to the model."""
+    stderr = "\n".join(line for line in stderr_tail.split("\n")
+                       if not re.search(r"\b(?:WARN|ERROR)\s+codex_mcp(?:_startup:|::)", line))
+    last = stdout_tail.rstrip().rpartition("\n")[2]
+    if last.startswith("{"):
+        try:
+            event = json.loads(last)
+        except (ValueError, RecursionError):
+            event = None
+        if isinstance(event, dict) and event.get("type") == "turn.failed" and event.get("error"):
+            # Earlier tool output can quote historical errors and cooldowns.
+            stdout_tail = json.dumps(event["error"], ensure_ascii=False)
+    return f"{stderr}\n{stdout_tail}"
 
 
 def provider_failure(text, *, now=None):

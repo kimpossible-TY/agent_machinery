@@ -185,6 +185,22 @@ class GuiRetryTests(IsolatedRunnerTestCase):
 
 
 class GuiBackendsUnitTest(IsolatedRunnerTestCase):
+    def test_bundle_identity_tracks_current_framework_directory_link(self):
+        from omb_runner.gui_backends import compute_artifact_id
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "Demo.app"
+            versions = bundle / "Kit.framework" / "Versions"
+            for name in ("A", "B"):
+                folder = versions / name
+                folder.mkdir(parents=True)
+                (folder / "Kit").write_text(name)
+            current = versions / "Current"
+            current.symlink_to("A", target_is_directory=True)
+            first = compute_artifact_id(bundle)
+            current.unlink()
+            current.symlink_to("B", target_is_directory=True)
+            self.assertNotEqual(first, compute_artifact_id(bundle))
+
     def test_receipt_requires_successful_action_and_post_action_observation(self):
         for backend, key, observe in (("cua", "tool", "get_window_state"),
                                       ("agent-desktop", "command", "snapshot")):
@@ -228,6 +244,11 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                      dict(role="gui-live", strategy="gui-live"),
                                      pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
             self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
+            ctx.update(live_gui_authorized=True, gui_live_foreground_lease_held=False)
+            result = _run_gui_verify(None, SimpleNamespace(state_dir=Path(tmp)), run, ctx,
+                                     dict(role="gui-live", strategy="gui-live"),
+                                     pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
+            self.assertEqual(result, ([], "retry", "gui_live_foreground_lease_required"))
 
     def test_stale_background_failed_flag_does_not_skip_required_live(self):
         from types import SimpleNamespace
@@ -492,6 +513,49 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                deliver_base_ref="main", merge_candidate={"candidate_sha": "a" * 40},
                                verification_results={})
 
+    def test_gui_build_reuse_requires_same_command_and_revision(self):
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        _, ctx = self._deliver_ctx()
+        commands = []
+        with tempfile.TemporaryDirectory() as tmp:
+            run = dict(run_id="review", task_id="deliver-pr-38", current_sha="a" * 40, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=Path(tmp) / "state")
+            artifact = Path(tmp) / "app.bin"
+
+            def build(cmd, **kwargs):
+                commands.append(cmd)
+                artifact.write_text(cmd)
+                return int(cmd == "broken"), False
+
+            def check(role, cmd):
+                spec = dict(role=role, strategy="gui-background", build_cmd=cmd, artifact_path="app.bin")
+                return _run_gui_verify(None, cfg, run, ctx, spec, pick_candidate_fn=None,
+                                       next_attempt_fn=None, now_fn=lambda: 100)
+
+            # Stop at the artifact boundary before creating a GUI session.
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(verifiers, "_resolve_gui_plan_source", return_value=None), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(object(), None, None)), \
+                    patch.object(verifiers.integrations, "run_verification_command", side_effect=build), \
+                    patch.object(gui_backends, "compute_artifact_id", side_effect=StopIteration):
+                for role, cmd in (("one", "debug"), ("two", "debug"), ("three", "release")):
+                    with self.assertRaises(StopIteration):
+                        check(role, cmd)
+                    self.assertEqual(artifact.read_text(), cmd)
+                self.assertEqual(commands, ["debug", "release"])
+                self.assertEqual(check("four", "broken"), ([], "done", None))
+                self.assertEqual(ctx["verification_results"]["four"]["verdict"], "fail")
+                with self.assertRaises(StopIteration):
+                    check("five", "release")
+                self.assertEqual(artifact.read_text(), "release")
+                run["current_sha"] = "b" * 40
+                with self.assertRaises(StopIteration):
+                    check("six", "release")
+                self.assertEqual(commands, ["debug", "release", "broken", "release", "release"])
+
     def test_gui_verify_prompt_uses_scoped_merge_task(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -555,7 +619,9 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
             cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
             plan = root / "acceptance-plan.json"
-            bound = {"cases": [{"id": "open"}, {"id": "select"}]}
+            bound = {"schema_version": 1, "project_id": "demo", "plan_id": "current",
+                     "task_id": run["task_id"], "revision": sha, "artifact_id": "app-current",
+                     "cases": [{"id": "open"}, {"id": "select"}]}
             plan.write_text(json.dumps(bound), encoding="utf-8")
             backend = SimpleNamespace(
                 name="fake",
@@ -568,7 +634,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             def fake_cli(request, config):
                 # An incomplete live submission cannot be supplemented by the stale pass.
                 (reports / "gui-gui-live-acceptance-results.json").write_text(json.dumps({
-                    "revision": sha, "cases": [{"id": "select", "status": "blocked"}],
+                    **bound, "cases": [{"id": "select", "status": "blocked"}],
                 }), encoding="utf-8")
                 return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
                                  stderr_log_path=None, error_detail=None, retry_after_sec=None,
@@ -612,7 +678,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
         features = [{"id": "app", "required_modes": ["native_interaction"]}]
         stale_references = ("stale_relative", "stale_absolute")
         fixtures = ("missing", "malformed", "non_object", "invalid_cases", "invalid_evidence",
-                    "wrong_revision", *stale_references, "fresh", "reset_error")
+                    "wrong_revision", "wrong_plan", "duplicate_id", *stale_references, "fresh", "reset_error")
         for role in ("gui-background", "gui-live"):
             for fixture in fixtures:
                 with self.subTest(role=role, fixture=fixture), tempfile.TemporaryDirectory() as tmp:
@@ -677,6 +743,10 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                             result["cases"] = 1
                         if submission == "wrong_revision":
                             result["revision"] = "b" * 40
+                        if submission == "wrong_plan":
+                            result["plan_id"] += "-other"
+                        if submission == "duplicate_id":
+                            result["cases"].insert(0, dict(result["cases"][0], status="failed"))
                         if submission != "missing":
                             path.write_text({"malformed": "{", "non_object": "[]"}.get(submission, json.dumps(result)))
                         return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
@@ -2203,18 +2273,24 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             self.assertIsNone(
                 gui_mod.capture_digest([{"status": "passed", "mode": "web_visual", "evidence": ["huge.png"]}], artifacts)
             )
-            # Oversized manifest entry must not be reused even if hash metadata claims validity.
-            (artifacts / gui_mod._GUI_CAPTURE_MANIFEST).write_text(json.dumps({
-                "schema_version": 1,
-                "run_id": "r-cap",
-                "candidate_sha": sha,
-                "verifier_scope": None,
-                "captures": {"huge.png": {"sha256": "0" * 64, "size": gui_mod._MAX_GUI_IMAGE_BYTES + 1024}},
-            }), encoding="utf-8")
-            self.assertEqual(
-                gui_mod._discover_scoped_gui_screenshots(root / "runs" / "r-cap" / "reports", run=run, ctx=ctx),
-                [],
-            )
+            # Prove that all identity and digest checks pass before varying only the size.
+            role = artifacts.name
+            verified = dict(ctx, verification_results={
+                role: dict(role=role, verdict="pass", checked_sha=sha),
+            })
+            small = artifacts / "valid.png"
+            small.write_bytes(b"example")
+            gui_mod._write_gui_capture_manifest(artifacts, run, verified, [str(small)])
+            reports = artifacts.parents[1]
+            self.assertEqual(gui_mod._discover_scoped_gui_screenshots(reports, run=run, ctx=verified),
+                             [str(small.resolve())])
+            manifest = artifacts / gui_mod._GUI_CAPTURE_MANIFEST
+            data = json.loads(manifest.read_bytes())
+            data["captures"][small.name]["size"] = gui_mod._MAX_GUI_IMAGE_BYTES + 1
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+            with patch.object(gui_mod, "_hash_regular_file_bounded",
+                              side_effect=AssertionError("oversized metadata should be rejected before hashing")):
+                self.assertEqual(gui_mod._discover_scoped_gui_screenshots(reports, run=run, ctx=verified), [])
 
             # Policy violation runs before _changed_gui_screenshots scan.
             cfg = cfg_mod.RunnerConfig(state_dir=root)
@@ -2790,15 +2866,38 @@ print(json.dumps({
 
     def test_required_live_merge_after_background_respects_foreground_lock(self):
         from unittest.mock import patch
-        verify = sm._handle_verifying
+        from omb_runner.preflight import verifier_scope_id
+        verify = sm.HANDLERS["VERIFYING"]
+        can_skip = sm.verifiers.skip_live_after_background
+        checked = []
 
         def with_background_pass(conn, config, run, now_fn):
-            ctx = dict(run["context"], merge_candidate={"candidate_sha": run["current_sha"]},
-                       gui_background_completed=True, gui_deferred_cases=[])
+            sha = run["current_sha"]
+            original = run["context"]
+            passed = dict(id="open", status="passed", owner="omb-runner-gui", mode="headless_interaction",
+                          revision=sha, artifact_id="sha256:" + "1" * 64, contract_sha256="c" * 64)
+            evidence = config.state_dir / "background.json"
+            evidence.write_text(json.dumps(dict(revision=sha, cases=[passed])), encoding="utf-8")
+            ctx = dict(original, task_snapshot={**original["task_snapshot"], "task_id": sm.BRANCH_REVIEW_TASK_ID},
+                       merge_candidate=dict(candidate_sha=sha, merge_findings_version=sm.MERGE_FINDINGS_VERSION),
+                       gui_background_completed=True, gui_deferred_cases=[], gui_passed_cases={"open": passed},
+                       gui_background_role="gui-background", gui_background_results_path=str(evidence))
+            scope = ctx["gui_background_scope"] = verifier_scope_id(ctx)
+            ctx["verification_results"] = {"gui-background": dict(
+                role="gui-background", verdict="pass", checked_sha=sha, verifier_scope=scope)}
+            spec = next(s for s in ctx["verification_specs"] if s["role"] == "gui-live")
+            kwargs = dict(repo_root=Path(run["repo_root"]), gui_cfg={}, current_sha=sha)
+            self.assertTrue(spec.get("required", True))
+            self.assertTrue(can_skip(ctx, dict(spec, required=False), **kwargs))
+            self.assertFalse(can_skip(ctx, spec, **kwargs))
+            checked.append(spec["role"])
             return verify(conn, config, dict(run, context=ctx), now_fn)
 
-        with patch.object(sm, "_handle_verifying", with_background_pass):
-            self._check_foreground_conflict()
+        with patch.dict(sm.HANDLERS, VERIFYING=with_background_pass), \
+                patch.object(sm.verifiers, "run_specialized_verifier",
+                             side_effect=AssertionError("live verifier ran without the foreground lease")):
+            self._check_foreground_conflict(required_merge=True)
+        self.assertIn("gui-live", checked)
 
     def test_live_merge_with_stale_background_failure_respects_foreground_lock(self):
         from unittest.mock import patch
@@ -2819,7 +2918,7 @@ print(json.dumps({
         ):
             self._check_foreground_conflict()
 
-    def _check_foreground_conflict(self):
+    def _check_foreground_conflict(self, *, required_merge=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
@@ -2869,6 +2968,13 @@ raise AssertionError("gui-live should not execute while os:foreground-focus is l
                     "--verify-gui-live", "--authorize", "--authorize-live-gui",
                     "--max-retries", "0", "--run-id", "run-lease-conflict",
                 ])
+            if required_merge:
+                # The publisher must block before dispatch even with a valid background pass.
+                self.assertEqual((c_lc, r_lc["state"]), (1, "BLOCKED"), r_lc)
+                results = r_lc["verification_results"]
+                self.assertEqual(results["gui-background"]["verdict"], "pass")
+                self.assertEqual(results["gui-live"]["findings"], ["independent_gui_evidence_required"])
+                return
             self.assertEqual(c_lc, 11, msg=r_lc)
             self.assertEqual(r_lc["state"], "PAUSED_APPROVAL")
             self.assertEqual(r_lc["pause_reason"], "verifier_resource_conflict")
@@ -3550,6 +3656,12 @@ class GuiVerifierFreshnessTest(IsolatedRunnerTestCase):
             )
 
     def test_gui_design_old_screenshot_is_not_new_evidence_with_ready_backend(self):
+        self._reject_design_without_screenshot(())
+
+    def test_gui_design_help_call_does_not_replace_visual_evidence(self):
+        self._reject_design_without_screenshot(({"command": "help", "exit_code": 0},))
+
+    def _reject_design_without_screenshot(self, events):
         from types import SimpleNamespace
         from unittest.mock import patch
         from omb_runner import gui_backends, verifiers
@@ -3599,9 +3711,10 @@ class GuiVerifierFreshnessTest(IsolatedRunnerTestCase):
 
                 def audit_trace(self, handle):
                     return SimpleNamespace(
-                        total_calls=0,
+                        total_calls=len(events),
+                        observation_calls=0,
                         policy_violations=(),
-                        raw_events=(),
+                        raw_events=events,
                     )
 
             readiness = gui_backends.GuiBackendReadiness(

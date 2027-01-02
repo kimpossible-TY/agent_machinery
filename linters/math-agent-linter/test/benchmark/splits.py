@@ -449,6 +449,7 @@ def get_split_targets(
 
 _OTHER_PREDICATES = (
     "tier1_math_gate_passed",
+    "local_block_concentration_passed",
     "quantitative_density_passed",
     "rendered_legibility_passed",
     "reader_paragraphs_passed",
@@ -456,13 +457,7 @@ _OTHER_PREDICATES = (
 
 
 def _failing_predicate_names(verdict: Mapping[str, Any]) -> list[str]:
-    pred_keys = (
-        "tier1_math_gate_passed",
-        "core_defects_passed",
-        "quantitative_density_passed",
-        "rendered_legibility_passed",
-        "reader_paragraphs_passed",
-    )
+    pred_keys = ("core_defects_passed", *_OTHER_PREDICATES)
     return [k for k in pred_keys if not bool(verdict.get(k, True))]
 
 
@@ -525,6 +520,8 @@ def evaluate_split(
     config: ScoringConfig | None = None,
 ) -> SplitMetrics:
     """Evaluate a sequence of `SplitExample` items under `config` without fitting."""
+    if not examples:
+        raise ValueError("Cannot evaluate an empty split")
     cfg = config or ScoringConfig()
     split_labels = {ex.split for ex in examples}
     split_name = next(iter(split_labels)) if len(split_labels) == 1 else "mixed"

@@ -14,11 +14,13 @@ class ReceiptTest(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         cli = fixture.cli
         self.evidence = []
+        self.advisories = []
 
         def respond(req, cfg):
             reply = cli(req, cfg)
-            if req.step_name.endswith(":synth"):
+            if req.step_name.endswith(":synth") and reply.structured_output is not None:
                 reply.structured_output["evidence"].extend(self.evidence)
+                reply.structured_output["findings"].extend(self.advisories)
             return reply
 
         fixture.cli = respond
@@ -41,6 +43,24 @@ class ReceiptTest(unittest.TestCase):
 
     def receipt(self, n):
         return review_receipt.build(self.db, [n], self.links)["rounds"][0]
+
+    def test_follow_up_does_not_disqualify_an_otherwise_verified_round(self):
+        self.advisories = ["FOLLOW_UP: finder1.2 | independent path and behavior check"]
+        receipt = self.receipt(self.record("second", []))
+        self.assertTrue(receipt["sample"])
+        self.assertEqual(receipt["observations"][-1]["severity"], "FOLLOW_UP")
+        self.assertFalse(receipt["authorizes_merge"])
+        self.advisories = ["UNRECOGNIZED: follow up later"]
+        self.assertFalse(self.receipt(self.record("third", []))["sample"])
+
+    def test_confirmation_keeps_the_first_path_when_explanation_cites_more_files(self):
+        item = f"verified-fix/v1 {SURFACE} service.py:1 fixed via helper.py:17 validation"
+        second = self.record("second", [], evidence=[item])
+        self.assertEqual(self.receipt(second)["comparison"]["prior"], {SURFACE: "closed"})
+        self.assertFalse(list(review_receipt._checks({"helper.py"}, {"evidence": [item]}, {SURFACE})))
+        spaced = item.replace("service.py", "path with spaces/service.py")
+        self.assertTrue(list(review_receipt._checks(
+            {"path with spaces/service.py"}, {"evidence": [spaced]}, {SURFACE})))
 
     def test_checked_closure_is_revalidated_and_reopened(self):
         second = self.record("second", [], evidence=[f"verified-fix/v1 {SURFACE} service.py:1 guard added"])
@@ -101,6 +121,65 @@ class ReceiptTest(unittest.TestCase):
         self.assertTrue(replay["same_input"])
         self.assertFalse(replay["same_result"])
         self.assertFalse(replay["sample"])
+
+    def skipped_synthesis(self):
+        f = self.fixture
+        f.head = f.commit({"service.py": "value = 0\n"})
+        f.findings = []
+        f.verify(f.start("fast", specs=[test_review_capture.SPEC],
+                         deliver_pr=14, deliver_repository="org/repo"))
+        self.assertEqual(f.latest()["status"], "synth_skipped")
+        return f.latest()["id"]
+
+    def test_child_inherits_first_completed_review_after_skipped_synthesis(self):
+        initial = dict(self.links)
+        self.skipped_synthesis()
+        proof = f"verified-fix/v1 {SURFACE} service.py:1 guard added"
+        completed = self.record("full", [], advance=False, evidence=[proof])
+        self.assertEqual(self.receipt(completed)["comparison"]["prior"], {SURFACE: "closed"})
+        self.record("retry", [], advance=False)
+        child = self.record("child", [], evidence=[proof])
+        # Links for other rounds are deliberately excluded from a filtered receipt.
+        result = review_receipt.build(self.db, [child], initial)["rounds"][0]
+        self.assertEqual(self.fixture.latest()["previous_id"], completed)
+        self.assertTrue(result["comparable"])
+        self.assertEqual(result["comparison"]["prior"], {SURFACE: "closed"})
+        self.assertFalse(result["authorizes_merge"])
+
+    def test_skipped_synthesis_alone_preserves_history_without_closing_a_cause(self):
+        skipped = self.skipped_synthesis()
+        proof = f"verified-fix/v1 {SURFACE} service.py:1 guard added"
+        child = self.record("child", [], evidence=[proof])
+        result = self.receipt(child)
+        self.assertEqual(self.fixture.latest()["previous_id"], skipped)
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["comparison"]["prior"], {SURFACE: "unclear"})
+
+    def test_quota_resume_does_not_displace_the_first_completed_review(self):
+        f = self.fixture
+        initial = dict(self.links)
+        f.head = f.commit({"service.py": "value = 0\n"})
+        f.findings = []
+        f.status = {("synth", 1): "quota_429"}
+        started = f.verify(f.start("early", deliver_pr=14, deliver_repository="org/repo"))
+        paused = f.verify(started)
+        self.assertEqual(paused["state"], "PAUSED_QUOTA")
+        delayed = f.latest()["id"]
+        f.status.clear()
+        proof = f"verified-fix/v1 {SURFACE} service.py:1 guard added"
+        completed = self.record("full", [], advance=False, evidence=[proof])
+        before = self.receipt(completed)
+        self.assertTrue(before["comparable"])
+
+        f.now = paused["resume_after"]
+        f.verify(f.advance(paused, "VERIFYING"))
+        self.assertEqual(self.receipt(completed), before)
+        resumed = review_receipt.build(self.db, [delayed], initial)["rounds"][0]
+        self.assertEqual(resumed["repeat_of"], completed)
+        self.assertFalse(resumed["sample"])
+        child = self.record("child", [], evidence=[proof])
+        self.assertEqual(f.latest()["previous_id"], completed)
+        self.assertEqual(self.receipt(child)["comparison"]["prior"], {SURFACE: "closed"})
 
     def test_cli_is_opt_in_read_only_and_deterministic_even_after_bad_links(self):
         self.record("second", [])

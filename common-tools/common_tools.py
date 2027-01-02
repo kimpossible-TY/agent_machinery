@@ -1,6 +1,7 @@
 """Bounded read-only operations shared by OpenMausBots. Python standard library only."""
 import argparse
 import datetime
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -15,7 +16,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-VERSION = '0.2.3'
+VERSION = '0.2.4'
 ROOT = Path(__file__).resolve().parent
 
 
@@ -64,13 +65,18 @@ def unique_object(pairs):
     return result
 
 
-def decode(data):
+def decode(data, *, exact_numbers=False):
     def bad_constant(value):
         raise ToolError('nonfinite_json_number')
     def finite_float(value):
         number = float(value)
         if not math.isfinite(number):
             raise ToolError('nonfinite_json_number')
+        if exact_numbers:
+            try:
+                return Decimal(value)
+            except InvalidOperation as exc:
+                raise ToolError('invalid_json_number') from exc
         return number
     return json.loads(data, object_pairs_hook=unique_object, parse_constant=bad_constant, parse_float=finite_float)
 
@@ -128,12 +134,12 @@ def run(argv):
 
 
 def git(repo, *args):
-    return run(['git', '--no-optional-locks', '-C', str(repo), *args])
+    return run(['git', '--no-optional-locks', '--no-replace-objects', '-C', str(repo), *args])
 
 
 def repository(path):
     path = Path(path).resolve(strict=True)
-    root = Path(os.fsdecode(git(path, 'rev-parse', '--show-toplevel')).strip()).resolve()
+    root = Path(os.fsdecode(git(path, 'rev-parse', '--show-toplevel').removesuffix(b'\n'))).resolve()
     if root != path:
         raise ToolError('repo_must_be_worktree_root')
     return root
@@ -178,10 +184,11 @@ def verify_files(args):
         if not local.resolve().is_relative_to(repo):
             raise ToolError('path_outside_repo')
         # Only compare regular tracked blobs, not trees, submodules or symlink targets.
-        info = git(repo, 'ls-tree', '-z', sha, '--', value).split(b'\0')[0]
-        if not info or info.split(b' ', 1)[0] not in (b'100644', b'100755'):
+        info = git(repo, '--literal-pathspecs', 'ls-tree', '-z', sha, '--', value).split(b'\0')[0]
+        meta, _, name = info.partition(b'\t')
+        if name != os.fsencode(value) or meta.split(b' ', 1)[0] not in (b'100644', b'100755'):
             raise ToolError('expected_regular_tracked_file')
-        committed = git(repo, 'show', sha + ':' + value)
+        committed = git(repo, 'cat-file', 'blob', meta.split()[-1].decode('ascii'))
         actual = read_bytes(local)
         rows.append({'path': value, 'matches': actual == committed,
                      'actual_sha256': hashlib.sha256(actual).hexdigest(),
@@ -197,7 +204,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def status_document(args):
     if args.file:
-        return load(args.file), {'file': str(Path(args.file).resolve())}
+        return decode(read_bytes(args.file), exact_numbers=True), {'file': str(Path(args.file).resolve())}
     url = urllib.parse.urlsplit(args.url)
     # Local status-only GETs. Never use ambient proxy settings, cookies or credentials.
     if (url.scheme != 'http' or url.hostname != '127.0.0.1' or not url.port
@@ -209,12 +216,24 @@ def status_document(args):
         data = response.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ToolError('input_too_large')
-        return decode(data), {'url': args.url}
+        return decode(data, exact_numbers=True), {'url': args.url}
+
+
+def _observation_json(value):
+    """Keep decimal selections numeric without rounding them through binary floats."""
+    if isinstance(value, Decimal):
+        number = str(value)
+        return number if '.' in number or 'E' in number else number + '.0'
+    if isinstance(value, list):
+        return '[' + ', '.join(_observation_json(item) for item in value) + ']'
+    if isinstance(value, dict):
+        return '{' + ', '.join(json.dumps(k) + ': ' + _observation_json(v) for k, v in value.items()) + '}'
+    return json.dumps(value, allow_nan=False)
 
 
 def json_check(args):
     value, source = status_document(args)
-    expected = load(args.expect) if args.expect else {}
+    expected = decode(read_bytes(args.expect), exact_numbers=True) if args.expect else {}
     if not isinstance(expected, dict) or not all(isinstance(k, str) for k in expected):
         raise ToolError('expect_must_map_json_pointers_to_values')
     if not args.select and not expected:
@@ -246,6 +265,19 @@ def _only_trailing_node_warnings(tail):
                 or re.match(r'^\(Use `node --trace-', stripped)):
             return False
     return True
+
+
+def _serial_successes_cover_run(progress, total, skipped):
+    """A fixture skip contributes to skipped, but not to unittest.testsRun."""
+    lines = progress.strip('\r\n').splitlines()
+    if len(lines) == 1 and re.fullmatch(r'[.s]+', lines[0]):
+        return lines[0].count('.') == total and lines[0].count('s') == skipped
+    if len(lines) != total + skipped:
+        return False
+    passed = sum(bool(re.fullmatch(r'\S+ \(.+\) \.\.\. ok', line)) for line in lines)
+    fixtures = sum(bool(re.fullmatch(r'(?:setUp|tearDown)(?:Class|Module) \(.+\) \.\.\. skipped .+', line))
+                   for line in lines)
+    return passed == total and fixtures == skipped
 
 
 def unittest_log(args):
@@ -286,6 +318,11 @@ def unittest_log(args):
             metadata_ok = metadata_ok and skipped_tests <= min(counts.get('skipped', 0), total_tests)
             if metadata_ok:
                 metadata['test_skips'] = skipped_tests
+        elif (metadata_ok and 0 < total_tests <= skipped_tests
+              and text.startswith('-' * 70, match.start())
+              and _serial_successes_cover_run(text[:match.start()], total_tests, skipped_tests)):
+            # Quiet output alone cannot distinguish a fixture from a skipped test.
+            skipped_tests = metadata['test_skips'] = 0
         if match.group(3) == 'FAILED' or args.exit_code not in (None, 0):
             evidence = 'failed'
         elif (args.exit_code == 0 and metadata_ok and total_tests > 0 and total_tests > skipped_tests
@@ -300,16 +337,16 @@ def unittest_log(args):
 
 
 def node_test_log(args):
-    text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace'))
+    text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace')).replace('\r\n', '\n')
     pattern = (
-        r'^(?:ℹ|#) tests (\d+)\r?\n'
-        r'(?:ℹ|#) suites (\d+)\r?\n'
-        r'(?:ℹ|#) pass (\d+)\r?\n'
-        r'(?:ℹ|#) fail (\d+)\r?\n'
-        r'(?:ℹ|#) cancelled (\d+)\r?\n'
-        r'(?:ℹ|#) skipped (\d+)\r?\n'
-        r'(?:ℹ|#) todo (\d+)\r?\n'
-        r'(?:ℹ|#) duration_ms ([0-9.]+)[ \t]*$'
+        r'^(?:ℹ|#) tests ([0-9]{1,18})\n'
+        r'(?:ℹ|#) suites ([0-9]{1,18})\n'
+        r'(?:ℹ|#) pass ([0-9]{1,18})\n'
+        r'(?:ℹ|#) fail ([0-9]{1,18})\n'
+        r'(?:ℹ|#) cancelled ([0-9]{1,18})\n'
+        r'(?:ℹ|#) skipped ([0-9]{1,18})\n'
+        r'(?:ℹ|#) todo ([0-9]{1,18})\n'
+        r'(?:ℹ|#) duration_ms [0-9]+(?:\.[0-9]+)?[ \t]*$'
     )
     match = re.search(pattern, text, re.M)
     all_runs = list(re.finditer(r'^(?:ℹ|#) tests (\d+)[ \t]*$', text, re.M))
@@ -330,7 +367,7 @@ def node_test_log(args):
         if counts['fail'] > 0 or counts['cancelled'] > 0 or args.exit_code not in (None, 0):
             evidence = 'failed'
         elif (args.exit_code == 0 and total_tests > 0 and counts['pass'] > 0
-              and total_tests > counts['skipped'] + counts['todo']):
+              and total_tests == counts['pass'] + counts['skipped'] + counts['todo']):
             evidence = 'passed'
     elif args.exit_code not in (None, 0):
         evidence = 'failed'
@@ -338,6 +375,21 @@ def node_test_log(args):
             'test_status': evidence, 'exit_code': args.exit_code,
             'tests': total_tests, 'counts': counts,
             'note': 'One complete node --test run required. Supply its actual exit code; absent/truncated/multiple summaries are unverified.'}, evidence == 'passed'
+
+
+def _vitest_counts(line):
+    """Keep only complete, non-duplicated categories with a matching total."""
+    total_match = re.search(r'\(([0-9]{1,18})\)$', line.rstrip())
+    if not total_match or not line[:total_match.start()].endswith((' ', '\t')):
+        return {}, None
+    counts = {}
+    for entry in line[:total_match.start()].split('|'):
+        field = re.fullmatch(r'([0-9]{1,18})\s+(passed|failed|skipped|todo|errors)', entry.strip())
+        if not field or field.group(2) in counts:
+            return counts, None
+        counts[field.group(2)] = int(field.group(1))
+    total = int(total_match.group(1))
+    return counts, total if sum(counts.values()) == total else None
 
 
 def vitest_log(args):
@@ -357,21 +409,21 @@ def vitest_log(args):
     total_tests = None
     if terminal:
         files_line, tests_line, errors_line = match.group(1), match.group(2), match.group(3) or ''
-        counts = {k: int(v) for v, k in re.findall(r'(\d+)\s+(passed|failed|skipped|todo|errors)', tests_line)}
-        total_match = re.search(r'\((\d+)\)\s*$', tests_line)
-        total_tests = int(total_match.group(1)) if total_match else None
-        file_counts = {k: int(v) for v, k in re.findall(r'(\d+)\s+(passed|failed|skipped|todo)', files_line)}
-        err_match = re.search(r'(\d+)\s+error', errors_line)
+        counts, total_tests = _vitest_counts(tests_line)
+        file_counts, total_files = _vitest_counts(files_line)
+        err_match = re.fullmatch(r'\s*([0-9]{1,18})\s+errors?\s*', errors_line)
         errors_count = int(err_match.group(1)) if err_match else 0
         if file_counts.get('failed', 0):
             counts['files_failed'] = file_counts['failed']
         if errors_count:
             counts['errors'] = counts.get('errors', 0) + errors_count
         has_failures = (counts.get('failed', 0) > 0 or counts.get('errors', 0) > 0
-                        or file_counts.get('failed', 0) > 0 or errors_count > 0)
+                        or file_counts.get('failed', 0) > 0 or file_counts.get('errors', 0) > 0)
         if has_failures or args.exit_code not in (None, 0):
             evidence = 'failed'
         elif (args.exit_code == 0 and total_tests is not None and total_tests > 0
+              and total_files is not None and file_counts.get('passed', 0) > 0
+              and (not errors_line or err_match is not None)
               and counts.get('passed', 0) > 0
               and total_tests > counts.get('skipped', 0) + counts.get('todo', 0)):
             evidence = 'passed'
@@ -600,10 +652,13 @@ def main(argv=None):
             result, ok = fn(args)
         envelope.update(status='ok' if ok else 'check_failed', result=result)
         code = 0 if ok else 1
+        output = _observation_json(envelope) if args.command == 'json-check' else json.dumps(envelope, allow_nan=False)
     except (ToolError, OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
+        envelope.pop('result', None)
         envelope.update(status='error', error=str(exc) if isinstance(exc, ToolError) else type(exc).__name__)
+        output = json.dumps(envelope, allow_nan=False)
         code = 2
-    print(json.dumps(envelope, ensure_ascii=True, allow_nan=False))
+    print(output)
     return code
 
 

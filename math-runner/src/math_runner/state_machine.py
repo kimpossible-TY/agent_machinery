@@ -1,6 +1,7 @@
 """Deterministic state machine for math-runner (`run`, `approve`, `resume`, `cancel`, `status`, `list`)."""
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 import difflib
 import json
@@ -1088,12 +1089,18 @@ def _handle_model_selected(conn, config: MathRunnerConfig, run: dict[str, Any], 
             now=now,
         )
 
-    next_state = "AUTHORING" if ctx.get("authoring_prompt") else "GATING"
+    # A change of worker during a quota pause must not replay a completed
+    # authoring step. Consume this only after selection and lease acquisition.
+    next_state = ctx.pop("resume_after_selection", None)
+    if next_state not in ("GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
+        next_state = "AUTHORING" if ctx.get("authoring_prompt") else "GATING"
+    if not ctx.get("personalization"):
+        ctx["execution_lease_step"] = "EXECUTION"
     return store.commit_step(
         conn,
         run_id,
         next_state=next_state,
-        reason="authorized_start_authoring" if next_state == "AUTHORING" else "authorized_start_gating",
+        reason=f"authorized_start_{next_state.lower()}",
         context=ctx,
         now=now,
     )
@@ -1143,6 +1150,11 @@ def _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
     ctx["active_candidate_idx"] = 0
     next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
     return next_idx is not None
+
+
+def _execution_lease(conn, config, run, now_fn):
+    return store.TargetLease(conn, config, run, now_fn,
+                             owner_step=run["context"].get("execution_lease_step", "EXECUTION"))
 
 
 def _execute_cli_with_boundary(
@@ -1206,36 +1218,38 @@ def _execute_cli_with_boundary(
     attempt = store.next_attempt_number(conn, run_id, step_name)
     resume_sid = _reusable_resume_session(ctx, cand) if allow_session_resume else None
 
-    snapshot = capture_workspace_snapshot(
+    with closing(capture_workspace_snapshot(
         repo_path,
         target_path,
         excluded_paths=_excluded_workspace_paths(config, ctx),
-    )
+    )) as snapshot:
+        lease = _execution_lease(conn, config, run, now_fn)
+        lease.renew(conn)
+        started_at = now
+        res = run_cli(
+            CliRequest(
+                run_id=run_id,
+                step_name=step_name,
+                repo_root=run["repo_root"],
+                executor=cand["executor"],
+                model=cand["model"],
+                effort=cand.get("effort"),
+                prompt=prompt,
+                resume_session_id=resume_sid,
+                output_schema_path=str(config.worker_schema_path),
+                timeout_sec=config.default_cli_timeout_sec,
+                read_only=False,
+                log_dir=str(rdir / "logs"),
+                attempt=attempt,
+            ),
+            config,
+            now_fn=now_fn,
+        )
+        finished_at = int(now_fn())
 
-    started_at = now
-    res = run_cli(
-        CliRequest(
-            run_id=run_id,
-            step_name=step_name,
-            repo_root=run["repo_root"],
-            executor=cand["executor"],
-            model=cand["model"],
-            effort=cand.get("effort"),
-            prompt=prompt,
-            resume_session_id=resume_sid,
-            output_schema_path=str(config.worker_schema_path),
-            timeout_sec=config.default_cli_timeout_sec,
-            read_only=False,
-            log_dir=str(rdir / "logs"),
-            attempt=attempt,
-        ),
-        config,
-        now_fn=now_fn,
-    )
-    finished_at = int(now_fn())
-
-    # Always verify SHA-256 repo write-boundary immediately after CLI exits
-    boundary = verify_and_rollback_if_violated(snapshot)
+        # A late owner must never roll back its successor's work.
+        with lease.fenced():
+            boundary = verify_and_rollback_if_violated(snapshot)
 
     if res.session_id and allow_session_resume:
         sessions = dict(ctx.get("resume_sessions") or {})
@@ -1364,6 +1378,7 @@ def _execute_cli_with_boundary(
             next_state="PAUSED_APPROVAL",
             reason="worker_needs_input",
             context=ctx,
+            current_sha256=boundary.target_sha256_after or run["current_sha256"],
             pause_reason="needs_input",
             attempt_record=attempt_rec,
             now=finished_at,
@@ -1549,44 +1564,47 @@ def _execute_aci_repair_step(
         scope_info["lexicon_guidance"] = lex_guidance
 
     # Defense-in-depth SHA-256 repository snapshot around ACI execution
-    snapshot = capture_workspace_snapshot(
+    with closing(capture_workspace_snapshot(
         repo_path,
         target_path,
         excluded_paths=_excluded_workspace_paths(config, ctx),
-    )
+    )) as snapshot:
+        effective_effort = resolve_effective_effort(
+            state_name=state_name,
+            failed_stage=ctx.get("last_failed_stage"),
+            repair_targets=repair_targets,
+            candidate_effort=cand.get("effort"),
+            explicit_effort=(ctx.get("routing_request") or {}).get("effort"),
+            executor=cand.get("executor"),
+        )
 
-    effective_effort = resolve_effective_effort(
-        state_name=state_name,
-        failed_stage=ctx.get("last_failed_stage"),
-        repair_targets=repair_targets,
-        candidate_effort=cand.get("effort"),
-        explicit_effort=(ctx.get("routing_request") or {}).get("effort"),
-        executor=cand.get("executor"),
-    )
+        lease = _execution_lease(conn, config, run, now_fn)
+        lease.renew(conn)
+        started_at = now
+        outcome = aci.execute_span_repair_aci(
+            config,
+            write_guard=lease.fenced,
+            run_id=run_id,
+            step_name=step_name,
+            attempt=attempt,
+            mode=mode,
+            target_file=target_path,
+            repo_root=repo_path,
+            candidate=cand,
+            scope_info=scope_info,
+            allowed_spans=allowed_spans,
+            repair_targets=repair_targets,
+            preflight_feedback=ctx.get("preflight_feedback"),
+            user_note=ctx.get("human_note"),
+            effort_override=effective_effort,
+            log_dir=rdir / "logs",
+            timeout_sec=config.default_cli_timeout_sec,
+            now_fn=now_fn,
+        )
+        finished_at = int(now_fn())
 
-    started_at = now
-    outcome = aci.execute_span_repair_aci(
-        config,
-        run_id=run_id,
-        step_name=step_name,
-        attempt=attempt,
-        mode=mode,
-        target_file=target_path,
-        repo_root=repo_path,
-        candidate=cand,
-        scope_info=scope_info,
-        allowed_spans=allowed_spans,
-        repair_targets=repair_targets,
-        preflight_feedback=ctx.get("preflight_feedback"),
-        user_note=ctx.get("human_note"),
-        effort_override=effective_effort,
-        log_dir=rdir / "logs",
-        timeout_sec=config.default_cli_timeout_sec,
-        now_fn=now_fn,
-    )
-    finished_at = int(now_fn())
-
-    boundary = verify_and_rollback_if_violated(snapshot)
+        with lease.fenced():
+            boundary = verify_and_rollback_if_violated(snapshot)
     res = outcome.cli_result
     has_fallback = False
     reset_ts: int | None = None
@@ -1811,6 +1829,13 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
     target_path = Path(run["target_file"])
     repo_root = Path(run["repo_root"])
 
+    def checked_revision():
+        # All subsections and the final decision must cover the same version.
+        if (not target_path.is_file() or target_path.is_symlink()
+                or sha256_file(target_path) != input_sha):
+            raise GateInputError("Target changed during verification; start a fresh run.")
+        return input_sha
+
     compile_options = {
         "check_compile": bool(ctx.get("authoring_prompt") or ctx.get("check_compile")),
         "replace_in_repo": ctx.get("replace_in_repo"),
@@ -1818,10 +1843,11 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
     }
 
     try:
+        input_sha = run.get("current_sha256") or sha256_file(target_path)
+        checked_revision()
         # Step 0: If returning from a semantic SCOPED_FIX_LOOP on subsection/section, re-verify repaired --lines window FIRST
         recheck = ctx.get("pending_recheck_lines")
         if isinstance(recheck, dict):
-            ctx["pending_recheck_lines"] = None
             r_sid = str(recheck["subsection_id"])
             r_ls = int(recheck["line_start"])
             r_le = int(recheck["line_end"])
@@ -1846,7 +1872,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 **compile_options,
             )
             finished_at = int(now_fn())
-            cur_sha = sha256_file(target_path)
+            cur_sha = checked_revision()
             compile_result = recheck_report.get("compile_check")
             if compile_result and compile_result["target_sha256"] != cur_sha:
                 raise GateInputError("Target changed after compile verification.")
@@ -1888,6 +1914,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 subsection_result=recheck_sub_res,
                 document_result=recheck_report.get("document_result"),
             )
+            ctx["pending_recheck_lines"] = None
             if recheck_decision.next_state != "GATING":
                 ctx["remaining_defects"] = recheck_report["defects"]
                 ctx["repair_targets"] = recheck_report["repair_targets"]
@@ -1908,6 +1935,12 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     attempt_record=att_rec,
                     now=finished_at,
                 )
+            # Record the successful narrow check before starting the full
+            # pass. A later quota pause must not discard its audit trail.
+            return store.commit_step(
+                conn, run_id, next_state="GATING", reason=recheck_decision.reason,
+                context=ctx, current_sha256=cur_sha, attempt_record=att_rec, now=finished_at,
+            )
 
         sc_args = ctx["scope_args"]
         eff_lines_arg = ctx.get("effective_lines_arg") or sc_args.get("lines_arg")
@@ -1952,7 +1985,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 reports_dir=reports_dir,
             )
             finished_at = int(now_fn())
-            cur_sha = sha256_file(target_path)
+            cur_sha = checked_revision()
             compile_result = gate_report.get("compile_check")
             if compile_result and compile_result["target_sha256"] != cur_sha:
                 raise GateInputError("Target changed after compile verification.")
@@ -2019,6 +2052,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     context=ctx,
                     current_sha256=cur_sha,
                     verified_gate_sha256=cur_sha,
+                    commit_guard=checked_revision,
                     attempt_record=att_rec,
                     now=finished_at,
                 )
@@ -2109,7 +2143,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     step_name = "gate:stage1_batch"
                     att_num = store.next_attempt_number(conn, run_id, step_name)
                     finished_at = int(now_fn())
-                    cur_sha = sha256_file(target_path)
+                    cur_sha = checked_revision()
                     ctx["remaining_defects"] = s1_defects
                     ctx["repair_targets"] = s1_targets
                     ctx["last_failed_stage"] = s1_failed_stage
@@ -2200,7 +2234,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                     reports_dir=reports_dir,
                 )
                 finished_at = int(now_fn())
-                cur_sha = sha256_file(target_path)
+                cur_sha = checked_revision()
 
                 if batch_compile_sha and batch_compile_sha != cur_sha:
                     raise GateInputError("Target changed after compile verification.")
@@ -2270,6 +2304,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                             context=ctx,
                             current_sha256=cur_sha,
                             verified_gate_sha256=cur_sha,
+                            commit_guard=checked_revision,
                             attempt_record=p_att,
                             now=finished_at,
                         )
@@ -2396,7 +2431,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 reports_dir=reports_dir,
             )
             finished_at = int(now_fn())
-            cur_sha = sha256_file(target_path)
+            cur_sha = checked_revision()
             if batch_compile_sha and batch_compile_sha != cur_sha:
                 raise GateInputError("Target changed after compile verification.")
             if sub_gate["subsection_results"]:
@@ -2470,6 +2505,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                         context=ctx,
                         current_sha256=cur_sha,
                         verified_gate_sha256=cur_sha,
+                        commit_guard=checked_revision,
                         attempt_record=att_rec,
                         now=finished_at,
                     )
@@ -2574,7 +2610,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             s4_for_reducer = s4_summary
 
         finished_at = int(now_fn())
-        cur_sha = sha256_file(target_path)
+        cur_sha = checked_revision()
         if document_evidence and cur_sha != document_sha:
             raise GateInputError("Target changed during document verification.")
         ctx["document_result"] = doc_public
@@ -2644,6 +2680,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 context=ctx,
                 current_sha256=cur_sha,
                 verified_gate_sha256=cur_sha,
+                commit_guard=checked_revision,
                 attempt_record=att_rec,
                 now=finished_at,
             )
@@ -2697,6 +2734,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         finished_at = int(now_fn())
         resume_ts = finished_at + config.default_quota_cooldown_sec
         ctx["paused_from_state"] = "GATING"
+        quota_step = step_name if isinstance(ctx.get("pending_recheck_lines"), dict) else "gate"
         return store.commit_step(
             conn,
             run_id,
@@ -2706,8 +2744,8 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             pause_reason="quota_exhausted",
             resume_after=resume_ts,
             attempt_record=store.AttemptRecord(
-                step_name="gate",
-                attempt=store.next_attempt_number(conn, run_id, "gate"),
+                step_name=quota_step,
+                attempt=store.next_attempt_number(conn, run_id, quota_step),
                 executor="math-agent-linter",
                 status="quota_429",
                 exit_code=10,
@@ -2757,16 +2795,21 @@ def drive(conn, config: MathRunnerConfig, run_id: str, *, now_fn=time.time) -> d
             _handle_scope_validated(conn, config, run, now_fn)
         elif st == "MODEL_SELECTED":
             _handle_model_selected(conn, config, run, now_fn)
-        elif st == "AUTHORING":
-            _handle_authoring(conn, config, run, now_fn)
-        elif st == "GATING":
-            _handle_gating(conn, config, run, now_fn)
-        elif st == "ARCHITECT_REWRITE":
-            _handle_architect_rewrite(conn, config, run, now_fn)
-        elif st == "SCOPED_FIX_LOOP":
-            _handle_scoped_fix_loop(conn, config, run, now_fn)
         else:
-            raise RunnerError(f"unexpected_run_state:{st}")
+            handler = {"AUTHORING": _handle_authoring, "GATING": _handle_gating,
+                       "ARCHITECT_REWRITE": _handle_architect_rewrite,
+                       "SCOPED_FIX_LOOP": _handle_scoped_fix_loop}.get(st)
+            if handler is None:
+                raise RunnerError(f"unexpected_run_state:{st}")
+            lease = _execution_lease(conn, config, run, now_fn)
+            try:
+                with store.transaction(conn):
+                    lease.renew(conn)
+                with lease.heartbeat():
+                    handler(conn, config, run, now_fn)
+            except store.LeaseLost:
+                store.commit_step(conn, run_id, next_state="BLOCKED", reason="target_lease_lost",
+                                  context=run["context"], now=int(now_fn()), expected_run=run)
 
 
 def _paused_target_changed(run):
@@ -2795,6 +2838,8 @@ def _continue_paused(conn, config, run, ctx, next_state, reason, now, now_fn):
     lease = None
     if next_state in ("AUTHORING", "GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
         lease = ("RESUME", config.default_lease_ttl_sec)
+        if not ctx.get("personalization"):
+            ctx["execution_lease_step"] = "RESUME"
     ctx.pop("lease_conflicts", None)
     try:
         store.commit_step(
@@ -2953,6 +2998,8 @@ def resume_run(
         )
 
     if override_routing or not ctx.get("candidates"):
+        if ctx.get("paused_from_state") in ("GATING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP"):
+            ctx["resume_after_selection"] = ctx["paused_from_state"]
         next_state = "SCOPE_VALIDATED"
     else:
         resumed_from = ctx.get("paused_from_state") or "SCOPED_FIX_LOOP"

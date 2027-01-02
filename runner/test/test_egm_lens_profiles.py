@@ -123,6 +123,30 @@ class EgmLensProfilesTest(IsolatedRunnerTestCase):
             ):
                 normalize_verification_specs(raw_specs=[{**self.raw_spec, "lens_profiles": profiles}])
 
+    def test_blank_markdown_destination_does_not_drop_other_context(self):
+        repo = Path(self.run_row["repo_root"])
+        target = repo / "guide.md"
+        target.write_text("[placeholder](   ) and [notes](background.md)\n")
+        self.assertEqual(verifiers._discover_egm_context(repo, [target], [], []),
+                         [(repo / "background.md").resolve()])
+
+    def test_required_lens_gap_cannot_disappear_in_synthesis(self):
+        def call(*args, **kwargs):
+            result = self._result()
+            if args[2].endswith(":comprehension"):
+                result[2].structured_output.update(
+                    verdict="unverified", unverified_items=["missing required interaction"],
+                    evidence=["guide.md line 8"], findings=["Action lacks a stated outcome"])
+            return result
+        with patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=call):
+            self.assertEqual(self._run_egm()[1], "done")
+        output = self.ctx["verification_results"]["docs-auditor"]
+        self.assertEqual(output["verdict"], "unverified")
+        self.assertIn("missing required interaction", output["unverified_items"])
+        self.assertIn("guide.md line 8", output["evidence"])
+        self.assertIn("Action lacks a stated outcome", str(output["findings"]))
+        self.assertIn("missing required interaction", Path(output["evidence"][0]).read_text())
+
     def test_routes_lenses_and_synthesis_without_leaking_context_to_comprehension(self):
         with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()) as launch:
             records, outcome, _ = self._run_egm()

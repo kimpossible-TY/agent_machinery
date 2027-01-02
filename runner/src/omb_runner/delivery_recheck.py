@@ -45,9 +45,15 @@ def _log(directory, worker, row):
     _need(isinstance(worker, str) and re.fullmatch(r"[A-Za-z0-9._-]+", worker) and worker not in (".", ".."),
           "invalid worker ID")
     path = Path(row["log_path"])
+    # A successful non-test command such as git diff --check can be silent.
+    # Counted test suites still need real output, as do failed commands.
+    quiet = (row.get("timed_out") is False and type(row.get("exit_code")) is int
+             and row["exit_code"] == 0 and not row.get("test_log")
+             and integrations.detect_test_log_format(row["command"]) is None)
     _need(path.parent == directory / "runs" / worker / "logs" and path.resolve(strict=True) == path
           and re.fullmatch(r"policy-preflight-[0-9]+-[0-9]+\.log", path.name)
-          and path.is_file() and 0 < path.stat().st_size <= 4 * 1024 * 1024, "invalid preflight log")
+          and path.is_file() and (0 if quiet else 1) <= path.stat().st_size <= 4 * 1024 * 1024,
+          "invalid preflight log")
     raw = path.read_bytes()
     _need(row.get("log_sha256", _hash(raw)) == _hash(raw), "preflight log changed")
     return raw

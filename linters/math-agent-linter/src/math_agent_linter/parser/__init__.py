@@ -12,6 +12,7 @@ from math_agent_linter.lexicon import (
     render_lexicon_summary,
 )
 from math_agent_linter.models import (
+    BlockSpan,
     DefectItem,
     EvaluationMode,
     ParsedDocument,
@@ -27,6 +28,23 @@ from math_agent_linter.parser.references import (
     index_repo_targets,
     infer_repo_root,
 )
+
+
+def validate_line_scope(
+    text: str, blocks: list[BlockSpan], line_range: tuple[int, int],
+    *, subsection_id: str | None = None, default_last: bool = False,
+) -> None:
+    """A padded range may reach past EOF, but it must intersect the selected source."""
+    start, end = line_range
+    if start < 1 or end < start or start > len(text.splitlines()):
+        raise ValueError(f"--lines {start}:{end} outside the document")
+    if subsection_id is not None or default_last:
+        sections = [b for b in blocks if b.kind == "S"]
+        if subsection_id is None and sections:
+            subsection_id = sections[-1].subsection_id
+        if not any(b.subsection_id == subsection_id and start <= b.line_end and b.line_start <= end
+                   for b in sections):
+            raise ValueError(f"--lines {start}:{end} outside subsection {subsection_id}")
 
 
 def _select_reader_blocks(
@@ -135,6 +153,9 @@ def parse_typst_text(
 ) -> ParsedDocument:
     """Parse Typst source text into a structured, tagged ParsedDocument."""
     all_blocks = extract_blocks(text)
+    if line_range is not None:
+        validate_line_scope(text, all_blocks, line_range, subsection_id=subsection_id,
+                            default_last=mode == "section-check")
     exclude_file = (
         Path(target_path).resolve()
         if source_is_snapshot and str(target_path) != "<memory>"

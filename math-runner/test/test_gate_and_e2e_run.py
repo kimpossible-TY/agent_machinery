@@ -8,7 +8,11 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
+import sys
+import tempfile
 import textwrap
+import threading
 from unittest import mock
 import unittest
 
@@ -17,13 +21,7 @@ from math_runner.cli import main as cli_main
 from math_runner.config import MathRunnerConfig
 from math_runner.workspace_guard import sha256_file
 
-from helpers import FIXTURES_DIR, cleanup_tree_with_unlink, make_case_dir
-
-
-def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+from helpers import FIXTURES_DIR, cleanup_tree_with_unlink, make_case_dir, write_executable as _write_executable
 
 
 class GateAndEndToEndRunTests(unittest.TestCase):
@@ -38,6 +36,78 @@ class GateAndEndToEndRunTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         cleanup_tree_with_unlink(self.case_dir)
+
+    def test_gate_json_streams_are_utf8_in_the_c_locale(self):
+        probe = textwrap.dedent(r'''
+            import sys
+            from math_runner.gate import _run_json_command
+
+            child = "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read());sys.stderr.buffer.write(b'\\xed\\x95\\x9c')"
+            result = _run_json_command([sys.executable, "-B", "-c", child], stdin_text='{"v":"\u03b1"}')
+            assert result == (0, {"v": "\u03b1"}, '{"v":"\u03b1"}', "\ud55c")
+        ''')
+        subprocess.run(
+            [sys.executable, "-B", "-c", probe], check=True, timeout=10,
+            env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        )
+        with self.assertRaisesRegex(gate.GateInputError, "UTF-8"):
+            gate._run_json_command([sys.executable, "-B", "-c", "import sys;sys.stdout.buffer.write(b'\\xff')"])
+
+    def test_simultaneous_initial_connections_share_the_new_database(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from math_runner import store
+
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "shared.db"
+            ready = threading.Barrier(2)
+            exists = Path.exists
+
+            def together(path):
+                present = exists(path)
+                if path == db and not present:
+                    ready.wait(timeout=5)
+                return present
+
+            def open_first():
+                with closing(store.connect(db)) as conn:
+                    conn.execute("SELECT * FROM runs LIMIT 1")
+                    return conn.execute("PRAGMA journal_mode").fetchone()[0]
+
+            with mock.patch.object(Path, "exists", together), ThreadPoolExecutor(2) as pool:
+                workers = [pool.submit(open_first) for _ in range(2)]
+                self.assertEqual([f.result() for f in workers], ["wal", "wal"])
+            self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o600)
+
+    def test_initialization_rechecks_ownership_after_a_busy_wal_switch(self):
+        from math_runner import store
+
+        connect = sqlite3.connect
+
+        class PeerWins(sqlite3.Connection):
+            busy = True
+
+            def execute(self, sql, *args):
+                if sql == "PRAGMA journal_mode=WAL" and self.busy:
+                    self.busy = False
+                    with closing(connect(db)) as other:
+                        other.execute("CREATE TABLE other_runs (id INTEGER)")
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+                return super().execute(sql, *args)
+
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "shared.db"
+
+            def open_peer(*args, **kwargs):
+                return connect(*args, factory=PeerWins, **kwargs)
+
+            with mock.patch.object(sqlite3, "connect", open_peer), self.assertRaises(store.StoreError):
+                with closing(store.connect(db)):
+                    pass
+            with closing(connect(db)) as conn:
+                names = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                self.assertEqual(names, [("other_runs",)])
 
     def test_inspection_does_not_initialize_or_upgrade_an_archive(self):
         from math_runner import store
@@ -125,7 +195,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "poison-math-linter",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 from pathlib import Path
                 import sys
                 Path({str(marker_file)!r}).write_text("CALLED", encoding="utf-8")
@@ -182,7 +252,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "mock-math-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 from pathlib import Path
@@ -439,6 +509,250 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), edited)
         self.assertEqual(self._invoke_cli(["cancel", "--run-id", "busy"])[0], 0)
 
+    def _manuscript_contenders(self):
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        env = {"MATH_RUNNER_MATH_LINTER_BIN": str(self._build_mock_math_linter())}
+        clock = 1000
+        for name in ("owner", "other"):
+            code, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--dry-run", "--run-id", name, "--json"],
+                extra_env=env, now_fn=lambda: clock)
+            self.assertEqual(code, 11, out)
+        return target, env
+
+    def test_long_gate_retains_target_until_verification_finishes(self):
+        from dataclasses import replace
+        from threading import Event
+        from math_runner import state_machine as sm, store
+
+        target, env = self._manuscript_contenders()
+        clock = 1000
+        load, gate_call, renew = MathRunnerConfig.from_env, sm.run_gate, store.renew_lease
+        renewed = Event()
+        claims = []
+
+        def watched(*args, **kwargs):
+            ok = renew(*args, **kwargs)
+            if ok and kwargs["now"] == 1003:
+                renewed.set()
+            return ok
+
+        def long_gate(*args, **kwargs):
+            nonlocal clock
+            clock = 1003
+            renewed.wait(4)
+            clock = 1005
+            with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as other:
+                claims.append(store.acquire_leases(
+                    other, run_id="other", owner_step="EXECUTION",
+                    resource_keys=store.build_target_lease_keys(str(target)), now=clock, ttl_sec=4)[0])
+            return gate_call(*args, **kwargs)
+
+        with mock.patch.object(MathRunnerConfig, "from_env",
+                               side_effect=lambda **kw: replace(load(**kw), default_lease_ttl_sec=4)), \
+                mock.patch.object(store, "renew_lease", side_effect=watched), \
+                mock.patch.object(sm, "run_gate", side_effect=long_gate):
+            code, out, _ = self._invoke_cli(
+                ["approve", "--run-id", "owner", "--run-now", "--json"], extra_env=env, now_fn=lambda: clock)
+        self.assertEqual(claims, [False])
+        self.assertEqual((code, json.loads(out)["state"]), (0, "DONE"), out)
+
+    def test_lost_lease_cannot_certify_a_superseded_gate(self):
+        from math_runner import state_machine as sm, store
+        target, env = self._manuscript_contenders()
+        clock = 1000
+        gate_call = sm.run_gate
+        db = self.state_dir / "math_runner.sqlite3"
+
+        def superseded(*args, **kwargs):
+            nonlocal clock
+            report = gate_call(*args, **kwargs)
+            clock += 3600
+            with closing(store.connect(db)) as other:
+                self.assertTrue(store.acquire_leases(
+                    other, run_id="other", owner_step="EXECUTION",
+                    resource_keys=store.build_target_lease_keys(str(target)), now=clock)[0])
+            return report
+
+        with mock.patch.object(sm, "run_gate", side_effect=superseded):
+            code, out, err = self._invoke_cli(
+                ["approve", "--run-id", "owner", "--run-now", "--json"], extra_env=env, now_fn=lambda: clock)
+        self.assertEqual(code, 1, out[:150] + err[:150])
+        with closing(store.connect(db)) as conn:
+            run = store.load_run(conn, "owner")
+            self.assertEqual(run["state"], "BLOCKED")
+            self.assertIsNone(run["verified_gate_sha256"])
+            self.assertEqual(conn.execute("SELECT run_id FROM resource_leases").fetchone()[0], "other")
+
+    def test_standalone_gate_rejects_edits_during_checks(self):
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir)
+        inspect_file = gate.reader_policy.inspect_file
+
+        def edit(*args, **kwargs):
+            result = inspect_file(*args, **kwargs)
+            target.write_text(target.read_text() + "// independent edit")
+            return result
+
+        with mock.patch.object(gate.reader_policy, "inspect_file", side_effect=edit):
+            with self.assertRaisesRegex(gate.GateInputError, "changed"):
+                gate.run_gate(cfg, target, subsection_id="S01", repo_root_arg=self.repo_dir, dry_run=True)
+
+    def test_edited_manuscript_cannot_receive_an_earlier_pass(self):
+        from math_runner import state_machine as sm, store
+
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        env = {"MATH_RUNNER_MATH_LINTER_BIN": str(self._build_mock_math_linter())}
+        original = sm.run_gate
+
+        def check_then_edit(*args, **kwargs):
+            report = original(*args, **kwargs)
+            self.assertTrue(report["passed"])
+            target.write_text(target.read_text() + "// unscreened edit")
+            return report
+
+        with mock.patch.object(sm, "run_gate", side_effect=check_then_edit):
+            code, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--authorize", "--run-id", "changed", "--json"],
+                extra_env=env)
+        self.assertEqual(code, 1, out[:146])
+        self.assertTrue(target.read_text().endswith("// unscreened edit"))
+        with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as conn:
+            self.assertIsNone(store.load_run(conn, "changed")["verified_gate_sha256"])
+
+    def test_worker_saved_draft_is_the_approval_baseline(self):
+        from math_runner import store
+
+        target = self.repo_dir / "new.typ"
+        draft = (FIXTURES_DIR / "completeness_repaired.typ").read_text()
+        worker = _write_executable(self.bin_dir / "ask", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            sys.stdin.read()
+            Path({str(target)!r}).write_text({draft!r})
+            Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps({{
+                "status": "needs_input", "question": "Continue?", "changed_files": ["new.typ"],
+                "summary": "Draft ready", "remaining_issues": []}}))
+        """))
+        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        code, out, _ = self._invoke_cli(
+            ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex", "--prompt", "Draft",
+             "--subsection", "S01", "--authorize", "--run-id", "draft", "--json"], extra_env=env)
+        self.assertEqual((code, json.loads(out)["pause_reason"]), (11, "needs_input"), out)
+        with closing(store.connect(self.state_dir / "math_runner.sqlite3")) as conn:
+            self.assertEqual(store.load_run(conn, "draft")["current_sha256"], sha256_file(target))
+        code, out, _ = self._invoke_cli(["approve", "--run-id", "draft", "--note", "Continue", "--json"],
+                                        extra_env=env)
+        self.assertEqual(code, 0, out)
+        target.write_text(draft + "// newer")
+        self.assertEqual(self._invoke_cli(["resume", "--run-id", "draft"], extra_env=env)[0], 2)
+        self.assertTrue(target.read_text().endswith("// newer"))
+
+    def test_rerouting_after_gate_quota_does_not_repeat_authoring(self):
+        from math_runner import state_machine as sm
+
+        target = self.repo_dir / "new.typ"
+        draft = (FIXTURES_DIR / "completeness_repaired.typ").read_text()
+        counter = self.case_dir / "authoring-calls"
+        worker = _write_executable(self.bin_dir / "author", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            sys.stdin.read()
+            with open({str(counter)!r}, "a") as stream:
+                stream.write("x")
+            Path({str(target)!r}).write_text({draft!r})
+            Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps({{
+                "status": "completed", "question": None, "changed_files": ["new.typ"],
+                "summary": "Draft ready", "remaining_issues": []}}))
+        """))
+        env = {"MATH_RUNNER_CODEX_BIN": str(worker)}
+        with mock.patch.object(sm, "run_gate", side_effect=sm.GateQuotaError("slow down")) as check:
+            code, out, _ = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--model", "before", "--prompt", "Draft", "--subsection", "S01",
+                 "--authorize", "--run-id", "quota", "--json"], extra_env=env)
+            self.assertEqual(code, 10, out)
+            code, out, _ = self._invoke_cli(
+                ["resume", "--run-id", "quota", "--cli", "codex", "--model", "after", "--json"],
+                extra_env=env)
+            self.assertEqual(code, 10, out)
+            self.assertEqual(check.call_count, 2)
+        self.assertEqual(counter.read_text(), "x")
+
+    def test_lost_workspace_cannot_roll_back_next_writer(self):
+        from math_runner import state_machine as sm, store
+
+        target = self.repo_dir / "new.typ"
+        other_file = self.repo_dir / "other.typ"
+        other_file.write_text("before")
+        clock = 1000
+        db = self.state_dir / "math_runner.sqlite3"
+
+        def takeover(*args, **kwargs):
+            nonlocal clock
+            clock += 3600
+            with closing(store.connect(db)) as other:
+                store.create_run(other, run_id="other", target_file=str(other_file),
+                                 repo_root=str(self.repo_dir), scope_mode="section", base_sha256="abc",
+                                 context={}, authorized=True, now=clock)
+                self.assertTrue(store.acquire_leases(
+                    other, run_id="other", owner_step="EXECUTION",
+                    resource_keys=store.build_target_lease_keys(str(other_file)), now=clock)[0])
+                other_file.write_text("other owner's draft")
+            return mock.Mock(session_id=None, status="completed", result_json={}, exit_code=0)
+
+        with mock.patch.object(sm, "run_cli", side_effect=takeover) as invoked:
+            code, out, err = self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--model", "mock", "--prompt", "Draft", "--subsection", "S01",
+                 "--authorize", "--run-id", "owner", "--json"], now_fn=lambda: clock)
+            invoked.assert_called_once()
+        self.assertEqual(other_file.read_text(), "other owner's draft")
+        self.assertEqual(code, 1, out[:150] + err[:150])
+        with closing(store.connect(db)) as conn:
+            self.assertEqual(store.load_run(conn, "owner")["state"], "BLOCKED")
+
+    def test_scoped_recheck_survives_quota_and_keeps_both_attempts(self):
+        from math_runner import state_machine as sm, store
+
+        target = self.repo_dir / "task.typ"
+        target.write_bytes((FIXTURES_DIR / "completeness_repaired.typ").read_bytes())
+        env = {"MATH_RUNNER_MATH_LINTER_BIN": str(self._build_mock_math_linter())}
+        db = self.state_dir / "math_runner.sqlite3"
+        window = dict(subsection_id="S01", line_start=5, line_end=9)
+        for rid in ("passed", "quota"):
+            self.assertEqual(self._invoke_cli(
+                ["run", str(target), "--repo-root", str(self.repo_dir), "--cli", "codex",
+                 "--subsection", "S01", "--dry-run", "--run-id", rid, "--json"], extra_env=env)[0], 11)
+            with closing(store.connect(db)) as conn:
+                ctx = store.load_run(conn, rid)["context"]
+                ctx["pending_recheck_lines"] = window
+                conn.execute("UPDATE runs SET context_json=? WHERE run_id=?", (json.dumps(ctx), rid))
+            approve = ["approve", "--run-id", rid, "--run-now", "--json"]
+            if rid == "quota":
+                with mock.patch.object(sm, "run_gate", side_effect=sm.GateQuotaError("wait")):
+                    self.assertEqual(self._invoke_cli(approve, extra_env=env)[0], 10)
+                with closing(store.connect(db)) as conn:
+                    paused = store.load_run(conn, rid)
+                    self.assertEqual(paused["context"]["pending_recheck_lines"], window)
+                approve = ["resume", "--run-id", rid, "--json"]
+            code, out, err = self._invoke_cli(approve, extra_env=env)
+            self.assertEqual(code, 0, out[:200] + err[:100])
+            with closing(store.connect(db)) as conn:
+                rows = store.list_step_attempts(conn, rid)
+                attempts = [(a["step_name"], a["status"]) for a in rows if a["step_name"].startswith("gate")]
+                narrow = "gate:recheck:S01:L5-9"
+                expected = [(narrow, "quota_429")] if rid == "quota" else []
+                self.assertEqual(attempts, expected + [(narrow, "passed"), ("gate:subsection", "passed")])
+                self.assertIsNone(store.load_run(conn, rid)["context"]["pending_recheck_lines"])
+
     def test_worker_question_rechecks_the_target_lease_before_dispatch(self):
         from math_runner import store
 
@@ -484,7 +798,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "stub-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -494,7 +808,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                 # Verify resume was NOT used (context-isolated fresh session)
                 assert "resume" not in sys.argv[1:4], f"Unexpected session resume in SCOPED_FIX_LOOP: {{sys.argv}}"
 
-                Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
+                Path({target.name!r}).write_text({repaired_content!r}, encoding="utf-8")
                 out_idx = sys.argv.index("-o") + 1
                 last_msg = Path(sys.argv[out_idx])
                 res = {{
@@ -598,7 +912,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "rogue-codex",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 from pathlib import Path
                 import sys
                 _ = sys.stdin.read()
@@ -680,7 +994,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "codex-429",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 _ = sys.stdin.read()
                 sys.stderr.write("Error 429 Too Many Requests: retry-after: 120s\\n")
@@ -692,7 +1006,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "agy-429",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 sys.stderr.write("429 quota exhausted, try again in 3m\\n")
                 sys.exit(1)
@@ -703,11 +1017,11 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "agy-ok",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
-                Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
+                Path({target.name!r}).write_text({repaired_content!r}, encoding="utf-8")
                 print(json.dumps({{
                     "status": "completed",
                     "changed_files": ["4.1.typ"],
@@ -845,7 +1159,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "codex-auth-fail",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import sys
                 _ = sys.stdin.read()
                 sys.stderr.write("Error: unauthorized - invalid_api_key\\n")
@@ -857,7 +1171,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "agy-author",
             textwrap.dedent(
                 f"""\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import json
                 from pathlib import Path
                 import sys
@@ -917,7 +1231,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
             self.bin_dir / "warn-math-linter",
             textwrap.dedent(
                 """\
-                #!/opt/homebrew/bin/python3 -B
+                #!/usr/bin/env python3
                 import argparse
                 import json
                 import sys

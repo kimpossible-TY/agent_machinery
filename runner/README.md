@@ -103,7 +103,7 @@ omb-runner init --repo /path/to/repo --preset minimal
 omb-runner init --repo /path/to/repo --preset strict
 
 # 저장소 내부에 파일을 남기지 않고 runner state 디렉터리에 외부 프로필만 생성
-omb-runner init --repo /path/to/repo --external
+omb-runner init --repo /path/to/repo --external --no-hook
 ```
 
 추가 옵션: `--with-checks`(사용자 정의 체크 스크립트 템플릿 `.omb/checks/check-example.py` 생성), `--no-hook`(`pre-push` 훅 설치 생략), `--force`(기존 파일/훅 덮어쓰기).
@@ -190,6 +190,7 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 `experiment-manager assess --id ID --report FILE`은 지정한 JSON 보고서로 관측값을 계산합니다.
 
+- 같은 검수 계보에서 같은 head를 여러 번 검사하면 스냅샷이 일치하는 첫 `complete` 회차를 기준으로 후속 검수를 연결하고 비교 중복을 판별합니다. 완료 기록이 없을 때만 `synth_skipped` 회차를 전임자로 쓸 수 있습니다. 이미 저장한 연결과 시도별 사용량은 유지합니다.
 - Finder 비교는 전임자가 확인된 현재 Shadow 버전의 `complete` 회차만 집계합니다. Shadow를 끈 회차나 이전 Shadow 버전의 `complete` 및 `synth_skipped` 회차도 전임자가 될 수 있습니다. `plan_status`와 `version`이 모두 명시적으로 `null`이면 `disabled`로 집계하고, 키가 빠졌거나 한 값만 `null`이면 `missing_plans`를 기록합니다. 그 밖에 `version`이 양끝에 공백이 없고 비어 있지 않은 출력 가능 문자열(최대 768자)이 아니면 이전 버전으로 분류하지 않고 `measurement_gap`을 기록합니다. 관측된 측정 오류는 건수에 포함하며, 평가 버전의 `complete` 및 `synth_skipped` 회차에서 발생한 오류를 측정 가용성 판단에 반영합니다.
 - Finder 내보내기의 반복 head 개수는 생성기의 Shadow 버전 하나에 적용됩니다. `selection_notes`가 생략됐거나 객체 안에 `repeated_heads` 키가 없는 경우(빈 객체·다른 키만 있는 경우 포함)와 명시된 정확한 정수 `0`은 유효한 반복 없음으로 처리합니다. 명시된 `selection_notes`가 객체가 아니거나, 명시된 `repeated_heads`가 정규화 후 허용 범위(`0`~`2147483647`)의 정확한 정수가 아니면 `measurement_gap`을 기록합니다. 보고서 전체에서 비교 키가 없거나 값이 `null`인 완료된 `ranked` 회차를 누락으로 셉니다. 측정 오류가 없고 비교가 유효한 완료 `ranked` 회차에 유효한 Shadow 버전이 없으면 평가 범위 밖에서도 `measurement_gap`을 기록합니다. 정상 비교에 여러 버전이 섞였거나, 확인된 생성기 버전의 누락 개수와 반복 개수가 다르면 `measurement_gap`을 기록합니다. 정상 비교가 없으면 반복 개수 이상으로 비교가 누락된 버전이 후보이며, 반복 개수가 양수인데 후보가 없을 때도 `measurement_gap`을 기록합니다. 평가 대상 회차의 누락은 생성기 버전이 평가 버전으로 확인되고, 반복 개수가 해당 버전의 모든 누락과 일치하며, 전임자가 확인될 때만 반복으로 처리합니다. 이 조건을 충족하지 못하면 `measurement_gap`을 기록합니다.
 - `selection_notes.unresolved`는 대표 파일을 찾지 못해 AUC 표본에서 제외한 `BLOCKER`·`SHOULD_FIX`의 내보내기 전체 건수입니다. 명시된 값이 정규화 후 허용 범위(`0`~`2147483647`)의 정확한 정수이면 `observation.counts.export_unresolved`에 기록합니다. 양수이면 `unresolved_anchors`를 기록합니다. 명시된 `selection_notes`가 객체가 아니거나 `unresolved` 값이 유효하지 않으면 `measurement_gap`을 기록합니다. 이 두 경우 모두 유효 전환 수와 측정된 앵커의 AUC를 유지하며 `target_reached`를 `false`로 처리합니다. `selection_notes`나 `unresolved`가 생략됐거나 `unresolved`가 `0`이면 유효 전환이 한 건 이상일 때 목표에 도달합니다.
@@ -228,7 +229,7 @@ omb-runner recover --run-id <RUN_ID> --action mark-blocked
 
 ### 아티팩트 및 GUI 산출물 정리 (`gc-runs`)
 
-종료된 런(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`)의 오래된 실행 디렉터리나 용량이 큰 GUI 스크린샷·녹화 아티팩트(`gui-artifacts-*`)를 정리합니다. 심볼릭 링크는 거부하며 `$STATE_DIR/runs/` 내부 경로만 다룹니다.
+종료된 런(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`)의 오래된 실행 디렉터리나 용량이 큰 GUI 스크린샷·녹화 파일을 정리합니다. `--gui-artifacts-only`는 종료 시점과 관계없이 현재 경로인 `reports/gui-artifacts/`와 구형 경로인 `gui-artifacts-*`를 정리합니다. 심볼릭 링크는 거부하며 `$STATE_DIR/runs/` 내부 경로만 다룹니다.
 
 ```sh
 # 정리 대상과 예상 회수 용량 미리 확인
@@ -237,7 +238,7 @@ omb-runner gc-runs --older-than-days 14 --dry-run
 # 14일 이상 지난 종료 런 정리 (기본적으로 reports/는 보존, 완전 삭제 시 --no-keep-reports)
 omb-runner gc-runs --older-than-days 14
 
-# 종료 런의 무거운 GUI 아티팩트만 선택 정리 (reports/·logs/ 유지)
+# 종료 런의 reports/gui-artifacts/ 및 구형 gui-artifacts-* 정리 (나머지 보고서와 로그 유지)
 omb-runner gc-runs --gui-artifacts-only
 ```
 
@@ -312,10 +313,14 @@ omb-runner check <name> [extra args...]
 - **`branch_base_ref` / `require_branch_review_on_push` (0.6.0)**:
   - `branch_base_ref`(예: `"origin/main"`)를 설정하면 `omb-runner review`의 기본 diff 기준 및 `verify-push`의 브랜치 변경 경로 합집합(`merge-base..HEAD`) 기준으로 사용됩니다. 마지막 커밋이 작더라도 브랜치 앞선 커밋에서 건드린 경로의 `push` 불변식과 동반 경로 규칙을 놓치지 않습니다.
   - `require_branch_review_on_push: true`를 켜면, `merge-base != HEAD`인 브랜치를 푸시할 때 `HEAD` 기준 clean 워킹트리에서 `merge-base..HEAD` 전체를 대상으로 `code-review-deep`가 통과한 `DONE` 실행이 있어야 `verify-push`를 통과합니다(단일 슬라이스 커밋 리뷰만으로는 차단되며 `omb-runner review` 안내를 반환).
+  - 관리형 푸시는 동일 저장소의 검수 완료 기록에서 PR 기준 SHA와 푸시할 SHA가 모두 일치하는지 확인합니다. 검수 실행 ID와 두 SHA를 푸시 계획에 기록하고 전송 직전에 다시 확인합니다.
+- Node 프로젝트에서 `npm test` 불변식은 `pretest`와 `posttest` 훅을 그대로 실행합니다. `package.json`의 단일 `node --test` 또는 Vitest 명령을 인식하면 npm의 기본 출력에서 `test` 단계만 분리해 실제 통과 수를 확인합니다. 단계 제목을 숨기거나 시험을 전부 건너뛰면 결과가 미확인으로 남습니다.
 - **`companion_path_rules` (0.6.0)**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다. `when_paths`에 일치하는 변경 파일이 `min_changed_files`(기본 1)개 이상일 때 `require_any_paths` 또는 `require_all_paths`에 일치하는 동반 파일(예: OpenSpec 변경 문서, 마이그레이션 스키마 등)이 없으면 `GATING` 또는 `verify-push`에서 기계적으로 차단합니다.
+  - 변경 증거는 Git 비교와 작업 트리 상태에서 얻은 원래 경로를 사용합니다. 경로 앞뒤 공백을 유지하며, 계획의 `write_paths`에만 있는 파일은 변경 수와 충족 근거에서 제외합니다.
 - **`review_context_files`**: `repo_root` 내부의 일반 파일(심볼릭 링크·`..` 탈출 차단)을 발췌해 `code-review-deep`의 Finder 1, Finder 2, Synthesizer 프롬프트에 권위 있는 `저장소 설계·운영 불변식(review_context)` 블록으로 주입합니다.
 - **`invariant_rules`**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나이며, `"enforcement": "warn" | "block"`(기본 `"block"`)으로 단계적 도입이 가능합니다. 선택적 `"timeout_sec"`(양의 정수, 미지정 시 `OMB_RUNNER_GATE_TIMEOUT_SEC`/기본 600초 유지)로 규칙별 타임아웃을 재정의할 수 있습니다.
   - 각 실행 결과(`invariant_results` / `gate_summary.checks.repo_invariants`)에는 `duration_sec`과 `timeout_sec`가 기록되며, 명령이 `timeout_sec`의 65%를 초과해 통과한 경우 비차단 `OMB_WARNING`을 `stderr`와 `warnings`(`reason: "slow_invariant"`)에 기록해 병목을 조기 노출합니다.
+  - `unittest`, `vitest`, `node --test`로 감지한 명령은 종료 코드가 0이어도 공통 로그 검사 결과를 `test_log`에 기록합니다. 전체 건너뛰기처럼 실행을 확인할 수 없는 결과는 `GATING`과 `verify-push`에서 규칙의 `enforcement`에 따라 차단하거나 경고합니다.
   - `GATING` 단계에서는 `scope`가 `"gating"` 또는 `"both"`이고 변경 경로(`git diff --name-only <review_base_sha|base_sha>` + `repo_status` 변경 + `task.write_paths`)가 `when_paths` POSIX glob과 일치하는 규칙을 실행하며, 실패 시 `repo_invariants` 게이트 실패로 차단합니다.
   - `verify-push` 단계에서는 `scope`가 `"push"` 또는 `"both"`인 일치 규칙을 대상 커밋의 임시 detached `git worktree`에서 실행하고 종료 시 worktree를 항상 정리합니다.
 - **`gui_test`** (선택): 프로젝트별 통합 GUI 검수 기본값(`backend`: `"auto"|"cua"|"agent-desktop"`, `artifact_path`, `build_cmd`, `launch_cmd`, `acceptance_plan_path`, `isolated_env`, `resources`)을 선언합니다. `artifact_path`/`acceptance_plan_path`는 저장소 상대 경로(`..` 금지)로 검증됩니다.
@@ -579,9 +584,11 @@ GitHub에 로그인한 저장소 소유자가 같은 저장소에 작성한 열�
 ```sh
 omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" --preview-policy
 omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
-  --no-fix --max-base-resyncs 0 --authorize
+  --owner-session "$session" --no-fix --max-base-resyncs 0 --authorize
 ```
 
+- `$session`에는 담당 세션의 고유 ID를 넣습니다. 관리형 실행을 재개하거나 승인할 때도
+  `--owner-session "$session"`을 전달합니다. [소유권과 중단 복구](DELIVERY.md)를 참고하세요.
 - 위 예는 브랜치를 수정하지 않고 병합 후보를 검수해 `omb-runner/merge`를 게시합니다.
   기준 브랜치 동기화가 필요하면 차단합니다. `--no-fix`와 `--max-retries 0`은 수정 횟수만
   제한합니다. 쿼터 대기, 대체 실행, 실제 요금의 상한은 보장하지 않습니다.
@@ -803,7 +810,7 @@ PR 머리 SHA가 같아도 새 후보를 검증합니다. Draft PR과 일반 pus
 
 ```sh
 runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm
-runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm --publish
+runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm --publish --owner-session "$session"
 ```
 
 `review-vm`은 운영자가 호스트 키를 확인해 등록한 신뢰된 SSH 별칭입니다. 필요하면
@@ -887,7 +894,7 @@ RSS 상한 이내입니다. 여유가 부족하면 진행 중인 작업은 유�
 
 ##### Runner CI의 최종 후보 확인
 
-`runner/**`, `common-tools/**`, `.github/workflows/runner-test.yml`을 변경하는 일반 PR은
+이 저장소의 모든 일반 PR은 변경 경로와 관계없이
 GitHub 테스트 병합 커밋에서 `unittest (ubuntu-latest)`를 한 번 실행합니다. `main` push에는
 Runner CI 실행을 예약하지 않습니다.
 
@@ -903,12 +910,17 @@ GitHub의 병합 기록에 남은 최종 PR 머리 SHA와 병합 시각을 확�
 두 테스트는 실행 이름 `runner-test final head <SHA>`에 표시된 전체 머리 SHA를
 체크아웃합니다.
 
-이 워크플로는 CI 실행을 자동화합니다. 병합에는 기존 ruleset이 적용됩니다.
-`omb-runner/merge` 성공은 게시기가 완료되었다는 뜻입니다. 병합 전에 두 OS의 결과가
-필요하면 `omb-runner deliver`를 `--auto-merge` 옵션 없이 실행합니다. 운영자는 PR의 현재
-머리 SHA로 Actions 실행을 찾아 같은 실행의 `unittest (ubuntu-latest)`와
-`unittest (macos-latest)`가 모두 성공할 때까지 기다린 뒤 직접 병합합니다. 대기 중 `main`이나
-PR 머리가 바뀌면 PR에 최신 `main`을 반영하고 게시기를 다시 실행합니다.
+이 저장소의 GitHub 필수 검사는 GitHub Actions의 `unittest (ubuntu-latest)`입니다.
+Runner를 통한 병합에는 게시 상태와 두 운영체제의 최종 검증도 필요합니다.
+먼저 `--auto-merge` 없이 `deliver`를 실행합니다. 관리형 실행은 [최종 병합 절차](DELIVERY.md#중단된-검수-인수와-최종-병합)의
+`merge-verified`에 현재 기준·머리·시험 병합 SHA 세 개를 모두 지정합니다.
+
+직접 확인할 때는 후보와 머리에 게시된 최신 성공 상태 ID 및 PR URL을 게시 기록과 대조하세요.
+머리 상태 게시 이후 시작한 `status` 실행 중 현재 머리 SHA가 제목에 있고
+`head_sha`가 현재 `main`인 최신 실행을 찾습니다. 게시자와 실행 주체가 저장소 소유자이고,
+같은 시도의 `candidate`, `unittest (ubuntu-latest)`, `unittest (macos-latest)`가 모두
+현재 기준 SHA에서 성공했는지 확인합니다. 병합 전에 SHA 세 개나 상태 ID가 바뀌면
+새 후보의 검수 및 게시 결과를 확인하세요.
 
 워크플로를 도입하는 첫 PR은 병합 전의 `main`에 새 `status` 트리거가 없으므로, 일반 PR의
 Ubuntu 결과를 확인하고 Linux와 macOS에서 현재 PR 머리 SHA를 각각 체크아웃해 아래 명령을
@@ -939,8 +951,10 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 
 ### `verify-push` 및 `install-hook`
 
-- **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, dirty 상태에서 수행된 `review` 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
-- **`omb-runner install-hook --repo <PATH> [--force]`**: `<git-common-dir>/hooks/pre-push`에 실행 가능한 관리형 훅(`# omb-runner-managed-pre-push`)을 설치해 `git push` 시 각 ref의 `local_sha`(삭제용 all-zero SHA 제외)에 대해 `verify-push`를 물리적으로 강제합니다. 기존 비관리 훅은 `--force` 없이 덮어쓰지 않으며 심볼릭 링크를 거부합니다.
+- **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, 작업 트리에 미커밋 변경이 남은 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
+  - 일반 코딩과 검수 모두 완료 당시 `gate_summary.checks.repo_status`에 `dirty=false`와 요청한 커밋의 `head`가 기록되어야 합니다. 변경을 나중에 되돌려도 이전 실행이 해당 커밋의 검증 근거가 되지는 않습니다. 같은 SHA에 조건을 만족하는 다른 완료 기록이 있으면 그 기록을 사용합니다. 상태나 SHA 근거가 누락된 경우 깨끗한 커밋에서 검수를 다시 실행하세요.
+- **`omb-runner install-hook --repo <PATH> [--force]`** 명령은 `<git-common-dir>/hooks/pre-push`에 관리형 훅을 설치합니다. 훅은 `git push` 시 삭제하는 ref를 제외하고 각 `local_sha`에 대해 `verify-push`를 실행합니다. 기존 비관리 훅을 덮어쓰려면 `--force`가 필요합니다. 심볼릭 링크는 거부합니다.
+- Git이 `core.hooksPath`로 다른 경로를 사용하면 `--force`를 줘도 `install-hook`은 종료 코드 2로 중단합니다. `init`은 프로필을 생성하고 훅을 `skipped`로 표시합니다. `init --dry-run`으로 먼저 확인할 수 있습니다. 기존 훅을 관리하는 저장소에서는 `--no-hook`으로 프로필을 만들고 현재 훅에서 `verify-push`를 호출할 수 있습니다.
 
 ## 특화 검수 전략 (`VERIFYING` 0.4.0)
 
@@ -1002,6 +1016,8 @@ PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
 
 ## LaunchAgent (`resume --due` 자동 복구, macOS)
 
+개별 실행에서 체크아웃 변경 같은 Runner 오류가 발생해도 나머지 재개 대상은 계속 처리합니다. 이때 종료 코드는 2이고, JSON의 `error`에는 첫 오류, `errors`에는 실행 ID별 오류, `runs`에는 정상적으로 처리한 결과가 들어갑니다. DB 오류나 미완료 트랜잭션이 있으면 일괄 처리를 중단합니다.
+
 독립 LaunchAgent(`com.omb.runner-resume`, 환경변수 `OMB_LAUNCHAGENT_LABEL`로 재정의 가능, 매시 2·7·12…분 실행)가 `PAUSED_QUOTA` 중 `resume_after`가 지난 작업을 재개합니다. `resume-due.lock`으로 중복 실행을 방지하며 DB가 없으면 즉시 종료합니다.
 
 ```sh
@@ -1053,6 +1069,9 @@ omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
 같은 작업의 과거 실행을 명시적으로 연결하려면
 `work-item relate --id ID --run-id NEW --kind parent|supersedes --related-run-id OLD`를 사용합니다.
 대체된 실행의 미완료 후보 근거는 현재 판정에서 제외하고 이력을 보존합니다.
+같은 역할을 검증한 다른 실행이 있으면 현재 후보를 시작하거나 재개한 이후의 유효한 실행 중
+마지막으로 기록한 판정을 사용합니다. 실패나 미검증도 그대로 반영하며, 남은 근거가 없으면
+`no_evidence`로 표시합니다. 같은 SHA로 재개하더라도 재개 전 근거는 쓰지 않습니다.
 
 이미 실행 중이던 run을 시범 적용할 때는
 `work-item attach --id ID --run-id RUN_ID`로 하나를 명시합니다. 현재 후보 SHA가 일치해야 하며,

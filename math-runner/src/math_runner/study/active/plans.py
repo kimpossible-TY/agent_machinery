@@ -32,8 +32,8 @@ def _members():
     return [(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files]
 
 
-def _protocol(*, legacy=False):
-    return {**active_protocol(_members(),legacy=legacy),
+def _protocol(*, legacy=False, previous=False):
+    return {**active_protocol(_members(),legacy=legacy,previous=previous),
             "policy":model.POLICY,"unit":"one_presentation_per_family","behavior":"diagnostic_priority_only",
             "outcomes":"direct_optional_effort","budget":"seconds_and_attempts_per_family"}
 
@@ -46,11 +46,18 @@ def _legacy_protocol():
     return _protocol(legacy=True)
 
 
-def is_legacy(plan):
+def _edition(plan):
     if plan.get("protocol") == protocol():
-        return False
+        return "current"
+    if plan.get("protocol") == _protocol(previous=True):
+        return "previous"
     require(plan.get("protocol") == _legacy_protocol(), "Unknown active study protocol")
-    return True
+    return "legacy"
+
+
+def is_legacy(plan):
+    # The first two reader templates share markup but differ in effort scoring.
+    return _edition(plan) == "legacy"
 
 
 def seal(body):
@@ -115,7 +122,7 @@ def _graph(book,original):
     return graph
 
 
-def page(entry,card,context):
+def page(entry,card,context,*,archived=False):
     base = entry["article"]
     book = local.apply(base,card["patch"])
     graph = _graph(book,article.graph(base))
@@ -124,7 +131,7 @@ def page(entry,card,context):
     settings = {"fingerprint":plan["fingerprint"],"format":events.FORMAT,
                 "limits":plan["limits"],"dependencies":graph["dependencies"]}
     data = json.dumps(settings,ensure_ascii=True,separators=(",",":")).replace("<","\\u003c")
-    template = reader_transport(local_file(paths.HERE,"reader.html").decode(), "payload")
+    template = reader_transport(paths.reader_template(archived=archived), "payload")
     require(all(template.count(t)==1 for t in ("/*PLAN*/","<!--NOTE-->")),"Broken reader")
     # In already escaped display math only. Preserve every other element verbatim.
     markup = re.sub(r'<div class="math line (?:eq|tail)">.*?</div>',
@@ -176,13 +183,13 @@ def design(entry,key,patch):
             "added_characters":extra,"seconds":entry["seconds"]+ceil(extra/8)}
 
 
-def build(spec,batch=None,*,generator="evidence",limit=3,seed=17,legacy=False):
+def build(spec,batch=None,*,generator="evidence",limit=3,seed=17,legacy=False,previous=False):
     from . import proofs
     local.validate_pool(spec)
     require(type(seed) is int and 0<=seed<2**31,"Choose a 31-bit seed")
-    require(type(legacy) is bool,"Invalid active study version")
+    require(type(legacy) is bool and type(previous) is bool,"Invalid active study version")
     ref,reports = evidence(batch)
-    config = {"format":PLAN,"protocol":_legacy_protocol() if legacy else protocol(),
+    config = {"format":PLAN,"protocol":_protocol(legacy=legacy,previous=previous),
               "spec":spec,"evidence":ref,
               "generator":generator,"limit":limit,"seed":seed,**STATUS}
     context = digest(config)
@@ -199,7 +206,7 @@ def build(spec,batch=None,*,generator="evidence",limit=3,seed=17,legacy=False):
         for j,variant in enumerate(variants):
             name = f"d{i+1:02d}v{j:02d}"
             card = {**design(entry,name,variant),"patch":variant}
-            presentation,html = page(entry,card,context)
+            presentation,html = page(entry,card,context,archived=legacy or previous)
             typ = proofs.excerpt(entry,card)
             card.update(reader_pin=presentation["fingerprint"],html_sha256=digest(html),typ_sha256=digest(typ))
             files[name+".html"],files[name+".typ"] = html,typ
@@ -220,11 +227,9 @@ def restore(run,expected):
     p = decode(local_file(run,"plan.json",12<<20))
     require(type(p) is dict and p.get("format")==PLAN and p.get("fingerprint")==expected,
             "Stale or incorrect run pin")
-    legacy = p.get("protocol") != protocol()
-    if legacy:
-        require(p.get("protocol")==_legacy_protocol(),"Stale or incorrect run pin")
+    edition = _edition(p)
     plan,files = build(p["spec"],_batch(p["evidence"]),generator=p["generator"],limit=p["limit"],
-                       seed=p["seed"],legacy=legacy)
+                       seed=p["seed"],legacy=edition=="legacy",previous=edition=="previous")
     require(all(local_file(run,k,len(v))==v for k,v in files.items()),"Changed plan, source or variant")
     return plan
 
@@ -237,6 +242,6 @@ def cards(plan):
 
 def reader(plan,key):
     entry,card = next((a,c) for a,c in cards(plan) if c["id"]==key)
-    view,html = page(entry,card,plan["context"])
+    view,html = page(entry,card,plan["context"],archived=_edition(plan)!="current")
     require(view["fingerprint"]==card["reader_pin"] and digest(html)==card["html_sha256"],"Reader changed")
     return view,html

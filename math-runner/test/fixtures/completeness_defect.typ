@@ -25,4 +25,3 @@ for every $u in H^(s)(RR^(n))$.
      norm(u_(m) - u)_(H^(s)) = norm(Lambda^(s) u_(m) - f)_(L^(2)) -> 0.
   $
 ]
-

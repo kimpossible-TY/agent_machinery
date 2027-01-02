@@ -21,6 +21,21 @@ def _hash(raw):
 
 
 class DecisionTests(unittest.TestCase):
+    def test_successful_quiet_check_is_not_a_missing_suite(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        path = directory / "runs/worker/logs/policy-preflight-1-0.log"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        row = dict(command="git diff --check", exit_code=0, timed_out=False,
+                   log_path=str(path), log_sha256=_hash(b""))
+        result = check._suite(None, directory, "worker", row)
+        self.assertEqual(result["log_sha256"], _hash(b""))
+        self.assertEqual(result["failures"], [])
+        for change in (dict(exit_code=1), dict(timed_out=True), dict(log_sha256="f"*64),
+                       dict(command="python3 -m unittest"), dict(command="node --test")):
+            with self.subTest(change=change), self.assertRaises(contract.Recheck):
+                check._suite(None, directory, "worker", dict(row, **change))
+
     def case(self, message, label="a"):
         return (f"FAIL: test_timed_out (app.Test.test_timed_out) (label='{label}')\n"
                 "----------------------------------------------------------------------\n"

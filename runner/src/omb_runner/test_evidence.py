@@ -69,5 +69,5 @@ def passing_totals(stats, fmt):
         return type(test_skips) is int and 0 <= test_skips <= skipped and test_skips < total
     if fmt in ("vitest", "node-test"):
         passed = counts.get("passed" if fmt == "vitest" else "pass", 0)
-        return passed > 0 and skipped + counts.get("todo", 0) < total
+        return passed > 0 and passed + skipped + counts.get("todo", 0) == total
     return False

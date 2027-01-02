@@ -65,6 +65,33 @@ class IntegrationsArgvTests(unittest.TestCase):
         self.assertFalse(self._has(argv, ["--protected-merge"]))
         self.assertTrue(self._has(argv, ["--routing-intent", "math"]))
 
+    def test_saved_task_intent_precedes_goal_on_the_real_selector_cli(self):
+        selector = Path(__file__).resolve().parents[2] / "model-selector"
+        ctx = {"catalog_path": str(selector / "examples/catalog.json"),
+               "task_snapshot": {"routing_intent": "analysis"},
+               "selector_input": {"goal": "Prove convergence"}}
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep",
+                "selection": {"required_tools": ["shell"], "allowed_tiers": [3]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = RunnerConfig(state_dir=Path(tmp), model_selector_root=selector)
+            rc, result, err = integrations.verifier_candidates(cfg, ctx, spec, now=1200)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("candidates", result)
+
+    def test_protected_plan_omits_goal_without_a_merge_candidate(self):
+        argv = self._argv(merge=False, extra_ctx={
+            "verification_plan": {"stage": "merge"},
+            "selector_input": {"goal": "recheck"},
+            "runtime_cooldowns": {"pool": 2000}, "blocked_quota_groups": ["pool"],
+            "last_exec_model": "executed", "last_exec_family": "actual",
+        })
+        self.assertNotIn("--goal-stdin", argv)
+        self.assertFalse(any(arg.startswith("--routing-intent") for arg in argv))
+        for option in ("--strategy", "--codebase-required-jobs", "--worker-model", "--cooling-group"):
+            self.assertEqual(sum(a.split("=")[0] == option for a in argv), 1, option)
+        self.assertTrue(self._has(argv, ["--worker-model", "executed"]))
+        self.assertTrue(self._has(argv, ["--worker-family", "actual"]))
+
     def test_reused_worker_id_omits_mismatched_catalog_family(self):
         argv = self._argv(
             merge=False, worker_model="old-model",
