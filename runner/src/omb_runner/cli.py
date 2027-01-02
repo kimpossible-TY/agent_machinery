@@ -200,6 +200,15 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
     p_deliver.add_argument("--auto-merge", choices=["squash", "merge", "rebase"])
     p_deliver.add_argument("--no-fix", action="store_true")
     p_deliver.add_argument("--no-publish-status", action="store_true")
+    target_group = p_deliver.add_mutually_exclusive_group()
+    target_group.add_argument(
+        "--exec-target", choices=["auto", "vm", "local"], default=None,
+        help="Execution target for heavy review, repair, and prepush loop steps (coordinator always runs on host)",
+    )
+    target_group.add_argument("--vm", dest="exec_target", action="store_const", const="vm")
+    target_group.add_argument("--local", dest="exec_target", action="store_const", const="local")
+    p_deliver.add_argument("--vm-host", default=None, help="Optional pinned SSH host alias overriding remote.json for VM loop execution")
+    p_deliver.add_argument("--vm-ssh-config", default=None, help="Optional SSH config file for --vm-host")
     p_deliver.add_argument("--preview-policy", action="store_true")
     p_deliver.add_argument("--authorize", action="store_true")
     p_deliver.add_argument("--dry-run", action="store_true")
@@ -804,6 +813,9 @@ def main(argv=None, *, now_fn=None, deliver_runtime_base=None, status_snapshot=N
                     auto_merge=args.auto_merge,
                     no_fix=args.no_fix,
                     publish_status=not args.no_publish_status,
+                    exec_target=args.exec_target,
+                    vm_host=args.vm_host,
+                    vm_ssh_config=args.vm_ssh_config,
                     owner_session=args.owner_session, detached=args.detached, takeover=args.takeover,
                     preview_policy=args.preview_policy,
                     authorize=args.authorize,

@@ -26,7 +26,7 @@ from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
 from .config import RunnerConfig
 from . import capacity, integrations, spot
-from . import delivery_owner, delivery_prepush, delivery_recheck, merge_contract, pr_ownership, pr_publication, trusted_review
+from . import delivery_owner, delivery_prepush, delivery_recheck, merge_contract, pr_ownership, pr_publication, trusted_review, vm_delivery
 from .private_lock import idle_shutdown_admission, open_lock_file
 from .machinery_root import (
     InvalidMachineryRootError,
@@ -2006,6 +2006,9 @@ def start_deliver_run(
     auto_merge: str | None = None,
     no_fix: bool = False,
     publish_status: bool = True,
+    exec_target: str | None = None,
+    vm_host: str | None = None,
+    vm_ssh_config: str | None = None,
     owner_session: str | None = None,
     detached: bool = False,
     takeover: int | None = None,
@@ -2043,6 +2046,21 @@ def start_deliver_run(
 
     if expected_base_sha is not None and initial["base_sha"] != expected_base_sha:
         raise RunnerError("run this publisher from a clean checkout at the current GitHub main SHA")
+
+    try:
+        resolved_exec_target = vm_delivery.resolve_requested_target(exec_target)
+        if resolved_exec_target == "vm":
+            vm_delivery.select_execution_backend(
+                {
+                    "deliver_exec_target": resolved_exec_target,
+                    "deliver_vm_host": vm_host,
+                    "deliver_vm_ssh_config": vm_ssh_config,
+                    "deliver_origin_url": eff_origin,
+                },
+                verification_plan=initial["verification_plan"],
+            )
+    except (deliver.DeliverError, ValueError) as exc:
+        raise RunnerError(str(exc)) from exc
 
     if preview_policy:
         return {
@@ -2139,6 +2157,9 @@ def start_deliver_run(
         "deliver_objects_dir": objects_dir,
         "deliver_publish_status": bool(publish_status),
         "deliver_auto_merge": auto_merge,
+        "deliver_exec_target": resolved_exec_target,
+        "deliver_vm_host": vm_host,
+        "deliver_vm_ssh_config": vm_ssh_config,
         "max_base_resyncs": max_base_resyncs,
         "base_resync_count": 0,
         "initial_pr_changed_paths": initial["initial_pr_changed_paths"],
@@ -3476,32 +3497,56 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if ctx.get("deliver_mode")
         else ()
     )
-    res = run_cli(
-        CliRequest(
-            run_id=run_id,
-            workload=capacity.workload(run, coding=True),
-            on_spawn=worker_started if saved else None,
-            step_name="exec",
-            renew_leases=renew_leases if _needs_lease_renewal(ctx) else None,
-            repo_root=run["repo_root"],
-            executor=cand["executor"],
-            model=cand["model"],
-            effort=cand.get("effort"),
-            prompt=prompt,
-            resume_session_id=resume_sid,
-            output_schema_path=str(config.worker_schema_path),
-            timeout_sec=config.default_cli_timeout_sec,
-            read_only=False,
-            log_dir=str(rdir / "logs"),
-            attempt=attempt,
-            quota_group=cand.get("quota_group"),
-            env_overrides=exec_env_overrides,
-        ),
-        config,
-    )
+    use_remote_repair = False
+    remote_endpoint: dict = {}
+    if ctx.get("deliver_mode"):
+        try:
+            backend, remote_endpoint = vm_delivery.select_execution_backend(
+                ctx, verification_plan=ctx.get("verification_plan")
+            )
+            use_remote_repair = backend == "vm"
+        except (deliver.DeliverError, ValueError) as exc:
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="remote_repair_unavailable",
+                                     context={**ctx, "deliver_error": str(exc)[:400]}, now=int(now_fn()))
+    if use_remote_repair:
+        if saved:
+            worker_started()
+        try:
+            res = vm_delivery.execute_remote_repair(
+                config, run, ctx, remote_endpoint,
+                cand=cand, prompt=prompt, resume_session_id=None,
+                attempt=attempt, log_dir=rdir / "logs",
+            )
+        except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="remote_repair_failed",
+                                     context={**ctx, "deliver_error": str(exc)[:400]}, now=int(now_fn()))
+    else:
+        res = run_cli(
+            CliRequest(
+                run_id=run_id,
+                workload=capacity.workload(run, coding=True),
+                on_spawn=worker_started if saved else None,
+                step_name="exec",
+                renew_leases=renew_leases if _needs_lease_renewal(ctx) else None,
+                repo_root=run["repo_root"],
+                executor=cand["executor"],
+                model=cand["model"],
+                effort=cand.get("effort"),
+                prompt=prompt,
+                resume_session_id=resume_sid,
+                output_schema_path=str(config.worker_schema_path),
+                timeout_sec=config.default_cli_timeout_sec,
+                read_only=False,
+                log_dir=str(rdir / "logs"),
+                attempt=attempt,
+                quota_group=cand.get("quota_group"),
+                env_overrides=exec_env_overrides,
+            ),
+            config,
+        )
     finished_at = int(now_fn())
 
-    if res.session_id:
+    if res.session_id and not use_remote_repair:
         sessions = dict(ctx.get("resume_sessions", {}))
         sessions[cand["id"]] = res.session_id
         ctx["resume_sessions"] = sessions
@@ -6834,15 +6879,32 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ctx["deliver_branch_created"] = True
         ctx["deliver_branch_worktree"] = str(branch_rw)
         feedback = dict(ctx.get("fix_feedback") or {})
+        reviews_root = (config.state_dir / "deliver" / run["run_id"] / "reviews").resolve()
         for spec in ctx.get("verification_specs", []):
             if spec.get("strategy") != "code-review-deep":
                 continue
             report_file = verifiers.report_directory(_run_dir(config, run["run_id"]), run, spec) / "code-review-deep.md"
-            if (report_file.is_file() and report_file.resolve() == report_file and any(
-                    f.get("role") == spec["role"] and str(report_file) in (f.get("evidence") or [])
-                    for f in feedback.get("failures", []))):
-                feedback["code_review_report_path"] = str(report_file)
-                with report_file.open(encoding="utf-8", errors="replace") as report:
+            matched_failure = next(
+                (f for f in feedback.get("failures", []) if f.get("role") == spec["role"]),
+                None,
+            )
+            chosen_report = None
+            if (report_file.is_file() and report_file.resolve() == report_file and matched_failure
+                    and str(report_file) in (matched_failure.get("evidence") or [])):
+                chosen_report = report_file
+            elif matched_failure:
+                for ev in matched_failure.get("evidence") or []:
+                    if not isinstance(ev, str) or Path(ev).name != "code-review-deep.md":
+                        continue
+                    cand_report = Path(ev)
+                    if (cand_report.is_file() and not cand_report.is_symlink()
+                            and cand_report.resolve() == cand_report
+                            and reviews_root in cand_report.parents):
+                        chosen_report = cand_report
+                        break
+            if chosen_report is not None:
+                feedback["code_review_report_path"] = str(chosen_report)
+                with chosen_report.open(encoding="utf-8", errors="replace") as report:
                     feedback["code_review_report_excerpt"] = report.read(4000)
         if ctx.get("deliver_pending_base_merge_sha"):
             feedback["merge_base_instruction"] = (

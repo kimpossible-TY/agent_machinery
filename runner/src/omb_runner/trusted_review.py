@@ -162,10 +162,22 @@ def _receive(config, run, ctx, directory, now):
     if previous:
         if ctx["trusted_runner_sha"] != revision or _binding(ctx["trusted_preview"]) != _binding(preview):
             raise contract.Recheck("the paused review plan changed")
+    from . import delivery_recheck, vm_delivery
+    backend, endpoint = vm_delivery.select_execution_backend(ctx, verification_plan=preview["verification_plan"])
+    if previous and ctx.get("trusted_exec_target", "local") != backend:
+        raise contract.Recheck("the paused review target changed")
+    grant = None
+    if previous:
         args = ["resume", "--run-id", previous]
         if ctx["trusted_result"]["state"] == "PAUSED_APPROVAL":
             grant = ctx.pop("trusted_approval", None)
-            rc, current = _invoke(config, runtime, directory, ["status", "--run-id", previous])
+            if backend == "vm":
+                rc, current = vm_delivery.probe_remote_review_status(
+                    endpoint, ctx["deliver_repository"], target["candidate"], previous,
+                    local_state_dir=directory, local_checkout=Path(run["repo_root"]),
+                )
+            else:
+                rc, current = _invoke(config, runtime, directory, ["status", "--run-id", previous])
             if (rc or not grant or current != ctx["trusted_result"]
                     or _approval_target(run, ctx, current) != grant["item"]):
                 raise contract.Recheck("the candidate approval no longer matches the request")
@@ -174,11 +186,19 @@ def _receive(config, run, ctx, directory, now):
                 args.append("--note=" + grant["note"])
             ctx["spec_change_approval"] = dict(grant["item"], approved=True, note=grant["note"],
                                                 approved_at=grant["approved_at"])
-    from . import delivery_recheck
     delivery_recheck.before_worker(ctx, preview, revision, resuming=bool(previous), config=config, run=run)
     ctx["trusted_preview"] = preview
     ctx["trusted_runner_sha"] = revision
-    code, result = _invoke(config, runtime, directory, args)
+    ctx["trusted_exec_target"] = backend
+    if backend == "vm":
+        ctx["trusted_vm_host"] = endpoint["host"]
+        code, result = vm_delivery.execute_remote_merge_review(
+            config, run, ctx, directory, target, preview, endpoint,
+            previous=previous, grant=grant,
+        )
+    else:
+        ctx.pop("trusted_vm_host", None)
+        code, result = _invoke(config, runtime, directory, args)
     if (previous and result.get("run_id") != previous or not result.get("run_id")
             or Path(result.get("repo_root", "")).resolve() != Path(run["repo_root"]).resolve()
             or result.get("current_sha") != target["candidate"] or result.get("base_sha") != target["base"]
@@ -211,7 +231,7 @@ def _receive(config, run, ctx, directory, now):
 
 def clear(ctx):
     for key in ("trusted_control_purposes", "trusted_preview", "trusted_runner_sha", "trusted_paused_run",
-                "trusted_result", "trusted_approval",
+                "trusted_result", "trusted_approval", "trusted_exec_target", "trusted_vm_host",
                 "trusted_exit_code", "trusted_outcome", "trusted_review_id", "trusted_error",
                 "verification_preflight", "verification_preflight_invalidated", "verifier_selections",
                 "pending_verifier_timeouts", "exhausted_verifiers", "gate_summary", "fix_feedback",
