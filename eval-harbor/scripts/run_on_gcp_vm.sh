@@ -167,7 +167,7 @@ if [ -z "${OPENAI_API_KEY:-}" ]; then
   exit 2
 fi
 
-if grep -Eq '^[[:space:]]*live_selector:[[:space:]]*true([[:space:]]*(#.*)?)?$' "${REPO_ROOT}/${REL_JOB_YAML}"; then
+if grep -Eqi '^[[:space:]]*live_selector:[[:space:]]*true([[:space:]]*(#.*)?)?$' "${REPO_ROOT}/${REL_JOB_YAML}"; then
   if [ -z "${GEMINI_API_KEY:-}" ]; then
     echo "ERROR: ${REL_JOB_YAML} enables live_selector: true; export GEMINI_API_KEY before creating a VM." >&2
     exit 2
@@ -182,6 +182,7 @@ if [ "$WITH_GATEWAY_KEY" -eq 1 ]; then
 fi
 [[ ! -L "$LOCAL_OUT_DIR" && ! -e "$LOCAL_JOB_DIR" && ! -L "$LOCAL_JOB_DIR" ]] || exit 2
 TMP_LOCAL="$(mktemp -d)"
+RUN_TOKEN="$(python3 -I -c 'import secrets; print(secrets.token_hex(8))')"
 VM_CREATE_ATTEMPTED=0
 VM_CREATED=0
 RESULTS_FETCHED=0
@@ -212,15 +213,27 @@ cleanup() {
   fi
   if [ "${VM_CREATE_ATTEMPTED}" -eq 1 ]; then
     if [ "${KEEP_VM}" -eq 0 ]; then
-      echo "==> Deleting ephemeral VM ${VM_NAME} (${ZONE})"
-      local del_err
-      if ! del_err="$(gcloud compute instances delete "${VM_NAME}" \
-        --project="${PROJECT}" --zone="${ZONE}" --quiet 2>&1)"; then
-        if [ "${VM_CREATED}" -eq 0 ] && printf '%s\n' "${del_err}" | grep -qi "was not found"; then
+      local live_token_err live_token
+      live_token_err="${TMP_LOCAL}/gcloud-token.err"
+      if live_token="$(gcloud compute instances describe "${VM_NAME}" \
+        --project="${PROJECT}" --zone="${ZONE}" --quiet \
+        --format='value(labels.omb-run-token)' 2>"${live_token_err}")"; then
+        if [ "${live_token}" = "${RUN_TOKEN}" ]; then
+          echo "==> Deleting ephemeral VM ${VM_NAME} (${ZONE})"
+          if ! gcloud compute instances delete "${VM_NAME}" \
+            --project="${PROJECT}" --zone="${ZONE}" --quiet; then
+            echo "Failed to delete ${VM_NAME}; check the instance and charges" >&2
+            orig_rc=1
+          fi
+        else
+          echo "NOTE: Skipping deletion of ${VM_NAME}; instance is not owned by this run (token mismatch)." >&2
+        fi
+      else
+        if grep -qi "was not found" "${live_token_err}"; then
           :
         else
-          printf '%s\n' "${del_err}" >&2
-          echo "Failed to delete ${VM_NAME}; check the instance and charges" >&2
+          cat "${live_token_err}" >&2
+          echo "Failed to verify ownership of ${VM_NAME} before deletion; check the instance and charges" >&2
           orig_rc=1
         fi
       fi
@@ -243,10 +256,16 @@ fi
 bash "${SCRIPT_DIR}/sync_to_gcp_vm.sh" "${PACK_ARGS[@]}"
 
 echo "==> [1/5] Checking VM name availability & creating ephemeral VM ${VM_NAME} (${MACHINE_TYPE}, ${DISK_SIZE}GB, ${ZONE})"
+DESCRIBE_ERR="${TMP_LOCAL}/gcloud-describe.err"
 if gcloud compute instances describe "${VM_NAME}" \
-  --project="${PROJECT}" --zone="${ZONE}" --quiet >/dev/null 2>&1; then
+  --project="${PROJECT}" --zone="${ZONE}" --quiet >/dev/null 2>"${DESCRIBE_ERR}"; then
   echo "ERROR: VM '${VM_NAME}' already exists in ${PROJECT}/${ZONE}; refusing to overwrite or delete an existing instance." >&2
   exit 2
+fi
+if ! grep -qi "was not found" "${DESCRIBE_ERR}"; then
+  cat "${DESCRIBE_ERR}" >&2
+  echo "ERROR: Could not verify whether VM '${VM_NAME}' already exists; aborting before creation." >&2
+  exit 1
 fi
 VM_CREATE_ATTEMPTED=1
 CREATE_ERR="${TMP_LOCAL}/gcloud-create.err"
@@ -259,7 +278,7 @@ if ! gcloud compute instances create "${VM_NAME}" \
   --boot-disk-size="${DISK_SIZE}GB" \
   --boot-disk-type=pd-balanced \
   --no-service-account --no-scopes \
-  --labels="purpose=omb-harbor-eval,ephemeral=true" \
+  --labels="purpose=omb-harbor-eval,ephemeral=true,omb-run-token=${RUN_TOKEN}" \
   --quiet 2>"${CREATE_ERR}"; then
   cat "${CREATE_ERR}" >&2
   if grep -Eqi "already[[:space:]]+exists|alreadyExists" "${CREATE_ERR}"; then

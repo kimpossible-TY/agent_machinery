@@ -71,6 +71,21 @@ def _safe_nonneg_int(value: Any) -> int:
     return 0
 
 
+def _is_omb_runner_trial(result: dict[str, Any]) -> bool:
+    config = result.get("config")
+    agent_config = config.get("agent") if isinstance(config, dict) else None
+    if isinstance(agent_config, dict):
+        import_path = str(agent_config.get("import_path") or "")
+        cfg_name = str(agent_config.get("name") or "")
+        if "omb_harbor" in import_path or cfg_name.startswith("omb-runner"):
+            return True
+        if cfg_name:
+            return False
+    agent_info = result.get("agent_info")
+    agent_name = str(agent_info.get("name") or "") if isinstance(agent_info, dict) else ""
+    return agent_name.startswith("omb-runner")
+
+
 def _infer_arm_label(result: dict[str, Any], omb_summary: dict[str, Any] | None) -> str:
     agent_info = result.get("agent_info")
     if not isinstance(agent_info, dict):
@@ -81,13 +96,21 @@ def _infer_arm_label(result: dict[str, Any], omb_summary: dict[str, Any] | None)
         model_info = {}
     model_name = str(model_info.get("name") or "")
 
-    # Prefer Harbor's own trial config over agent-writable summary/metadata files.
+    # Never allow agent-writable files to reclassify a non-omb-runner baseline (e.g. codex).
+    if not _is_omb_runner_trial(result):
+        return f"{agent_name}:{model_name}" if model_name else agent_name
+
+    # Prefer Harbor's own trial config and distinct agent name over agent-writable summary/metadata files.
     config = result.get("config")
     agent_config = config.get("agent") if isinstance(config, dict) else None
     kwargs = agent_config.get("kwargs") if isinstance(agent_config, dict) else None
     configured_arm = kwargs.get("arm") if isinstance(kwargs, dict) else None
     if configured_arm in ("fixed", "routed"):
         return f"omb-runner:{configured_arm}"
+    if agent_name == "omb-runner-fixed":
+        return "omb-runner:fixed"
+    if agent_name == "omb-runner-routed":
+        return "omb-runner:routed"
 
     if isinstance(omb_summary, dict) and omb_summary.get("arm") in ("fixed", "routed"):
         return f"omb-runner:{omb_summary['arm']}"
@@ -111,9 +134,10 @@ def load_trial_records(job_dir: Path) -> list[TrialRecord]:
             raise ValueError(f"trial result must be a JSON object: {result_path}")
 
         task_name = str(data.get("task_name") or result_path.parent.name)
+        is_omb = _is_omb_runner_trial(data)
         omb_summary_path = result_path.parent / "agent" / "omb-harbor-summary.json"
         omb_summary: dict[str, Any] | None = None
-        if omb_summary_path.is_file():
+        if is_omb and omb_summary_path.is_file():
             try:
                 loaded_summary = json.loads(omb_summary_path.read_text(encoding="utf-8"))
                 if isinstance(loaded_summary, dict):
@@ -128,11 +152,9 @@ def load_trial_records(job_dir: Path) -> list[TrialRecord]:
         if not isinstance(agent_result, dict):
             agent_result = {}
         meta = agent_result.get("metadata")
-        if not omb_summary and isinstance(meta, dict) and meta.get("arm") in ("fixed", "routed"):
+        if is_omb and not omb_summary and isinstance(meta, dict) and meta.get("arm") in ("fixed", "routed"):
             omb_summary = meta
-        agent_info = data.get("agent_info")
-        agent_name = agent_info.get("name") if isinstance(agent_info, dict) else None
-        if isinstance(omb_summary, dict):
+        if is_omb and isinstance(omb_summary, dict):
             omb_state = str(omb_summary.get("omb_state") or "UNKNOWN")
             reported_done = omb_state == "DONE" and exc_info is None
             retry_count = _safe_nonneg_int(omb_summary.get("retry_count"))
@@ -140,7 +162,7 @@ def load_trial_records(job_dir: Path) -> list[TrialRecord]:
             selected_profile = raw_profile if isinstance(raw_profile, str) else None
         else:
             omb_state = None
-            reported_done = exc_info is None and agent_name != "omb-runner"
+            reported_done = exc_info is None and not is_omb
             retry_count = 0
             selected_profile = None
 

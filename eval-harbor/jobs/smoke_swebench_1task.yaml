@@ -22,7 +22,7 @@ agents:
     kwargs:
       reasoning_effort: high
 
-  - import_path: omb_harbor.agent:OmbRunnerAgent
+  - import_path: omb_harbor.agent:OmbRunnerFixedAgent
     model_name: openai/gpt-6.3-astra
     kwargs:
       arm: fixed
@@ -30,7 +30,7 @@ agents:
       verify_deep_code: true
       verify_code_test: true
 
-  - import_path: omb_harbor.agent:OmbRunnerAgent
+  - import_path: omb_harbor.agent:OmbRunnerRoutedAgent
     model_name: openai/gpt-6.3-astra
     kwargs:
       arm: routed

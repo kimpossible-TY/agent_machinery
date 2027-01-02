@@ -177,33 +177,18 @@ class PlanBridgeTests(unittest.TestCase):
         self.assertIn("--live-selector", cmd)
 
 
-def _ensure_task_planner_root(tmp_dir: Path) -> Path:
-    """Return real task-planner root if available, else create a minimal validate-capable fixture."""
-    resolved = runtime.resolve_task_planner_root(EVAL_ROOT.parent)
-    if (resolved / "src" / "task_planner" / "cli.py").is_file():
-        return resolved
+def _ensure_task_planner_root(tmp_dir: Path, *, force_fixture: bool = False) -> Path:
+    """Return real task-planner root if available, else package runner/test/fixtures/task-planner."""
+    if not force_fixture:
+        resolved = runtime.resolve_task_planner_root(EVAL_ROOT.parent)
+        if (resolved / "src" / "task_planner" / "cli.py").is_file():
+            return resolved
+    fixture_bin = EVAL_ROOT.parent / "runner" / "test" / "fixtures" / "task-planner"
     fixture = tmp_dir / "fixture-task-planner"
     pkg = fixture / "src" / "task_planner"
     pkg.mkdir(parents=True, exist_ok=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "cli.py").write_text(
-        "import argparse, json\n"
-        "from pathlib import Path\n"
-        "def main():\n"
-        "    p = argparse.ArgumentParser()\n"
-        "    sub = p.add_subparsers(dest='cmd', required=True)\n"
-        "    v = sub.add_parser('validate')\n"
-        "    v.add_argument('--plan', required=True)\n"
-        "    args = p.parse_args()\n"
-        "    plan = json.loads(Path(args.plan).read_text())\n"
-        "    ids = [t['task_id'] for t in plan.get('tasks', [])]\n"
-        "    print(json.dumps({'status': 'valid', 'waves': [ids], 'resource_conflicts': [], "
-        "'test_requirement_warnings': [], 'execution_authorized': False, "
-        "'selector_contract_check': 'not_requested'}))\n"
-        "if __name__ == '__main__':\n"
-        "    main()\n",
-        encoding="utf-8",
-    )
+    (pkg / "cli.py").write_text(fixture_bin.read_text(encoding="utf-8"), encoding="utf-8")
     return fixture
 
 
@@ -212,7 +197,7 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             tools = root / "tools"
-            planner_root = _ensure_task_planner_root(root)
+            planner_root = _ensure_task_planner_root(root, force_fixture=True)
             runtime.stage(EVAL_ROOT.parent, tools, planner_root=planner_root)
             files = [p.relative_to(tools).as_posix() for p in tools.rglob("*") if p.is_file()]
             self.assertFalse(any(part in p for p in files for part in (
@@ -339,6 +324,11 @@ print(json.dumps({'type':'turn.completed'}))
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
+            harbor_bundle = root / "harbor-bundle"
+            runtime.stage(EVAL_ROOT.parent, harbor_bundle, include_harbor=True, planner_root=planner_root)
+            self.assertTrue((harbor_bundle / "eval-harbor/scripts/sync_to_gcp_vm.sh").is_file())
+            self.assertTrue((harbor_bundle / "eval-harbor/scripts/run_on_gcp_vm.sh").is_file())
+
     def test_resolve_task_planner_root_via_env_and_path_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -407,7 +397,7 @@ print(json.dumps({'type':'turn.completed'}))
             fake_gcloud.chmod(0o700)
             planner_root = _ensure_task_planner_root(root)
 
-            # 1) Invalid OMB_HARBOR_AUTH_DIR must fail at step [0/5] before calling gcloud at all
+            # 1) Invalid OMB_HARBOR_AUTH_DIR must fail with exit 2 at step [0/5] before calling gcloud at all
             empty_auth = root / "empty-auth"
             empty_auth.mkdir()
             env_bad_auth = dict(
@@ -422,7 +412,7 @@ print(json.dumps({'type':'turn.completed'}))
                 ["bash", run_script, "smoke", "--project", "example-project", "--with-opencode-auth"],
                 env=env_bad_auth, capture_output=True, text=True,
             )
-            self.assertNotEqual(res_auth.returncode, 0)
+            self.assertEqual(res_auth.returncode, 2, res_auth.stderr)
             self.assertFalse(gcloud_log.exists(), "gcloud must not be invoked when local auth staging fails")
 
             # 2) Existing VM name collision must exit without calling `instances delete`
@@ -443,6 +433,71 @@ print(json.dumps({'type':'turn.completed'}))
             self.assertIn("instances describe existing-vm", logged)
             self.assertNotIn("instances create", logged)
             self.assertNotIn("instances delete", logged)
+
+            # 3) Transient describe failure (not 'was not found') must abort before create/delete
+            gcloud_log2 = root / "gcloud-err.log"
+            fake_gcloud.write_text(
+                "#!/bin/sh\n"
+                f"echo \"$*\" >> {gcloud_log2}\n"
+                "case \"$*\" in\n"
+                "  *'instances describe'*) echo 'ERROR: network timeout' >&2; exit 1 ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            res_err = subprocess.run(
+                ["bash", run_script, "smoke", "--project", "example-project", "--name", "neterr-vm"],
+                env=env_collision, capture_output=True, text=True,
+            )
+            self.assertEqual(res_err.returncode, 1)
+            logged2 = gcloud_log2.read_text(encoding="utf-8")
+            self.assertNotIn("instances create", logged2)
+            self.assertNotIn("instances delete", logged2)
+
+            # 4) Failed create when another run owns the VM (token mismatch) must NEVER delete that VM
+            gcloud_log3 = root / "gcloud-race.log"
+            state_file = root / "race.state"
+            fake_gcloud.write_text(
+                "#!/bin/sh\n"
+                f"echo \"$*\" >> {gcloud_log3}\n"
+                "case \"$*\" in\n"
+                "  *'instances describe'*)\n"
+                f"    if [ ! -f {state_file} ]; then echo 'ERROR: was not found' >&2; exit 1; fi\n"
+                "    echo 'other-run-token'\n"
+                "    exit 0\n"
+                "    ;;\n"
+                "  *'instances create'*)\n"
+                f"    touch {state_file}\n"
+                "    echo 'ERROR: connection reset' >&2\n"
+                "    exit 1\n"
+                "    ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            res_race = subprocess.run(
+                ["bash", run_script, "smoke", "--project", "example-project", "--name", "race-vm"],
+                env=env_collision, capture_output=True, text=True,
+            )
+            self.assertEqual(res_race.returncode, 1)
+            logged3 = gcloud_log3.read_text(encoding="utf-8")
+            self.assertIn("instances create race-vm", logged3)
+            self.assertNotIn("instances delete", logged3)
+            self.assertIn("token mismatch", res_race.stderr)
+
+            # 5) Case-insensitive YAML live_selector: True inside a staged include_harbor=True bundle
+            staged_bundle = root / "staged-bundle"
+            runtime.stage(EVAL_ROOT.parent, staged_bundle, include_harbor=True, planner_root=planner_root)
+            cap_job = staged_bundle / "eval-harbor" / "jobs" / "tmp_case_check.yaml"
+            cap_job.write_text("agents:\n  - kwargs:\n      live_selector: True\n", encoding="utf-8")
+            env_no_gem = {k: v for k, v in env_collision.items() if k != "GEMINI_API_KEY"}
+            res_cap = subprocess.run(
+                ["bash", str(staged_bundle / "eval-harbor/scripts/run_on_gcp_vm.sh"),
+                 str(cap_job), "--project", "example-project"],
+                env=env_no_gem, capture_output=True, text=True,
+            )
+            self.assertEqual(res_cap.returncode, 2)
+            self.assertIn("GEMINI_API_KEY", res_cap.stderr)
 
     def test_streamed_job_import_rejects_oversized_or_failed_transfer(self):
         from omb_runner import archive
@@ -646,6 +701,29 @@ class CompareResultsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unreadable trial result"):
                 compare_results.load_trial_records(job)
 
+    def test_baseline_codex_cannot_be_reclassified_by_rogue_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            tdir = job / "t_codex"
+            tdir.mkdir()
+            (tdir / "result.json").write_text(json.dumps({
+                "task_name": "django__1",
+                "config": {"agent": {"name": "codex", "model_name": "openai/gpt-6.3-astra"}},
+                "agent_info": {"name": "codex", "model_info": {"name": "gpt-6.3-astra"}},
+                "agent_result": {"cost_usd": 1.0, "metadata": {"arm": "fixed", "omb_state": "DONE"}},
+                "verifier_result": {"rewards": {"reward": 1.0}},
+            }), encoding="utf-8")
+            (tdir / "agent").mkdir()
+            (tdir / "agent" / "omb-harbor-summary.json").write_text(json.dumps({
+                "arm": "routed", "omb_state": "DONE", "retry_count": 3,
+            }), encoding="utf-8")
+
+            records = compare_results.load_trial_records(job)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].arm_label, "codex:gpt-6.3-astra")
+            self.assertIsNone(records[0].omb_state)
+            self.assertEqual(records[0].retry_count, 0)
+
 
 @unittest.skipUnless(importlib.util.find_spec("harbor") is not None, "harbor not installed in this python")
 class HarborIntegrationTests(unittest.TestCase):
@@ -693,6 +771,7 @@ class HarborIntegrationTests(unittest.TestCase):
 
     def test_routed_requires_live_selector_and_scrubs_credentials(self):
         from pathlib import PurePosixPath
+        from harbor.agents.installed.base import AgentAuthenticationError
         from harbor.models.agent.context import AgentContext
         from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
 
@@ -707,17 +786,50 @@ class HarborIntegrationTests(unittest.TestCase):
             exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
             exec_as_root=exec_as_root,
             _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+            _staged_opencode_paths=["/root/.local/share/opencode/auth.json"],
         )
         agent._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent)
-        agent._scrub_credentials = lambda env, *, include_opencode: OmbRunnerAgent._scrub_credentials(
-            agent, env, include_opencode=include_opencode
-        )
-        with self.assertRaisesRegex(ValueError, "live_selector=True"):
+        agent._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent, env, **kw)
+        with self.assertRaisesRegex(AgentAuthenticationError, "live_selector=True"):
             asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
         scrub_cmds = [call.kwargs["command"] for call in exec_as_root.await_args_list]
-        self.assertTrue(any("/tmp/omb-harbor/codex-home/auth.json" in c and "/root/.local/share/opencode/auth.json" in c for c in scrub_cmds))
+        self.assertTrue(any("/root/.local/share/opencode/auth.json" in c for c in scrub_cmds))
 
-    def test_configure_and_early_run_failures_scrub_opencode_credentials(self):
+    def test_run_maps_quota_and_blocked_exits_to_harbor_error_policies(self):
+        from pathlib import PurePosixPath
+        from harbor.agents.installed.base import ApiRateLimitError, NonZeroAgentExitCodeError
+        from harbor.models.agent.context import AgentContext
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
+
+        for exit_code, summary_obj, expected_exc in (
+            (10, {"arm": "fixed", "omb_state": "PAUSED_QUOTA", "pause_reason": "quota_exhausted"}, ApiRateLimitError),
+            (1, {"arm": "fixed", "omb_state": "BLOCKED", "pause_reason": None}, NonZeroAgentExitCodeError),
+        ):
+            async def fake_exec(command="", env=None):
+                if "trial_summary.py" in command:
+                    return SimpleNamespace(return_code=0, stdout=json.dumps(summary_obj))
+                if "omb-runner" in command:
+                    return SimpleNamespace(return_code=exit_code, stdout="")
+                return SimpleNamespace(return_code=0, stdout="")
+
+            environment = AsyncMock()
+            environment.exec = AsyncMock(side_effect=fake_exec)
+            agent = SimpleNamespace(
+                options=OmbRunnerOptions(arm="fixed", enable_opencode=False),
+                model_name="openai/gpt-6.3-astra",
+                environment_logs_dir=PurePosixPath("/logs/agent"),
+                render_instruction=lambda s: s,
+                exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
+                exec_as_root=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="")),
+                _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+                _staged_opencode_paths=[],
+            )
+            agent._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent)
+            agent._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent, env, **kw)
+            with self.assertRaises(expected_exc):
+                asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
+
+    def test_configure_and_early_run_failures_scrub_only_staged_opencode_credentials(self):
         from pathlib import PurePosixPath
         from harbor.models.agent.context import AgentContext
         from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
@@ -729,10 +841,10 @@ class HarborIntegrationTests(unittest.TestCase):
 
             calls = []
 
-            async def fail_chmod(env, *, command):
+            async def cancel_on_auth_chmod(env, *, command):
                 calls.append(command)
                 if command == "chmod 600 /root/.local/share/opencode/auth.json":
-                    raise RuntimeError("auth chmod failed")
+                    raise asyncio.CancelledError("cancelled during configure")
                 return SimpleNamespace(return_code=0, stdout="")
 
             agent = SimpleNamespace(
@@ -742,17 +854,15 @@ class HarborIntegrationTests(unittest.TestCase):
                     opencode_config_dir=str(auth_dir),
                     opencode_auth_file=str(auth_dir / "auth.json"),
                 ),
-                exec_as_root=fail_chmod,
+                exec_as_root=cancel_on_auth_chmod,
             )
-            agent._scrub_credentials = lambda env, *, include_opencode: OmbRunnerAgent._scrub_credentials(
-                agent, env, include_opencode=include_opencode
-            )
+            agent._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent, env, **kw)
             environment = AsyncMock()
-            with self.assertRaisesRegex(RuntimeError, "auth chmod failed"):
+            with self.assertRaises(asyncio.CancelledError):
                 asyncio.run(OmbRunnerAgent.configure(agent, environment))
             self.assertTrue(any("/root/.local/share/opencode/auth.json" in c and "/root/.config/opencode/opencode.json" in c for c in calls))
 
-        # Early run() failure on invalid pwd must also scrub OpenCode credentials staged by configure()
+        # When configure() staged NO OpenCode credentials, run() failure must NOT delete pre-existing OpenCode paths
         early_calls = []
 
         async def record_root(env, *, command):
@@ -767,14 +877,13 @@ class HarborIntegrationTests(unittest.TestCase):
             exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="relative/path\n")),
             exec_as_root=record_root,
             _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+            _staged_opencode_paths=[],
         )
         agent_early._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent_early)
-        agent_early._scrub_credentials = lambda env, *, include_opencode: OmbRunnerAgent._scrub_credentials(
-            agent_early, env, include_opencode=include_opencode
-        )
+        agent_early._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent_early, env, **kw)
         with self.assertRaisesRegex(RuntimeError, "invalid benchmark checkout"):
             asyncio.run(OmbRunnerAgent.run(agent_early, "fix bug", AsyncMock(), AgentContext()))
-        self.assertTrue(any("/root/.local/share/opencode/auth.json" in c for c in early_calls))
+        self.assertFalse(any("/root/.local/share/opencode/auth.json" in c for c in early_calls))
 
     def test_run_scrubs_credentials_on_post_upload_setup_failure(self):
         from pathlib import PurePosixPath
@@ -799,16 +908,15 @@ class HarborIntegrationTests(unittest.TestCase):
             exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
             exec_as_root=fake_exec_as_root,
             _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+            _staged_opencode_paths=["/root/.local/share/opencode/auth.json"],
         )
         agent._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent)
-        agent._scrub_credentials = lambda env, *, include_opencode: OmbRunnerAgent._scrub_credentials(
-            agent, env, include_opencode=include_opencode
-        )
+        agent._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent, env, **kw)
         with self.assertRaisesRegex(RuntimeError, "chmod failed"):
             asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
         self.assertTrue(any("/tmp/omb-harbor/codex-home/auth.json" in c and "/root/.local/share/opencode/auth.json" in c for c in calls))
 
-    def test_install_symlinks_codex_and_opencode_unconditionally_and_verifies_flags(self):
+    def test_install_symlinks_codex_and_opencode_unconditionally_and_avoids_pythonpath_leak(self):
         from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
 
         root_cmds = []
@@ -818,7 +926,7 @@ class HarborIntegrationTests(unittest.TestCase):
             return SimpleNamespace(return_code=0, stdout="")
 
         with tempfile.TemporaryDirectory() as tmp:
-            planner_root = _ensure_task_planner_root(Path(tmp))
+            planner_root = _ensure_task_planner_root(Path(tmp), force_fixture=True)
             with patch.dict(os.environ, {"OMB_TASK_PLANNER_ROOT": str(planner_root)}):
                 agent = SimpleNamespace(
                     options=OmbRunnerOptions(arm="routed", enable_opencode=True, machinery_root=str(EVAL_ROOT.parent)),
@@ -840,13 +948,19 @@ class HarborIntegrationTests(unittest.TestCase):
         for flag in ("--standalone", "--archived", "--auto"):
             self.assertIn(flag, opencode_step)
 
+        wrapper_step = next(c for c in root_cmds if "/usr/local/bin/omb-runner" in c)
+        self.assertNotIn("export PYTHONPATH", wrapper_step)
+        self.assertIn("/opt/agent_machinery/runner/bin/omb-runner", wrapper_step)
+
     def test_job_configs_validate_against_harbor_schema(self) -> None:
         import yaml
         from harbor.agents.factory import AgentFactory
         from harbor.models.job.config import JobConfig
-        from omb_harbor.agent import OmbRunnerAgent
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerFixedAgent, OmbRunnerRoutedAgent
 
         self.assertEqual(OmbRunnerAgent.name(), "omb-runner")
+        self.assertEqual(OmbRunnerFixedAgent.name(), "omb-runner-fixed")
+        self.assertEqual(OmbRunnerRoutedAgent.name(), "omb-runner-routed")
         with tempfile.TemporaryDirectory() as tmp:
             for cfg_name in ("pilot_swebench_3arm.yaml", "smoke_swebench_1task.yaml"):
                 raw = yaml.safe_load((EVAL_ROOT / "jobs" / cfg_name).read_text(encoding="utf-8"))
@@ -854,10 +968,12 @@ class HarborIntegrationTests(unittest.TestCase):
                 self.assertEqual(len(cfg.agents), 3)
                 self.assertEqual(cfg.datasets[0].name, "swebench-verified")
                 self.assertEqual(cfg.datasets[0].version, "1.0")
+                custom_names = []
                 for agent_cfg in cfg.agents:
                     if agent_cfg.import_path:
                         agent = AgentFactory.create_agent_from_config(agent_cfg, logs_dir=Path(tmp))
-                        self.assertEqual(agent.name(), "omb-runner")
+                        custom_names.append(agent.name())
+                self.assertEqual(custom_names, ["omb-runner-fixed", "omb-runner-routed"])
 
 
 if __name__ == "__main__":

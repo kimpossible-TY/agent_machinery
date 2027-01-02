@@ -12,7 +12,12 @@ from typing import Any, ClassVar, Literal, override
 from pydantic import Field
 
 from harbor.agents.capabilities import AgentCapabilities
-from harbor.agents.installed.base import BaseInstalledAgent
+from harbor.agents.installed.base import (
+    AgentAuthenticationError,
+    ApiRateLimitError,
+    BaseInstalledAgent,
+    NonZeroAgentExitCodeError,
+)
 from harbor.agents.options import InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
@@ -234,7 +239,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
             stage_runtime(host_root, stage_root)
             await environment.upload_dir(stage_root, _CONTAINER_MACHINERY_ROOT)
 
-        # 4. Create /usr/local/bin wrappers bound to /opt/omb-python/bin/python.
+        # 4. Create /usr/local/bin wrappers bound to /opt/omb-python/bin/python without leaking PYTHONPATH.
         await self.exec_as_root(
             environment,
             command=(
@@ -248,13 +253,14 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 f"export OMB_PYTHON_BIN={_CONTAINER_PY_BIN}\n"
                 f"export OMB_COMMON_BIN=/usr/local/bin/omb-common\n"
                 "export OMB_TASK_PLANNER_BIN=/usr/local/bin/task-planner\n"
-                f"export PYTHONPATH={_CONTAINER_MACHINERY_ROOT}/runner/src\n"
-                f"exec {_CONTAINER_PY_BIN} -P -B -m omb_runner.cli \"$@\"\n"
+                f"exec {_CONTAINER_PY_BIN} -I -B {_CONTAINER_MACHINERY_ROOT}/runner/bin/omb-runner \"$@\"\n"
                 "EOF\n"
                 "cat <<'EOF' > /usr/local/bin/task-planner\n"
                 "#!/usr/bin/env bash\n"
-                f"export PYTHONPATH={_CONTAINER_MACHINERY_ROOT}/task-planner/src\n"
-                f"exec {_CONTAINER_PY_BIN} -P -B -m task_planner.cli \"$@\"\n"
+                "set -euo pipefail\n"
+                f"exec {_CONTAINER_PY_BIN} -I -B -c "
+                f"'import sys; sys.path.insert(0, \"{_CONTAINER_MACHINERY_ROOT}/task-planner/src\"); "
+                "from task_planner.cli import main; raise SystemExit(main())' \"$@\"\n"
                 "EOF\n"
                 "cat <<'EOF' > /usr/local/bin/omb-common\n"
                 "#!/usr/bin/env bash\n"
@@ -267,24 +273,33 @@ class OmbRunnerAgent(BaseInstalledAgent):
         )
 
     async def _scrub_credentials(
-        self, environment: BaseEnvironment, *, include_opencode: bool
+        self,
+        environment: BaseEnvironment,
+        *,
+        include_codex: bool = True,
+        include_opencode: bool = True,
     ) -> None:
-        scrub_paths = [f"{_CONTAINER_CODEX_HOME}/auth.json"]
+        scrub_paths: list[str] = []
+        if include_codex:
+            scrub_paths.append(f"{_CONTAINER_CODEX_HOME}/auth.json")
         if include_opencode:
-            scrub_paths.extend([
-                "/root/.local/share/opencode/auth.json",
-                "/root/.config/opencode/opencode.json",
-                "/root/.config/opencode/opencode.jsonc",
-            ])
+            staged = getattr(self, "_staged_opencode_paths", None)
+            if staged:
+                scrub_paths.extend(staged)
+        if not scrub_paths:
+            return
         scrub_cmd = "; ".join(
             f"find {shlex.quote(p)} -delete 2>/dev/null || true"
-            for p in scrub_paths
+            for p in dict.fromkeys(scrub_paths)
         )
         await self.exec_as_root(environment, command=scrub_cmd)
+        if include_opencode and hasattr(self, "_staged_opencode_paths"):
+            self._staged_opencode_paths = []
 
     @override
     async def configure(self, environment: BaseEnvironment) -> None:
         """Stage runtime OpenCode config/auth into the container (never baked into image)."""
+        self._staged_opencode_paths: list[str] = []
         opts: OmbRunnerOptions = self.options  # type: ignore[assignment]
         if not opts.enable_opencode:
             return
@@ -315,6 +330,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 )
                 with tempfile.TemporaryDirectory(prefix="omb-harbor-opencode-") as stage:
                     stage_root = Path(stage)
+                    staged_names: list[str] = []
                     for entry in cfg_dir.iterdir():
                         # Copy regular config/key files only; skip symlinks and heavy subdirs (agents, skills, .opencode).
                         if entry.is_symlink() or not entry.is_file():
@@ -326,7 +342,10 @@ class OmbRunnerAgent(BaseInstalledAgent):
                         text = text.replace(str(cfg_dir.resolve()), "/root/.config/opencode")
                         dest.write_text(text, encoding="utf-8")
                         dest.chmod(0o600)
-                    if any(stage_root.iterdir()):
+                        staged_names.append(entry.name)
+                    if staged_names:
+                        for name in staged_names:
+                            self._staged_opencode_paths.append(f"/root/.config/opencode/{name}")
                         await environment.upload_dir(stage_root, "/root/.config/opencode")
                         await self.exec_as_root(
                             environment,
@@ -338,13 +357,14 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     environment,
                     command="mkdir -p /root/.local/share/opencode && chmod 700 /root/.local/share/opencode",
                 )
+                self._staged_opencode_paths.append("/root/.local/share/opencode/auth.json")
                 await environment.upload_file(auth_file, "/root/.local/share/opencode/auth.json")
                 await self.exec_as_root(
                     environment,
                     command="chmod 600 /root/.local/share/opencode/auth.json",
                 )
-        except Exception:
-            await self._scrub_credentials(environment, include_opencode=True)
+        except BaseException:
+            await self._scrub_credentials(environment, include_codex=False, include_opencode=True)
             raise
 
     def _runtime_env(self) -> dict[str, str]:
@@ -398,11 +418,11 @@ class OmbRunnerAgent(BaseInstalledAgent):
             live_selector = bool(opts.live_selector and opts.arm == "routed")
             if opts.arm == "routed":
                 if not live_selector:
-                    raise ValueError(
+                    raise AgentAuthenticationError(
                         "arm='routed' requires live_selector=True and GEMINI_API_KEY"
                     )
                 if not runtime_env.get("GEMINI_API_KEY"):
-                    raise ValueError(
+                    raise AgentAuthenticationError(
                         "arm='routed' with live_selector=True requires GEMINI_API_KEY"
                     )
 
@@ -531,7 +551,11 @@ class OmbRunnerAgent(BaseInstalledAgent):
                             pass
             finally:
                 try:
-                    await self._scrub_credentials(environment, include_opencode=opts.enable_opencode)
+                    await self._scrub_credentials(
+                        environment,
+                        include_codex=work_created,
+                        include_opencode=True,
+                    )
                 finally:
                     if git_initialized and repo_path:
                         await environment.exec(command=f"find {shlex.quote(repo_path)}/.git -depth -delete")
@@ -542,5 +566,35 @@ class OmbRunnerAgent(BaseInstalledAgent):
             "omb_exit_code": exit_code,
         }
         context.metadata = {**(context.metadata or {}), **meta}
-        if exit_code or metadata.get("omb_state") != "DONE":
-            raise RuntimeError(f"runner did not complete (exit {exit_code}); inspect omb-runner.log")
+        omb_state = str(metadata.get("omb_state") or "UNKNOWN")
+        pause_reason = str(metadata.get("pause_reason") or "")
+        if exit_code or omb_state != "DONE":
+            if exit_code == 10 or omb_state == "PAUSED_QUOTA" or "quota" in pause_reason.lower():
+                raise ApiRateLimitError(
+                    f"omb-runner paused on quota/rate-limit (exit {exit_code}, state={omb_state}, reason={pause_reason})"
+                )
+            if "auth" in pause_reason.lower():
+                raise AgentAuthenticationError(
+                    f"omb-runner paused on authentication failure (exit {exit_code}, reason={pause_reason})"
+                )
+            raise NonZeroAgentExitCodeError(
+                f"omb-runner did not complete (exit {exit_code}, state={omb_state}); inspect omb-runner.log"
+            )
+
+
+class OmbRunnerFixedAgent(OmbRunnerAgent):
+    """Arm B Harbor agent with a distinct agent name so Harbor never merges fixed and routed summaries."""
+
+    @staticmethod
+    @override
+    def name() -> str:
+        return "omb-runner-fixed"
+
+
+class OmbRunnerRoutedAgent(OmbRunnerAgent):
+    """Arm C Harbor agent with a distinct agent name so Harbor never merges fixed and routed summaries."""
+
+    @staticmethod
+    @override
+    def name() -> str:
+        return "omb-runner-routed"
