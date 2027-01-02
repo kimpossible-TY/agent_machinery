@@ -1,0 +1,53 @@
+# Harbor v2 JobConfig: 3-Arm SWE-bench Verified Pilot (15 tasks)
+#
+# Arm A: Baseline `codex` (GPT-6.3 Astra)
+# Arm B: `omb-runner` pinned to the same model (isolates pure harness lift)
+# Arm C: `omb-runner` + `model-selector` (`decision_engine` tiered routing)
+#
+# Run:
+#   export OPENAI_API_KEY=...
+#   export GEMINI_API_KEY=...   # optional: enables --live-selector on Arm C
+#   harbor run -c eval-harbor/jobs/pilot_swebench_3arm.yaml
+
+schema_version: 2
+job_name: omb-swebench-verified-3arm-pilot
+jobs_dir: eval-harbor/jobs_out
+n_samples: 1
+n_concurrent_trials: 3
+
+environment:
+  type: docker
+  delete: true
+
+datasets:
+  - name: swebench-verified
+    version: "1.0"
+    n_tasks: 15
+
+agents:
+  # Arm A: Baseline Codex (GPT-6.3 Astra)
+  - name: codex
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      reasoning_effort: high
+
+  # Arm B: omb-runner + fixed model (isolates harness state machine + VERIFYING + GATING)
+  - import_path: omb_harbor.agent:OmbRunnerAgent
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      arm: fixed
+      reasoning_effort: high
+      verify_deep_code: true
+      verify_code_test: true
+
+  # Arm C: Full agent_machinery harness (omb-runner + model-selector + real catalog.local.json + codex & opencode)
+  - import_path: omb_harbor.agent:OmbRunnerAgent
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      arm: routed
+      catalog_mode: local
+      enable_opencode: true
+      reasoning_effort: high
+      verify_deep_code: true
+      verify_code_test: true
+      live_selector: true
