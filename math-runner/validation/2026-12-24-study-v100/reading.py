@@ -56,8 +56,9 @@ def predict(path, pin, previous, old_pin, *, archived=None):
             "posterior": digest(w), "action": row["id"], "prior_joint": model.predictive(model.PRIOR, row),
             "predicted_joint": model.predictive(w, row)}
     _, html = trials.session(plan, step)
-    if archived is not None and plans.is_legacy(plan):
-        # Historical forecasts pinned the candidate before session binding.
+    if archived is not None and plans._edition(plan) in ("legacy", "previous"):
+        # Both issued templates pinned the candidate before session binding.
+        # Only the older one uses legacy effort scoring. Keep that distinction.
         historical = plans.seal(dict(body, html=row["html_sha256"]))
         if json_bytes(historical) == json_bytes(archived):
             return historical

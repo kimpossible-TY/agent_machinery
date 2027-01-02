@@ -47,8 +47,9 @@ class Forecast(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / "validation/2026-12-24-study-v100/reading.py"
         with patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules):
             api = runpy.run_path(str(script))
-        for legacy in (False, True):
-            plan, _ = plans.build(api["pool"](), limit=0, legacy=legacy)
+        for edition in ("current", "previous", "legacy"):
+            plan, _ = plans.build(api["pool"](), limit=0, legacy=edition == "legacy",
+                                  previous=edition == "previous")
             card, = plan["documents"][0]["cards"]
             review = {"name": "review.json", "sha256": digest("review"),
                       "gates": {card["id"]: {"ok": True}}}
@@ -56,14 +57,17 @@ class Forecast(unittest.TestCase):
             settings = trials._settings(ctx, "reader", "information", 90, 17, False)
             step = trials.decide(ctx, settings, trials._state())
             args = ("step.json", step["fingerprint"], "update.json", digest("previous"))
-            with self.subTest(legacy=legacy), patch.object(trials, "replay", return_value=(ctx, step)), \
+            with self.subTest(edition=edition), patch.object(trials, "replay", return_value=(ctx, step)), \
                     patch.object(scores, "transport", return_value=(model.PRIOR, {"support": {"bridge": 1}})):
                 result = api["predict"](*args)
                 self.assertEqual(result["html"], digest(trials.session(plan, step)[1]))
                 self.assertNotEqual(result["html"], card["html_sha256"])
                 body = {k: v for k, v in result.items() if k != "fingerprint"}
                 old = plans.seal(dict(body, html=card["html_sha256"]))
-                self.assertEqual(api["predict"](*args, archived=old), old if legacy else result)
+                self.assertEqual(api["predict"](*args, archived=old), result if edition == "current" else old)
+                self.assertEqual(api["predict"](*args, archived=result), result)
+                self.assertEqual(api["predict"](*args, archived={**old, "fingerprint": digest("bad")}), result)
+                self.assertEqual(api["predict"](*args, archived={**old, "extra": True}), result)
                 altered = plans.seal(dict(body, html=card["html_sha256"], step=digest("changed")))
                 self.assertEqual(api["predict"](*args, archived=altered), result)
 
