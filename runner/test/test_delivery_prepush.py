@@ -57,13 +57,13 @@ class PrepushTests(unittest.TestCase):
         self.opts = ["--db", str(self.db), "--state-dir", str(self.db.parent)]
         self.scope = own.Scope(777, 14)
 
-    def start(self, *, spec=False, authorized=True, max_retries=1, check_only=False, expected=11):
+    def start(self, *, spec=False, authorized=True, max_retries=1, check_only=False, expected=11, partial=False, no_fix=False):
         gh = self.gh = fixtures.FakeGitHubFixture(
             self.tmp, profile_extra={"protected_spec_paths": ["app.py"]} if spec else None)
         self.head = gh.head_sha()
         cat, readiness = fixtures._write_catalog(self.tmp / "catalog.json")
         mode = self.tmp / "mode.json"
-        mode.write_text(json.dumps(dict(fail_until_fixed=not check_only, touch_control_plane=True)))
+        mode.write_text(json.dumps(dict(fail_until_fixed=not check_only, touch_control_plane=True, partial_review=partial)))
         model = fixtures._write_exec(self.tmp / "model", fixtures._mock_codex_script(mode, self.tmp / "env"))
         self.enterContext(patch.dict(os.environ, OMB_CODEX_BIN=model))
         self.enterContext(patch.object(deliver, "github_api", side_effect=gh.fake_github_api))
@@ -74,6 +74,8 @@ class PrepushTests(unittest.TestCase):
                            "--github-repo", gh.repository, "--origin-url", str(gh.bare),
                            "--catalog", str(cat), "--readiness", str(readiness),
                            "--max-retries", str(max_retries), "--detached"]
+        if no_fix:
+            self.start_args.append("--no-fix")
         code, out = self.runner._run_cli([*self.start_args, *(["--authorize"] if authorized else [])])
         self.assertEqual(code, expected, out)
         self.assertEqual(self.gh.head_sha(), self.head)
@@ -313,6 +315,68 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(next_step["pending_prepush"]["missing"], ["protected_spec"])
         self.assertFalse(self.push.called or self.gh.statuses)
         self.assertEqual(self.gh.head_sha(), self.head)
+
+    def test_partial_review_repairs_only_corroborated_findings_and_requires_fresh_success(self):
+        actual = delivery_owner.authorize_repair
+        admissions = []
+
+        def admit(run, owner, **kwargs):
+            ctx = run["context"]
+            self.assertEqual(ctx["trusted_outcome"], "repair_only")
+            for state in ("repair_only", "failure", "success"):
+                with self.assertRaises(merge_contract.Recheck):
+                    trusted_review.receipt(ctx, state)
+            feedback = ctx["fix_feedback"]
+            self.assertEqual(feedback["failures"][0]["findings"],
+                             ["BLOCKER: app.py:2 | value() returns the wrong constant"])
+            self.assertEqual(feedback["unverified_items"], ["integration suite requires a writable temp directory"])
+            self.assertIn("additional uncorroborated issue", str(ctx["gate_summary"]["failures"]))
+            admissions.append(deepcopy(ctx["repair_only"]))
+            return actual(run, owner, **kwargs)
+
+        with patch.object(delivery_owner, "authorize_repair", side_effect=admit):
+            paused = self.start(partial=True)
+        self.assertEqual(paused["pause_reason"], "control_plane_change_requires_approval")
+        self.assertEqual(len(admissions), 1)
+        self.assertFalse(self.gh.statuses or self.push.called)
+        self.assertEqual(paused["repair_only_history"], admissions)
+        result = self.call("approve", "--run-now")
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual(result["retry_count"], 1)
+        self.assertEqual(result["repair_only_history"], admissions)
+        self.assertNotEqual(result["current_sha"], admissions[0]["target"]["candidate"])
+        self.assertNotEqual(result["merge_review"]["trusted_review_id"], admissions[0]["review"])
+        self.assertEqual(result["merge_review"]["trusted_outcome"], "success")
+        self.assertEqual(len(self.gh.statuses), 2)
+
+    def test_partial_review_rechecks_evidence_after_consent_before_charging(self):
+        consent = own.Owner._consent
+
+        def change_log(owner, operation):
+            self.assertEqual(operation["action"], "repair")
+            self.assertTrue(operation["detail"]["repair_only"])
+            consent(owner, operation)
+            log, = self.db.parent.rglob("policy-preflight-1-0.log")
+            log.write_bytes(log.read_bytes() + b"\n")
+
+        with patch.object(own.Owner, "_consent", change_log):
+            out = self.start(partial=True, expected=2)
+        self.assertIn("repair-only evidence", out["error"])
+        self.assertFalse(self.push.called or self.gh.statuses)
+        self.assertEqual(self.row()["retry_count"], 0)
+        with own._transaction() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM review_budget_reservations").fetchone())
+
+    def test_partial_review_without_budget_cannot_publish_failure(self):
+        self.assertEqual(self.start(partial=True, max_retries=0, expected=1)["state"], "BLOCKED")
+        self.assertFalse(self.push.called or self.gh.statuses)
+        self.assertEqual(self.row()["retry_count"], 0)
+
+    def test_partial_review_respects_no_fix(self):
+        self.assertEqual(self.start(partial=True, no_fix=True, expected=1)["state"], "BLOCKED")
+        self.assertEqual(self.row()["context"]["trusted_error"], "incomplete_merge_evidence")
+        self.assertFalse(self.push.called or self.gh.statuses)
+        self.assertEqual(self.row()["retry_count"], 0)
 
     def test_stale_trusted_role_blocks_after_one_review_without_debit_or_publication(self):
         commit = store.commit_step

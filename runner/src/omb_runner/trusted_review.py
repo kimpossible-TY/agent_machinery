@@ -203,7 +203,14 @@ def _receive(config, run, ctx, directory, now):
         if isinstance(rows, list) and any(isinstance(r, dict) and r.get("timed_out") is True for r in rows):
             from . import incomplete_review
             return incomplete_review.park(config, run, ctx)
-    outcome = contract.classify(code, result, preview, **target)
+    try:
+        outcome = contract.classify(code, result, preview, **target)
+    except contract.PartialReview:
+        if ctx.get("deliver_no_fix") or ctx.get("verification_only_recheck"):
+            raise
+        from . import reviewed_failure
+        ctx["repair_only"] = reviewed_failure.repair_evidence(config, run, ctx)
+        outcome = "repair_only"
     verify_target(run, ctx)
     ctx["trusted_outcome"] = outcome
     return "GATING"
@@ -212,7 +219,7 @@ def _receive(config, run, ctx, directory, now):
 def clear(ctx):
     for key in ("trusted_control_purposes", "trusted_preview", "trusted_runner_sha", "trusted_paused_run",
                 "trusted_result", "trusted_approval",
-                "trusted_exit_code", "trusted_outcome", "trusted_review_id", "trusted_error",
+                "trusted_exit_code", "trusted_outcome", "trusted_review_id", "trusted_error", "repair_only",
                 "verification_preflight", "verification_preflight_invalidated", "verifier_selections",
                 "pending_verifier_timeouts", "exhausted_verifiers", "gate_summary", "fix_feedback",
                 "deliver_publication", "preflight_decision", "merge_comparison"):
@@ -225,6 +232,11 @@ def receipt(ctx, outcome):
     result = ctx.get("trusted_result")
     packet = contract.Receipt.issue(ctx.get("trusted_exit_code"), result, ctx.get("trusted_preview"), **target)
     packet.check(base=target["base"], head=target["head"], candidate=target["candidate"], state=outcome)
+    _check_binding(ctx, outcome, result, target)
+    return packet
+
+
+def _check_binding(ctx, outcome, result, target):
     if comparison_purpose.observe(ctx, ctx["trusted_preview"], result=result) != ctx.get("trusted_control_purposes"):
         raise contract.Recheck("operator comparison changed")
     if (ctx.get("trusted_outcome") != outcome
@@ -235,7 +247,31 @@ def receipt(ctx, outcome):
             or (ctx["deliver_repository"] == pr_publication.PROJECT
                 and ctx.get("trusted_runner_sha") != target["base"])):
         raise contract.Recheck("delivery checkpoint differs from the trusted review")
-    return packet
+
+
+def decision(config, run, ctx):
+    """Recheck evidence locally. Only receipt() can authorize publication."""
+    target = subject(ctx)
+    outcome = ctx["trusted_outcome"]
+    if outcome == "repair_only":
+        from . import reviewed_failure
+        _check_binding(ctx, outcome, ctx["trusted_result"], target)
+        evidence = reviewed_failure.repair_evidence(config, run, ctx)
+        if evidence != ctx.get("repair_only"):
+            raise contract.Recheck("repair evidence changed")
+        return dict(review_sha256=evidence["review_sha256"], repair_only=True)
+    return receipt(ctx, outcome).check(base=target["base"], head=target["head"],
+                                       candidate=target["candidate"], state=outcome)
+
+
+def repair_feedback(ctx):
+    if ctx.get("trusted_outcome") != "repair_only":
+        return {"failures": ctx["gate_summary"]["failures"]}
+    evidence = ctx["repair_only"]
+    return dict(failures=[dict(gate="verifying", role="code-reviewer", verdict="fail",
+                               findings=evidence["findings"])],
+                unverified_items=evidence["unverified_items"],
+                instruction="미검증 항목은 후속 검수 대상으로 보존한다. 지적 목록에서 직접 재현한 결함만 수정하고 검증을 생략하지 않는다.")
 
 
 def verify(conn, config, run, ctx, now_fn=time.time):
@@ -280,7 +316,10 @@ def verify(conn, config, run, ctx, now_fn=time.time):
                 ctx["verification_preflight"]["merge_tests"] = checks["merge_tests"]
             if checks.get("merge_gui"):
                 ctx["merge_gui"] = checks["merge_gui"]
-            receipt(ctx, ctx["trusted_outcome"])
+            if ctx["trusted_outcome"] == "repair_only":
+                _check_binding(ctx, "repair_only", result, subject(ctx))
+            else:
+                receipt(ctx, ctx["trusted_outcome"])
         elif ctx.get("pending_preflight_recheck"):
             from . import delivery_recheck
             reason = delivery_recheck.REASON
