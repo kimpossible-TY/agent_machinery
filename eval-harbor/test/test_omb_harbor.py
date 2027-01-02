@@ -532,6 +532,64 @@ print(json.dumps({'type':'turn.completed'}))
             )
             self.assertEqual(res_bundle.returncode, 0, res_bundle.stderr + res_bundle.stdout)
 
+    def test_run_on_gcp_vm_with_codex_auth_allows_omitting_openai_api_key(self):
+        run_script = str(SCRIPTS_ROOT / "run_on_gcp_vm.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            gcloud_log = root / "gcloud.log"
+            fake_gcloud = fake_bin / "gcloud"
+            fake_gcloud.write_text(
+                "#!/bin/sh\n"
+                f"echo \"$*\" >> {gcloud_log}\n"
+                "case \"$*\" in\n"
+                "  *'instances describe'*) exit 0 ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_gcloud.chmod(0o700)
+            planner_root = _ensure_task_planner_root(root)
+            codex_auth = root / "codex-auth.json"
+            codex_auth.write_text('{"tokens": {"access_token": "sub-tok"}}', encoding="utf-8")
+
+            env_sub = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+            env_sub.update({
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "GEMINI_API_KEY": "gem-test",
+                "OMB_HARBOR_CODEX_AUTH_FILE": str(codex_auth),
+                "OMB_TASK_PLANNER_ROOT": str(planner_root),
+            })
+
+            # Dry-run shows subscription mode and requires no OPENAI_API_KEY
+            dry = subprocess.run(
+                ["bash", run_script, "smoke", "--project", "example-project", "--with-codex-auth", "--dry-run"],
+                env=env_sub, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("Codex Auth   : enabled", dry.stdout)
+            self.assertIn("not-required (codex-auth)", dry.stdout)
+
+            # Invalid codex auth file fails locally at [0/5] before gcloud is called
+            bad_auth = root / "bad-auth.json"
+            bad_auth.write_text("not-json", encoding="utf-8")
+            env_bad = dict(env_sub, OMB_HARBOR_CODEX_AUTH_FILE=str(bad_auth))
+            res_bad = subprocess.run(
+                ["bash", run_script, "smoke", "--project", "example-project", "--with-codex-auth"],
+                env=env_bad, capture_output=True, text=True,
+            )
+            self.assertEqual(res_bad.returncode, 2)
+            self.assertFalse(gcloud_log.exists())
+
+            # Valid codex auth file passes local bundling without OPENAI_API_KEY and reaches VM describe check
+            res_ok_pack = subprocess.run(
+                ["bash", run_script, "smoke", "--project", "example-project", "--with-codex-auth", "--name", "existing-vm"],
+                env=env_sub, capture_output=True, text=True,
+            )
+            self.assertEqual(res_ok_pack.returncode, 2)
+            self.assertIn("already exists", res_ok_pack.stderr)
+            self.assertTrue(gcloud_log.exists())
+
     def test_streamed_job_import_rejects_oversized_or_failed_transfer(self):
         from omb_runner import archive
         with tempfile.TemporaryDirectory() as tmp:
@@ -838,6 +896,34 @@ class HarborIntegrationTests(unittest.TestCase):
         self.assertEqual(set(with_key.keys()), {"config.toml", "auth.json"})
         self.assertIn('openai_base_url = "https://api.example.test/v1"', with_key["config.toml"])
         self.assertEqual(json.loads(with_key["auth.json"]), {"OPENAI_API_KEY": "sk-test-token"})
+
+    def test_codex_subscription_auth_json_overrides_api_key_in_runtime_env(self):
+        from harbor.agents.installed.base import AgentAuthenticationError
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions, _build_codex_home_files, _resolve_codex_auth_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_path = Path(tmp) / "auth.json"
+            payload = '{"tokens": {"access_token": "chatgpt-pro-token"}}'
+            auth_path.write_text(payload, encoding="utf-8")
+            with patch.dict(os.environ, {"CODEX_AUTH_JSON_PATH": str(auth_path)}, clear=True):
+                agent = SimpleNamespace(
+                    options=OmbRunnerOptions(arm="fixed"),
+                    _get_env=lambda key: "sk-should-not-forward" if key == "OPENAI_API_KEY" else None,
+                )
+                env = OmbRunnerAgent._runtime_env(agent)
+                self.assertNotIn("OPENAI_API_KEY", env)
+                self.assertNotIn("CODEX_API_KEY", env)
+                self.assertEqual(_resolve_codex_auth_file(agent.options), auth_path)
+                files = _build_codex_home_files(env, codex_auth_json=auth_path.read_text(encoding="utf-8"))
+                self.assertEqual(json.loads(files["auth.json"]), {"tokens": {"access_token": "chatgpt-pro-token"}})
+
+            link_path = Path(tmp) / "link.json"
+            link_path.symlink_to(auth_path)
+            with patch.dict(os.environ, {"CODEX_AUTH_JSON_PATH": str(link_path)}, clear=True):
+                with self.assertRaises(AgentAuthenticationError):
+                    _resolve_codex_auth_file(OmbRunnerOptions(arm="fixed"))
+            with self.assertRaises(AgentAuthenticationError):
+                _build_codex_home_files({}, codex_auth_json="[]")
 
     def test_routed_requires_live_selector_and_scrubs_credentials(self):
         from pathlib import PurePosixPath

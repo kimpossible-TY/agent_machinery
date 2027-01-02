@@ -39,7 +39,11 @@ _CONTAINER_RUNNER_PID = "/tmp/omb-harbor/runner.pid"
 _CONTAINER_PY_BIN = "/opt/omb-python/bin/python"
 
 
-def _build_codex_home_files(runtime_env: dict[str, str]) -> dict[str, str]:
+def _build_codex_home_files(
+    runtime_env: dict[str, str],
+    *,
+    codex_auth_json: str | None = None,
+) -> dict[str, str]:
     """Build isolated container CODEX_HOME files matching Harbor's non-interactive Codex setup."""
     config_lines = [
         'approval_policy = "never"',
@@ -49,9 +53,18 @@ def _build_codex_home_files(runtime_env: dict[str, str]) -> dict[str, str]:
     if base_url:
         config_lines.append(f"openai_base_url = {json.dumps(base_url)}")
     files: dict[str, str] = {"config.toml": "\n".join(config_lines) + "\n"}
-    api_key = runtime_env.get("OPENAI_API_KEY") or ""
-    if api_key:
-        files["auth.json"] = json.dumps({"OPENAI_API_KEY": api_key}, indent=2) + "\n"
+    if codex_auth_json is not None:
+        try:
+            parsed = json.loads(codex_auth_json)
+        except json.JSONDecodeError as exc:
+            raise AgentAuthenticationError("codex auth.json must be valid JSON") from exc
+        if not isinstance(parsed, dict):
+            raise AgentAuthenticationError("codex auth.json must be a JSON object")
+        files["auth.json"] = codex_auth_json if codex_auth_json.endswith("\n") else codex_auth_json + "\n"
+    else:
+        api_key = runtime_env.get("OPENAI_API_KEY") or ""
+        if api_key:
+            files["auth.json"] = json.dumps({"OPENAI_API_KEY": api_key}, indent=2) + "\n"
     return files
 
 
@@ -102,6 +115,13 @@ class OmbRunnerOptions(InstalledAgentOptions):
         default=None,
         description="Dedicated auth.json to stage (opt in).",
     )
+    codex_auth_file: str | None = Field(
+        default=None,
+        description=(
+            "Dedicated Codex auth.json path (e.g. ChatGPT subscription auth.json). "
+            "Overrides OPENAI_API_KEY; also honors CODEX_AUTH_JSON_PATH env var."
+        ),
+    )
     tier1_model: str = Field(
         default="gpt-6-luna",
         description="Tier-1 codex model used when arm='routed'.",
@@ -118,6 +138,16 @@ class OmbRunnerOptions(InstalledAgentOptions):
         default=None,
         description="Optional host path to agent_machinery root (auto-detected if omitted).",
     )
+
+
+def _resolve_codex_auth_file(opts: OmbRunnerOptions) -> Path | None:
+    raw = opts.codex_auth_file or os.environ.get("CODEX_AUTH_JSON_PATH")
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_file() or path.is_symlink():
+        raise AgentAuthenticationError("expected regular codex auth.json")
+    return path
 
 
 def _resolve_machinery_root(explicit: str | None) -> Path:
@@ -383,7 +413,8 @@ class OmbRunnerAgent(BaseInstalledAgent):
             env["OMB_OPENCODE_BIN"] = "/usr/local/bin/opencode"
             env["XDG_CONFIG_HOME"] = "/root/.config"
             env["XDG_DATA_HOME"] = "/root/.local/share"
-        keys = ["OPENAI_API_KEY", "OPENAI_BASE_URL"]
+        use_codex_auth_file = bool(opts.codex_auth_file or os.environ.get("CODEX_AUTH_JSON_PATH"))
+        keys = ["OPENAI_BASE_URL"] if use_codex_auth_file else ["OPENAI_API_KEY", "OPENAI_BASE_URL"]
         if opts.arm == "routed" and opts.live_selector:
             keys.append("GEMINI_API_KEY")
         if opts.enable_opencode and os.environ.get("OMB_HARBOR_WITH_GATEWAY_KEY") == "1":
@@ -392,7 +423,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
             val = self._get_env(key)
             if val:
                 env[key] = val
-        if env.get("OPENAI_API_KEY"):
+        if not use_codex_auth_file and env.get("OPENAI_API_KEY"):
             env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]
         return env
 
@@ -469,7 +500,11 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 requested_profile=requested_profile,
             )
 
-            codex_home_files = _build_codex_home_files(runtime_env)
+            codex_auth_path = _resolve_codex_auth_file(opts)
+            codex_auth_json = (
+                codex_auth_path.read_text(encoding="utf-8") if codex_auth_path is not None else None
+            )
+            codex_home_files = _build_codex_home_files(runtime_env, codex_auth_json=codex_auth_json)
 
             # Upload plan, catalog, readiness, and isolated CODEX_HOME config/auth into /tmp/omb-harbor.
             await self.exec_as_root(

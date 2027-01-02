@@ -75,7 +75,7 @@ bash eval-harbor/scripts/run_on_gcp_vm.sh smoke --project example-project
 bash eval-harbor/scripts/run_on_gcp_vm.sh pilot --project example-project --n-concurrent 4
 ```
 
-The wrapper forwards `OPENAI_API_KEY`, `OPENAI_BASE_URL` and `GEMINI_API_KEY` when set. API values are staged in a private file. `--with-opencode-auth` sends only `auth.json` and optional `opencode.json[c]` from `OMB_HARBOR_AUTH_DIR`; `--with-gateway-key` sends `OPENGATEWAY_API_KEY`. Both are off by default. Retained VMs and logs may contain secrets, including after failed transfers. Revoke test credentials and remove unused resources.
+The wrapper forwards `OPENAI_API_KEY`, `OPENAI_BASE_URL` and `GEMINI_API_KEY` when set. To use a ChatGPT Pro Codex subscription instead of `OPENAI_API_KEY`, pass `--with-codex-auth` (staging `OMB_HARBOR_CODEX_AUTH_FILE`, default `~/.codex/auth.json`, as `CODEX_AUTH_JSON_PATH` for both Arm A and Arms B/C). API values are staged in a private file. `--with-opencode-auth` sends only `auth.json` and optional `opencode.json[c]` from `OMB_HARBOR_AUTH_DIR`; `--with-gateway-key` sends `OPENGATEWAY_API_KEY`. All optional auth flags are off by default. Retained VMs and logs may contain secrets, including after failed transfers. Revoke test credentials and remove unused resources.
 
 ## Running Unit Tests
 

@@ -9,7 +9,7 @@ pack_only=""
 prebuilt=""
 if [ "${1:-}" = "--pack-only" ]; then
   if [ "$#" -lt 2 ]; then
-    echo "Usage: $0 --pack-only OUT.tar.gz [--job FILENAME.yaml] [--with-opencode-auth]" >&2
+    echo "Usage: $0 --pack-only OUT.tar.gz [--job FILENAME.yaml] [--with-opencode-auth] [--with-codex-auth]" >&2
     exit 2
   fi
   pack_only="$2"
@@ -18,7 +18,7 @@ if [ "${1:-}" = "--pack-only" ]; then
   zone=""
 else
   if [ "$#" -lt 4 ]; then
-    echo "Usage: $0 INSTANCE ZONE --project PROJECT [--job FILENAME.yaml] [--with-opencode-auth] [--prebuilt-tarball FILE.tar.gz]" >&2
+    echo "Usage: $0 INSTANCE ZONE --project PROJECT [--job FILENAME.yaml] [--with-opencode-auth] [--with-codex-auth] [--prebuilt-tarball FILE.tar.gz]" >&2
     exit 2
   fi
   instance="$1"
@@ -29,11 +29,13 @@ fi
 project=""
 job=""
 with_auth=0
+with_codex_auth=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --project) project="$2"; shift 2 ;;
     --job) job="$2"; shift 2 ;;
     --with-opencode-auth) with_auth=1; shift ;;
+    --with-codex-auth) with_codex_auth=1; shift ;;
     --prebuilt-tarball) prebuilt="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
@@ -55,17 +57,29 @@ pack_bundle() {
     cp "$source_job" "$tmp/runtime/eval-harbor/jobs/$job"
   fi
   entries=(runtime)
+  need_creds=0
   if [ "$with_auth" -eq 1 ]; then
     # Only dedicated files from an explicitly selected directory.
     auth="${OMB_HARBOR_AUTH_DIR:?Set OMB_HARBOR_AUTH_DIR to a dedicated directory}"
     [[ -d "$auth" && ! -L "$auth" && -f "$auth/auth.json" && ! -L "$auth/auth.json" ]] || exit 2
-    mkdir "$tmp/credentials"
-    entries+=(credentials)
+    mkdir -p "$tmp/credentials"
+    need_creds=1
     for name in auth.json opencode.json opencode.jsonc; do
       if [[ -f "$auth/$name" && ! -L "$auth/$name" ]]; then
         install -m 600 "$auth/$name" "$tmp/credentials/$name"
       fi
     done
+  fi
+  if [ "$with_codex_auth" -eq 1 ]; then
+    codex_auth="${OMB_HARBOR_CODEX_AUTH_FILE:?Set OMB_HARBOR_CODEX_AUTH_FILE to a regular Codex auth.json}"
+    [[ -f "$codex_auth" && ! -L "$codex_auth" ]] || exit 2
+    python3 -I -c 'import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); assert isinstance(d, dict)' "$codex_auth" || exit 2
+    mkdir -p "$tmp/credentials"
+    need_creds=1
+    install -m 600 "$codex_auth" "$tmp/credentials/codex-auth.json"
+  fi
+  if [ "$need_creds" -eq 1 ]; then
+    entries+=(credentials)
   fi
   COPYFILE_DISABLE=1 tar -C "$tmp" -czf "$dest_tar" "${entries[@]}"
 }
