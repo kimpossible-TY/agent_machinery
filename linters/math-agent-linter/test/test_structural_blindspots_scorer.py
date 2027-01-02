@@ -754,7 +754,7 @@ def test_local_block_concentration_gate_catches_clustered_moderate_defects_and_r
 # 5. Live `gemini-decision-2` Verification on Synthetic Post-Proof Prose
 # ---------------------------------------------------------------------------
 
-LIVE_BLINDSPOT_BAD_TYP = """\
+LIVE_BLINDSPOT_SETUP = """\
 == Weighted Sequence Spaces
 
 === Completeness and Dual Identification
@@ -770,6 +770,9 @@ For every $a in ell_(q)^(2)$, the definition of $S_(q)$ gives $norm(S_(q) a)_(el
 ]
 
 #paragraph_tab
+"""
+
+LIVE_BLINDSPOT_BAD_TYP = LIVE_BLINDSPOT_SETUP + """\
 The duality pairing relevant to boundary traces extends the unweighted $ell^(2)$ pairing rather than the $ell_(q)^(2)$ inner product:
 $
   |sum_(n >= 0) a_(n) b_(n)| <= norm(a)_(ell_(q)^(-1)) norm(b)_(ell_(q)^(2)).
@@ -777,22 +780,9 @@ $
 Conversely, transporting any continuous linear functional on $ell_(q)^(2)$ to $ell^(2)$ via $S_(q)^(-1)$ and invoking the Riesz representation theorem produces a unique representing sequence in $ell_(q^(-1))^(2)$, so $(ell_(q)^(2))' tilde.eq ell_(q^(-1))^(2)$.
 """
 
-LIVE_BLINDSPOT_CLEAN_TYP = """\
-== Weighted Sequence Spaces
-
-=== Completeness and Dual Identification
-
-#paragraph_tab
-For a weight $q > 1$, let $ell_(q)^(2)$ denote the space of real sequences $a = (a_(n))_(n >= 0)$ with finite norm $norm(a)_(q)^(2) := sum_(n >= 0) q^(2 n) a_(n)^(2)$ and let $S_(q) : ell_(q)^(2) arrow.r ell^(2)$ be the diagonal scaling $(S_(q) a)_(n) := q^(n) a_(n)$.
-
-#proposition(title: "Hilbert structure of weighted sequences")[
-The operator $S_(q) : ell_(q)^(2) arrow.r ell^(2)$ is a surjective linear isometry, so $ell_(q)^(2)$ is a Hilbert space under $(a, b)_(q) := (S_(q) a, S_(q) b)_(ell^(2))$.
-]
-#proof[
-For every $a in ell_(q)^(2)$, the definition of $S_(q)$ gives $norm(S_(q) a)_(ell^(2))^(2) = sum_(n >= 0) q^(2 n) a_(n)^(2) = norm(a)_(q)^(2)$. For any $b in ell^(2)$, the sequence $a_(n) := q^(-n) b_(n)$ satisfies $S_(q) a = b$ and $norm(a)_(q) = norm(b)_(ell^(2)) < infinity$. Pulling back the Hilbert structure of $ell^(2)$ through $S_(q)$ proves completeness.
-]
-
-#paragraph_tab
+# The estimate is detailed, but the reciprocal space is named before the
+# cancellation that motivates it. Keep this as a separate negative control.
+LIVE_BLINDSPOT_PREMATURE_TYP = LIVE_BLINDSPOT_SETUP + """\
 Now that $ell_(q)^(2)$ is established as a Hilbert space, a natural next question is which sequences represent its continuous linear functionals via the unweighted $ell^(2)$ pairing rather than the $q$-weighted inner product. For $a in ell_(q)^(2)$ and $b in ell_(q^(-1))^(2)$, we define the bilinear pairing $chevron.l a, b chevron.r := sum_(n >= 0) a_(n) b_(n)$. Inserting reciprocal weights $q^(n) q^(-n) = 1$ and applying the Cauchy-Schwarz inequality yields
 $
   |chevron.l a, b chevron.r|
@@ -810,6 +800,23 @@ $
 Uniqueness of $b$ follows from injectivity of $S_(q)$ and uniqueness of $g$, establishing the isometric dual identification $(ell_(q)^(2))' tilde.eq ell_(q^(-1))^(2)$.
 """
 
+LIVE_BLINDSPOT_CLEAN_TYP = LIVE_BLINDSPOT_SETUP + """\
+The isometry expresses the weighted norm through $ell^(2)$. To see what this norm requires of a linear functional $L$, write $e_(n)$ for the sequence supported at $n$ with value one there. If $b_(n) := L(e_(n))$, linearity forces $L(a) = sum_(n >= 0) a_(n) b_(n)$ for finitely supported $a$. These sequences are dense since truncation discards a tail of the convergent norm series. We must therefore decide when this sum is bounded by a constant times $norm(a)_(q)$. To use the isometry, we need $q^n a_(n)$ as the first factor in each summand. Keeping the product unchanged forces the second factor to be $q^(-n) b_(n)$. Cauchy-Schwarz now gives
+$
+  |sum_(n >= 0) a_(n) b_(n)|
+  = |sum_(n >= 0) (q^n a_(n)) (q^(-n) b_(n))|
+  <= norm(a)_(q) (sum_(n >= 0) q^(-2 n) b_(n)^2)^(1/2).
+$
+The last factor is precisely $norm(b)_(q^(-1))$. Thus each $b in ell_(q^(-1))^(2)$ gives a unique continuous extension of the coordinate pairing to all of $ell_(q)^(2)$.
+
+#paragraph_tab
+Conversely, for any continuous $L$ on $ell_(q)^(2)$, the functional $c mapsto L(S_(q)^(-1) c)$ on $ell^(2)$ has the same norm because $S_(q)$ is a surjective isometry. By the Riesz representation theorem it equals $(c, g)_(ell^(2))$ for a unique $g in ell^(2)$ with $norm(g)_(ell^(2)) = norm(L)$. Evaluating at $c = S_(q) e_(n)$ gives $b_(n) = q^n g_(n)$. Hence
+$
+  norm(b)_(q^(-1))^2 = sum_(n >= 0) q^(-2 n) (q^n g_(n))^2 = norm(g)_(ell^(2))^2.
+$
+The coordinate pairing thus identifies the dual of $ell_(q)^(2)$ isometrically with $ell_(q^(-1))^(2)$.
+"""
+
 
 @pytest.mark.parametrize("live", [False, True], ids=["offline", "gemini"])
 def test_live_gemini_decision_catches_unmotivated_compressed_post_proof_prose(
@@ -820,97 +827,47 @@ def test_live_gemini_decision_catches_unmotivated_compressed_post_proof_prose(
         if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
             pytest.skip("GEMINI_API_KEY / GOOGLE_API_KEY not configured for live test")
 
+    justification = "P_missing_justification"
+    transition = "P_transition_motivation"
+    required = {justification, transition}
+    cases = [
+        ("compressed", LIVE_BLINDSPOT_BAD_TYP, justification),
+        ("premature", LIVE_BLINDSPOT_PREMATURE_TYP, transition),
+        ("motivated", LIVE_BLINDSPOT_CLEAN_TYP, None),
+    ]
     with DecisionCache(tmp_path / "blindspot_live_cache.sqlite3") as cache:
-        if live:
-            client = DecisionClient(cache=cache)
-        else:
-            mock = MockGenAIClient(overrides={
-                "P_missing_justification": {"type": "noul", "noul": 0.9, "confidence": 0.95},
-            })
-            client = DecisionClient(client=mock, cache=cache)
-
-        doc_bad = parse_typst_text(
-            LIVE_BLINDSPOT_BAD_TYP,
-            target_path="live_blindspot_bad.typ",
-            mode="section-check",
-            subsection_id="S01",
-        )
-        bad_p = next(b for b in doc_bad.blocks if b.kind == "P" and "boundary traces" in b.text)
-        # Ensure metadata works even if parser hasn't set it yet; once struct-parser lands it is automatic.
-        if not bad_p.metadata.get("after_theorem_or_proof"):
-            bad_p = bad_p.model_copy(
-                update={"metadata": {**bad_p.metadata, "after_theorem_or_proof": True}}
+        for label, text, defect in cases:
+            # Use the same neutral filename and the parser's real paragraph boundary.
+            doc = parse_typst_text(
+                text, target_path="weighted_sequences.typ", mode="section-check", subsection_id="S01"
             )
-            doc_bad = doc_bad.model_copy(
-                update={
-                    "blocks": [
-                        bad_p if b.block_id == bad_p.block_id else b for b in doc_bad.blocks
-                    ]
+            (paragraph,) = [
+                b for b in doc.blocks if b.kind == "P" and b.metadata.get("after_theorem_or_proof")
+            ]
+            questions = [
+                q for q in build_questions(doc, include_multimodal=False)
+                if q.block_id == paragraph.block_id and q.template_id in required
+            ]
+            assert len(questions) == 2 and {q.template_id for q in questions} == required, label
+            if live:
+                client = DecisionClient(cache=cache)
+            else:
+                overrides = {} if defect is None else {
+                    defect: {"type": "noul", "noul": 0.9, "confidence": 0.95}
                 }
+                client = DecisionClient(client=MockGenAIClient(overrides=overrides), cache=cache)
+            report = evaluate_document(
+                doc, decision_client=client, questions=questions,
+                line_range=(paragraph.line_start, paragraph.line_end),
             )
-        q_bad = [
-            q
-            for q in build_questions(doc_bad, include_multimodal=False)
-            if q.block_id == bad_p.block_id
-            and q.template_id in ("P_missing_justification", "P_transition_motivation")
-        ]
-        required = {"P_missing_justification", "P_transition_motivation"}
-        assert len(q_bad) == 2 and {q.template_id for q in q_bad} == required
-        rep_bad = evaluate_document(
-            doc_bad,
-            decision_client=client,
-            questions=q_bad,
-            line_range=(bad_p.line_start, bad_p.line_end),
-        )
-        mj_ans = rep_bad.raw_answers[f"{bad_p.block_id}__P_missing_justification"]
-        tm_ans = rep_bad.raw_answers[f"{bad_p.block_id}__P_transition_motivation"]
-        assert mj_ans.noul is not None and tm_ans.noul is not None
-        assert max(float(mj_ans.noul or 0.0), float(tm_ans.noul or 0.0)) >= 0.65, (
-            f"Expected at least one of P_missing_justification / P_transition_motivation to fire "
-            f"on compressed unmotivated duality paragraph, got mj={mj_ans}, tm={tm_ans}"
-        )
-
-        doc_clean = parse_typst_text(
-            LIVE_BLINDSPOT_CLEAN_TYP,
-            target_path="live_blindspot_clean.typ",
-            mode="section-check",
-            subsection_id="S01",
-        )
-        clean_p = next(
-            b
-            for b in doc_clean.blocks
-            if b.kind == "P" and "natural next question" in b.text
-        )
-        if not clean_p.metadata.get("after_theorem_or_proof"):
-            clean_p = clean_p.model_copy(
-                update={"metadata": {**clean_p.metadata, "after_theorem_or_proof": True}}
-            )
-            doc_clean = doc_clean.model_copy(
-                update={
-                    "blocks": [
-                        clean_p if b.block_id == clean_p.block_id else b
-                        for b in doc_clean.blocks
-                    ]
-                }
-            )
-        q_clean = [
-            q
-            for q in build_questions(doc_clean, include_multimodal=False)
-            if q.block_id == clean_p.block_id
-            and q.template_id in ("P_missing_justification", "P_transition_motivation")
-        ]
-        assert len(q_clean) == 2 and {q.template_id for q in q_clean} == required
-        if not live:
-            mock.decisions.overrides.clear()
-        rep_clean = evaluate_document(
-            doc_clean,
-            decision_client=client,
-            questions=q_clean,
-            line_range=(clean_p.line_start, clean_p.line_end),
-        )
-        for template in required:
-            key = f"{clean_p.block_id}__{template}"
-            assert key in rep_clean.raw_answers and rep_clean.raw_answers[key].noul is not None
-        assert rep_clean.scoped_passed is True, (
-            f"Expected clean motivated duality paragraph to pass, got defects: {rep_clean.defects}"
-        )
+            assert client.last_cache_stats["misses"] == 2, label
+            answers = {
+                template: report.raw_answers[f"{paragraph.block_id}__{template}"].noul
+                for template in required
+            }
+            assert all(value is not None for value in answers.values()), (label, answers)
+            if defect == justification:
+                assert max(answers.values()) >= 0.65, (label, answers)
+            elif defect == transition:
+                assert answers[transition] >= 0.65, (label, answers)
+            assert report.scoped_passed is (defect is None), (label, answers, report.defects)
