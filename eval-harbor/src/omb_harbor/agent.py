@@ -28,6 +28,7 @@ from omb_harbor.plan_bridge import (
     build_container_catalog,
     build_harbor_plan,
     build_omb_runner_command,
+    select_review_fallback_profile,
     strip_provider_prefix,
 )
 
@@ -39,7 +40,11 @@ _CONTAINER_RUNNER_PID = "/tmp/omb-harbor/runner.pid"
 _CONTAINER_PY_BIN = "/opt/omb-python/bin/python"
 
 
-def _build_codex_home_files(runtime_env: dict[str, str]) -> dict[str, str]:
+def _build_codex_home_files(
+    runtime_env: dict[str, str],
+    *,
+    codex_auth_json: str | None = None,
+) -> dict[str, str]:
     """Build isolated container CODEX_HOME files matching Harbor's non-interactive Codex setup."""
     config_lines = [
         'approval_policy = "never"',
@@ -49,9 +54,18 @@ def _build_codex_home_files(runtime_env: dict[str, str]) -> dict[str, str]:
     if base_url:
         config_lines.append(f"openai_base_url = {json.dumps(base_url)}")
     files: dict[str, str] = {"config.toml": "\n".join(config_lines) + "\n"}
-    api_key = runtime_env.get("OPENAI_API_KEY") or ""
-    if api_key:
-        files["auth.json"] = json.dumps({"OPENAI_API_KEY": api_key}, indent=2) + "\n"
+    if codex_auth_json is not None:
+        try:
+            parsed = json.loads(codex_auth_json)
+        except json.JSONDecodeError as exc:
+            raise AgentAuthenticationError("codex auth.json must be valid JSON") from exc
+        if not isinstance(parsed, dict):
+            raise AgentAuthenticationError("codex auth.json must be a JSON object")
+        files["auth.json"] = codex_auth_json if codex_auth_json.endswith("\n") else codex_auth_json + "\n"
+    else:
+        api_key = runtime_env.get("OPENAI_API_KEY") or ""
+        if api_key:
+            files["auth.json"] = json.dumps({"OPENAI_API_KEY": api_key}, indent=2) + "\n"
     return files
 
 
@@ -81,6 +95,20 @@ class OmbRunnerOptions(InstalledAgentOptions):
         default=False,
         description="Enable omb-runner --live-selector (required for arm='routed', needs GEMINI_API_KEY in env).",
     )
+    max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Maximum omb-runner fix-loop retries (--max-retries).",
+    )
+    review_fallback: bool = Field(
+        default=True,
+        description=(
+            "In non-interactive arm='routed' runs, fall back to the highest-priority available "
+            "non-fallback_only profile if live_selector pauses on selector_needs_review or "
+            "selector_needs_clarification (exit 11)."
+        ),
+    )
     enable_opencode: bool = Field(
         default=False,
         description=(
@@ -102,6 +130,13 @@ class OmbRunnerOptions(InstalledAgentOptions):
         default=None,
         description="Dedicated auth.json to stage (opt in).",
     )
+    codex_auth_file: str | None = Field(
+        default=None,
+        description=(
+            "Dedicated Codex auth.json path (e.g. ChatGPT subscription auth.json). "
+            "Overrides OPENAI_API_KEY; also honors CODEX_AUTH_JSON_PATH env var."
+        ),
+    )
     tier1_model: str = Field(
         default="gpt-6-luna",
         description="Tier-1 codex model used when arm='routed'.",
@@ -118,6 +153,16 @@ class OmbRunnerOptions(InstalledAgentOptions):
         default=None,
         description="Optional host path to agent_machinery root (auto-detected if omitted).",
     )
+
+
+def _resolve_codex_auth_file(opts: OmbRunnerOptions) -> Path | None:
+    raw = opts.codex_auth_file or os.environ.get("CODEX_AUTH_JSON_PATH")
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_file() or path.is_symlink():
+        raise AgentAuthenticationError("expected regular codex auth.json")
+    return path
 
 
 def _resolve_machinery_root(explicit: str | None) -> Path:
@@ -210,7 +255,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     "if command -v npm >/dev/null 2>&1; then NPM_BIN=\"$(npm prefix -g)/bin\"; fi; "
                     "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:${NPM_BIN:+${NPM_BIN}:}/usr/local/bin:$PATH\"; "
                     "if ! command -v opencode >/dev/null 2>&1; then "
-                    "  (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai@latest; "
+                    "  (curl -fsSL https://opencode.ai/v2/install | bash) || (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai@latest; "
                     "  if command -v npm >/dev/null 2>&1; then NPM_BIN=\"$(npm prefix -g)/bin\"; fi; "
                     "  export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:${NPM_BIN:+${NPM_BIN}:}/usr/local/bin:$PATH\"; "
                     "fi; "
@@ -245,6 +290,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
             environment,
             command=(
                 "set -euo pipefail; "
+                f"chown -R 0:0 {_CONTAINER_MACHINERY_ROOT} && chmod -R a+rX {_CONTAINER_MACHINERY_ROOT}; "
                 f"chmod +x {_CONTAINER_MACHINERY_ROOT}/runner/bin/omb-runner "
                 f"{_CONTAINER_MACHINERY_ROOT}/common-tools/bin/omb-common; "
                 "cat <<'EOF' > /usr/local/bin/omb-runner\n"
@@ -350,7 +396,11 @@ class OmbRunnerAgent(BaseInstalledAgent):
                         await environment.upload_dir(stage_root, "/root/.config/opencode")
                         await self.exec_as_root(
                             environment,
-                            command="chmod 600 /root/.config/opencode/* 2>/dev/null || true",
+                            command=(
+                                "chown -R 0:0 /root/.config/opencode && "
+                                "chmod 700 /root/.config/opencode && "
+                                "(chmod 600 /root/.config/opencode/* 2>/dev/null || true)"
+                            ),
                         )
 
             if auth_file is not None:
@@ -358,11 +408,23 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     environment,
                     command="mkdir -p /root/.local/share/opencode && chmod 700 /root/.local/share/opencode",
                 )
-                self._staged_opencode_paths.append("/root/.local/share/opencode/auth.json")
+                self._staged_opencode_paths.extend([
+                    "/root/.local/share/opencode/auth.json",
+                    "/root/.local/share/opencode/opencode.db",
+                    "/root/.local/share/opencode/opencode.db-wal",
+                    "/root/.local/share/opencode/opencode.db-shm",
+                ])
                 await environment.upload_file(auth_file, "/root/.local/share/opencode/auth.json")
                 await self.exec_as_root(
                     environment,
-                    command="chmod 600 /root/.local/share/opencode/auth.json",
+                    command=(
+                        "chmod 600 /root/.local/share/opencode/auth.json && "
+                        "chown 0:0 /root/.local/share/opencode/auth.json && "
+                        "if [ -x /usr/local/bin/opencode ] && grep -Eq '[^[:space:]{}\\[\\]]' /root/.local/share/opencode/auth.json; then "
+                        "  XDG_CONFIG_HOME=/root/.config XDG_DATA_HOME=/root/.local/share "
+                        "  /usr/local/bin/opencode auth import --standalone /root/.local/share/opencode/auth.json >/dev/null 2>&1 || true; "
+                        "fi"
+                    ),
                 )
         except BaseException:
             await self._scrub_credentials(environment, include_codex=False, include_opencode=True)
@@ -378,12 +440,15 @@ class OmbRunnerAgent(BaseInstalledAgent):
             "OMB_RUNNER_STATE_DIR": _CONTAINER_STATE_DIR,
             "OMB_IGNORE_HOST_ENV": "1",
             "CODEX_HOME": _CONTAINER_CODEX_HOME,
+            "OMB_CODEX_NO_SANDBOX": "1",
+            "OMB_MAX_PARALLEL_VERIFIERS": "3",
         }
         if opts.enable_opencode:
             env["OMB_OPENCODE_BIN"] = "/usr/local/bin/opencode"
             env["XDG_CONFIG_HOME"] = "/root/.config"
             env["XDG_DATA_HOME"] = "/root/.local/share"
-        keys = ["OPENAI_API_KEY", "OPENAI_BASE_URL"]
+        use_codex_auth_file = bool(opts.codex_auth_file or os.environ.get("CODEX_AUTH_JSON_PATH"))
+        keys = ["OPENAI_BASE_URL"] if use_codex_auth_file else ["OPENAI_API_KEY", "OPENAI_BASE_URL"]
         if opts.arm == "routed" and opts.live_selector:
             keys.append("GEMINI_API_KEY")
         if opts.enable_opencode and os.environ.get("OMB_HARBOR_WITH_GATEWAY_KEY") == "1":
@@ -392,7 +457,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
             val = self._get_env(key)
             if val:
                 env[key] = val
-        if env.get("OPENAI_API_KEY"):
+        if not use_codex_auth_file and env.get("OPENAI_API_KEY"):
             env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]
         return env
 
@@ -413,6 +478,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
         work_created = False
         exec_started = False
         exec_completed = False
+        review_fallback_info: dict[str, Any] = {}
         try:
             rendered_instruction = self.render_instruction(instruction)
             fixed_model = strip_provider_prefix(self.model_name, default=opts.tier3_model)
@@ -443,6 +509,25 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 raise RuntimeError("cannot inspect benchmark checkout")
             had_git = git_check.return_code == 0
 
+            py_res = await environment.exec(
+                command=(
+                    "for p in /opt/miniconda3/envs/testbed/bin/python /opt/conda/envs/testbed/bin/python "
+                    "\"$(command -v python3 2>/dev/null || true)\" \"$(command -v python 2>/dev/null || true)\"; do "
+                    f"if [ -n \"$p\" ] && [ -x \"$p\" ] && [ \"$p\" != {_CONTAINER_PY_BIN} ]; then printf '%s\\n' \"$p\"; break; fi; "
+                    "done"
+                ),
+            )
+            if py_res.return_code == 0:
+                py_cand = (py_res.stdout or "").strip()
+                if (
+                    py_cand.startswith("/")
+                    and "\n" not in py_cand
+                    and not any(ch.isspace() for ch in py_cand)
+                    and py_cand != _CONTAINER_PY_BIN
+                    and Path(py_cand).name.startswith("python")
+                ):
+                    runtime_env["OMB_TARGET_PYTHON_BIN"] = py_cand
+
             if opts.arm == "routed" and opts.catalog_mode == "local":
                 host_root = _resolve_machinery_root(opts.machinery_root)
                 allowed_executors = ("codex", "opencode") if opts.enable_opencode else ("codex",)
@@ -469,7 +554,11 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 requested_profile=requested_profile,
             )
 
-            codex_home_files = _build_codex_home_files(runtime_env)
+            codex_auth_path = _resolve_codex_auth_file(opts)
+            codex_auth_json = (
+                codex_auth_path.read_text(encoding="utf-8") if codex_auth_path is not None else None
+            )
+            codex_home_files = _build_codex_home_files(runtime_env, codex_auth_json=codex_auth_json)
 
             # Upload plan, catalog, readiness, and isolated CODEX_HOME config/auth into /tmp/omb-harbor.
             await self.exec_as_root(
@@ -497,10 +586,19 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     dest.write_text(content, encoding="utf-8")
                     dest.chmod(0o600)
                 await environment.upload_dir(cfg_root, _CONTAINER_WORK_TMP)
+            id_res = await environment.exec(command="id -u; id -g")
+            id_lines = (id_res.stdout or "").strip().splitlines() if id_res.return_code == 0 else []
+            owner = (
+                f"{id_lines[0].strip()}:{id_lines[1].strip()}"
+                if len(id_lines) == 2 and id_lines[0].strip().isdigit() and id_lines[1].strip().isdigit()
+                else "0:0"
+            )
             await self.exec_as_root(
                 environment,
                 command=(
                     f"chmod 700 {_CONTAINER_CODEX_HOME} && "
+                    f"chown -R {shlex.quote(owner)} {_CONTAINER_WORK_TMP} && "
+                    f"chmod 700 {_CONTAINER_WORK_TMP} {_CONTAINER_STATE_DIR} {_CONTAINER_CODEX_HOME} && "
                     f"chmod 600 {_CONTAINER_WORK_TMP}/readiness.json {_CONTAINER_CODEX_HOME}/*"
                 ),
             )
@@ -529,6 +627,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 verify_deep_code=opts.verify_deep_code,
                 verify_code_test=opts.verify_code_test,
                 live_selector=live_selector,
+                max_retries=opts.max_retries,
             )
             shell_cmd = (
                 f"echo $$ > {shlex.quote(_CONTAINER_RUNNER_PID)}; "
@@ -542,6 +641,83 @@ class OmbRunnerAgent(BaseInstalledAgent):
             )
             exit_code = res.return_code
             exec_completed = True
+
+            if opts.arm == "routed" and opts.review_fallback and exit_code == 11:
+                first_summary = await environment.exec(command=shlex.join([
+                    _CONTAINER_PY_BIN, "-I", f"{_CONTAINER_MACHINERY_ROOT}/trial_summary.py",
+                    _CONTAINER_STATE_DIR, summary_file, opts.arm, self.model_name or "", str(exit_code),
+                ]))
+                first_meta: dict[str, Any] = {}
+                if first_summary.return_code == 0 and (first_summary.stdout or "").strip():
+                    try:
+                        parsed_first = json.loads(first_summary.stdout)
+                        if isinstance(parsed_first, dict):
+                            first_meta = parsed_first
+                    except json.JSONDecodeError:
+                        pass
+                review_reason = first_meta.get("last_transition_reason")
+                if (
+                    first_meta.get("omb_state") == "PAUSED_APPROVAL"
+                    and review_reason in ("selector_needs_review", "selector_needs_clarification")
+                ):
+                    fallback_profile = select_review_fallback_profile(catalog, readiness)
+                    if fallback_profile:
+                        review_log = (self.environment_logs_dir / "omb-runner-selector-review.log").as_posix()
+                        await self.exec_as_root(
+                            environment,
+                            command=f"cp {shlex.quote(log_file)} {shlex.quote(review_log)} 2>/dev/null || true",
+                        )
+                        fallback_task_id = f"{task_id}-APPROVED"
+                        fallback_plan = build_harbor_plan(
+                            instruction=rendered_instruction,
+                            repo_path=repo_path,
+                            task_id=fallback_task_id,
+                            plan_id=f"harbor-{opts.arm}-approved",
+                            requested_profile=fallback_profile,
+                        )
+                        fallback_plan_remote = f"{_CONTAINER_WORK_TMP}/plan-fallback.json"
+                        with tempfile.TemporaryDirectory(prefix="omb-harbor-fb-") as fb_dir:
+                            fb_plan_local = Path(fb_dir) / "plan-fallback.json"
+                            fb_plan_local.write_text(
+                                json.dumps(fallback_plan, indent=2, ensure_ascii=False), encoding="utf-8"
+                            )
+                            await environment.upload_file(fb_plan_local, fallback_plan_remote)
+                        await self.exec_as_root(
+                            environment,
+                            command=(
+                                f"chown {shlex.quote(owner)} {shlex.quote(fallback_plan_remote)} && "
+                                f"chmod 600 {shlex.quote(fallback_plan_remote)}"
+                            ),
+                        )
+                        fallback_cmd = build_omb_runner_command(
+                            plan_path=fallback_plan_remote,
+                            task_id=fallback_task_id,
+                            repo_path=repo_path,
+                            state_dir=_CONTAINER_STATE_DIR,
+                            readiness_path=f"{_CONTAINER_WORK_TMP}/readiness.json",
+                            catalog_path=f"{_CONTAINER_WORK_TMP}/catalog.json",
+                            verify_deep_code=opts.verify_deep_code,
+                            verify_code_test=opts.verify_code_test,
+                            live_selector=False,
+                            max_retries=opts.max_retries,
+                        )
+                        fallback_shell_cmd = (
+                            f"echo $$ > {shlex.quote(_CONTAINER_RUNNER_PID)}; "
+                            f"exec {' '.join(shlex.quote(p) for p in fallback_cmd)} "
+                            f"> {shlex.quote(log_file)} 2>&1"
+                        )
+                        exec_completed = False
+                        res2 = await environment.exec(
+                            command=fallback_shell_cmd,
+                            env=runtime_env,
+                        )
+                        exit_code = res2.return_code
+                        exec_completed = True
+                        review_fallback_info = {
+                            "selector_review_fallback": True,
+                            "selector_review_reason": review_reason,
+                            "selector_review_fallback_profile": fallback_profile,
+                        }
         finally:
             # Ensure no background omb-runner process survives cancellation/timeout in shared containers.
             if exec_started and not exec_completed:
@@ -576,6 +752,16 @@ class OmbRunnerAgent(BaseInstalledAgent):
                             metadata = json.loads(summary.stdout)
                         except json.JSONDecodeError:
                             pass
+                    if review_fallback_info:
+                        metadata.update(review_fallback_info)
+                        await environment.exec(command=shlex.join([
+                            _CONTAINER_PY_BIN, "-I", "-c",
+                            "import json, pathlib, sys; "
+                            "pathlib.Path(sys.argv[1]).write_text("
+                            "json.dumps(json.loads(sys.argv[2]), indent=2), encoding='utf-8')",
+                            summary_file,
+                            json.dumps(metadata),
+                        ]))
             finally:
                 try:
                     await self._scrub_credentials(

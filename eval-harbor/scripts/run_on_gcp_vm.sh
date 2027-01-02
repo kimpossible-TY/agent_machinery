@@ -19,7 +19,7 @@ umask 077
 
 usage() {
   cat <<'EOF'
-Usage: run_on_gcp_vm.sh <smoke|pilot|path/to/job.yaml> [OPTIONS]
+Usage: run_on_gcp_vm.sh <smoke|pilot|smoke-pro|pilot-pro|path/to/job.yaml> [OPTIONS]
 
 Options:
   --project ID          GCP project ID (required)
@@ -28,6 +28,7 @@ Options:
   --disk-size GB        Boot disk size in GB (default: 100)
   --n-concurrent N      Override Harbor --n-concurrent (default: 1 for smoke, 4 for pilot)
   --name NAME           Custom ephemeral VM name (default: omb-harbor-eval-<timestamp>)
+  --with-codex-auth     Stage Codex subscription auth.json (OMB_HARBOR_CODEX_AUTH_FILE, default ~/.codex/auth.json) instead of OPENAI_API_KEY
   --with-opencode-auth  Stage dedicated files from OMB_HARBOR_AUTH_DIR
   --with-gateway-key    Pass OPENGATEWAY_API_KEY to the routed arm
   --keep-vm             Keep the VM after finishing (for debugging; default deletes VM)
@@ -60,6 +61,7 @@ MACHINE_TYPE="e2-standard-8"
 DISK_SIZE="100"
 N_CONCURRENT=""
 VM_NAME=""
+WITH_CODEX_AUTH=0
 WITH_OPENCODE_AUTH=0
 WITH_GATEWAY_KEY=0
 KEEP_VM=0
@@ -73,6 +75,7 @@ while [ $# -gt 0 ]; do
     --disk-size)      DISK_SIZE="$2"; shift 2 ;;
     --n-concurrent)   N_CONCURRENT="$2"; shift 2 ;;
     --name)           VM_NAME="$2"; shift 2 ;;
+    --with-codex-auth) WITH_CODEX_AUTH=1; shift ;;
     --no-opencode-auth) WITH_OPENCODE_AUTH=0; shift ;;
     --with-opencode-auth) WITH_OPENCODE_AUTH=1; shift ;;
     --with-gateway-key) WITH_GATEWAY_KEY=1; shift ;;
@@ -97,6 +100,16 @@ case "${JOB_ARG}" in
     REL_JOB_YAML="eval-harbor/jobs/pilot_swebench_3arm.yaml"
     DEFAULT_CONCURRENT=4
     JOB_PREFIX="omb-swebench-pilot"
+    ;;
+  smoke-pro)
+    REL_JOB_YAML="eval-harbor/jobs/smoke_swebenchpro_1task.yaml"
+    DEFAULT_CONCURRENT=2
+    JOB_PREFIX="omb-swebenchpro-smoke"
+    ;;
+  pilot-pro)
+    REL_JOB_YAML="eval-harbor/jobs/pilot_swebenchpro_2arm.yaml"
+    DEFAULT_CONCURRENT=4
+    JOB_PREFIX="omb-swebenchpro-pilot"
     ;;
   *)
     if [ -f "${JOB_ARG}" ]; then
@@ -153,18 +166,23 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   Job Config   : ${REL_JOB_YAML}
   Job Name     : ${JOB_NAME}
   Concurrency  : ${N_CONCURRENT}
+  Codex Auth   : $([ "${WITH_CODEX_AUTH}" -eq 1 ] && echo "enabled (subscription auth.json)" || echo "disabled (OPENAI_API_KEY)")
   OpenCode Auth: $([ "${WITH_OPENCODE_AUTH}" -eq 1 ] && echo "enabled" || echo "disabled")
   Gateway Key  : $([ "${WITH_GATEWAY_KEY}" -eq 1 ] && echo "enabled" || echo "disabled")
   Local Output : ${LOCAL_JOB_DIR}
-  OPENAI Key   : $([ -n "${OPENAI_API_KEY:-}" ] && echo "set" || echo "MISSING")
+  OPENAI Key   : $([ "${WITH_CODEX_AUTH}" -eq 1 ] && echo "not-required (codex-auth)" || { [ -n "${OPENAI_API_KEY:-}" ] && echo "set" || echo "MISSING"; })
   GEMINI Key   : $([ -n "${GEMINI_API_KEY:-}" ] && echo "set" || echo "unset")
 EOF
   exit 0
 fi
 
-if [ -z "${OPENAI_API_KEY:-}" ]; then
-  echo "ERROR: OPENAI_API_KEY must be exported before launching the benchmark VM." >&2
+if [ "${WITH_CODEX_AUTH}" -eq 0 ] && [ -z "${OPENAI_API_KEY:-}" ]; then
+  echo "ERROR: Export OPENAI_API_KEY or pass --with-codex-auth before launching the benchmark VM." >&2
   exit 2
+fi
+
+if [ "${WITH_CODEX_AUTH}" -eq 1 ]; then
+  export OMB_HARBOR_CODEX_AUTH_FILE="${OMB_HARBOR_CODEX_AUTH_FILE:-${CODEX_AUTH_JSON_PATH:-${HOME}/.codex/auth.json}}"
 fi
 
 if python3 -I -c '
@@ -271,6 +289,9 @@ trap cleanup EXIT
 echo "==> [0/5] Validating local auth & staging runtime bundle before VM creation"
 BUNDLE_TAR="${TMP_LOCAL}/runtime.tar.gz"
 PACK_ARGS=(--pack-only "${BUNDLE_TAR}" --job "${REL_JOB_YAML##*/}")
+if [ "${WITH_CODEX_AUTH}" -eq 1 ]; then
+  PACK_ARGS+=(--with-codex-auth)
+fi
 if [ "${WITH_OPENCODE_AUTH}" -eq 1 ]; then
   PACK_ARGS+=(--with-opencode-auth)
 fi
@@ -333,7 +354,12 @@ ENV_FILE="${TMP_LOCAL}/run.env"
 (
   umask 077
   : > "${ENV_FILE}"
-  keys=(OPENAI_API_KEY OPENAI_BASE_URL GEMINI_API_KEY)
+  if [ "$WITH_CODEX_AUTH" -eq 1 ]; then
+    keys=(OPENAI_BASE_URL GEMINI_API_KEY)
+    echo 'export CODEX_AUTH_JSON_PATH="$HOME/agent_machinery/credentials/codex-auth.json"' >> "$ENV_FILE"
+  else
+    keys=(OPENAI_API_KEY OPENAI_BASE_URL GEMINI_API_KEY)
+  fi
   if [ "$WITH_GATEWAY_KEY" -eq 1 ]; then
     keys+=(OPENGATEWAY_API_KEY)
     echo 'export OMB_HARBOR_WITH_GATEWAY_KEY=1' >> "$ENV_FILE"
@@ -356,7 +382,7 @@ gcloud compute ssh --project="${PROJECT}" --zone="${ZONE}" "${VM_NAME}" --quiet 
   "set -euo pipefail; \
    cd ~/agent_machinery; \
    chmod 600 run.env; \
-   trap 'rm -f run.env credentials/{auth.json,opencode.json,opencode.jsonc}' EXIT; \
+   trap 'rm -f run.env credentials/{auth.json,codex-auth.json,opencode.json,opencode.jsonc}' EXIT; \
    source ./run.env; \
    export PATH=\"\$HOME/.local/bin:\$PATH\"; \
    harbor run -c '${REL_JOB_YAML}' --job-name '${JOB_NAME}' -o eval-harbor/jobs_out -n '${N_CONCURRENT}'"

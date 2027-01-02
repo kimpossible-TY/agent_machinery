@@ -45,8 +45,9 @@ def build_harbor_plan(
         "goal": instruction.strip(),
         "depends_on": [],
         "acceptance": [
-            "Resolve the issue described in the task goal completely and accurately.",
-            "Keep changes minimal, clean, and well-tested without breaking existing functionality.",
+            "Inspect the checked-out repository and its existing tests to locate the root cause of the issue described in the goal.",
+            "Implement a minimal fix that satisfies the reported behavior and existing repository contracts without breaking adjacent functionality.",
+            "Add or update regression tests covering the reported issue and confirm they pass alongside existing relevant tests in the repository.",
         ],
         "verification": verification_commands if verification_commands is not None else ["git diff --check HEAD"],
         "write_paths": ["."],
@@ -265,6 +266,60 @@ def build_catalog_from_local(
     return catalog, readiness, None
 
 
+def select_review_fallback_profile(
+    catalog: dict[str, Any],
+    readiness: dict[str, Any],
+) -> str | None:
+    """Pick the highest-priority non-fallback_only available profile for selector review fallback."""
+    rd_profiles = readiness.get("profiles") if isinstance(readiness, dict) else {}
+    if not isinstance(rd_profiles, dict):
+        rd_profiles = {}
+    raw_prefs = catalog.get("routing_preferences") if isinstance(catalog, dict) else {}
+    if not isinstance(raw_prefs, dict):
+        raw_prefs = {}
+    impl_order = {
+        pid: idx
+        for idx, pid in enumerate(raw_prefs.get("implementation") or [])
+        if isinstance(pid, str)
+    }
+    deep_order = {
+        pid: idx
+        for idx, pid in enumerate(raw_prefs.get("deep_reasoning") or [])
+        if isinstance(pid, str)
+    }
+
+    candidates: list[tuple[tuple[int, int, int, int, str], str]] = []
+    for profile in catalog.get("profiles") or []:
+        if not isinstance(profile, dict):
+            continue
+        pid = profile.get("id")
+        if not isinstance(pid, str) or not pid:
+            continue
+        if profile.get("fallback_only"):
+            continue
+        rd_entry = rd_profiles.get(pid)
+        if isinstance(rd_entry, dict) and "availability" in rd_entry:
+            avail = rd_entry.get("availability")
+        else:
+            avail = profile.get("availability")
+        if avail != "available":
+            continue
+        tier = int(profile.get("capability_tier") or 0)
+        priority = int(profile.get("priority") or 999)
+        key = (
+            0 if tier >= 3 else 1,
+            impl_order.get(pid, 999),
+            deep_order.get(pid, 999),
+            priority,
+            pid,
+        )
+        candidates.append((key, pid))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
 def build_omb_runner_command(
     *,
     plan_path: str,
@@ -276,6 +331,7 @@ def build_omb_runner_command(
     verify_deep_code: bool = True,
     verify_code_test: bool = True,
     live_selector: bool = False,
+    max_retries: int | None = None,
 ) -> list[str]:
     """Construct the `omb-runner start` CLI invocation for a Harbor trial."""
     cmd = [
@@ -303,4 +359,6 @@ def build_omb_runner_command(
         cmd.append("--verify-code-test")
     if live_selector:
         cmd.append("--live-selector")
+    if max_retries is not None:
+        cmd.extend(["--max-retries", str(max_retries)])
     return cmd

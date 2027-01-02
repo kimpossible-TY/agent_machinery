@@ -9,7 +9,7 @@ import sys
 def summarize(state_dir: Path, arm: str, model: str, code: int) -> dict:
     summary = dict(arm=arm, model_name=model, exit_code=code, omb_state="UNKNOWN",
                    retry_count=0, run_id=None, selected_profile=None, pause_reason=None,
-                   last_transition_reason=None, auth_error=False)
+                   last_transition_reason=None, auth_error=False, last_attempt_error=None)
     db = state_dir / "runner.sqlite3"
     if db.is_file() and not db.is_symlink():
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
@@ -41,19 +41,30 @@ def summarize(state_dir: Path, arm: str, model: str, code: int) -> dict:
                 except sqlite3.OperationalError:
                     pass
                 auth_error = last_transition_reason == "all_candidates_auth_error"
-                if not auth_error:
-                    try:
-                        last_att = conn.execute(
-                            "SELECT status FROM step_attempts WHERE run_id = ? ORDER BY id DESC LIMIT 1",
-                            (row["run_id"],),
-                        ).fetchone()
-                        if last_att and last_att["status"] == "auth_error":
+                last_attempt_error = None
+                try:
+                    last_att = conn.execute(
+                        "SELECT status, result_json FROM step_attempts WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+                        (row["run_id"],),
+                    ).fetchone()
+                    if last_att:
+                        if last_att["status"] == "auth_error":
                             auth_error = True
-                    except sqlite3.OperationalError:
-                        pass
+                        if last_att["status"] != "ok" and last_att["result_json"]:
+                            try:
+                                att_obj = json.loads(last_att["result_json"])
+                                if isinstance(att_obj, dict):
+                                    err_val = att_obj.get("error") or att_obj.get("reason")
+                                    if isinstance(err_val, str) and err_val.strip():
+                                        last_attempt_error = err_val.strip()[:300]
+                            except (ValueError, TypeError):
+                                pass
+                except sqlite3.OperationalError:
+                    pass
                 summary.update(run_id=row["run_id"], omb_state=row["state"], retry_count=row["retry_count"],
                                pause_reason=row["pause_reason"], selected_profile=selected_profile,
-                               last_transition_reason=last_transition_reason, auth_error=auth_error)
+                               last_transition_reason=last_transition_reason, auth_error=auth_error,
+                               last_attempt_error=last_attempt_error)
     return summary
 
 

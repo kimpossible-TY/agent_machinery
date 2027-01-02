@@ -111,6 +111,7 @@ def stage(
         for glob in ("src/omb_harbor/*.py", "scripts/compare_results.py", "scripts/extract_results.py",
                      "scripts/run_on_gcp_vm.sh", "scripts/setup_gcp_vm.sh", "scripts/sync_to_gcp_vm.sh",
                      "test/test_omb_harbor.py", "jobs/pilot_swebench_3arm.yaml", "jobs/smoke_swebench_1task.yaml",
+                     "jobs/pilot_swebenchpro_2arm.yaml", "jobs/smoke_swebenchpro_1task.yaml",
                      "pyproject.toml", "README.md"):
             for path in package.glob(glob):
                 copy(path, path.relative_to(root))
