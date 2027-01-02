@@ -11,12 +11,12 @@
 
 ## 1. 무엇을 관리하는가
 
-[등록부](experiments/registry.json)는 `project, id, revision`으로 정의를 찾는다. 최초 조사에서 기존 항목 49개와 제안 단계인 `review-control` 1개를 구분했다. `agent_machinery` 41개, `lagrangian` 8개, `task-planner` 1개다. 같은 기능의 플래그·명령·실행 지점은 `entry_points`로 묶었다.
+[등록부](experiments/registry.json)는 `project, id, revision`으로 정의를 찾는다. 기존 항목 51개와 제안 단계인 `review-control` 1개를 구분한다. `agent_machinery` 43개, `lagrangian` 8개, `task-planner` 1개다. 같은 기능의 플래그·명령·실행 지점은 `entry_points`로 묶었다.
 
 | 분류 | 개수 | 판단 기준 |
 |---|---:|---|
-| `named` | 17 | 명시적 Shadow 진입점과 연구용 실행 경로 |
-| `support` | 9 | 수집·조회·동결 등 관측을 지원하는 기능 |
+| `named` | 18 | 명시적 Shadow 진입점과 연구용 실행 경로 |
+| `support` | 10 | 수집·조회·동결 등 관측을 지원하는 기능 |
 | `related` | 15 | 연관된 비교·재생·권고 기능 |
 | `warn` | 8 | 별도 프로젝트의 경고 규칙. 경고 의도부터 확인 |
 | `planned` | 1 | 대형 PR 검수 수렴 제어의 사전 평가용 정의 |
