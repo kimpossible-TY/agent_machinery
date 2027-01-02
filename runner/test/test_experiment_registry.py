@@ -50,7 +50,7 @@ class ExperimentRegistry(unittest.TestCase):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             self.assertEqual(cli.main(["list", "--category", "named"]), 0)
-        self.assertEqual(json.loads(stdout.getvalue())["count"], 17)
+        self.assertEqual(json.loads(stdout.getvalue())["count"], 18)
 
     def test_status_entrypoint_reports_definition_without_execution(self):
         for argv, prefix in (
@@ -87,9 +87,10 @@ class ExperimentRegistry(unittest.TestCase):
         reg = Registry.load()
         self.assertEqual(
             Counter(e["category"] for e in reg.entries.values()),
-            {"named": 17, "support": 9, "related": 15, "warn": 8, "planned": 1},
+            {"named": 18, "support": 9, "related": 15, "warn": 8, "planned": 1},
         )
         self.assertEqual(reg.resolve("agent_machinery", "observer-shadow")["track"], "offline")
+        self.assertEqual(reg.resolve("agent_machinery", "review-convergence")["track"], "offline")
         self.assertEqual(reg.resolve("agent_machinery", "shadow-study")["version"], "shadow-study-1")
         self.assertEqual(reg.resolve("agent_machinery", "shadow-selective")["version"], "selective-v1")
         for key in ("shadow-plan", "shadow-domains", "shadow-review-egm", "ops-triage"):
