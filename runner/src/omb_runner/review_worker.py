@@ -202,7 +202,7 @@ def collect(request):
             f["delta_tokens"] = incremental.get(path, 0) if previous else None
     except (OSError, ValueError, RuntimeError, OverflowError, subprocess.SubprocessError):
         return {**result, "error": "tokenization_failed"}
-    if request["finder_shadow"] and previous:
+    if request["shadow"] and previous:
         try:
             nodes = sorted(current)
             sources = repo.sources(tree, current)

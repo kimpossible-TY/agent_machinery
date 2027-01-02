@@ -63,7 +63,7 @@ class ExperimentCLI(unittest.TestCase):
         return data
 
     def test_read_only_interface(self):
-        self.assertEqual(self.invoke("list")["count"], 51)
+        self.assertEqual(self.invoke("list")["count"], 52)
         self.assertEqual(self.invoke("list", "--category", "named")["count"], 18)
         self.assertIsNone(self.invoke("status", "--id", "observer-shadow")["current_enabled"])
         self.invoke("status", "--id", "warn-missing-ledger", expected=2)

@@ -87,7 +87,7 @@ class ExperimentRegistry(unittest.TestCase):
         reg = Registry.load()
         self.assertEqual(
             Counter(e["category"] for e in reg.entries.values()),
-            {"named": 18, "support": 9, "related": 15, "warn": 8, "planned": 1},
+            {"named": 18, "support": 10, "related": 15, "warn": 8, "planned": 1},
         )
         self.assertEqual(reg.resolve("agent_machinery", "observer-shadow")["track"], "offline")
         self.assertEqual(reg.resolve("agent_machinery", "review-convergence")["track"], "offline")

@@ -38,7 +38,7 @@ class StateStore(unittest.TestCase):
 
     def test_round_trip_triage_and_history_without_caller_supplied_identity(self):
         self.assertIsNone(self.invoke("status", "--id", "finder-ranking", "--history")["local"])
-        self.assertEqual(self.invoke("list", "--local")["count"], 51)
+        self.assertEqual(self.invoke("list", "--local")["count"], 52)
         self.assertFalse(self.directory.exists())
         first = self.invoke("reconcile")
         self.assertEqual(first["count"], 42)

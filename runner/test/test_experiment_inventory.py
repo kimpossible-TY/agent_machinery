@@ -87,11 +87,13 @@ class ExperimentInventory(unittest.TestCase):
         package.mkdir(parents=True)
         finder = package / "review_shadow.py"
         capture = package / "review_capture.py"
+        worker = package / "review_worker.py"
         convergence = package / "review_convergence.py"
         config = package / "config.py"
         cli_runner = package / "cli_runner.py"
         finder.write_text('VERSION = "mix/ppr-cited-s-0.5@1"\n')
-        capture.write_text('TABLE = "review_rounds"\nREQUEST = {"finder_shadow": True}\n')
+        capture.write_text('TABLE = "review_rounds"\nREQUEST = {"shadow": True}\n')
+        worker.write_text('def run(request):\n    return request["shadow"]\n')
         convergence.write_text(
             'class ShadowRound:\n    pass\n'
             'class ShadowRoundObservation:\n    pass\n'
@@ -113,9 +115,11 @@ class ExperimentInventory(unittest.TestCase):
 
         report = inventory(self.reg, self.root, project="agent_machinery")
         finder_id, capture_id = _ident("finder-ranking"), _ident("review-capture")
+        capture_v2_id = _ident("review-capture", 2)
         convergence_id = _ident("review-convergence")
         self.assertNotIn(finder_id, report["missing"])
         self.assertNotIn(capture_id, report["missing"])
+        self.assertNotIn(capture_v2_id, report["missing"])
         self.assertNotIn(convergence_id, report["missing"])
         self.assertNotIn(finder_id, report["version_changed"])
         self.assertEqual(report["unregistered"], [
