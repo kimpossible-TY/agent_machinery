@@ -240,7 +240,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     "if command -v npm >/dev/null 2>&1; then NPM_BIN=\"$(npm prefix -g)/bin\"; fi; "
                     "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:${NPM_BIN:+${NPM_BIN}:}/usr/local/bin:$PATH\"; "
                     "if ! command -v opencode >/dev/null 2>&1; then "
-                    "  (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai@latest; "
+                    "  (curl -fsSL https://opencode.ai/v2/install | bash) || (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai@latest; "
                     "  if command -v npm >/dev/null 2>&1; then NPM_BIN=\"$(npm prefix -g)/bin\"; fi; "
                     "  export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:${NPM_BIN:+${NPM_BIN}:}/usr/local/bin:$PATH\"; "
                     "fi; "
@@ -388,11 +388,22 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     environment,
                     command="mkdir -p /root/.local/share/opencode && chmod 700 /root/.local/share/opencode",
                 )
-                self._staged_opencode_paths.append("/root/.local/share/opencode/auth.json")
+                self._staged_opencode_paths.extend([
+                    "/root/.local/share/opencode/auth.json",
+                    "/root/.local/share/opencode/opencode.db",
+                    "/root/.local/share/opencode/opencode.db-wal",
+                    "/root/.local/share/opencode/opencode.db-shm",
+                ])
                 await environment.upload_file(auth_file, "/root/.local/share/opencode/auth.json")
                 await self.exec_as_root(
                     environment,
-                    command="chmod 600 /root/.local/share/opencode/auth.json",
+                    command=(
+                        "chmod 600 /root/.local/share/opencode/auth.json && "
+                        "if [ -x /usr/local/bin/opencode ] && grep -Eq '[^[:space:]{}]' /root/.local/share/opencode/auth.json; then "
+                        "  XDG_CONFIG_HOME=/root/.config XDG_DATA_HOME=/root/.local/share "
+                        "  /usr/local/bin/opencode auth import --standalone /root/.local/share/opencode/auth.json >/dev/null 2>&1 || true; "
+                        "fi"
+                    ),
                 )
         except BaseException:
             await self._scrub_credentials(environment, include_codex=False, include_opencode=True)

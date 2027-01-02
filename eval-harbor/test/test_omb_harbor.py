@@ -1037,7 +1037,7 @@ class HarborIntegrationTests(unittest.TestCase):
 
             async def cancel_on_auth_chmod(env, *, command):
                 calls.append(command)
-                if command == "chmod 600 /root/.local/share/opencode/auth.json":
+                if command.startswith("chmod 600 /root/.local/share/opencode/auth.json"):
                     raise asyncio.CancelledError("cancelled during configure")
                 return SimpleNamespace(return_code=0, stdout="")
 
@@ -1054,7 +1054,13 @@ class HarborIntegrationTests(unittest.TestCase):
             environment = AsyncMock()
             with self.assertRaises(asyncio.CancelledError):
                 asyncio.run(OmbRunnerAgent.configure(agent, environment))
-            self.assertTrue(any("/root/.local/share/opencode/auth.json" in c and "/root/.config/opencode/opencode.json" in c for c in calls))
+            self.assertTrue(any("opencode auth import --standalone /root/.local/share/opencode/auth.json" in c for c in calls))
+            self.assertTrue(any(
+                "/root/.local/share/opencode/auth.json" in c
+                and "/root/.local/share/opencode/opencode.db" in c
+                and "/root/.config/opencode/opencode.json" in c
+                for c in calls
+            ))
 
         # When configure() staged NO OpenCode credentials, run() failure must NOT delete pre-existing OpenCode paths
         early_calls = []
@@ -1135,6 +1141,7 @@ class HarborIntegrationTests(unittest.TestCase):
         self.assertLess(codex_step.index("fi; CODEX_BIN="), codex_step.index("ln -sf \"$CODEX_BIN\" /usr/local/bin/codex"))
 
         opencode_step = next(c for c in root_cmds if "opencode-ai@latest" in c)
+        self.assertIn("https://opencode.ai/v2/install", opencode_step)
         self.assertIn("nvm.sh", opencode_step)
         self.assertIn("npm prefix -g", opencode_step)
         self.assertLess(opencode_step.index("fi; OPENCODE_BIN="), opencode_step.index("ln -sf \"$OPENCODE_BIN\" /usr/local/bin/opencode"))
