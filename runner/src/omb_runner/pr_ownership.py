@@ -764,12 +764,17 @@ def add_options(parser):
 
 def add_control(sub):
     parser = sub.add_parser("ownership", allow_abbrev=False)
-    parser.add_argument("action", choices=("status", "pulse", "ack", "stop", "reconcile", "reconcile-pair"))
+    parser.add_argument(
+        "action",
+        choices=("status", "pulse", "ack", "stop", "reconcile", "reconcile-pair", "reconcile-remote"),
+    )
     parser.add_argument("--repo-id", type=int, required=True, help="numeric GitHub repository ID")
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--generation", type=int)
     parser.add_argument("--owner-session")
     parser.add_argument("--operation-id")
+    parser.add_argument("--vm-host", default=None)
+    parser.add_argument("--vm-ssh-config", default=None)
     parser.add_argument("--history", action="store_true")
 
 
@@ -779,6 +784,15 @@ def control(args):
         return scope.inspect(history=args.history)
     if args.generation is None:
         raise OwnershipError("expected --generation")
+    if args.action == "reconcile-remote":
+        from . import vm_delivery
+        return vm_delivery.reconcile_remote_operation(
+            scope,
+            generation=args.generation,
+            unit=args.operation_id,
+            vm_host=getattr(args, "vm_host", None),
+            vm_ssh_config=getattr(args, "vm_ssh_config", None),
+        )
     if args.action in ("reconcile", "reconcile-pair"):
         from .pr_publication import observe_effect
         handler = scope.reconcile if args.action == "reconcile" else scope.reconcile_pair

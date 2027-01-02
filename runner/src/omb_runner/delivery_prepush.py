@@ -233,6 +233,16 @@ def check(config, run, decision, attempt):
            "PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": target["base"]}
     logs = config.state_dir / "runs" / run["run_id"] / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    from . import vm_delivery
+    rule_cmds = [cmd for r in decision["rules"] for cmd in r.get("commands", ())]
+    backend, endpoint = vm_delivery.select_execution_backend(
+        run.get("context") or {},
+        commands=[*decision["commands"], *rule_cmds],
+    )
+    if backend == "vm" and (decision["commands"] or decision["rules"]):
+        return vm_delivery.execute_remote_prepush_checks(
+            config, run, decision, endpoint, logs=logs, attempt=attempt,
+        )
     with deliver.candidate_test_checkout(Path(run["repo_root"]), target["after"]) as checkout:
         return _check_isolated(config, run, decision, target, logs, env, attempt, str(checkout))
 
