@@ -618,6 +618,122 @@ class DeliverVmLoopIntegrationTests(unittest.TestCase):
         # Mid-run fallback acquired local run-slot for VERIFYING (x2), EXECUTING, and DELIVER_PREPUSH.
         self.assertEqual(local_slot_spy.call_count, 4)
 
+    def test_remote_merge_review_isolates_state_dir_per_review_id(self):
+        """A fresh/adopted review_id gets a clean remote state dir instead of reusing a stale VERIFYING DB."""
+        job = self.tmp / "reviews" / ("c" * 40)
+        id_a = "1" * 32
+        id_b = "2" * 32
+        self.assertEqual(vm_delivery._remote_review_state_dir(job, id_a), job / "states" / id_a)
+        self.assertEqual(vm_delivery._remote_review_state_dir(job, id_b), job / "states" / id_b)
+        self.assertEqual(vm_delivery._remote_review_state_dir(job, None), job / "state")
+        with self.assertRaisesRegex(ValueError, "invalid remote review_id"):
+            vm_delivery._remote_review_state_dir(job, "../escape")
+
+        # End-to-end: leave a stale VERIFYING review DB under review_id A, then run review_id B.
+        gh = fixtures.FakeGitHubFixture(self.tmp)
+        cat, readiness = fixtures._write_catalog(self.tmp / "catalog.json")
+        vm_readiness = self.vm_home / "Developer/agent_machinery/model-selector/.state/readiness.local.json"
+        vm_readiness.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        vm_readiness.write_text(readiness.read_text(encoding="utf-8"), encoding="utf-8")
+        vm_readiness.chmod(0o600)
+
+        mode = self.tmp / "mode.json"
+        mode.write_text(json.dumps({"fail_until_fixed": False, "touch_control_plane": False}))
+        env_dump = self.tmp / "worker-env.json"
+        mock_codex = fixtures._write_exec(self.tmp / "model", fixtures._mock_codex_script(mode, env_dump))
+        bin_dir = self.vm_home / ".local/bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "codex").symlink_to(mock_codex)
+
+        base = gh.base_sha()
+        head = gh.head_sha()
+        candidate = gh.fake_github_api(f"repos/{gh.repository}/pulls/14")["merge_commit_sha"]
+        bundle = vm_delivery.create_git_bundle_b64(gh.bare, {"base": base, "head": head, "candidate": candidate})
+
+        # Seed a stale interrupted review DB under id_a for the exact same candidate.
+        stale_state = self.vm_root / "reviews" / candidate / "states" / id_a
+        stale_state.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (stale_state / "review.sqlite3").write_bytes(b"corrupt-or-interrupted-prior-review-db")
+
+        self._patch_vm_ssh(worker_env_path=env_dump)
+        local_dir = (self.db.parent / "deliver" / "adopt-iso" / "reviews" / id_b).resolve()
+        local_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        local_co = self.tmp / "cand-ro"
+        local_co.mkdir()
+        with self.scope.claim("adopt-iso", run_key="db/adopt-iso", detached=True):
+            with patch.object(vm_delivery, "probe_remote_commits", return_value=set()), \
+                 patch.object(vm_delivery, "create_git_bundle_b64", return_value=bundle):
+                rc, result = vm_delivery.execute_remote_merge_review(
+                    RunnerConfig.from_env(state_dir=self.db.parent),
+                    {"repo_root": str(local_co)},
+                    {"deliver_repository": gh.repository, "deliver_pr": 14, "deliver_objects_dir": str(gh.bare)},
+                    local_dir,
+                    {"base": base, "head": head, "candidate": candidate, "policy": "0" * 64},
+                    {},
+                    {"kind": "ssh_host", "host": "pinned-vm"},
+                )
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["state"], "DONE")
+        self.assertTrue((self.vm_root / "reviews" / candidate / "states" / id_b / "review.sqlite3").is_file())
+        # Verify probe_remote_review_status forwards review_id so paused reviews hit their own state dir.
+        rc_st, st = vm_delivery.probe_remote_review_status(
+            {"kind": "ssh_host", "host": "pinned-vm"},
+            gh.repository, candidate, result["run_id"],
+            local_state_dir=local_dir, local_checkout=local_co,
+        )
+        self.assertEqual(rc_st, 0, st)
+        self.assertEqual(st["run_id"], result["run_id"])
+        self.assertEqual(st["state"], "DONE")
+
+    def test_vm_admission_holds_shared_lock_and_refreshes_transfer_activity(self):
+        """_vm_admission works with user-checkout autostop (without /usr/local/sbin) and blocks LOCK_EX."""
+        import shutil
+        fake_home = self.tmp / "fake-vm-home"
+        src_lib = Path(__file__).resolve().parents[1] / "src/omb_runner"
+        dst_lib = fake_home / "Developer/agent_machinery/runner/src/omb_runner"
+        dst_lib.mkdir(parents=True, mode=0o700)
+        shutil.copy2(src_lib / "machinery_root.py", dst_lib / "machinery_root.py")
+        shutil.copy2(src_lib / "state_locks.py", dst_lib / "state_locks.py")
+        state_dir = fake_home / "Developer/agent_machinery/runner/state"
+        state_dir.mkdir(parents=True, mode=0o700)
+        locks_dir = state_dir / "locks"
+        locks_dir.mkdir(mode=0o700)
+        activity = locks_dir / "transfer.activity"
+        activity.write_bytes(b"")
+        old_ts = 1_000_000_000
+        os.utime(activity, (old_ts, old_ts))
+
+        boot_file = self.tmp / "boot_id"
+        boot_file.write_bytes(b"boot-uuid-123\n")
+
+        with patch.object(vm_delivery, "_VM_AUTOSTOP", self.tmp / "missing-autostop"):
+            with vm_delivery._vm_admission(home_dir=fake_home, boot_id_path=boot_file):
+                # Exclusive lock (like omb-idle-autostop) must be blocked while remote op runs.
+                probe_fd = os.open(locks_dir / "admission.lock", os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe_fd)
+                self.assertGreater(activity.stat().st_mtime, old_ts)
+                mid_ts = activity.stat().st_mtime
+                os.utime(activity, (old_ts, old_ts))
+            # Exit also refreshes transfer.activity so post-op grace window starts fresh.
+            self.assertGreater(activity.stat().st_mtime, old_ts)
+            self.assertGreaterEqual(activity.stat().st_mtime, mid_ts)
+
+            # After exit, exclusive lock can be acquired again, and shutdown fence blocks new ops.
+            fence_fd = os.open(locks_dir / "admission.lock", os.O_RDWR)
+            try:
+                fcntl.flock(fence_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.pwrite(fence_fd, b"boot-uuid-123\n", 0)
+            finally:
+                fcntl.flock(fence_fd, fcntl.LOCK_UN)
+                os.close(fence_fd)
+            with self.assertRaisesRegex(ValueError, "vm_shutdown_pending"):
+                with vm_delivery._vm_admission(home_dir=fake_home, boot_id_path=boot_file):
+                    self.fail("must refuse when shutdown marker matches current boot")
+
 
 if __name__ == "__main__":
     unittest.main()
