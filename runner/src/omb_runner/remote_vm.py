@@ -91,6 +91,7 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--preset", "--requirements", "--results", "--revision",
     "--document", "--line", "--term", "--path-prefix", "--limit",
     "--max-retries", "--decision-file", "--stage",
+    "--exec-target", "--vm-host", "--vm-ssh-config",
     # work-item subcommand options (work_items.py)
     "--id", "--project", "--title", "--acceptance", "--require-role",
     "--requested-by", "--expected-seq", "--kind", "--related-run-id", "--after",
@@ -241,6 +242,12 @@ class RemoteVmConfig:
 
 
 def load_remote_config(config_path: Path | None = None) -> RemoteVmConfig:
+    if (
+        config_path is None
+        and os.environ.get("OMB_IGNORE_HOST_ENV") == "1"
+        and "OMB_REMOTE_CONFIG" not in os.environ
+    ):
+        return RemoteVmConfig(enabled=False)
     path = config_path or Path(os.environ.get("OMB_REMOTE_CONFIG") or DEFAULT_REMOTE_CONFIG_PATH)
     data: dict[str, Any] = {}
     if path.is_file() and not path.is_symlink():
@@ -1613,6 +1620,10 @@ def decide_dispatch(
         cleaned.extend(toks)
 
     if _host_only_delivery(cleaned, local_db, environ):
+        if forced in ("vm", "local") and next(iter(_cli_positionals(cleaned)), "") == "deliver":
+            existing_flags = {f for f, _v, _t in _tokenize_cli_args(cleaned) if f}
+            if not (existing_flags & {"--exec-target", "--vm", "--local"}):
+                cleaned.extend(["--exec-target", forced])
         return "local", cleaned
     if forced is not None:
         return forced, cleaned

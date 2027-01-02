@@ -20,8 +20,16 @@ only to enable automatic quota resumption and idle shutdown. Verify sandbox
 support and Git identity on that host before running tasks.
 
 `start`, `sync-machinery`, `sync-repo`, `run` and remote dispatch can start
-the instance and incur charges. Use `--local` for private or host-specific
-work. Each repository sync creates a new detached worktree. It transfers local
+the instance and incur charges. `omb-runner deliver` keeps its coordinator,
+`pr-ownership` ledger, approval pauses, `git push`, status publication, and
+`--auto-merge` strictly on the MacBook host while delegating its compute loop
+(`VERIFYING` merge review, `FIX_LOOP -> EXECUTING` repair worker, and
+`DELIVER_PREPUSH` checks) to the configured Linux VM via `vm_delivery.py` when
+`remote.json` is enabled (`--exec-target auto|vm|local`, `--vm`, `--local`,
+`--vm-host`, `--vm-ssh-config`; falls back to local for `gui-*` policies,
+macOS-only commands, local filesystem origins, or disabled `remote.json`, and
+rejects explicit `--vm` in those cases). Use `--local` for private or
+host-specific work. Each repository sync creates a new detached worktree. It transfers local
 commits, staged and working changes, and Git-visible untracked files. Review
 the inputs first. Ignored files are excluded; unsupported inputs and snapshot
 mismatches fail the sync. Inspect remote changes before removing a worktree.

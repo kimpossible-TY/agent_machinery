@@ -26,9 +26,24 @@
 runner/bin/omb-github-merge-gate "$pr" --trusted-runtime "$clean_main" --owner-session "$session"
 ```
 
+### 실행 위치 통합 (Mac 컨트롤 플레인 + Linux VM 루프)
+
+`omb-runner deliver`는 단일 명령으로 맥북을 최종 결정권자·조율기로 두고, 무거운 루프 작업(`VERIFYING` 병합 검수, `FIX_LOOP -> EXECUTING` 수정 워커, `DELIVER_PREPUSH`의 `slice`/`pr` 시험·불변식)을 `remote.json`(또는 `--vm-host`)으로 지정된 Linux VM에 위임합니다.
+
+- **맥북(항상 호스트 유지)**: SQLite 상태, `pr-ownership`, GitHub 토큰·`git push`·상태 게시·`--auto-merge`, 보호 스펙 및 컨트롤플레인 변경 승인(`PAUSED_APPROVAL`).
+- **Linux VM(무권한 연산 워커)**: GitHub 토큰과 원격 `origin` 푸시 권한 없이 `git bundle`로 커밋만 주고받으며, `pr_ownership`의 감독 채널(`register_remote` / `start_remote` / `finish_remote`) 아래에서 실행됩니다.
+- **옵션**: `--exec-target auto|vm|local` (`--vm`, `--local`), `--vm-host <ssh-alias>`, `--vm-ssh-config <path>`. 기본값 `auto`는 `remote.json`의 `enabled: true`이고 `gui-*`나 macOS 전용 명령·로컬 origin이 아닐 때 VM을 사용합니다.
+- **원격 종료 확인**: SSH가 끊긴 뒤 `review:remote`가 남으면 아래 명령으로 종료 영수증만 대조할 수 있습니다.
+
+```sh
+omb-runner ownership reconcile-remote --repo-id "$id" --pr "$pr" --generation "$gen" --operation-id "$unit" [--vm-host "$host" [--vm-ssh-config "$cfg"]]
+```
+
+기존 단발 스크립트 `omb-vm-merge-gate`는 하위 호환을 위해 유지됩니다.
+
 ### 로컬 검수기의 병렬도
 
-`deliver`는 실행 중인 운영 Runner가 확정한 `OMB_MAX_PARALLEL_VERIFIERS`를 신뢰 기준 검수기에 전달합니다. 프로세스 환경변수, 허용된 `host.env` 값, 기본값 1 순으로 결정합니다. 상한이 2 이상이면 두 Finder가 동시에 실행될 수 있습니다. 공급자별 직렬화와 자원 제한은 그대로 적용됩니다. 종합 검수는 두 Finder가 완료된 뒤 시작합니다. 이 설정은 푸시 전 시험 명령의 병렬 실행이나 VM 위임을 활성화하지 않습니다.
+`deliver`는 실행 중인 운영 Runner가 확정한 `OMB_MAX_PARALLEL_VERIFIERS`를 신뢰 기준 검수기에 전달합니다. 프로세스 환경변수, 허용된 `host.env` 값, 기본값 1 순으로 결정합니다. 상한이 2 이상이면 두 Finder가 동시에 실행될 수 있습니다. 공급자별 직렬화와 자원 제한은 그대로 적용됩니다. 종합 검수는 두 Finder가 완료된 뒤 시작합니다. 이 설정은 푸시 전 시험 명령의 병렬 실행을 변경하지 않습니다.
 
 ## 실행 제어
 
