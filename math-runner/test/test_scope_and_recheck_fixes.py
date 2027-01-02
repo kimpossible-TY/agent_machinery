@@ -627,7 +627,7 @@ class ScopeGateAndRecheckFixTests(unittest.TestCase):
                 arr.append(prompt)
                 p_log.write_text(json.dumps(arr), encoding="utf-8")
 
-                tpath = Path({str(target)!r})
+                tpath = Path({target.name!r})
                 txt = tpath.read_text(encoding="utf-8")
                 if len(arr) == 1:
                     txt = txt.replace("Trace theorem; Taylor 1.6", "Trace theorem").replace("Extension; Taylor 1.7", "Extension of boundary data")
@@ -843,7 +843,7 @@ class ScopeGateAndRecheckFixTests(unittest.TestCase):
                 import sys
 
                 prompt = sys.stdin.read()
-                tpath = Path({str(target)!r})
+                tpath = Path({target.name!r})
                 txt = tpath.read_text(encoding="utf-8")
 
                 # The context window includes neighboring lines for orientation.

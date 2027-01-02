@@ -24,7 +24,7 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
     - Stage 1 `typst-lint` defects always route to `SCOPED_FIX_LOOP` (`mode="patch_local"`) first so mechanical syntax/title errors are fixed fast without consuming semantic retry budget.
     - Structural compression defects (`S_exposition_density`, `B_logical_granularity`, `B_unstructured_multi_check`, `tail_collapse_warning`, quantitative compression) route to `ARCHITECT_REWRITE` (`mode="expand_structure"`, attempt `architect_rewrite:<SID>`), granting the full enclosing `#proposition`/`#theorem`+`#proof` or subsection span to expand mathematical motivation and intermediate sub-proof derivations.
     - Localized mathematical/reader defects route to `SCOPED_FIX_LOOP` (`mode="patch_local"`, attempt `scoped_fix:<SID>`) over merged macro-balanced padded block windows.
-  - **In-Memory Span-Splicing ACI (`src/math_runner/aci.py`)**: invokes worker CLIs in `read_only` mode with structured JSON span patches (`schemas/span_patch_result.schema.json`), enforces `allowed_spans` bounds in memory, and runs a ~50ms Stage 1 `typst-lint` AST/authoring preflight before atomically updating `<file.typ>` (passing `preflight_feedback` on retry without touching `<file.typ>` on disk if preflight fails).
+  - **In-Memory Span-Splicing ACI (`src/math_runner/aci.py`)** requests read-only JSON span patches (`schemas/span_patch_result.schema.json`). Both the initial worker and any legacy direct-edit retry receive a fresh private copy. The runner checks the allowed spans and runs the Stage 1 preflight before publishing. If the manuscript changes during repair, the runner preserves the editor's save and blocks the run.
 
 ---
 

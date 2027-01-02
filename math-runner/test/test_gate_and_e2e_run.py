@@ -808,7 +808,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                 # Verify resume was NOT used (context-isolated fresh session)
                 assert "resume" not in sys.argv[1:4], f"Unexpected session resume in SCOPED_FIX_LOOP: {{sys.argv}}"
 
-                Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
+                Path({target.name!r}).write_text({repaired_content!r}, encoding="utf-8")
                 out_idx = sys.argv.index("-o") + 1
                 last_msg = Path(sys.argv[out_idx])
                 res = {{
@@ -1021,7 +1021,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                 import json
                 from pathlib import Path
                 import sys
-                Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
+                Path({target.name!r}).write_text({repaired_content!r}, encoding="utf-8")
                 print(json.dumps({{
                     "status": "completed",
                     "changed_files": ["4.1.typ"],

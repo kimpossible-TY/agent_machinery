@@ -7,6 +7,7 @@ import difflib
 import os
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import time
 from typing import Any
 import uuid
@@ -252,6 +253,8 @@ def build_aci_repair_prompt(
     preflight_feedback: list[dict[str, Any]] | None = None,
     user_note: str | None = None,
     config: MathRunnerConfig | None = None,
+    legacy_edit: bool = False,
+    reference_root: Path | None = None,
 ) -> str:
     """Build context-isolated prompt for SWE-agent style In-Memory Span-Splicing ACI."""
     if mode not in ("expand_structure", "patch_local"):
@@ -414,15 +417,27 @@ def build_aci_repair_prompt(
             "",
             reader_policy.repair_prompt(text, config, merged_allowed if mode=="expand_structure" else merged_allowed[:24]),
             "",
+        ]
+    )
+    if legacy_edit:
+        body_lines.extend([
+            "Compatibility mode. Edit ONLY the copy named in Target File in this working directory.",
+            f"Keep all changes within the original allowed spans ({allowed_desc}). Do not compile or lint.",
+            'Return a JSON object with status, changed_files (relative to this directory), summary, '
+            'remaining_issues and question. Report every edited file.',
+        ])
+    else:
+        if reference_root is not None:
+            body_lines.append(f"Read-only reference root for other .typ files: {reference_root}")
+        body_lines.extend([
             "ACI Execution & Output Contract (CRITICAL — READ CAREFULLY):",
             "- You are running in a READ-ONLY sandbox. Do NOT edit files on disk, compile Typst, or invoke linters/shell commands.",
-            "- All target lines are already shown above. Do NOT call any file-read or shell tools UNLESS strictly required to inspect a cross-referenced `<label>` in another `.typ` file in `repo_root` (keep this turn fast: ~5-15s!).",
+            "- All target lines are already shown above. Do NOT call any file-read or shell tools UNLESS strictly required to inspect a cross-referenced `<label>` in another `.typ` file in the reference root (keep this turn fast: ~5-15s!).",
             f"- Every patch `{{\"line_start\": int, \"line_end\": int, \"replacement_text\": str}}` MUST satisfy `1 <= line_start <= line_end` and lie strictly inside `{allowed_desc}`, with non-overlapping spans.",
             "- `replacement_text` MUST contain the raw replacement Typst lines ONLY — NEVER include `L0001:` line-number prefixes!",
             "- Typst math is NOT LaTeX: never write `widehat`, `widetilde`, `mathbb`, `mathcal`, `mathfrak`, `mathrm`, `mathbf`, `operatorname`, `text{...}`, or backslash commands (`\\frac`, `\\sum`, `\\int`, `\\left`, `\\right`); use `hat`, `tilde`, `bb`, `cal`, `frak`, `upright`, `bold`, `op(\"...\")`, `\"...\"`, `frac(a, b)`, `sum`, `integral`, `lr(...)` instead.",
             f"- Return ONLY a single JSON object matching: {schema_example}",
-        ]
-    )
+        ])
 
     if user_note:
         body_lines.extend(["", f"Operator Clarification / Note: {user_note}"])
@@ -889,103 +904,89 @@ def execute_span_repair_aci(
         (Path(schemas_dir) / "span_patch_result.schema.json") if schemas_dir else SPAN_PATCH_SCHEMA_PATH
     )
 
-    prompt = build_aci_repair_prompt(
-        mode=mode,
-        target_file=target_path,
-        text=orig_text,
-        scope_info=scope_info,
-        allowed_spans=norm_allowed,
-        repair_targets=repair_targets,
-        preflight_feedback=preflight_feedback,
-        user_note=user_note,
-        config=config,
-    )
-
     eff_effort = effort_override if effort_override is not None else candidate.get("effort")
+    # A candidate manuscript may be outside the book's compilation root.
+    try:
+        relative = target_path.resolve().relative_to(repo_path.resolve())
+    except ValueError:
+        relative = Path(target_path.name)
 
-    req = CliRequest(
-        run_id=run_id,
-        step_name=step_name,
-        repo_root=str(repo_path),
-        executor=str(candidate["executor"]),
-        model=str(candidate["model"]),
-        effort=eff_effort,
-        prompt=prompt,
-        resume_session_id=None,
-        output_schema_path=schema_path,
-        timeout_sec=timeout_sec,
-        read_only=True,
-        log_dir=str(eff_log_dir),
-        attempt=attempt,
-    )
-    res = run_cli(req, config, now_fn=now_fn)
-    sha_after_cli = sha256_file(target_path) if target_path.is_file() else sha_before
-
-    if res.status != "ok":
-        return SpanRepairOutcome(
-            cli_result=res,
-            applied=False,
-            mode=mode,
-            allowed_spans=norm_allowed,
-            spliced_spans=[],
-            line_delta=0,
-            preflight_stage1_passed=False,
-            preflight_defects=[],
-            rejection_reason=res.error_detail or f"cli_status:{res.status}",
-            target_sha256_before=sha_before,
-            target_sha256_after=sha_after_cli,
-            used_legacy_direct_edit=False,
-            effective_effort=eff_effort,
-        )
-
-    structured = res.structured_output or {}
-
-    legacy = "patches" not in structured
-    if legacy:
-        # A direct edit is only attributable when the worker names the target.
-        # Never restore an unrelated editor save as if it were a worker patch.
-        def names_target(output):
+    def run_worker(*, writable: bool) -> tuple[CliResult, bytes | None, bool]:
+        # Some legacy CLIs write even on the first read-only request. Never give
+        # either call the live manuscript as its working copy. A filename in
+        # changed_files says nothing about who saved the original in the meantime.
+        with TemporaryDirectory(prefix="aci-worker-") as tmp:
+            root = Path(tmp).resolve()
+            staged = root / relative
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(orig_bytes)
+            prompt = build_aci_repair_prompt(
+                mode=mode, target_file=staged, text=orig_text, scope_info=scope_info,
+                allowed_spans=norm_allowed, repair_targets=repair_targets,
+                preflight_feedback=preflight_feedback, user_note=user_note, config=config,
+                legacy_edit=writable, reference_root=None if writable else repo_path,
+            )
+            req = CliRequest(
+                run_id=run_id, step_name=f"{step_name}_legacy" if writable else step_name,
+                repo_root=str(root), executor=str(candidate["executor"]), model=str(candidate["model"]),
+                effort=eff_effort, prompt=prompt, resume_session_id=None,
+                output_schema_path=str(config.worker_schema_path) if writable else schema_path,
+                timeout_sec=timeout_sec, read_only=not writable, log_dir=str(eff_log_dir), attempt=attempt,
+            )
+            result = run_cli(req, config, now_fn=now_fn)
+            output = result.structured_output or {}
+            if result.status != "ok" or "patches" in output:
+                return result, None, False
             changed = output.get("changed_files")
-            return isinstance(changed, list) and any(
-                isinstance(item, str) and (item == target_path.name or (repo_path / item) == target_path)
+            claimed = isinstance(changed, list) and bool(changed) and all(
+                isinstance(item, str) and (item == staged.name or root / item == staged)
                 for item in changed
             )
+            try:
+                if (staged.resolve(strict=True) != staged or not staged.is_file()
+                        or staged.stat().st_nlink != 1):
+                    return result, None, False
+                return result, staged.read_bytes(), claimed
+            except (OSError, RuntimeError):
+                return result, None, False
 
-        def rejected(reason):
-            return SpanRepairOutcome(
-                cli_result=res, applied=False, mode=mode, allowed_spans=norm_allowed,
-                spliced_spans=[], line_delta=0, preflight_stage1_passed=False, preflight_defects=[],
-                rejection_reason=reason, target_sha256_before=sha_before,
-                target_sha256_after=(sha256_file(target_path)
-                                     if not target_path.is_symlink() and target_path.is_file() else "UNAVAILABLE"),
-                used_legacy_direct_edit=True, effective_effort=eff_effort,
-            )
+    def live_sha() -> str:
+        try:
+            if not target_path.is_symlink() and target_path.is_file():
+                return sha256_file(target_path)
+        except OSError:
+            pass
+        return "UNAVAILABLE"
 
-        if target_path.is_symlink() or not target_path.is_file():
-            return rejected("target_changed_during_repair")
-        if sha_after_cli == sha_before:
-            if not allow_legacy_fallback or not names_target(structured):
+    def rejected(reason: str) -> SpanRepairOutcome:
+        return SpanRepairOutcome(
+            cli_result=res, applied=False, mode=mode, allowed_spans=norm_allowed,
+            spliced_spans=[], line_delta=0, preflight_stage1_passed=False, preflight_defects=[],
+            rejection_reason=reason, target_sha256_before=sha_before,
+            target_sha256_after=live_sha(), used_legacy_direct_edit=legacy, effective_effort=eff_effort,
+        )
+
+    res, candidate_bytes, claimed = run_worker(writable=False)
+    structured = res.structured_output or {}
+    legacy = res.status == "ok" and "patches" not in structured
+    if live_sha() != sha_before:
+        return rejected("target_changed_during_repair")
+    if res.status != "ok":
+        return rejected(res.error_detail or f"cli_status:{res.status}")
+
+    if legacy:
+        if candidate_bytes == orig_bytes:
+            if not allow_legacy_fallback or not claimed:
                 return rejected("missing_patches_in_structured_output")
-            legacy_req = replace(req, step_name=f"{step_name}_legacy", read_only=False,
-                                 output_schema_path=str(config.worker_schema_path))
-            retry = run_cli(legacy_req, config, now_fn=now_fn)
+            retry, candidate_bytes, claimed = run_worker(writable=True)
             res = replace(retry, request_metadata=res.request_metadata + retry.request_metadata)
-            if target_path.is_symlink() or not target_path.is_file():
+            if live_sha() != sha_before:
                 return rejected("target_changed_during_repair")
-            sha_after_cli = sha256_file(target_path)
-            if res.status != "ok" or sha_after_cli == sha_before:
+            if res.status != "ok" or candidate_bytes == orig_bytes:
                 return rejected(res.error_detail or "legacy_worker_made_no_edits")
 
-        if not allow_legacy_fallback or not names_target(res.structured_output or {}):
-            return rejected("target_changed_during_repair")
-        candidate_bytes = target_path.read_bytes()
-        # Return to the pinned input under the same ownership and byte checks
-        # as publication. Only a fully validated candidate can replace it.
-        with write_guard():
-            if sha256_bytes(candidate_bytes) != sha_after_cli or not _atomic_write_target(
-                    target_path, orig_text, expected_sha256=sha_after_cli):
-                return rejected("target_changed_during_repair")
-        sha_after_cli = sha_before
+        if not allow_legacy_fallback or not claimed or candidate_bytes is None:
+            return rejected("unverified_legacy_edit")
         try:
             new_text = candidate_bytes.decode("utf-8")
         except UnicodeDecodeError:
@@ -1030,7 +1031,7 @@ def execute_span_repair_aci(
             ],
             rejection_reason=patch_err,
             target_sha256_before=sha_before,
-            target_sha256_after=sha_after_cli,
+            target_sha256_after=live_sha(),
             used_legacy_direct_edit=legacy,
             effective_effort=eff_effort,
         )
@@ -1047,7 +1048,7 @@ def execute_span_repair_aci(
             preflight_defects=[],
             rejection_reason="noop_patch_identical_to_original",
             target_sha256_before=sha_before,
-            target_sha256_after=sha_after_cli,
+            target_sha256_after=live_sha(),
             used_legacy_direct_edit=legacy,
             effective_effort=eff_effort,
         )
@@ -1084,7 +1085,7 @@ def execute_span_repair_aci(
             preflight_defects=s1_defects,
             rejection_reason=s1_reason or "stage1_preflight_failed",
             target_sha256_before=sha_before,
-            target_sha256_after=sha_after_cli,
+            target_sha256_after=live_sha(),
             used_legacy_direct_edit=legacy,
             effective_effort=eff_effort,
         )
@@ -1095,9 +1096,7 @@ def execute_span_repair_aci(
                 cli_result=res, applied=False, mode=mode, allowed_spans=norm_allowed,
                 spliced_spans=[], line_delta=0, preflight_stage1_passed=True, preflight_defects=[],
                 rejection_reason="target_changed_during_repair", target_sha256_before=sha_before,
-                target_sha256_after=(sha256_file(target_path)
-                                     if not target_path.is_symlink() and target_path.is_file() else "UNAVAILABLE"),
-                effective_effort=eff_effort,
+                target_sha256_after=live_sha(), used_legacy_direct_edit=legacy, effective_effort=eff_effort,
             )
         sha_after = sha256_file(target_path)
     return SpanRepairOutcome(
