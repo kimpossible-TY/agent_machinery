@@ -171,6 +171,28 @@ class HistoricalCapture(unittest.TestCase):
         _, runs, _ = self.publish()
         self.assertIn("done_without_gate_proof", runs[0]["quality"]["issues"])
 
+    def test_publication_takeover_preserves_gate_only_across_recovery_steps(self):
+        self.ready()
+        self.step("GATING", current_sha=A)
+        gate = dict(passed=True, checks={"repo_status": {"dirty": False, "head": A}})
+        self.step("DELIVER_PUBLISH", store.AttemptRecord("gate", 1, "ok", 110, 110,
+                                                       exit_code=0, result_json=gate))
+        for reason in ("delivery_interrupted", "publication_owner_replaced", "publication_owner_replaced"):
+            store.commit_step(self.conn, "r", next_state="DELIVER_PUBLISH", context=self.ctx,
+                              reason=reason, now=110)
+        self.step("DONE", store.AttemptRecord(
+            "deliver_publish", 1, "ok", 110, 110, exit_code=0,
+            result_json=dict(status="published", candidate_sha=A, github_status="success")))
+        self.make_old()
+        _, runs, _ = self.publish()
+        self.assertEqual(runs[0]["quality"]["gate_evidence"], "matched_clean")
+        self.assertTrue(runs[0]["quality"]["gate_baseline"])
+
+        self.conn.execute("UPDATE transition_events SET reason='unrelated' WHERE reason='delivery_interrupted'")
+        _, runs, _ = self.publish()
+        self.assertEqual(runs[0]["quality"]["gate_evidence"], "unproven")
+        self.assertFalse(runs[0]["quality"]["gate_baseline"])
+
     def test_gate_requires_exact_head_clean_state_and_direct_pass(self):
         self.ready()
         self.step("GATING")

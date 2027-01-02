@@ -243,6 +243,13 @@ def _final_gate_step(source, steps, records, candidate):
         edge = (step["from_state"], step["state"])
         if edge == ("GATING", "DELIVER_PUBLISH"):
             return step
+        # A stopped publisher may record the interruption and one or more
+        # takeovers. These events run no new gate or publication attempt.
+        if (edge == ("DELIVER_PUBLISH", "DELIVER_PUBLISH")
+                and step["direct_attempt_id"] is None
+                and step["reason_sha256"] in (digest("delivery_interrupted"),
+                                              digest("publication_owner_replaced"))):
+            continue
         if edge not in (("DELIVER_PUBLISH", "PAUSED_APPROVAL"), ("PAUSED_APPROVAL", "DELIVER_PUBLISH")):
             break
     return None
