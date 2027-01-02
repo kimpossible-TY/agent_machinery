@@ -167,9 +167,30 @@ if [ -z "${OPENAI_API_KEY:-}" ]; then
   exit 2
 fi
 
-if grep -Eqi '^[[:space:]]*live_selector:[[:space:]]*true([[:space:]]*(#.*)?)?$' "${REPO_ROOT}/${REL_JOB_YAML}"; then
+if python3 -I -c '
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+def is_truthy(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "yes", "on", "1")
+    return bool(val)
+try:
+    import yaml  # type: ignore
+    data = yaml.safe_load(text) or {}
+    agents = data.get("agents") if isinstance(data, dict) else []
+    needed = any(
+        isinstance(a, dict) and isinstance(a.get("kwargs"), dict) and is_truthy(a["kwargs"].get("live_selector"))
+        for a in (agents or [])
+    )
+except Exception:
+    needed = bool(re.search(r"^\s*live_selector\s*:\s*[\x27\"]?(?:true|yes|on)[\x27\"]?\s*(?:#.*)?$", text, re.I | re.M))
+raise SystemExit(0 if needed else 1)
+' "${REPO_ROOT}/${REL_JOB_YAML}"; then
   if [ -z "${GEMINI_API_KEY:-}" ]; then
-    echo "ERROR: ${REL_JOB_YAML} enables live_selector: true; export GEMINI_API_KEY before creating a VM." >&2
+    echo "ERROR: ${REL_JOB_YAML} enables live_selector; export GEMINI_API_KEY before creating a VM." >&2
     exit 2
   fi
 fi

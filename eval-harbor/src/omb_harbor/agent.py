@@ -35,6 +35,7 @@ _CONTAINER_MACHINERY_ROOT = "/opt/agent_machinery"
 _CONTAINER_WORK_TMP = "/tmp/omb-harbor"
 _CONTAINER_STATE_DIR = "/tmp/omb-harbor/state"
 _CONTAINER_CODEX_HOME = "/tmp/omb-harbor/codex-home"
+_CONTAINER_RUNNER_PID = "/tmp/omb-harbor/runner.pid"
 _CONTAINER_PY_BIN = "/opt/omb-python/bin/python"
 
 
@@ -410,6 +411,8 @@ class OmbRunnerAgent(BaseInstalledAgent):
         repo_path: str | None = None
         git_initialized = False
         work_created = False
+        exec_started = False
+        exec_completed = False
         try:
             rendered_instruction = self.render_instruction(instruction)
             fixed_model = strip_provider_prefix(self.model_name, default=opts.tier3_model)
@@ -528,15 +531,39 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 live_selector=live_selector,
             )
             shell_cmd = (
-                f"{' '.join(shlex.quote(p) for p in cmd_parts)} "
+                f"echo $$ > {shlex.quote(_CONTAINER_RUNNER_PID)}; "
+                f"exec {' '.join(shlex.quote(p) for p in cmd_parts)} "
                 f"> {shlex.quote(log_file)} 2>&1"
             )
+            exec_started = True
             res = await environment.exec(
                 command=shell_cmd,
                 env=runtime_env,
             )
             exit_code = res.return_code
+            exec_completed = True
         finally:
+            # Ensure no background omb-runner process survives cancellation/timeout in shared containers.
+            if exec_started and not exec_completed:
+                try:
+                    await self.exec_as_root(
+                        environment,
+                        command=(
+                            f"if [ -f {shlex.quote(_CONTAINER_RUNNER_PID)} ]; then "
+                            f"  PID=\"$(cat {shlex.quote(_CONTAINER_RUNNER_PID)} 2>/dev/null || true)\"; "
+                            "  if [ -n \"$PID\" ]; then "
+                            "    PGID=\"$(ps -o pgid= -p \"$PID\" 2>/dev/null | tr -d ' ' || true)\"; "
+                            "    kill -TERM \"$PID\" 2>/dev/null || true; "
+                            "    [ -n \"$PGID\" ] && kill -TERM -- -\"$PGID\" 2>/dev/null || true; "
+                            "    sleep 1; "
+                            "    kill -KILL \"$PID\" 2>/dev/null || true; "
+                            "    [ -n \"$PGID\" ] && kill -KILL -- -\"$PGID\" 2>/dev/null || true; "
+                            "  fi; "
+                            "fi"
+                        ),
+                    )
+                except Exception:
+                    pass
             # Extract omb-runner SQLite run telemetry into environment_logs_dir and scrub all staged credentials.
             try:
                 if work_created:
@@ -568,22 +595,43 @@ class OmbRunnerAgent(BaseInstalledAgent):
         context.metadata = {**(context.metadata or {}), **meta}
         omb_state = str(metadata.get("omb_state") or "UNKNOWN")
         pause_reason = str(metadata.get("pause_reason") or "")
+        last_reason = str(metadata.get("last_transition_reason") or "")
         if exit_code or omb_state != "DONE":
-            if exit_code == 10 or omb_state == "PAUSED_QUOTA" or "quota" in pause_reason.lower():
+            if exit_code == 10 or omb_state == "PAUSED_QUOTA" or pause_reason == "quota_exhausted":
                 raise ApiRateLimitError(
                     f"omb-runner paused on quota/rate-limit (exit {exit_code}, state={omb_state}, reason={pause_reason})"
                 )
-            if "auth" in pause_reason.lower():
+            if bool(metadata.get("auth_error")) or last_reason == "all_candidates_auth_error":
                 raise AgentAuthenticationError(
-                    f"omb-runner paused on authentication failure (exit {exit_code}, reason={pause_reason})"
+                    f"omb-runner failed on authentication (exit {exit_code}, state={omb_state}, reason={last_reason or 'auth_error'})"
                 )
             raise NonZeroAgentExitCodeError(
                 f"omb-runner did not complete (exit {exit_code}, state={omb_state}); inspect omb-runner.log"
             )
 
 
+class OmbRunnerFixedOptions(OmbRunnerOptions):
+    """Options locked to Arm B (fixed single-model harness lift)."""
+
+    arm: Literal["fixed"] = Field(
+        default="fixed",
+        description="Fixed to 'fixed' (Arm B).",
+    )
+
+
+class OmbRunnerRoutedOptions(OmbRunnerOptions):
+    """Options locked to Arm C (routed multi-executor harness)."""
+
+    arm: Literal["routed"] = Field(
+        default="routed",
+        description="Fixed to 'routed' (Arm C).",
+    )
+
+
 class OmbRunnerFixedAgent(OmbRunnerAgent):
-    """Arm B Harbor agent with a distinct agent name so Harbor never merges fixed and routed summaries."""
+    """Arm B Harbor agent with a distinct agent name and arm='fixed' option lock."""
+
+    options_model: ClassVar[type[InstalledAgentOptions] | None] = OmbRunnerFixedOptions
 
     @staticmethod
     @override
@@ -592,7 +640,9 @@ class OmbRunnerFixedAgent(OmbRunnerAgent):
 
 
 class OmbRunnerRoutedAgent(OmbRunnerAgent):
-    """Arm C Harbor agent with a distinct agent name so Harbor never merges fixed and routed summaries."""
+    """Arm C Harbor agent with a distinct agent name and arm='routed' option lock."""
+
+    options_model: ClassVar[type[InstalledAgentOptions] | None] = OmbRunnerRoutedOptions
 
     @staticmethod
     @override

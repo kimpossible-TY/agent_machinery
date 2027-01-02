@@ -71,13 +71,24 @@ def _safe_nonneg_int(value: Any) -> int:
     return 0
 
 
+MAX_JSON_BYTES = 16 * 1024 * 1024
+
+
+def _read_bounded_json(path: Path, *, max_bytes: int | None = None) -> Any:
+    limit = MAX_JSON_BYTES if max_bytes is None else max_bytes
+    st = path.stat()
+    if st.st_size > limit:
+        raise ValueError(f"JSON artifact exceeds {limit} bytes: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _is_omb_runner_trial(result: dict[str, Any]) -> bool:
     config = result.get("config")
     agent_config = config.get("agent") if isinstance(config, dict) else None
     if isinstance(agent_config, dict):
         import_path = str(agent_config.get("import_path") or "")
         cfg_name = str(agent_config.get("name") or "")
-        if "omb_harbor" in import_path or cfg_name.startswith("omb-runner"):
+        if "omb_harbor" in import_path or "omb_harbor" in cfg_name or cfg_name.startswith("omb-runner"):
             return True
         if cfg_name:
             return False
@@ -100,16 +111,21 @@ def _infer_arm_label(result: dict[str, Any], omb_summary: dict[str, Any] | None)
     if not _is_omb_runner_trial(result):
         return f"{agent_name}:{model_name}" if model_name else agent_name
 
-    # Prefer Harbor's own trial config and distinct agent name over agent-writable summary/metadata files.
+    # Prefer Harbor's own trial config and distinct agent class/name over agent-writable summary/metadata files.
     config = result.get("config")
     agent_config = config.get("agent") if isinstance(config, dict) else None
     kwargs = agent_config.get("kwargs") if isinstance(agent_config, dict) else None
     configured_arm = kwargs.get("arm") if isinstance(kwargs, dict) else None
     if configured_arm in ("fixed", "routed"):
         return f"omb-runner:{configured_arm}"
-    if agent_name == "omb-runner-fixed":
+    cfg_ident = (
+        f"{agent_config.get('name') or ''} {agent_config.get('import_path') or ''}"
+        if isinstance(agent_config, dict)
+        else ""
+    )
+    if agent_name == "omb-runner-fixed" or "OmbRunnerFixedAgent" in cfg_ident:
         return "omb-runner:fixed"
-    if agent_name == "omb-runner-routed":
+    if agent_name == "omb-runner-routed" or "OmbRunnerRoutedAgent" in cfg_ident:
         return "omb-runner:routed"
 
     if isinstance(omb_summary, dict) and omb_summary.get("arm") in ("fixed", "routed"):
@@ -127,8 +143,8 @@ def load_trial_records(job_dir: Path) -> list[TrialRecord]:
     records: list[TrialRecord] = []
     for result_path in sorted(job_dir.glob("*/result.json")):
         try:
-            data = json.loads(result_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            data = _read_bounded_json(result_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             raise ValueError(f"unreadable trial result: {result_path}") from exc
         if not isinstance(data, dict):
             raise ValueError(f"trial result must be a JSON object: {result_path}")
@@ -139,10 +155,10 @@ def load_trial_records(job_dir: Path) -> list[TrialRecord]:
         omb_summary: dict[str, Any] | None = None
         if is_omb and omb_summary_path.is_file():
             try:
-                loaded_summary = json.loads(omb_summary_path.read_text(encoding="utf-8"))
+                loaded_summary = _read_bounded_json(omb_summary_path)
                 if isinstance(loaded_summary, dict):
                     omb_summary = loaded_summary
-            except (OSError, json.JSONDecodeError):
+            except (OSError, json.JSONDecodeError, ValueError):
                 omb_summary = None
 
         reward_valid = _is_reward_valid(data)
@@ -312,10 +328,15 @@ def main() -> int:
     records = load_trial_records(args.job_dir)
     if not records:
         parser.error("no readable trial results")
+    rows = summarize_by_arm(records)
     if args.as_json:
-        print(json.dumps(summarize_by_arm(records), indent=2))
+        print(json.dumps(rows, indent=2))
     else:
         print(format_markdown_report(records))
+    if not any(r["scored_tasks"] > 0 for r in rows):
+        import sys
+        print("ERROR: zero valid scored trials across all arms.", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -197,7 +197,7 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             tools = root / "tools"
-            planner_root = _ensure_task_planner_root(root, force_fixture=True)
+            planner_root = _ensure_task_planner_root(root)
             runtime.stage(EVAL_ROOT.parent, tools, planner_root=planner_root)
             files = [p.relative_to(tools).as_posix() for p in tools.rglob("*") if p.is_file()]
             self.assertFalse(any(part in p for p in files for part in (
@@ -307,6 +307,23 @@ print(json.dumps({'type':'turn.completed'}))
             self.assertEqual(summary["omb_state"], "BLOCKED")
             self.assertEqual(summary["retry_count"], 2)
             self.assertEqual(summary["selected_profile"], "codex-fixed")
+            self.assertFalse(summary["auth_error"])
+
+            # Verify transition_events all_candidates_auth_error sets auth_error=True even when pause_reason is NULL
+            with closing(sqlite3.connect(db)) as conn:
+                with conn:
+                    conn.executescript("""
+                        CREATE TABLE transition_events (
+                            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                            run_id TEXT NOT NULL,
+                            reason TEXT NOT NULL
+                        );
+                        INSERT INTO transition_events (run_id, reason)
+                        VALUES ('run-1', 'all_candidates_auth_error');
+                    """)
+            auth_summary = trial_summary.summarize(state_dir, "fixed", "openai/gpt-6.3-astra", 1)
+            self.assertTrue(auth_summary["auth_error"])
+            self.assertEqual(auth_summary["last_transition_reason"], "all_candidates_auth_error")
 
     def test_runtime_stage_includes_decision_engine_package(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -485,19 +502,35 @@ print(json.dumps({'type':'turn.completed'}))
             self.assertNotIn("instances delete", logged3)
             self.assertIn("token mismatch", res_race.stderr)
 
-            # 5) Case-insensitive YAML live_selector: True inside a staged include_harbor=True bundle
+            # 5) YAML truthy live_selector variants (True / yes / "true") inside a staged include_harbor=True bundle
             staged_bundle = root / "staged-bundle"
             runtime.stage(EVAL_ROOT.parent, staged_bundle, include_harbor=True, planner_root=planner_root)
-            cap_job = staged_bundle / "eval-harbor" / "jobs" / "tmp_case_check.yaml"
-            cap_job.write_text("agents:\n  - kwargs:\n      live_selector: True\n", encoding="utf-8")
             env_no_gem = {k: v for k, v in env_collision.items() if k != "GEMINI_API_KEY"}
-            res_cap = subprocess.run(
-                ["bash", str(staged_bundle / "eval-harbor/scripts/run_on_gcp_vm.sh"),
-                 str(cap_job), "--project", "example-project"],
-                env=env_no_gem, capture_output=True, text=True,
+            for idx, val in enumerate(("True", "yes", '"true"')):
+                cap_job = staged_bundle / "eval-harbor" / "jobs" / f"tmp_case_check_{idx}.yaml"
+                cap_job.write_text(f"agents:\n  - kwargs:\n      live_selector: {val}\n", encoding="utf-8")
+                res_cap = subprocess.run(
+                    ["bash", str(staged_bundle / "eval-harbor/scripts/run_on_gcp_vm.sh"),
+                     str(cap_job), "--project", "example-project"],
+                    env=env_no_gem, capture_output=True, text=True,
+                )
+                self.assertEqual(res_cap.returncode, 2, f"val={val}: {res_cap.stderr}")
+                self.assertIn("GEMINI_API_KEY", res_cap.stderr)
+
+            # 6) Verify staged include_harbor=True bundle itself passes critical tests (no missing fixture files)
+            bundle_test_env = dict(
+                os.environ,
+                PYTHONPATH=f"{staged_bundle}/eval-harbor/src:{staged_bundle}/model-selector/src",
             )
-            self.assertEqual(res_cap.returncode, 2)
-            self.assertIn("GEMINI_API_KEY", res_cap.stderr)
+            bundle_test_env.pop("OMB_TASK_PLANNER_ROOT", None)
+            bundle_test_env.pop("OMB_TASK_PLANNER_BIN", None)
+            res_bundle = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest",
+                 "test_omb_harbor.RuntimeTests.test_fixed_trial_with_real_staged_tools_and_fixture_executor"],
+                cwd=str(staged_bundle / "eval-harbor" / "test"),
+                env=bundle_test_env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_bundle.returncode, 0, res_bundle.stderr + res_bundle.stdout)
 
     def test_streamed_job_import_rejects_oversized_or_failed_transfer(self):
         from omb_runner import archive
@@ -724,6 +757,43 @@ class CompareResultsTests(unittest.TestCase):
             self.assertIsNone(records[0].omb_state)
             self.assertEqual(records[0].retry_count, 0)
 
+    def test_unified_agent_import_path_size_cap_and_zero_scored_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            # Harbor 0.28 unified --agent stores import path in config.agent.name with import_path=None
+            tdir = job / "t_unified"
+            tdir.mkdir()
+            (tdir / "result.json").write_text(json.dumps({
+                "task_name": "django__1",
+                "reward_valid": False,
+                "config": {"agent": {"name": "omb_harbor.agent:OmbRunnerRoutedAgent", "import_path": None}},
+                "agent_info": {"name": "omb-runner-routed", "model_info": {"name": "gpt-6.3-astra"}},
+                "verifier_result": {"rewards": {"reward": 1.0}},
+            }), encoding="utf-8")
+            (tdir / "agent").mkdir()
+            (tdir / "agent" / "omb-harbor-summary.json").write_text(json.dumps({
+                "arm": "routed", "omb_state": "DONE", "retry_count": 1,
+            }), encoding="utf-8")
+
+            records = compare_results.load_trial_records(job)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].arm_label, "omb-runner:routed")
+            self.assertEqual(records[0].omb_state, "DONE")
+            self.assertEqual(records[0].retry_count, 1)
+
+            # CLI must exit non-zero when all trials have reward_valid=False (0 scored trials)
+            cli_res = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS_ROOT / "compare_results.py"), str(job)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(cli_res.returncode, 1)
+            self.assertIn("zero valid scored trials", cli_res.stderr)
+
+            # Oversized result.json must fail closed
+            with patch.object(compare_results, "MAX_JSON_BYTES", 32):
+                with self.assertRaisesRegex(ValueError, "unreadable trial result"):
+                    compare_results.load_trial_records(job)
+
 
 @unittest.skipUnless(importlib.util.find_spec("harbor") is not None, "harbor not installed in this python")
 class HarborIntegrationTests(unittest.TestCase):
@@ -795,15 +865,23 @@ class HarborIntegrationTests(unittest.TestCase):
         scrub_cmds = [call.kwargs["command"] for call in exec_as_root.await_args_list]
         self.assertTrue(any("/root/.local/share/opencode/auth.json" in c for c in scrub_cmds))
 
-    def test_run_maps_quota_and_blocked_exits_to_harbor_error_policies(self):
+    def test_run_maps_quota_auth_and_blocked_exits_and_kills_on_cancel(self):
         from pathlib import PurePosixPath
-        from harbor.agents.installed.base import ApiRateLimitError, NonZeroAgentExitCodeError
+        from harbor.agents.installed.base import (
+            AgentAuthenticationError,
+            ApiRateLimitError,
+            NonZeroAgentExitCodeError,
+        )
         from harbor.models.agent.context import AgentContext
         from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
 
         for exit_code, summary_obj, expected_exc in (
             (10, {"arm": "fixed", "omb_state": "PAUSED_QUOTA", "pause_reason": "quota_exhausted"}, ApiRateLimitError),
-            (1, {"arm": "fixed", "omb_state": "BLOCKED", "pause_reason": None}, NonZeroAgentExitCodeError),
+            (1, {"arm": "fixed", "omb_state": "BLOCKED", "pause_reason": None,
+                 "last_transition_reason": "all_candidates_auth_error", "auth_error": True}, AgentAuthenticationError),
+            (11, {"arm": "fixed", "omb_state": "PAUSED_APPROVAL", "pause_reason": "awaiting_authorization",
+                  "auth_error": False}, NonZeroAgentExitCodeError),
+            (1, {"arm": "fixed", "omb_state": "BLOCKED", "pause_reason": None, "auth_error": False}, NonZeroAgentExitCodeError),
         ):
             async def fake_exec(command="", env=None):
                 if "trial_summary.py" in command:
@@ -828,6 +906,36 @@ class HarborIntegrationTests(unittest.TestCase):
             agent._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent, env, **kw)
             with self.assertRaises(expected_exc):
                 asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
+
+        # Cancellation mid-exec must terminate the recorded /tmp/omb-harbor/runner.pid process group
+        cancel_root_cmds = []
+
+        async def cancel_exec(command="", env=None):
+            if "omb-runner" in command and "runner.pid" in command:
+                raise asyncio.CancelledError("timeout")
+            return SimpleNamespace(return_code=0, stdout="")
+
+        async def capture_cancel_root(env, *, command):
+            cancel_root_cmds.append(command)
+            return SimpleNamespace(return_code=0, stdout="")
+
+        env_cancel = AsyncMock()
+        env_cancel.exec = AsyncMock(side_effect=cancel_exec)
+        agent_cancel = SimpleNamespace(
+            options=OmbRunnerOptions(arm="fixed", enable_opencode=False),
+            model_name="openai/gpt-6.3-astra",
+            environment_logs_dir=PurePosixPath("/logs/agent"),
+            render_instruction=lambda s: s,
+            exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
+            exec_as_root=capture_cancel_root,
+            _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+            _staged_opencode_paths=[],
+        )
+        agent_cancel._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent_cancel)
+        agent_cancel._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent_cancel, env, **kw)
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(OmbRunnerAgent.run(agent_cancel, "fix bug", env_cancel, AgentContext()))
+        self.assertTrue(any("runner.pid" in c and "kill -TERM" in c for c in cancel_root_cmds))
 
     def test_configure_and_early_run_failures_scrub_only_staged_opencode_credentials(self):
         from pathlib import PurePosixPath
@@ -926,7 +1034,7 @@ class HarborIntegrationTests(unittest.TestCase):
             return SimpleNamespace(return_code=0, stdout="")
 
         with tempfile.TemporaryDirectory() as tmp:
-            planner_root = _ensure_task_planner_root(Path(tmp), force_fixture=True)
+            planner_root = _ensure_task_planner_root(Path(tmp))
             with patch.dict(os.environ, {"OMB_TASK_PLANNER_ROOT": str(planner_root)}):
                 agent = SimpleNamespace(
                     options=OmbRunnerOptions(arm="routed", enable_opencode=True, machinery_root=str(EVAL_ROOT.parent)),
@@ -961,6 +1069,14 @@ class HarborIntegrationTests(unittest.TestCase):
         self.assertEqual(OmbRunnerAgent.name(), "omb-runner")
         self.assertEqual(OmbRunnerFixedAgent.name(), "omb-runner-fixed")
         self.assertEqual(OmbRunnerRoutedAgent.name(), "omb-runner-routed")
+        # Arm-specific subclasses lock arm defaults and reject mismatches
+        from pydantic import ValidationError
+        self.assertEqual(OmbRunnerFixedAgent.options_model().arm, "fixed")
+        self.assertEqual(OmbRunnerRoutedAgent.options_model().arm, "routed")
+        with self.assertRaises(ValidationError):
+            OmbRunnerFixedAgent.options_model(arm="routed")
+        with self.assertRaises(ValidationError):
+            OmbRunnerRoutedAgent.options_model(arm="fixed")
         with tempfile.TemporaryDirectory() as tmp:
             for cfg_name in ("pilot_swebench_3arm.yaml", "smoke_swebench_1task.yaml"):
                 raw = yaml.safe_load((EVAL_ROOT / "jobs" / cfg_name).read_text(encoding="utf-8"))

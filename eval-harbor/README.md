@@ -7,8 +7,8 @@ Harbor (`>=0.28.0`) custom agent adapter and 3-arm **SWE-bench Verified** pilot 
 | Arm | Agent | Purpose |
 | --- | --- | --- |
 | **Arm A (Baseline)** | Harbor built-in `codex` (`openai/gpt-6.3-astra`) | Unwrapped model + default Codex loop |
-| **Arm B (Harness Lift)** | `OmbRunnerAgent` (`arm=fixed`, `openai/gpt-6.3-astra`) | Same model wrapped in `omb-runner` (`VERIFYING` + `GATING` + `FIX_LOOP`) |
-| **Arm C (Full Harness + Multi-Executor Routing)** | `OmbRunnerAgent` (`arm=routed`, `catalog_mode=local`, `enable_opencode=true`, `live_selector=true`) | Local `codex` and `opencode` profiles, with the operator's availability and cooldown decisions |
+| **Arm B (Harness Lift)** | `OmbRunnerFixedAgent` (`arm=fixed`, `openai/gpt-6.3-astra`) | Same model wrapped in `omb-runner` (`VERIFYING` + `GATING` + `FIX_LOOP`) |
+| **Arm C (Full Harness + Multi-Executor Routing)** | `OmbRunnerRoutedAgent` (`arm=routed`, `catalog_mode=local`, `enable_opencode=true`, `live_selector=true`) | Local `codex` and `opencode` profiles, with the operator's availability and cooldown decisions |
 
 ## Setup
 

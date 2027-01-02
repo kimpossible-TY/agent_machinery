@@ -8,7 +8,8 @@ import sys
 
 def summarize(state_dir: Path, arm: str, model: str, code: int) -> dict:
     summary = dict(arm=arm, model_name=model, exit_code=code, omb_state="UNKNOWN",
-                   retry_count=0, run_id=None, selected_profile=None, pause_reason=None)
+                   retry_count=0, run_id=None, selected_profile=None, pause_reason=None,
+                   last_transition_reason=None, auth_error=False)
     db = state_dir / "runner.sqlite3"
     if db.is_file() and not db.is_symlink():
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
@@ -19,15 +20,40 @@ def summarize(state_dir: Path, arm: str, model: str, code: int) -> dict:
                 ctx = json.loads(row["context_json"] or "{}")
                 selected_profile = ctx.get("last_exec_profile_id")
                 if not selected_profile:
-                    attempt = conn.execute(
-                        "SELECT profile_id FROM step_attempts "
-                        "WHERE run_id = ? AND profile_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                    try:
+                        attempt = conn.execute(
+                            "SELECT profile_id FROM step_attempts "
+                            "WHERE run_id = ? AND profile_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                            (row["run_id"],),
+                        ).fetchone()
+                        if attempt:
+                            selected_profile = attempt["profile_id"]
+                    except sqlite3.OperationalError:
+                        pass
+                last_transition_reason = None
+                try:
+                    ev = conn.execute(
+                        "SELECT reason FROM transition_events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
                         (row["run_id"],),
                     ).fetchone()
-                    if attempt:
-                        selected_profile = attempt["profile_id"]
+                    if ev:
+                        last_transition_reason = ev["reason"]
+                except sqlite3.OperationalError:
+                    pass
+                auth_error = last_transition_reason == "all_candidates_auth_error"
+                if not auth_error:
+                    try:
+                        last_att = conn.execute(
+                            "SELECT status FROM step_attempts WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+                            (row["run_id"],),
+                        ).fetchone()
+                        if last_att and last_att["status"] == "auth_error":
+                            auth_error = True
+                    except sqlite3.OperationalError:
+                        pass
                 summary.update(run_id=row["run_id"], omb_state=row["state"], retry_count=row["retry_count"],
-                               pause_reason=row["pause_reason"], selected_profile=selected_profile)
+                               pause_reason=row["pause_reason"], selected_profile=selected_profile,
+                               last_transition_reason=last_transition_reason, auth_error=auth_error)
     return summary
 
 
