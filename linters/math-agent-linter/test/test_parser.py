@@ -321,6 +321,29 @@ def test_scoped_tags_shadow_and_restore_without_aliasing_global_labels(tmp_path)
             assert not any(x in ref.target_excerpt for x in expected if x and x != value)
 
 
+def test_long_local_statements_retain_hypotheses_and_conclusions_by_scope(tmp_path):
+    def tagged(name, proof):
+        return (
+            "#local-tag-scope(s => [\n"
+            f"#theorem[\nAssume {name} applies.\n"
+            + "Intermediate calculation.\n" * 96
+            + f"Therefore {name} holds.\n"
+            + '] #(s.tag)("same")\n'
+            + ("#proof[Proof detail excluded.]\n" if proof else "")
+            + 'Apply #(s.ref)("same").\n])\n'
+        )
+
+    source = tagged("first", True) + tagged("second", False) + '@same\n'
+    doc = parse_typst_text(source, target_path=str(tmp_path / "long.typ"), mode="document-check")
+    assert len(doc.references) == 3
+    for ref, name, other in zip(doc.references, ("first", "second"), ("second", "first")):
+        assert f"Assume {name} applies." in ref.target_excerpt
+        assert f"Therefore {name} holds." in ref.target_excerpt
+        assert "Proof detail" not in ref.target_excerpt
+        assert other not in ref.target_excerpt
+    assert doc.references[-1].target_excerpt is None
+
+
 def test_duplicate_local_tag_and_unrelated_variable_stay_unresolved(tmp_path):
     source = """#local-tag-scope(s => [
 #lemma[First.] #(s.tag)("step")

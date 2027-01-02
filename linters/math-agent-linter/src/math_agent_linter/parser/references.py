@@ -374,9 +374,16 @@ def _index_single_typst_file(
     """Keep lexical tags separate from file-wide angle labels."""
     index = _FileTargets()
     definitions = _scan_label_definitions(text, scopes=index.scopes)
-    tag_names = {name for kind, _, _, name in definitions if kind == "local_tag"}
     targets = index.labels
     li = LineIndex(text)
+    # A name can occur in different lambdas and also as a global label.
+    # Join a parsed block to the exact definition ending its statement.
+    tag_names = {name for kind, _, _, name in definitions if kind == "local_tag"}
+    endings: dict[tuple[str, int], list[int]] = {}
+    excerpts: dict[int, str] = {}
+    for _, _, end, name in definitions:
+        if name in tag_names:
+            endings.setdefault((name, li.offset_to_line(end - 1)), []).append(end)
 
     # First index tagged blocks directly (gives highest-quality full statement/equation excerpts)
     if blocks:
@@ -385,7 +392,18 @@ def _index_single_typst_file(
         ordered = sorted(blocks, key=lambda b: priority.get(b.kind, 9))
         for blk in ordered:
             tag = blk.metadata.get("tag")
-            if tag and tag not in targets and tag not in tag_names:
+            if tag in tag_names:
+                statement = blk.text
+                if blk.kind == "B" and blk.metadata.get("has_proof"):
+                    call = parse_macro_call(statement, 0, len(statement))
+                    if call is None or call.tag != tag or call.tag_end is None:
+                        continue
+                    statement = statement[:call.tag_end]
+                line = int(blk.metadata.get("statement_line_end", blk.line_end))
+                for end in endings.get((tag, line), ()):
+                    if end not in excerpts and text.endswith(statement, 0, end):
+                        excerpts[end] = _truncate_excerpt(statement, anchor="head_and_tail")
+            elif tag and tag not in targets:
                 if blk.kind == "B" and "statement_line_end" in blk.metadata:
                     stmt_ls = int(blk.metadata.get("statement_line_start", blk.line_start))
                     stmt_le = int(blk.metadata.get("statement_line_end", blk.line_end))
@@ -406,13 +424,16 @@ def _index_single_typst_file(
             assert match is not None
             key = index.tag_key(match.group(1), start_off, name)
             # A duplicate in the same binding is ambiguous.
-            index.tags[key] = None if key in index.tags else _extract_snippet_around_offset(
-                text, li, start_off, label_end=end_off
-            )
+            if key in index.tags:
+                index.tags[key] = None
+            else:
+                index.tags[key] = excerpts.get(end_off) or _extract_snippet_around_offset(
+                    text, li, start_off, label_end=end_off
+                )
             continue
         if name in targets:
             continue
-        targets[name] = _extract_snippet_around_offset(
+        targets[name] = excerpts.get(end_off) or _extract_snippet_around_offset(
             text, li, start_off, label_end=end_off
         )
 
