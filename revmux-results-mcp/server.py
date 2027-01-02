@@ -32,7 +32,7 @@ MOCK_FIELDS = set(MOCK_IDENTITY) | {
     "finder_expected", "finder_reported",
 }
 GENERATED_SOURCE_SHA256 = "24cd4bd39ffbd81cfce72aa3c5de1e1d4efd74355176c7a4603ab3a7fd387b7c"
-GENERATED_RUNNER_SHA256 = "62b132ab71e56892015e65d19b994a509c2833f6e992602107a6137cb4f8b851"
+GENERATED_RUNNER_SHA256 = "59ee54a9a1c7e673bc62efcd9cfdbc45c01059c93240b0e7bd310bbd0f135186"
 GENERATED_SCHEMA_SHA256 = "8edbc3a3aa893eb47999f09e1e2f2115392d32b1fa80657dce83e55656fcf522"
 GENERATED_PARENT = Path(__file__).resolve().parent.parent
 GENERATED_TOOL_NAME = "get_generated_mock_result"
@@ -285,6 +285,13 @@ def read_generated_file(directory_fd, name):
             except BlockingIOError as exc:
                 # Treat the writer's final directory sync as still in progress.
                 raise FileNotFoundError(name) from exc
+            # An interrupted publisher releases its lock but leaves the marker.
+            try:
+                os.stat(".result-pending", dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileNotFoundError(name)
         chunks, remaining = [], MAX_MESSAGE_BYTES + 1
         while remaining:
             chunk = os.read(fd, remaining)

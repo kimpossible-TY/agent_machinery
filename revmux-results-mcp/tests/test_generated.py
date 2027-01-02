@@ -192,6 +192,40 @@ class GeneratedMockTests(unittest.TestCase):
             self.assertEqual(len(observations), 1)
             self.assert_observation(self.read(client), "terminal", True)
 
+    def test_writer_exit_before_directory_sync_stays_incomplete(self):
+        # Exit without exception unwinding, releasing the writer's flock.
+        script = """
+import os, runpy, stat
+from pathlib import Path
+runner = runpy.run_path("runner.py")
+result = Path("state") / runner["REVIEW_ID"] / "result.json"
+sync = os.fsync
+def interrupt(fd):
+    if stat.S_ISDIR(os.fstat(fd).st_mode) and result.exists() and result.stat().st_nlink == 1:
+        os._exit(91)
+    sync(fd)
+os.fsync = interrupt
+runner["run"](runner["REVIEW_ID"])
+"""
+        writer = subprocess.run([sys.executable, "-I", "-B", "-c", script],
+                                cwd=self.producer, capture_output=True, timeout=5)
+        self.assertEqual(writer.returncode, 91, writer.stderr)
+        self.assertEqual((self.claim / "result.json").stat().st_nlink, 1)
+        with self.subTest(reader="MCP"), self.client() as client:
+            client.initialize()
+            self.assert_observation(self.read(client), "incomplete")
+        for command, code in (("status", 4), ("result", 2)):
+            with self.subTest(reader=command):
+                observed = subprocess.run([sys.executable, "-I", "-B", "runner.py",
+                                           command, self.expected["review_id"]],
+                                          cwd=self.producer, capture_output=True, timeout=5)
+                self.assertEqual(observed.returncode, code)
+                if command == "status":
+                    self.assertEqual(json.loads(observed.stdout)["record_state"], "incomplete")
+                else:
+                    self.assertEqual(observed.stdout, b"")
+        self.assertEqual(self.cli().returncode, 3)
+
     def test_unsynced_result_is_never_a_terminal_observation(self):
         actual = os.fsync
         observed = []

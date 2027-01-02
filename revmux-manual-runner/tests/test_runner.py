@@ -355,6 +355,27 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.cli("run", runner.REVIEW_ID).returncode, 3)
         self.assertEqual([p.name for p in self.claim.iterdir()], ["claim.json"])
 
+    def test_failure_syncing_marker_removal_withdraws_locked_result(self):
+        actual = os.fsync
+        result = self.claim / "result.json"
+        observations = []
+
+        def fail_marker_sync(fd):
+            if (stat.S_ISDIR(os.fstat(fd).st_mode) and result.exists()
+                    and not (self.claim / ".result-pending").exists()):
+                observations.append(self.cli("status", runner.REVIEW_ID))
+                raise OSError("cannot persist marker removal")
+            actual(fd)
+
+        with mock.patch.object(runner.os, "fsync", side_effect=fail_marker_sync):
+            with self.assertRaisesRegex(OSError, "cannot persist marker removal"):
+                runner.run(runner.REVIEW_ID)
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(json.loads(observations[0].stdout)["record_state"], "incomplete")
+        self.assertFalse(result.exists())
+        self.assertEqual(runner.inspect(runner.REVIEW_ID)["record_state"], "incomplete")
+        self.assertEqual(self.cli("run", runner.REVIEW_ID).returncode, 3)
+
     def test_failed_sync_does_not_unlink_a_replacement(self):
         actual = os.fsync
         result = self.claim / "result.json"

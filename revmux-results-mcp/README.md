@@ -198,7 +198,9 @@ python3 -B -m unittest discover -s tests -p test_integration.py -v
 동결 사본의 원본 해시는 `MOCK_PROVENANCE.json`에 보존합니다. 개발용 조회가 읽는
 현재 실행기는 결과 공개 도중에 파일을 잠그므로 별도의 해시로 대조합니다.
 실행기가 디렉터리 동기화를 완료할 때까지 결과 읽기는 POSIX `flock`의
-비차단 공유 잠금을 사용하며 잠금 경합은 `incomplete`로 표시합니다.
+비차단 공유 잠금을 사용합니다. 잠금이 걸렸거나 claim에 `.result-pending`이
+남아 있으면 `incomplete`로 표시합니다. 작성자가 동기화 도중 종료되어
+잠금이 풀려도 미완료 결과가 성공으로 공개되지 않습니다.
 모의 입력, 식별자, 스키마 및 성공 출력 바이트는 동결 사본과 동일해야 합니다.
 
 ## 프로토콜과 거부 동작

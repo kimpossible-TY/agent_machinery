@@ -34,7 +34,7 @@ FROZEN_PINS = {
 }
 # The original snapshot is immutable. Only the live producer's publication
 # logic changed. Its schema, patch, source and output bytes must still match.
-PINS = {**FROZEN_PINS, 'runner.py': '62b132ab71e56892015e65d19b994a509c2833f6e992602107a6137cb4f8b851'}
+PINS = {**FROZEN_PINS, 'runner.py': '59ee54a9a1c7e673bc62efcd9cfdbc45c01059c93240b0e7bd310bbd0f135186'}
 OLD_IDENTITY = {
     'review_id': 'mock-review-01', 'task_id': 'mock-synthetic-only', 'run_id': 'mock-01',
     'revision': '6ebc754ec82737e1fd8bef73857791f167901fa4e752c2493feb3da446021011',
