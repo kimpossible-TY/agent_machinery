@@ -132,6 +132,25 @@ def select_execution_backend(
     }
 
 
+def uses_vm_coordinator_slot(ctx: dict | None, *, remote_cfg=None) -> bool:
+    """Whether a host-side deliver coordinator delegates compute to a VM and should skip local run-slot."""
+    from . import deliver
+
+    if not isinstance(ctx, dict) or not ctx.get("deliver_mode"):
+        return False
+    if os.environ.get("OMB_VM_CAPACITY") == "1":
+        return False
+    try:
+        backend, _endpoint = select_execution_backend(
+            ctx,
+            verification_plan=ctx.get("verification_plan"),
+            remote_cfg=remote_cfg,
+        )
+    except (deliver.DeliverError, ValueError):
+        return False
+    return backend == "vm"
+
+
 # ---------------------------------------------------------------------------
 # SSH command construction & supervised protocol (shared)
 # ---------------------------------------------------------------------------

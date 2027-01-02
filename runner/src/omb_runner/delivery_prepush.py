@@ -243,8 +243,10 @@ def check(config, run, decision, attempt):
         return vm_delivery.execute_remote_prepush_checks(
             config, run, decision, endpoint, logs=logs, attempt=attempt,
         )
-    with deliver.candidate_test_checkout(Path(run["repo_root"]), target["after"]) as checkout:
-        return _check_isolated(config, run, decision, target, logs, env, attempt, str(checkout))
+    from . import state_machine as sm
+    with sm._ensure_local_run_slot(config):
+        with deliver.candidate_test_checkout(Path(run["repo_root"]), target["after"]) as checkout:
+            return _check_isolated(config, run, decision, target, logs, env, attempt, str(checkout))
 
 
 def _check_isolated(config, run, decision, target, logs, env, attempt, root):
