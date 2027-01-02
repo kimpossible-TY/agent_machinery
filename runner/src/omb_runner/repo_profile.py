@@ -878,6 +878,11 @@ def run_invariant_rules(
         rule_timeout_sec = resolve_invariant_timeout_sec(rule, config)
         for cmd in rule.get("commands", []):
             log_path = log_path_fn(inv_idx)
+            npm_script = None
+            if cmd.strip() == "npm test":
+                from . import bootstrap
+                # Resolve before the hooks run. npm must still execute them.
+                npm_script = bootstrap.declared_npm_test(repo_root)
             cmd_kwargs: dict = {
                 "repo_root": repo_root,
                 "log_path": log_path,
@@ -907,9 +912,12 @@ def run_invariant_rules(
 
             passed = not timed_out and code == 0
             if passed:
-                fmt = integrations.detect_test_log_format(cmd)
+                fmt = integrations.detect_test_log_format(npm_script or cmd)
                 if fmt:
-                    check = integrations.check_required_log(config, log_path, code, timed_out, fmt=fmt)
+                    if npm_script:
+                        check = integrations.check_npm_test_log(config, log_path, npm_script, fmt)
+                    else:
+                        check = integrations.check_required_log(config, log_path, code, timed_out, fmt=fmt)
                     inv_rec["test_log"] = check.payload
                     passed = check.passed
                     if not passed:

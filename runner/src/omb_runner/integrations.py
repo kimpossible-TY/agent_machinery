@@ -536,6 +536,36 @@ def test_log_unittest(config: RunnerConfig, log_path: str, exit_code: int) -> tu
     return test_log(config, log_path, exit_code, fmt="unittest")
 
 
+def check_npm_test_log(config: RunnerConfig, path: Path, script: str, fmt: str) -> test_evidence.LogCheck:
+    """Keep npm's full transcript and verify only the declared test phase."""
+    unverified = test_evidence.LogCheck(False, test_evidence.Report.UNVERIFIED, None, None)
+    try:
+        limit = 16 * 1024 * 1024  # same input bound as omb-common test-log
+        with Path(path).open("rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            return unverified
+        # npm prints a lifecycle header followed by the command. A passing
+        # pretest or posttest is not evidence that the test script ran.
+        headers = list(re.finditer(
+            rb"^> (?:\S+ )?(pretest|test|posttest)\r?\n> ([^\r\n]*)\r?$", data, re.M))
+        stages = [m[1] for m in headers]
+        if stages not in ([b"test"], [b"pretest", b"test"], [b"test", b"posttest"],
+                          [b"pretest", b"test", b"posttest"]):
+            return unverified
+        pos = stages.index(b"test")
+        if headers[pos][2].strip() != script.encode():
+            return unverified
+        end = headers[pos + 1].start() if pos + 1 < len(headers) else len(data)
+        # Persist the exact text referenced by test-log alongside the raw log.
+        with tempfile.NamedTemporaryFile(dir=Path(path).parent, prefix="npm-test-",
+                                         suffix=".log", delete=False) as output:
+            output.write(data[headers[pos].end():end])
+        return check_required_log(config, Path(output.name), 0, False, fmt=fmt)
+    except OSError:
+        return unverified
+
+
 _VITEST_SEG_RE = re.compile(r"(?:^|[\s/])vitest(?:\s|$)")
 _NODE_TEST_SEG_RE = re.compile(r"(?:^|[\s/])node\b[^\n]*\s--test(?:\s|=|$)")
 

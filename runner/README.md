@@ -314,6 +314,7 @@ omb-runner check <name> [extra args...]
   - `branch_base_ref`(예: `"origin/main"`)를 설정하면 `omb-runner review`의 기본 diff 기준 및 `verify-push`의 브랜치 변경 경로 합집합(`merge-base..HEAD`) 기준으로 사용됩니다. 마지막 커밋이 작더라도 브랜치 앞선 커밋에서 건드린 경로의 `push` 불변식과 동반 경로 규칙을 놓치지 않습니다.
   - `require_branch_review_on_push: true`를 켜면, `merge-base != HEAD`인 브랜치를 푸시할 때 `HEAD` 기준 clean 워킹트리에서 `merge-base..HEAD` 전체를 대상으로 `code-review-deep`가 통과한 `DONE` 실행이 있어야 `verify-push`를 통과합니다(단일 슬라이스 커밋 리뷰만으로는 차단되며 `omb-runner review` 안내를 반환).
   - 관리형 푸시는 동일 저장소의 검수 완료 기록에서 PR 기준 SHA와 푸시할 SHA가 모두 일치하는지 확인합니다. 검수 실행 ID와 두 SHA를 푸시 계획에 기록하고 전송 직전에 다시 확인합니다.
+- Node 프로젝트에서 `npm test` 불변식은 `pretest`와 `posttest` 훅을 그대로 실행합니다. `package.json`의 단일 `node --test` 또는 Vitest 명령을 인식하면 npm의 기본 출력에서 `test` 단계만 분리해 실제 통과 수를 확인합니다. 단계 제목을 숨기거나 시험을 전부 건너뛰면 결과가 미확인으로 남습니다.
 - **`companion_path_rules` (0.6.0)**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다. `when_paths`에 일치하는 변경 파일이 `min_changed_files`(기본 1)개 이상일 때 `require_any_paths` 또는 `require_all_paths`에 일치하는 동반 파일(예: OpenSpec 변경 문서, 마이그레이션 스키마 등)이 없으면 `GATING` 또는 `verify-push`에서 기계적으로 차단합니다.
   - 변경 증거는 Git 비교와 작업 트리 상태에서 얻은 원래 경로를 사용합니다. 경로 앞뒤 공백을 유지하며, 계획의 `write_paths`에만 있는 파일은 변경 수와 충족 근거에서 제외합니다.
 - **`review_context_files`**: `repo_root` 내부의 일반 파일(심볼릭 링크·`..` 탈출 차단)을 발췌해 `code-review-deep`의 Finder 1, Finder 2, Synthesizer 프롬프트에 권위 있는 `저장소 설계·운영 불변식(review_context)` 블록으로 주입합니다.

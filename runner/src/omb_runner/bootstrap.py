@@ -137,29 +137,47 @@ def _detect_default_branch(repo_root: Path) -> str | None:
     return None
 
 
-def _detect_node_test_command(package_json_path: Path) -> str:
-    raw = _read_regular_text(package_json_path)
+def _node_package(package_json_path: Path) -> dict:
+    raw = _read_regular_text(package_json_path) if _is_regular_file(package_json_path) else None
     if not raw:
-        return "npm test"
+        return {}
     try:
         data = json.loads(raw)
     except ValueError:
-        return "npm test"
-    if not isinstance(data, dict):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _declared_node_test(data: dict) -> str | None:
+    """Only a single known test runner can be checked against one summary."""
+    scripts = data.get("scripts")
+    script = scripts.get("test") if isinstance(scripts, dict) else None
+    if isinstance(script, str) and re.fullmatch(
+            r"(?:node --test|vitest run)(?: [\w@./*+:=-]+)*|vitest", script.strip()):
+        return script.strip()
+    return None
+
+
+def declared_npm_test(repo_root: str | Path) -> str | None:
+    return _declared_node_test(_node_package(Path(repo_root) / "package.json"))
+
+
+def _detect_node_test_command(package_json_path: Path) -> str:
+    data = _node_package(package_json_path)
+    if not data:
         return "npm test"
     scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
     dev_deps = data.get("devDependencies") if isinstance(data.get("devDependencies"), dict) else {}
-    test_script = scripts.get("test") if isinstance(scripts.get("test"), str) else ""
-    test_script = test_script.strip()
+    test_script = _declared_node_test(data)
     if scripts.get("pretest") or scripts.get("posttest"):
         return "npm test"
     # Keep simple runner invocations visible to test-log. Let the package
     # manager handle quoting, compound commands and other test runners.
-    if re.fullmatch(r"node --test(?: [\w@./*+:=-]+)*", test_script):
+    if test_script and test_script.startswith("node --test"):
         return test_script
-    if re.fullmatch(r"vitest run(?: [\w@./*+:=-]+)*", test_script):
+    if test_script and test_script.startswith("vitest run"):
         return "npx " + test_script
-    if test_script == "vitest" or (not test_script and "vitest" in dev_deps):
+    if test_script == "vitest" or (not str(scripts.get("test", "")).strip() and "vitest" in dev_deps):
         return "npx vitest run"
     return "npm test"
 

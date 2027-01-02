@@ -62,6 +62,42 @@ class BootstrapInitDoctorTests(IsolatedRunnerTestCase):
                         "scripts": {"test": script}, "devDependencies": {"vitest": "1.0.0"}}))
                     self.assertEqual(bootstrap.detect_repo_defaults(repo)["test_commands"], [command])
 
+    def test_npm_hooks_cannot_substitute_for_a_passing_node_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            common = Path(__file__).resolve().parents[2] / "common-tools/bin/omb-common"
+            config = RunnerConfig(state_dir=repo, db_path=repo / "r.db", omb_common_bin=str(common))
+            script = "node --test tests/*.test.js"
+            package = repo / "package.json"
+            package.write_text(json.dumps({"scripts": {
+                "pretest": "echo begin", "test": script, "posttest": "echo end"}}))
+            profile = bootstrap.build_initial_profile(repo, preset="strict")
+            rule = next(rule for rule in profile["invariant_rules"] if rule["name"] == "node-tests")
+            self.assertEqual(rule["commands"], ["npm test"])
+            passed = ("# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n"
+                      "# skipped 0\n# todo 0\n# duration_ms 3.4\n")
+            skipped = passed.replace("pass 1", "pass 0").replace("skipped 0", "skipped 1")
+            for report, ok in ((skipped, False), ("", False), (passed + passed, False), (passed, True)):
+                with self.subTest(output=report):
+                    raw = (f"> example@1 pretest\n> echo begin\n\n{passed}\n"
+                           f"> example@1 test\n> {script}\n\n{report}\n"
+                           f"> example@1 posttest\n> echo end\n\n{passed}")
+
+                    def run(cmd, *, log_path, **kwargs):
+                        self.assertEqual(cmd, "npm test")
+                        log_path.write_text(raw)
+                        return 0, False
+
+                    rows, _, failures = repo_profile.run_invariant_rules(
+                        rules=[rule], config=config, repo_root=str(repo), command_prefix="",
+                        log_path_fn=lambda _: repo / "npm.log", run_command_fn=run)
+                    self.assertEqual(not failures, ok)
+                    self.assertEqual((repo / "npm.log").read_text(), raw)
+                    if ok:
+                        self.assertEqual(rows[0]["test_log"]["result"]["counts"]["pass"], 1)
+                    else:
+                        self.assertEqual(failures[0]["reason"], "node-test_log_unverified")
+
     def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):
