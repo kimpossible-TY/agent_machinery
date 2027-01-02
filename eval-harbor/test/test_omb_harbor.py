@@ -1114,6 +1114,7 @@ class HarborIntegrationTests(unittest.TestCase):
         agent._scrub_credentials = lambda env, **kw: OmbRunnerAgent._scrub_credentials(agent, env, **kw)
         with self.assertRaisesRegex(RuntimeError, "chmod failed"):
             asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
+        self.assertTrue(any("chown -R 0:0 /tmp/omb-harbor" in c for c in calls))
         self.assertTrue(any("/tmp/omb-harbor/codex-home/auth.json" in c and "/root/.local/share/opencode/auth.json" in c for c in calls))
 
     def test_install_symlinks_codex_and_opencode_unconditionally_and_avoids_pythonpath_leak(self):
@@ -1150,6 +1151,7 @@ class HarborIntegrationTests(unittest.TestCase):
             self.assertIn(flag, opencode_step)
 
         wrapper_step = next(c for c in root_cmds if "/usr/local/bin/omb-runner" in c)
+        self.assertIn("chown -R 0:0 /opt/agent_machinery", wrapper_step)
         self.assertNotIn("export PYTHONPATH", wrapper_step)
         self.assertIn("/opt/agent_machinery/runner/bin/omb-runner", wrapper_step)
 

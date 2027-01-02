@@ -275,6 +275,7 @@ class OmbRunnerAgent(BaseInstalledAgent):
             environment,
             command=(
                 "set -euo pipefail; "
+                f"chown -R 0:0 {_CONTAINER_MACHINERY_ROOT} && chmod -R a+rX {_CONTAINER_MACHINERY_ROOT}; "
                 f"chmod +x {_CONTAINER_MACHINERY_ROOT}/runner/bin/omb-runner "
                 f"{_CONTAINER_MACHINERY_ROOT}/common-tools/bin/omb-common; "
                 "cat <<'EOF' > /usr/local/bin/omb-runner\n"
@@ -380,7 +381,11 @@ class OmbRunnerAgent(BaseInstalledAgent):
                         await environment.upload_dir(stage_root, "/root/.config/opencode")
                         await self.exec_as_root(
                             environment,
-                            command="chmod 600 /root/.config/opencode/* 2>/dev/null || true",
+                            command=(
+                                "chown -R 0:0 /root/.config/opencode && "
+                                "chmod 700 /root/.config/opencode && "
+                                "(chmod 600 /root/.config/opencode/* 2>/dev/null || true)"
+                            ),
                         )
 
             if auth_file is not None:
@@ -399,7 +404,8 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     environment,
                     command=(
                         "chmod 600 /root/.local/share/opencode/auth.json && "
-                        "if [ -x /usr/local/bin/opencode ] && grep -Eq '[^[:space:]{}]' /root/.local/share/opencode/auth.json; then "
+                        "chown 0:0 /root/.local/share/opencode/auth.json && "
+                        "if [ -x /usr/local/bin/opencode ] && grep -Eq '[^[:space:]{}\\[\\]]' /root/.local/share/opencode/auth.json; then "
                         "  XDG_CONFIG_HOME=/root/.config XDG_DATA_HOME=/root/.local/share "
                         "  /usr/local/bin/opencode auth import --standalone /root/.local/share/opencode/auth.json >/dev/null 2>&1 || true; "
                         "fi"
@@ -543,10 +549,19 @@ class OmbRunnerAgent(BaseInstalledAgent):
                     dest.write_text(content, encoding="utf-8")
                     dest.chmod(0o600)
                 await environment.upload_dir(cfg_root, _CONTAINER_WORK_TMP)
+            id_res = await environment.exec(command="id -u; id -g")
+            id_lines = (id_res.stdout or "").strip().splitlines() if id_res.return_code == 0 else []
+            owner = (
+                f"{id_lines[0].strip()}:{id_lines[1].strip()}"
+                if len(id_lines) == 2 and id_lines[0].strip().isdigit() and id_lines[1].strip().isdigit()
+                else "0:0"
+            )
             await self.exec_as_root(
                 environment,
                 command=(
                     f"chmod 700 {_CONTAINER_CODEX_HOME} && "
+                    f"chown -R {shlex.quote(owner)} {_CONTAINER_WORK_TMP} && "
+                    f"chmod 700 {_CONTAINER_WORK_TMP} {_CONTAINER_STATE_DIR} {_CONTAINER_CODEX_HOME} && "
                     f"chmod 600 {_CONTAINER_WORK_TMP}/readiness.json {_CONTAINER_CODEX_HOME}/*"
                 ),
             )
