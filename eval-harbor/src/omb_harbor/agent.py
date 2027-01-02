@@ -73,7 +73,11 @@ class OmbRunnerOptions(InstalledAgentOptions):
     )
     live_selector: bool = Field(
         default=False,
-        description="Enable omb-runner --live-selector (requires GEMINI_API_KEY in env).",
+        description="Enable omb-runner --live-selector (required for arm='routed' unless decision_file is provided).",
+    )
+    decision_file: str | None = Field(
+        default=None,
+        description="Optional host selector decision JSON staged for offline arm='routed' trials.",
     )
     enable_opencode: bool = Field(
         default=False,
@@ -193,15 +197,28 @@ class OmbRunnerAgent(BaseInstalledAgent):
                 environment,
                 command=(
                     "set -euo pipefail; "
-                    "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"; "
+                    "export NVM_DIR=\"$HOME/.nvm\"; "
+                    "if [ -s \"$NVM_DIR/nvm.sh\" ]; then . \"$NVM_DIR/nvm.sh\"; fi; "
+                    "NPM_BIN=\"\"; "
+                    "if command -v npm >/dev/null 2>&1; then NPM_BIN=\"$(npm prefix -g)/bin\"; fi; "
+                    "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:${NPM_BIN:+${NPM_BIN}:}/usr/local/bin:$PATH\"; "
                     "if ! command -v opencode >/dev/null 2>&1; then "
                     "  (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai@latest; "
-                    "  OPENCODE_BIN=\"$(command -v opencode || ls -1 /root/.opencode/bin/opencode /usr/local/bin/opencode 2>/dev/null | head -n 1)\"; "
-                    "  if [ -n \"$OPENCODE_BIN\" ] && [ \"$OPENCODE_BIN\" != \"/usr/local/bin/opencode\" ]; then "
+                    "  if command -v npm >/dev/null 2>&1; then NPM_BIN=\"$(npm prefix -g)/bin\"; fi; "
+                    "  export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:${NPM_BIN:+${NPM_BIN}:}/usr/local/bin:$PATH\"; "
+                    "  OPENCODE_BIN=\"$(command -v opencode || ls -1 /root/.opencode/bin/opencode /usr/local/bin/opencode 2>/dev/null | head -n 1 || true)\"; "
+                    "  if [ -z \"$OPENCODE_BIN\" ]; then echo 'ERROR: opencode binary not found after install' >&2; exit 1; fi; "
+                    "  if [ \"$OPENCODE_BIN\" != \"/usr/local/bin/opencode\" ]; then "
                     "    ln -sf \"$OPENCODE_BIN\" /usr/local/bin/opencode; "
                     "  fi; "
                     "fi; "
-                    "opencode --version"
+                    "opencode --version; "
+                    "OC_HELP=\"$(opencode run --help 2>&1)\"; "
+                    "for flag in --standalone --archived --auto; do "
+                    "  printf '%s\\n' \"$OC_HELP\" | grep -Fq -- \"$flag\" || { "
+                    "    echo \"ERROR: opencode run missing required flag $flag\" >&2; exit 1; "
+                    "  }; "
+                    "done"
                 ),
             )
 
@@ -380,97 +397,132 @@ class OmbRunnerAgent(BaseInstalledAgent):
         )
 
         runtime_env = self._runtime_env()
+        live_selector = bool(opts.live_selector and opts.arm == "routed")
         codex_home_files = _build_codex_home_files(runtime_env)
 
-        # Upload plan, catalog, readiness, and isolated CODEX_HOME config/auth into /tmp/omb-harbor.
-        await self.exec_as_root(
-            environment,
-            command=f"umask 077; mkdir {_CONTAINER_WORK_TMP} && mkdir -p {_CONTAINER_STATE_DIR} "
-                    f"{_CONTAINER_CODEX_HOME} {shlex.quote(self.environment_logs_dir.as_posix())}",
-        )
-        with tempfile.TemporaryDirectory(prefix="omb-harbor-cfg-") as cfg_dir:
-            cfg_root = Path(cfg_dir)
-            (cfg_root / "plan.json").write_text(
-                json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            (cfg_root / "catalog.json").write_text(
-                json.dumps(catalog, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            (cfg_root / "readiness.json").write_text(
-                json.dumps(readiness, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            (cfg_root / "readiness.json").chmod(0o600)
-            codex_dir = cfg_root / "codex-home"
-            codex_dir.mkdir(mode=0o700)
-            for fname, content in codex_home_files.items():
-                dest = codex_dir / fname
-                dest.write_text(content, encoding="utf-8")
-                dest.chmod(0o600)
-            await environment.upload_dir(cfg_root, _CONTAINER_WORK_TMP)
-        await self.exec_as_root(
-            environment,
-            command=(
-                f"chmod 700 {_CONTAINER_CODEX_HOME} && "
-                f"chmod 600 {_CONTAINER_WORK_TMP}/readiness.json {_CONTAINER_CODEX_HOME}/*"
-            ),
-        )
+        exit_code = 1
+        metadata: dict[str, Any] = {}
+        log_file = (self.environment_logs_dir / "omb-runner.log").as_posix()
+        summary_file = (self.environment_logs_dir / "omb-harbor-summary.json").as_posix()
+        git_initialized = False
+        work_created = False
+        try:
+            decision_src: Path | None = None
+            if opts.decision_file:
+                decision_src = Path(opts.decision_file).expanduser()
+                if not decision_src.is_file() or decision_src.is_symlink():
+                    raise ValueError("expected regular decision_file")
+            if opts.arm == "routed":
+                if not live_selector and decision_src is None:
+                    raise ValueError(
+                        "arm='routed' requires live_selector=True (with GEMINI_API_KEY) or an explicit decision_file"
+                    )
+                if live_selector and not runtime_env.get("GEMINI_API_KEY"):
+                    raise ValueError("arm='routed' with live_selector=True requires GEMINI_API_KEY")
 
-        if not had_git:
-            await self.exec_as_agent(
+            # Upload plan, catalog, readiness, and isolated CODEX_HOME config/auth into /tmp/omb-harbor.
+            await self.exec_as_root(
+                environment,
+                command=f"umask 077; mkdir {_CONTAINER_WORK_TMP} && mkdir -p {_CONTAINER_STATE_DIR} "
+                        f"{_CONTAINER_CODEX_HOME} {shlex.quote(self.environment_logs_dir.as_posix())}",
+            )
+            work_created = True
+            with tempfile.TemporaryDirectory(prefix="omb-harbor-cfg-") as cfg_dir:
+                cfg_root = Path(cfg_dir)
+                (cfg_root / "plan.json").write_text(
+                    json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                (cfg_root / "catalog.json").write_text(
+                    json.dumps(catalog, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                (cfg_root / "readiness.json").write_text(
+                    json.dumps(readiness, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                (cfg_root / "readiness.json").chmod(0o600)
+                if decision_src is not None:
+                    (cfg_root / "decision.json").write_text(
+                        decision_src.read_text(encoding="utf-8"), encoding="utf-8"
+                    )
+                    (cfg_root / "decision.json").chmod(0o600)
+                codex_dir = cfg_root / "codex-home"
+                codex_dir.mkdir(mode=0o700)
+                for fname, content in codex_home_files.items():
+                    dest = codex_dir / fname
+                    dest.write_text(content, encoding="utf-8")
+                    dest.chmod(0o600)
+                await environment.upload_dir(cfg_root, _CONTAINER_WORK_TMP)
+            await self.exec_as_root(
                 environment,
                 command=(
-                    f"cd {shlex.quote(repo_path)} && "
-                    "git init -q && "
-                    "git config user.email 'harbor@local' && "
-                    "git config user.name 'Harbor Eval' && "
-                    "git add -A && "
-                    "git commit -q --allow-empty -m 'harbor baseline'"
+                    f"chmod 700 {_CONTAINER_CODEX_HOME} && "
+                    f"chmod 600 {_CONTAINER_WORK_TMP}/readiness.json {_CONTAINER_CODEX_HOME}/*"
                 ),
             )
 
-        live_selector = bool(opts.live_selector and opts.arm == "routed")
-        cmd_parts = build_omb_runner_command(
-            plan_path=f"{_CONTAINER_WORK_TMP}/plan.json",
-            task_id=task_id,
-            repo_path=repo_path,
-            state_dir=_CONTAINER_STATE_DIR,
-            readiness_path=f"{_CONTAINER_WORK_TMP}/readiness.json",
-            catalog_path=f"{_CONTAINER_WORK_TMP}/catalog.json",
-            verify_deep_code=opts.verify_deep_code,
-            verify_code_test=opts.verify_code_test,
-            live_selector=live_selector,
-        )
-        log_file = (self.environment_logs_dir / "omb-runner.log").as_posix()
-        summary_file = (self.environment_logs_dir / "omb-harbor-summary.json").as_posix()
-        shell_cmd = (
-            f"{' '.join(shlex.quote(p) for p in cmd_parts)} "
-            f"> {shlex.quote(log_file)} 2>&1"
-        )
+            if not had_git:
+                await self.exec_as_agent(
+                    environment,
+                    command=(
+                        f"cd {shlex.quote(repo_path)} && "
+                        "git init -q && "
+                        "git config user.email 'harbor@local' && "
+                        "git config user.name 'Harbor Eval' && "
+                        "git add -A && "
+                        "git commit -q --allow-empty -m 'harbor baseline'"
+                    ),
+                )
+                git_initialized = True
 
-        exit_code = 1
-        metadata = {}
-        try:
+            cmd_parts = build_omb_runner_command(
+                plan_path=f"{_CONTAINER_WORK_TMP}/plan.json",
+                task_id=task_id,
+                repo_path=repo_path,
+                state_dir=_CONTAINER_STATE_DIR,
+                readiness_path=f"{_CONTAINER_WORK_TMP}/readiness.json",
+                catalog_path=f"{_CONTAINER_WORK_TMP}/catalog.json",
+                verify_deep_code=opts.verify_deep_code,
+                verify_code_test=opts.verify_code_test,
+                live_selector=live_selector,
+                decision_file=f"{_CONTAINER_WORK_TMP}/decision.json" if decision_src is not None else None,
+            )
+            shell_cmd = (
+                f"{' '.join(shlex.quote(p) for p in cmd_parts)} "
+                f"> {shlex.quote(log_file)} 2>&1"
+            )
             res = await environment.exec(
                 command=shell_cmd,
                 env=runtime_env,
             )
             exit_code = res.return_code
         finally:
-            # Extract omb-runner SQLite run telemetry into environment_logs_dir for Harbor artifact collection.
+            # Extract omb-runner SQLite run telemetry into environment_logs_dir and scrub all staged credentials.
             try:
-                summary = await environment.exec(command=shlex.join([
-                    _CONTAINER_PY_BIN, "-I", f"{_CONTAINER_MACHINERY_ROOT}/trial_summary.py",
-                    _CONTAINER_STATE_DIR, summary_file, opts.arm, self.model_name or "", str(exit_code),
-                ]))
-                if summary.return_code == 0:
-                    metadata = json.loads(summary.stdout)
+                if work_created:
+                    summary = await environment.exec(command=shlex.join([
+                        _CONTAINER_PY_BIN, "-I", f"{_CONTAINER_MACHINERY_ROOT}/trial_summary.py",
+                        _CONTAINER_STATE_DIR, summary_file, opts.arm, self.model_name or "", str(exit_code),
+                    ]))
+                    if summary.return_code == 0 and (summary.stdout or "").strip():
+                        try:
+                            metadata = json.loads(summary.stdout)
+                        except json.JSONDecodeError:
+                            pass
             finally:
                 try:
-                    await environment.exec(
-                        command=f"find {shlex.quote(_CONTAINER_CODEX_HOME + '/auth.json')} -delete 2>/dev/null || true"
+                    scrub_paths = [f"{_CONTAINER_CODEX_HOME}/auth.json"]
+                    if opts.enable_opencode:
+                        scrub_paths.extend([
+                            "/root/.local/share/opencode/auth.json",
+                            "/root/.config/opencode/opencode.json",
+                            "/root/.config/opencode/opencode.jsonc",
+                        ])
+                    scrub_cmd = "; ".join(
+                        f"find {shlex.quote(p)} -delete 2>/dev/null || true"
+                        for p in scrub_paths
                     )
+                    await self.exec_as_root(environment, command=scrub_cmd)
                 finally:
-                    if not had_git:
+                    if git_initialized:
                         await environment.exec(command=f"find {shlex.quote(repo_path)}/.git -depth -delete")
 
         meta: dict[str, Any] = {

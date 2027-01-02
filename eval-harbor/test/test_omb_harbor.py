@@ -292,6 +292,40 @@ print(json.dumps({'type':'turn.completed'}))
             self.assertEqual(summary["retry_count"], 2)
             self.assertEqual(summary["selected_profile"], "codex-fixed")
 
+    def test_runtime_stage_includes_decision_engine_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "bundle"
+            runtime.stage(EVAL_ROOT.parent, staged, include_harbor=False)
+            self.assertTrue((staged / "model-selector/src/decision_engine/__init__.py").is_file())
+            self.assertTrue((staged / "model-selector/src/decision_engine/ordinal.py").is_file())
+            res = subprocess.run(
+                [sys.executable, "-I", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import decision_engine, model_selector.routing",
+                 str(staged / "model-selector/src")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_gcp_scripts_require_compose_umask_022_uv_tool_dir_and_gemini_key(self):
+        setup_text = (SCRIPTS_ROOT / "setup_gcp_vm.sh").read_text(encoding="utf-8")
+        self.assertIn("umask 022", setup_text)
+        self.assertIn("docker-compose-v2", setup_text)
+        self.assertIn("docker compose version", setup_text)
+        self.assertIn('$(uv tool dir)/harbor/bin/python', setup_text)
+        self.assertNotIn('${HOME}/.local/share/uv/tools/harbor/bin/python', setup_text)
+
+        run_script = str(SCRIPTS_ROOT / "run_on_gcp_vm.sh")
+        run_text = Path(run_script).read_text(encoding="utf-8")
+        self.assertLess(run_text.index("VM_CREATE_ATTEMPTED=1"), run_text.index("gcloud compute instances create"))
+        env = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+        env["OPENAI_API_KEY"] = "sk-test-only"
+        res = subprocess.run(
+            ["bash", run_script, "smoke", "--project", "example-project"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("GEMINI_API_KEY", res.stderr)
+
     def test_streamed_job_import_rejects_oversized_or_failed_transfer(self):
         from omb_runner import archive
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,6 +455,38 @@ class CompareResultsTests(unittest.TestCase):
             report = compare_results.format_markdown_report(records)
             self.assertIn("Paired Discordant Counts", report)
 
+    def test_invalid_reward_and_config_arm_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            # Harbor marked reward_valid=false despite reward=1.0 (e.g. ApiConnectionError)
+            invalid_dir = job / "t_invalid"
+            invalid_dir.mkdir()
+            (invalid_dir / "result.json").write_text(json.dumps({
+                "task_name": "django__1",
+                "reward_valid": False,
+                "config": {"agent": {"kwargs": {"arm": "fixed"}}},
+                "agent_info": {"name": "omb-runner", "model_info": {"name": "gpt-6.3-astra"}},
+                "agent_result": {"metadata": {"arm": "routed", "omb_state": "DONE"}},
+                "verifier_result": {"rewards": {"reward": 1.0}},
+                "exception_info": {
+                    "exception_type": "ApiConnectionError",
+                    "policy": {"has_valid_reward": False},
+                },
+            }), encoding="utf-8")
+            (invalid_dir / "agent").mkdir()
+            # Conflicting agent-writable summary claims 'routed', but Harbor config says 'fixed'
+            (invalid_dir / "agent" / "omb-harbor-summary.json").write_text(json.dumps({
+                "arm": "routed", "omb_state": "DONE", "retry_count": 0,
+            }), encoding="utf-8")
+
+            records = compare_results.load_trial_records(job)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].arm_label, "omb-runner:fixed")
+            self.assertFalse(records[0].passed)
+            rows = compare_results.summarize_by_arm(records)
+            self.assertEqual(rows[0]["arm"], "omb-runner:fixed")
+            self.assertAlmostEqual(rows[0]["pass_rate"], 0.0)
+
 
 @unittest.skipUnless(importlib.util.find_spec("harbor") is not None, "harbor not installed in this python")
 class HarborIntegrationTests(unittest.TestCase):
@@ -465,6 +531,80 @@ class HarborIntegrationTests(unittest.TestCase):
         self.assertEqual(set(with_key.keys()), {"config.toml", "auth.json"})
         self.assertIn('openai_base_url = "https://api.example.test/v1"', with_key["config.toml"])
         self.assertEqual(json.loads(with_key["auth.json"]), {"OPENAI_API_KEY": "sk-test-token"})
+
+    def test_routed_requires_live_selector_or_decision_file_and_scrubs_credentials(self):
+        from pathlib import PurePosixPath
+        from harbor.models.agent.context import AgentContext
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
+
+        exec_as_root = AsyncMock()
+        environment = AsyncMock()
+        environment.exec = AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n"))
+        agent = SimpleNamespace(
+            options=OmbRunnerOptions(arm="routed", catalog_mode="synthetic", enable_opencode=True, live_selector=False),
+            model_name="openai/gpt-6.3-astra",
+            environment_logs_dir=PurePosixPath("/logs/agent"),
+            render_instruction=lambda s: s,
+            exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
+            exec_as_root=exec_as_root,
+            _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+        )
+        agent._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent)
+        with self.assertRaisesRegex(ValueError, "live_selector=True|decision_file"):
+            asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
+        scrub_cmds = [call.kwargs["command"] for call in exec_as_root.await_args_list]
+        self.assertTrue(any("/tmp/omb-harbor/codex-home/auth.json" in c and "/root/.local/share/opencode/auth.json" in c for c in scrub_cmds))
+
+    def test_run_scrubs_credentials_on_post_upload_setup_failure(self):
+        from pathlib import PurePosixPath
+        from harbor.models.agent.context import AgentContext
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
+
+        calls = []
+
+        async def fake_exec_as_root(env, *, command):
+            calls.append(command)
+            if command.startswith("chmod 700 /tmp/omb-harbor/codex-home"):
+                raise RuntimeError("chmod failed")
+            return SimpleNamespace(return_code=0, stdout="")
+
+        environment = AsyncMock()
+        environment.exec = AsyncMock(return_value=SimpleNamespace(return_code=0, stdout=""))
+        agent = SimpleNamespace(
+            options=OmbRunnerOptions(arm="fixed", enable_opencode=True),
+            model_name="openai/gpt-6.3-astra",
+            environment_logs_dir=PurePosixPath("/logs/agent"),
+            render_instruction=lambda s: s,
+            exec_as_agent=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="/testbed\n")),
+            exec_as_root=fake_exec_as_root,
+            _get_env=lambda key: "sk-test" if key == "OPENAI_API_KEY" else None,
+        )
+        agent._runtime_env = lambda: OmbRunnerAgent._runtime_env(agent)
+        with self.assertRaisesRegex(RuntimeError, "chmod failed"):
+            asyncio.run(OmbRunnerAgent.run(agent, "fix bug", environment, AgentContext()))
+        self.assertTrue(any("/tmp/omb-harbor/codex-home/auth.json" in c and "/root/.local/share/opencode/auth.json" in c for c in calls))
+
+    def test_install_opencode_restores_nvm_and_verifies_required_cli_flags(self):
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
+
+        root_cmds = []
+
+        async def capture_root(env, *, command):
+            root_cmds.append(command)
+            return SimpleNamespace(return_code=0, stdout="")
+
+        agent = SimpleNamespace(
+            options=OmbRunnerOptions(arm="routed", enable_opencode=True, machinery_root=str(EVAL_ROOT.parent)),
+            ensure_system_dependencies=AsyncMock(),
+            exec_as_root=capture_root,
+        )
+        environment = AsyncMock()
+        asyncio.run(OmbRunnerAgent.install(agent, environment))
+        opencode_step = next(c for c in root_cmds if "opencode-ai@latest" in c)
+        self.assertIn("nvm.sh", opencode_step)
+        self.assertIn("npm prefix -g", opencode_step)
+        for flag in ("--standalone", "--archived", "--auto"):
+            self.assertIn(flag, opencode_step)
 
     def test_job_configs_validate_against_harbor_schema(self) -> None:
         import yaml

@@ -276,6 +276,7 @@ def build_omb_runner_command(
     verify_deep_code: bool = True,
     verify_code_test: bool = True,
     live_selector: bool = False,
+    decision_file: str | None = None,
 ) -> list[str]:
     """Construct the `omb-runner start` CLI invocation for a Harbor trial."""
     cmd = [
@@ -303,4 +304,6 @@ def build_omb_runner_command(
         cmd.append("--verify-code-test")
     if live_selector:
         cmd.append("--live-selector")
+    if decision_file:
+        cmd.extend(["--decision-file", decision_file])
     return cmd

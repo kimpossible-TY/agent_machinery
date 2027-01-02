@@ -12,6 +12,9 @@
 #   - Verification via `eval-harbor/test/test_omb_harbor.py`
 
 set -euo pipefail
+# Reset umask to 022 before sudo apt-get so system/package files never inherit
+# umask 077 from remote staging shells. Private dirs are tightened explicitly below.
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -28,20 +31,21 @@ nproc
 free -h || true
 df -h / "${REPO_DIR}" || true
 
-echo "==> [2/5] Installing system dependencies (Docker, git, curl, tmux)"
+echo "==> [2/5] Installing system dependencies (Docker + Compose V2, git, curl, tmux)"
 if command -v apt-get >/dev/null 2>&1; then
   sudo apt-get update -qq
   sudo apt-get install -y -qq ca-certificates curl git tmux python3
-  if ! command -v docker >/dev/null 2>&1; then
-    sudo apt-get install -y -qq docker.io
+  if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+    sudo apt-get install -y -qq docker.io docker-compose-v2
   fi
   sudo systemctl enable --now docker || true
+  docker compose version >/dev/null
   if ! id -nG "$USER" | grep -qw docker; then
     sudo usermod -aG docker "$USER"
     echo "NOTE: Added $USER to 'docker' group. Start a new login shell or run 'newgrp docker' if docker commands ask for sudo."
   fi
 else
-  echo "WARNING: apt-get not found; ensure docker, git, curl, tmux, and python3 are installed." >&2
+  echo "WARNING: apt-get not found; ensure docker, docker compose, git, curl, tmux, and python3 are installed." >&2
 fi
 
 echo "==> [3/5] Installing uv"
@@ -63,7 +67,7 @@ echo "==> [5/5] Preparing private OpenCode config dirs & running unit tests"
 mkdir -p "${HOME}/.config/opencode" "${HOME}/.local/share/opencode"
 chmod 700 "${HOME}/.config/opencode" "${HOME}/.local/share/opencode"
 
-HARBOR_PY="${HOME}/.local/share/uv/tools/harbor/bin/python"
+HARBOR_PY="$(uv tool dir)/harbor/bin/python"
 "${HARBOR_PY}" -B -m unittest discover -s "${REPO_DIR}/eval-harbor/test" -v
 
 cat <<EOF

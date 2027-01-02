@@ -6,7 +6,7 @@
 #
 # Run:
 #   export OPENAI_API_KEY=...
-#   export GEMINI_API_KEY=...   # optional: enables --live-selector on Arm C
+#   export GEMINI_API_KEY=...   # required for Arm C (live_selector: true)
 #   harbor run -c eval-harbor/jobs/pilot_swebench_3arm.yaml
 
 schema_version: 2

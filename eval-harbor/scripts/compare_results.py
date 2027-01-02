@@ -37,10 +37,20 @@ def _parse_iso_duration(started_at: str | None, finished_at: str | None) -> floa
 
 
 def _extract_reward_passed(result: dict[str, Any]) -> bool:
+    if result.get("reward_valid") is False:
+        return False
+    exc_info = result.get("exception_info")
+    if isinstance(exc_info, dict):
+        policy = exc_info.get("policy")
+        if isinstance(policy, dict) and policy.get("has_valid_reward") is False:
+            return False
     verifier = result.get("verifier_result") or {}
     rewards = verifier.get("rewards") or {}
     if isinstance(rewards, dict) and rewards:
-        vals = [v for v in rewards.values() if isinstance(v, (int, float))]
+        vals = [
+            v for v in rewards.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
         if vals:
             return all(v >= 1.0 for v in vals)
     return False
@@ -52,17 +62,18 @@ def _infer_arm_label(result: dict[str, Any], omb_summary: dict[str, Any] | None)
     model_info = agent_info.get("model_info") or {}
     model_name = str(model_info.get("name") or "")
 
+    # Prefer Harbor's own trial config over agent-writable summary/metadata files.
+    agent_config = (result.get("config") or {}).get("agent") or {}
+    configured_arm = (agent_config.get("kwargs") or {}).get("arm")
+    if configured_arm in ("fixed", "routed"):
+        return f"omb-runner:{configured_arm}"
+
     if omb_summary and omb_summary.get("arm"):
         return f"omb-runner:{omb_summary['arm']}"
 
     meta = (result.get("agent_result") or {}).get("metadata") or {}
     if isinstance(meta, dict) and meta.get("arm"):
         return f"omb-runner:{meta['arm']}"
-
-    agent_config = (result.get("config") or {}).get("agent") or {}
-    configured_arm = (agent_config.get("kwargs") or {}).get("arm")
-    if configured_arm in ("fixed", "routed"):
-        return f"omb-runner:{configured_arm}"
 
     return f"{agent_name}:{model_name}" if model_name else agent_name
 

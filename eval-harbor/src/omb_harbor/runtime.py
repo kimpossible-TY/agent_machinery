@@ -24,11 +24,14 @@ def stage(root: Path, destination: Path, *, include_harbor: bool = False) -> Non
     for name, package in (("runner", "omb_runner"), ("model-selector", "model_selector"),
                           ("task-planner", "task_planner")):
         directory = planner if name == "task-planner" else root / name
-        src = directory / "src" / package
-        if not (src / "cli.py").is_file():
+        src_root = directory / "src"
+        if not (src_root / package / "cli.py").is_file():
             raise FileNotFoundError(f"{name}/src/{package}/cli.py required")
-        for path in src.rglob("*"):
-            if any(p.startswith(".") or p == "__pycache__" for p in path.relative_to(src).parts):
+        if name == "model-selector" and not (src_root / "decision_engine").is_dir():
+            raise FileNotFoundError("model-selector/src/decision_engine required")
+        for path in src_root.rglob("*"):
+            rel_src = path.relative_to(src_root)
+            if any(p.startswith(".") or p == "__pycache__" or p.endswith(".egg-info") for p in rel_src.parts):
                 continue
             if path.suffix == ".py" or (path.parent.name == "schemas" and path.suffix == ".json"):
                 copy(path, Path(name) / path.relative_to(directory))

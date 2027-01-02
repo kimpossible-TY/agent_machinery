@@ -9,10 +9,10 @@
 #
 # Usage:
 #   export OPENAI_API_KEY="sk-..."
-#   export GEMINI_API_KEY="..."   # optional: for Arm C live_selector
-#   bash eval-harbor/scripts/run_on_gcp_vm.sh smoke
-#   bash eval-harbor/scripts/run_on_gcp_vm.sh pilot --n-concurrent 4
-#   bash eval-harbor/scripts/run_on_gcp_vm.sh pilot --dry-run
+#   export GEMINI_API_KEY="..."   # required when job uses live_selector: true (smoke/pilot Arm C)
+#   bash eval-harbor/scripts/run_on_gcp_vm.sh smoke --project <PROJECT_ID>
+#   bash eval-harbor/scripts/run_on_gcp_vm.sh pilot --project <PROJECT_ID> --n-concurrent 4
+#   bash eval-harbor/scripts/run_on_gcp_vm.sh pilot --project <PROJECT_ID> --dry-run
 
 set -euo pipefail
 umask 077
@@ -167,6 +167,13 @@ if [ -z "${OPENAI_API_KEY:-}" ]; then
   exit 2
 fi
 
+if grep -Eq '^[[:space:]]*live_selector:[[:space:]]*true([[:space:]]*(#.*)?)?$' "${REPO_ROOT}/${REL_JOB_YAML}"; then
+  if [ -z "${GEMINI_API_KEY:-}" ]; then
+    echo "ERROR: ${REL_JOB_YAML} enables live_selector: true; export GEMINI_API_KEY before creating a VM." >&2
+    exit 2
+  fi
+fi
+
 if [ "$WITH_OPENCODE_AUTH" -eq 1 ]; then
   : "${OMB_HARBOR_AUTH_DIR:?Set OMB_HARBOR_AUTH_DIR to a dedicated directory}"
 fi
@@ -175,6 +182,7 @@ if [ "$WITH_GATEWAY_KEY" -eq 1 ]; then
 fi
 [[ ! -L "$LOCAL_OUT_DIR" && ! -e "$LOCAL_JOB_DIR" && ! -L "$LOCAL_JOB_DIR" ]] || exit 2
 TMP_LOCAL="$(mktemp -d)"
+VM_CREATE_ATTEMPTED=0
 VM_CREATED=0
 RESULTS_FETCHED=0
 HARBOR_EXIT=0
@@ -201,13 +209,21 @@ cleanup() {
   set +e
   if [ "${VM_CREATED}" -eq 1 ]; then
     fetch_results || true
+  fi
+  if [ "${VM_CREATE_ATTEMPTED}" -eq 1 ]; then
     if [ "${KEEP_VM}" -eq 0 ]; then
       echo "==> Deleting ephemeral VM ${VM_NAME} (${ZONE})"
-      gcloud compute instances delete "${VM_NAME}" \
-        --project="${PROJECT}" --zone="${ZONE}" --quiet || {
+      local del_err
+      if ! del_err="$(gcloud compute instances delete "${VM_NAME}" \
+        --project="${PROJECT}" --zone="${ZONE}" --quiet 2>&1)"; then
+        if [ "${VM_CREATED}" -eq 0 ] && printf '%s\n' "${del_err}" | grep -qi "was not found"; then
+          :
+        else
+          printf '%s\n' "${del_err}" >&2
           echo "Failed to delete ${VM_NAME}; check the instance and charges" >&2
           orig_rc=1
-        }
+        fi
+      fi
     else
       echo "==> --keep-vm set: VM ${VM_NAME} was left running. Delete manually when done:"
       echo "    gcloud compute instances delete ${VM_NAME} --project=${PROJECT} --zone=${ZONE} --quiet"
@@ -219,6 +235,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> [1/5] Creating ephemeral VM ${VM_NAME} (${MACHINE_TYPE}, ${DISK_SIZE}GB, ${ZONE})"
+VM_CREATE_ATTEMPTED=1
 gcloud compute instances create "${VM_NAME}" \
   --project="${PROJECT}" \
   --zone="${ZONE}" \
