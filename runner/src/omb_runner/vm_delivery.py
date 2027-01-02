@@ -609,11 +609,13 @@ def probe_remote_review_status(
     local_checkout: Path,
 ) -> tuple[int, dict]:
     """Read a paused VM review's status without advancing or approving it."""
+    review_id = local_state_dir.name if _UNIT_RE.fullmatch(local_state_dir.name) else None
     packet = dispatch_once(endpoint, {
         "op": "review_status",
         "repository": repository,
         "candidate": candidate,
         "run_id": run_id,
+        "review_id": review_id,
     })
     if not isinstance(packet, dict) or type(packet.get("exit_code")) is not int or not isinstance(packet.get("result"), dict):
         raise ValueError("malformed remote review status packet")
@@ -650,6 +652,7 @@ def execute_remote_merge_review(
         {"base": base, "head": head, "candidate": candidate},
         exclude_commits=sorted(remote_have),
     )
+    review_id = directory.name if _UNIT_RE.fullmatch(directory.name) else None
     request = {
         "op": "merge_review",
         "repository": repository,
@@ -658,6 +661,7 @@ def execute_remote_merge_review(
         "head": head,
         "candidate": candidate,
         "policy": target["policy"],
+        "review_id": review_id,
         "live_selector": bool(ctx.get("live_selector")),
         "max_parallel_verifiers": int(config.max_parallel_verifiers),
         "bundle_b64": bundle_b64,
@@ -919,25 +923,90 @@ def execute_remote_prepush_checks(
 # Remote Linux worker implementation (runs standalone via SSH stdin)
 # ---------------------------------------------------------------------------
 
+_VM_LOCAL_RUNNER_LIB = Path("Developer/agent_machinery/runner/src/omb_runner")
+
+
+def _load_vm_admission_helpers(home_dir: Path) -> tuple[dict, dict] | None:
+    """Load machinery_root + state_locks from /usr/local/lib/omb-runner or user runner checkout."""
+    candidates: list[Path] = []
+    if _VM_AUTOSTOP.is_file():
+        candidates.append(_VM_LIB)
+    local_lib = home_dir / _VM_LOCAL_RUNNER_LIB
+    if (local_lib / "state_locks.py").is_file() and (local_lib / "machinery_root.py").is_file():
+        candidates.append(local_lib)
+    for lib_dir in candidates:
+        if lib_dir.is_symlink() or not lib_dir.is_dir():
+            continue
+        mr = lib_dir / "machinery_root.py"
+        sl = lib_dir / "state_locks.py"
+        if mr.is_file() and sl.is_file() and not mr.is_symlink() and not sl.is_symlink():
+            return runpy.run_path(str(mr)), runpy.run_path(str(sl))
+    return None
+
+
+def _touch_transfer_activity(locks_module: dict, state: Path, *, uid: int) -> None:
+    """Refresh <state_dir>/locks/transfer.activity mtime safely under LOCK_SH."""
+    locks_dir = locks_module["ensure_locks_dir"](state)
+    activity_path = locks_dir / "transfer.activity"
+    act_fd = locks_module["open_regular_lock"](activity_path, create=True, require_uid=uid)
+    try:
+        if os.utime in os.supports_fd:
+            os.utime(act_fd, None)
+        else:
+            os.utime(activity_path, None, follow_symlinks=False)
+    finally:
+        os.close(act_fd)
+
+
 @contextmanager
-def _vm_admission():
-    if not _VM_AUTOSTOP.is_file():
+def _vm_admission(*, home_dir: Path | None = None, boot_id_path: Path | None = None):
+    """Hold LOCK_SH on admission.lock and refresh transfer.activity against idle poweroff."""
+    if home_dir is None:
+        if os.environ.get("OMB_ALLOW_NON_LINUX_SUPERVISOR_TEST") == "1":
+            yield
+            return
+        import pwd
+        home_dir = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    uid = os.getuid()
+    helpers = _load_vm_admission_helpers(home_dir)
+    if helpers is None:
+        if _VM_AUTOSTOP.is_file():
+            raise ValueError("cannot load VM admission helpers")
         yield
         return
-    import pwd
-    paths = runpy.run_path(str(_VM_LIB / "machinery_root.py"))
-    locks = runpy.run_path(str(_VM_LIB / "state_locks.py"))
-    state = paths["resolve_vm_state_dir"](home_dir=pwd.getpwuid(os.getuid()).pw_dir)
+    paths, locks = helpers
+    state = paths["resolve_vm_state_dir"](home_dir=str(home_dir))
     if state is None:
-        raise ValueError("cannot resolve VM admission directory")
-    fd = locks["open_admission_lock"](state, require_uid=os.getuid())
+        if _VM_AUTOSTOP.is_file():
+            raise ValueError("cannot resolve VM admission directory")
+        yield
+        return
+    if not _VM_AUTOSTOP.is_file() and not Path(state).is_dir():
+        yield
+        return
+    fd = locks["open_admission_lock"](state, require_uid=uid)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
-        if locks["admission_shutdown_pending"](fd):
+        if locks["admission_shutdown_pending"](fd, boot_id_path=boot_id_path):
             raise ValueError("vm_shutdown_pending")
-        yield
+        _touch_transfer_activity(locks, Path(state), uid=uid)
+        try:
+            yield
+        finally:
+            try:
+                _touch_transfer_activity(locks, Path(state), uid=uid)
+            except OSError:
+                pass
     finally:
         os.close(fd)
+
+
+def _remote_review_state_dir(job: Path, review_id: object) -> Path:
+    if review_id is None:
+        return job / "state"
+    if not isinstance(review_id, str) or not _UNIT_RE.fullmatch(review_id):
+        raise ValueError("invalid remote review_id")
+    return job / "states" / review_id
 
 
 def _remote_objects_dir(root: Path, repository: str) -> Path:
@@ -1020,14 +1089,14 @@ def _remote_observe_commits(root: Path, request: dict) -> dict:
 def _remote_merge_review(root: Path, request: dict) -> dict:
     repository = str(request["repository"])
     base, head, candidate = request["base"], request["head"], request["candidate"]
-    objects = _remote_objects_dir(root, repository)
-    unpack_git_bundle_b64(objects, request.get("bundle_b64"), (base, head, candidate))
-    if _git_cmd(objects, "merge-base", base, head).stdout.strip() != base:
-        raise ValueError("PR branch behind base on VM")
-    if (_git_cmd(objects, "rev-parse", f"{head}^{{tree}}").stdout.strip()
-            != _git_cmd(objects, "rev-parse", f"{candidate}^{{tree}}").stdout.strip()):
-        raise ValueError("PR head tree does not match merge candidate on VM")
     with _vm_admission():
+        objects = _remote_objects_dir(root, repository)
+        unpack_git_bundle_b64(objects, request.get("bundle_b64"), (base, head, candidate))
+        if _git_cmd(objects, "merge-base", base, head).stdout.strip() != base:
+            raise ValueError("PR branch behind base on VM")
+        if (_git_cmd(objects, "rev-parse", f"{head}^{{tree}}").stdout.strip()
+                != _git_cmd(objects, "rev-parse", f"{candidate}^{{tree}}").stdout.strip()):
+            raise ValueError("PR head tree does not match merge candidate on VM")
         runtime = _remote_trusted_runtime(root, objects, repository, base)
         job = root / "reviews" / candidate
         job.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -1039,7 +1108,7 @@ def _remote_merge_review(root: Path, request: dict) -> dict:
                 or _git_cmd(checkout, "rev-parse", "HEAD").stdout.strip() != candidate
                 or _git_cmd(checkout, "status", "--porcelain=v1", "--untracked-files=all").stdout.strip()):
             raise ValueError("remote candidate checkout changed")
-        state_dir = job / "state"
+        state_dir = _remote_review_state_dir(job, request.get("review_id"))
         state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         env = _remote_runner_env(runtime, max_parallel_verifiers=request.get("max_parallel_verifiers"))
         readiness = Path.home() / "Developer/agent_machinery/model-selector/.state/readiness.local.json"
@@ -1095,9 +1164,9 @@ def _remote_repair_exec(root: Path, request: dict) -> dict:
     repository = str(request["repository"])
     base_sha = request["base"]
     prev_head = request["prev_head"]
-    objects = _remote_objects_dir(root, repository)
-    unpack_git_bundle_b64(objects, request.get("bundle_b64"), (prev_head,))
     with _vm_admission():
+        objects = _remote_objects_dir(root, repository)
+        unpack_git_bundle_b64(objects, request.get("bundle_b64"), (prev_head,))
         runtime = _remote_trusted_runtime(root, objects, repository, base_sha)
         job = root / "repairs" / f"{request['run_id']}-{uuid.uuid4().hex[:8]}"
         job.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -1225,7 +1294,7 @@ def _remote_review_status(root: Path, request: dict) -> dict:
     if not _SHA40_RE.fullmatch(candidate):
         raise ValueError("invalid candidate sha")
     job = root / "reviews" / candidate
-    state_dir = job / "state"
+    state_dir = _remote_review_state_dir(job, request.get("review_id"))
     checkout = job / "checkout"
     objects = _remote_objects_dir(root, repository)
     base_sha = _git_cmd(objects, "rev-list", "--parents", "-n", "1", candidate).stdout.split()[1]
@@ -1253,9 +1322,9 @@ def _remote_prepush_check(root: Path, request: dict) -> dict:
     base_sha = request["base"]
     after_sha = request["after"]
     attempt = int(request.get("attempt") or 1)
-    objects = _remote_objects_dir(root, repository)
-    unpack_git_bundle_b64(objects, request.get("bundle_b64"), (base_sha, after_sha))
     with _vm_admission():
+        objects = _remote_objects_dir(root, repository)
+        unpack_git_bundle_b64(objects, request.get("bundle_b64"), (base_sha, after_sha))
         runtime = _remote_trusted_runtime(root, objects, repository, base_sha)
         job = root / "prepush" / f"{after_sha[:12]}-{uuid.uuid4().hex[:8]}"
         logs = job / "logs"
